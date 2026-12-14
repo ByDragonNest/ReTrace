@@ -9,6 +9,12 @@ import requests
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
+
+# The shared tool contract (servers/_contract.py) frames the debuggee's text. Private names: the
+# CLI lists capitalised module globals as tools.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _contract import one_line as _one_line, untrusted_block as _untrusted_block  # noqa: E402
+from _contract import visible_data as _visible_data  # noqa: E402
 # Private name: the CLI lists capitalised module globals as tools.
 from mcp.server.fastmcp.exceptions import ToolError as _ToolError
 
@@ -60,6 +66,26 @@ def _bridge_failure(result: Any) -> str:
 _register_tool = mcp.tool
 
 
+def _shown(tool: str, result: Any) -> Any:
+    """What an MCP client receives of a tool's result (batch 11). Everything the plugin returns
+    can carry the debuggee's text: memory strings, comments and labels, module names and paths,
+    reference-view rows, exception text.
+
+    * A dict or list (most tools) is written out as JSON, which already escapes newlines and
+      control characters; `visible_data` also writes bidi overrides, zero-width and tag
+      characters, U+2028/U+2029 and C1 controls as visible `\\uXXXX`. Keys and numbers stay, so
+      the state probes and ReTrace's evidence predicates read the same JSON.
+    * A plain-text reply on one line (a register, a hex dump) is `one_line`d: the same text
+      when it is printable ASCII.
+    * A plain-text reply of several lines is the plugin's text verbatim: it goes in an
+      `untrusted_block`, so no line of it can pass for this server's own words."""
+    if isinstance(result, str):
+        if "\n" in result.strip():
+            return _untrusted_block(result, f"x64dbg {tool} reply")
+        return _one_line(result)
+    return _visible_data(result)
+
+
 def _tool_with_contract(*dargs: Any, **dkwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     register = _register_tool(*dargs, **dkwargs)
 
@@ -70,10 +96,10 @@ def _tool_with_contract(*dargs: Any, **dkwargs: Any) -> Callable[[Callable[..., 
             why = _bridge_failure(result)
             if why:
                 raise _ToolError(
-                    f"{why[:800]}. The x64dbg bridge did not complete the call: check that x64dbg "
-                    f"is running with the HTTP plugin on {x64dbg_server_url} and the target is "
-                    "loaded. 'Error 404' means this plugin build lacks the endpoint.")
-            return result
+                    f"{_one_line(why, 800)}. The x64dbg bridge did not complete the call: check "
+                    f"that x64dbg is running with the HTTP plugin on {x64dbg_server_url} and the "
+                    "target is loaded. 'Error 404' means this plugin build lacks the endpoint.")
+            return _shown(fn.__name__, result)
 
         register(checked)
         return fn
@@ -911,13 +937,15 @@ def GetModuleList() -> dict:
             "detail": str(result)[:2000] if result is not None else None,
         }
 
+    # A module's name and path are the debuggee's to choose (a DLL it wrote and loaded): one
+    # line each in the summary, so a newline in a name cannot forge a row.
     lines: List[str] = []
     for m in modules:
-        name = m.get("name", "?")
-        base = m.get("base", "")
-        size = m.get("size", "")
-        entry = m.get("entry", "")
-        path = m.get("path", "")
+        name = _one_line(m.get("name", "?"), 128)
+        base = _one_line(m.get("base", ""), 32)
+        size = _one_line(m.get("size", ""), 32)
+        entry = _one_line(m.get("entry", ""), 32)
+        path = _one_line(m.get("path", ""), 400)
         lines.append(f"{name:<40} base={base:<14} size={size:<14} entry={entry}")
         if path:
             lines.append(f"  path: {path}")

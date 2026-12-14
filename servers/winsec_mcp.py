@@ -23,7 +23,7 @@ from pydantic import AliasChoices, Field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _out  # noqa: E402
 from _contract import (ToolError, offload, is_network_path, refuse_network_path,  # noqa: E402
-                       NAME_CAP, one_line)
+                       NAME_CAP, one_line, untrusted_block)
 from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
 from _toolpath import powershell as _powershell_exe  # noqa: E402
 from _toolpath import system32 as _system32  # noqa: E402
@@ -60,6 +60,18 @@ KNOWN_DLLS = _winsurface.KNOWN_DLLS if _winsurface else frozenset()
 
 def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
+
+
+#: The most characters of one path, principal or service field a report prints. Each comes from
+#: the machine under audit (a file name an installer chose, a service another product
+#: registered, a certificate subject): one line each, so none can forge a row or a heading.
+PATH_CAP = 400
+#: The most characters of icacls's own output a report shows.
+RAW_ACL_CAP = 4000
+
+
+def _text(value: Any, cap: int = PATH_CAP) -> str:
+    return one_line(value if value is not None else "", cap)
 
 
 def _need_windows(what: str) -> ToolError:
@@ -223,16 +235,20 @@ def acl_audit(path: str) -> str:
     res = _audit_acl(path)
     if "error" in res:
         raise ToolError(f"icacls error: {res['error']}")
-    lines = [f"# ACL: {path}"]
+    lines = [f"# ACL: {_text(path)}"]
     if res["weak_aces"]:
         lines.append("\n🔴 **WEAK PERMISSIONS** — CWE-732 (Incorrect Permission Assignment)")
         for f in res["weak_aces"]:
-            lines.append(f"  - `{f['principal']}` has {', '.join(f['granted'])} → {f['rights']}")
+            lines.append(f"  - `{_text(f['principal'], NAME_CAP)}` has {', '.join(f['granted'])} "
+                         f"→ {_text(f['rights'], 200)}")
         lines.append("\nImpact: if the target runs with higher privileges than whoever holds "
                      "these permissions, it is a direct privilege escalation.")
     else:
         lines.append("\n✅ No untrusted principal has write permission.")
-    lines.append(f"\n<details>Full ACL\n{res['raw']}\n</details>")
+    # icacls echoes the path and every principal: its text goes in a block, not in a <details>
+    # element a `</details>` in a file name would close.
+    lines.append("\n" + untrusted_block(res["raw"], "Full ACL as icacls printed it",
+                                        RAW_ACL_CAP, keep="head"))
     return _cap("\n".join(lines))
 
 
@@ -276,7 +292,7 @@ def _install_dir_audit(directory: str, max_items: int = 400) -> str:
         if checked >= max_items or out_of_time:
             break
 
-    lines = [f"# Install directory audit: {directory}",
+    lines = [f"# Install directory audit: {_text(directory)}",
              f"objects analysed: {checked}"]
     if out_of_time:
         lines.append(f"⚠ Stopped after {INSTALL_DIR_BUDGET}s with the walk incomplete: re-run on "
@@ -294,13 +310,14 @@ def _install_dir_audit(directory: str, max_items: int = 400) -> str:
         lines.append("_Replaceable by an unprivileged user: if the binary runs "
                      "with higher privileges, that is an immediate privilege escalation (CWE-732)._")
         for w in execs[:60]:
-            who = ", ".join(f"{a['principal']}{''.join(a['granted'])}" for a in w["aces"])
-            lines.append(f"  - `{w['path']}`  ←  {who}")
+            who = ", ".join(f"{_text(a['principal'], NAME_CAP)}{''.join(a['granted'])}"
+                            for a in w["aces"])
+            lines.append(f"  - `{_text(w['path'])}`  ←  {who}")
     if others:
         lines.append(f"\n## Other writable objects ({len(others)})")
         for w in others[:60]:
-            who = ", ".join(a["principal"] for a in w["aces"])
-            lines.append(f"  - `{w['path']}`  ←  {who}")
+            who = ", ".join(_text(a["principal"], NAME_CAP) for a in w["aces"])
+            lines.append(f"  - `{_text(w['path'])}`  ←  {who}")
         lines.append("\nNon-executable files count too: config, .ini, .json read by an "
                      "elevated process are untrusted input.")
     return _cap("\n".join(lines))
@@ -346,7 +363,7 @@ def _service_audit(service_name: str = "") -> str:
         rows = [x for x in rows if service_name.lower() in x["name"].lower()
                 or service_name.lower() in (x["path"] or "").lower()]
         if not rows:
-            return f"no service matches '{service_name}'"
+            return f"no service matches '{_text(service_name, NAME_CAP)}'"
 
     findings = []
     audited = 0
@@ -424,12 +441,13 @@ def _service_audit(service_name: str = "") -> str:
     lines.append(f"\n🔴 {len(findings)} problems ({len(crit)} on privileged services)")
     for f in findings:
         flag = " **[SYSTEM/privilegiato]**" if f.get("privileged") else ""
-        lines.append(f"\n## {f['service']} — {f['type']}{flag}\n{f['cwe']}\n  `{f['detail']}`")
+        lines.append(f"\n## {_text(f['service'], NAME_CAP)} — {f['type']}{flag}\n{f['cwe']}\n"
+                     f"  `{_text(f['detail'])}`")
         if f["type"] == "unquoted_path":
             lines.append("  If there is a writable directory along the path, Windows tries to "
                          "run `C:\\Program.exe` before the real binary.")
         for a in f.get("aces", []):
-            lines.append(f"  - {a['principal']} → {', '.join(a['granted'])}")
+            lines.append(f"  - {_text(a['principal'], NAME_CAP)} → {', '.join(a['granted'])}")
     return _cap("\n".join(lines))
 
 
@@ -558,7 +576,11 @@ def signature_check(path: str) -> str:
         raise ToolError(f"PowerShell error: {r.get('err')}")
     parts = (r["out"].strip().splitlines() or [""])[0].split("|")
     status = parts[0] if parts else "Unknown"
-    lines = [f"# Signature: {os.path.basename(path)}", f"status: **{status}**"]
+    # Every field after the status is the certificate's: whoever signed the binary chose the
+    # subject, so each is one line and capped.
+    parts = [_text(p) for p in parts]
+    status = parts[0] if parts else "Unknown"
+    lines = [f"# Signature: {_text(os.path.basename(path), NAME_CAP)}", f"status: **{status}**"]
     if status == "Valid":
         lines.append("✅ Valid signature and trusted chain.")
     elif status == "NotSigned":

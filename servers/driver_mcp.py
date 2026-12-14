@@ -44,6 +44,10 @@ except Exception as _e:  # noqa: BLE001
 
 mcp = FastMCP("driver")
 CAP = 14000
+#: The most characters of a device name, or of a driver's image path, a report prints: both come
+#: from the driver or the system under audit, one line each.
+DEVICE_NAME_CAP = 260
+PATH_CAP = 400
 IS_WIN = sys.platform.startswith("win")
 #: Largest file the static tools read. Kernel drivers are a few MB; the cap is what keeps a
 #: model-chosen path (a disk image, a VM file) from being read whole into memory.
@@ -410,7 +414,7 @@ def driver_imports_audit(path: str) -> str:
             sev, desc = KERNEL_RISK[api]
             by_sev[sev].append((api, desc))
 
-    lines = [f"# Kernel imports: {os.path.basename(path)}",
+    lines = [f"# Kernel imports: {one_line(os.path.basename(path), NAME_CAP)}",
              f"{len(imports)} imports in total{note}"]
     for sev in ("critical", "high", "medium", "info"):
         if sev in by_sev:
@@ -461,14 +465,16 @@ def find_device_names(path: str, limit: int = 40) -> str:
         return ("No device name found.\n"
                 "The name may be built at runtime. Look for IoCreateDevice / "
                 "IoCreateSymbolicLink in DriverEntry with Ghidra.")
-    lines = [f"# Device names in {os.path.basename(path)}"]
+    lines = [f"# Device names in {one_line(os.path.basename(path), NAME_CAP)}"]
     for name, n in names.most_common(limit):
         user_path = None
         m = re.match(r"^\\(?:DosDevices|\?\?)\\(.+)$", name, re.I)
         if m:
             user_path = f"\\\\.\\{m.group(1)}"
-        lines.append(f"- `{name}`" + (f"  → openable from user mode as `{user_path}`"
-                                      if user_path else ""))
+        # A name is a string the driver carries: printable, but as long as the driver likes.
+        lines.append(f"- `{one_line(name, DEVICE_NAME_CAP)}`"
+                     + (f"  → openable from user mode as `{one_line(user_path, DEVICE_NAME_CAP)}`"
+                        if user_path else ""))
     lines.append("\nCheck with `device_access_check` whether an unprivileged user can "
                  "open a handle: without a handle, the whole IOCTL surface is unreachable.")
     return _cap("\n".join(lines))
@@ -529,8 +535,8 @@ def device_access_check(device_path: str) -> str:
             user = parts[1] if len(parts) > 1 else "?"
             is_admin = parts[2] if len(parts) > 2 else "?"
 
-    lines = [f"# Access to `{device_path}`",
-             f"user: {user}  |  administrator: {is_admin}"]
+    lines = [f"# Access to `{one_line(device_path, DEVICE_NAME_CAP)}`",
+             f"user: {one_line(user, NAME_CAP)}  |  administrator: {one_line(is_admin, 16)}"]
     if is_admin.lower() == "true":
         lines.append("\n⚠ **You are running as administrator.** The result says nothing "
                      "about the real reachability of the surface. Re-run as an "
@@ -582,7 +588,8 @@ def find_installed_drivers(name_filter: str = "") -> str:
         rows.append({"name": name, "path": path, "start": start, "state": state,
                      "third_party": third_party})
     if not rows:
-        return f"No driver matches '{name_filter}'." if name_filter else "No drivers."
+        return (f"No driver matches '{one_line(name_filter, NAME_CAP)}'." if name_filter
+                else "No drivers.")
 
     third = [x for x in rows if x["third_party"]]
     lines = [f"# Kernel drivers — {len(rows)} in total, {len(third)} outside System32"]
@@ -590,12 +597,15 @@ def find_installed_drivers(name_filter: str = "") -> str:
         lines.append("\n## 🔴 Third-party drivers — analyse these first")
         for x in third:
             flag = " **[running]**" if x["state"].lower() == "running" else ""
-            lines.append(f"- **{x['name']}**{flag} — `{x['path']}`  ({x['start']}, {x['state']})")
+            lines.append(f"- **{one_line(x['name'], NAME_CAP)}**{flag} — "
+                         f"`{one_line(x['path'], PATH_CAP)}`  ({one_line(x['start'], 32)}, "
+                         f"{one_line(x['state'], 32)})")
     others = [x for x in rows if not x["third_party"]]
     if others and name_filter:
         lines.append(f"\n## Matching system drivers ({len(others)})")
         for x in others[:30]:
-            lines.append(f"- {x['name']} — `{x['path']}` ({x['state']})")
+            lines.append(f"- {one_line(x['name'], NAME_CAP)} — `{one_line(x['path'], PATH_CAP)}` "
+                         f"({one_line(x['state'], 32)})")
     lines.append("\nFor each relevant driver: `driver_attack_surface` on the .sys path.")
     return _cap("\n".join(lines))
 
