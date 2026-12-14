@@ -1336,6 +1336,13 @@ def _known_secrets() -> Iterable[str]:
     import os
     values = [getattr(config, name, "")
               for name in ("ANTHROPIC_API_KEY", "LOCAL_API_KEY", "AUTH_TOKEN")]
+    # Access tokens this process rotated away (`auth.REPLACED_TOKENS`): no longer credentials,
+    # but text written before the rotation can still carry one, and it stays a secret.
+    try:
+        from . import auth as _auth
+        values += sorted(_auth.REPLACED_TOKENS)
+    except Exception:  # noqa: BLE001
+        pass
     # The NVD lookup is gone (W1-9) and config no longer reads its key, but an old value can still
     # sit in the environment, which MCP subprocesses inherit, or in the secrets store. It is still
     # a secret wherever it turns up.

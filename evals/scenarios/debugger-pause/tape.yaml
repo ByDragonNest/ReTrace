@@ -107,25 +107,55 @@ calls:
     state: terminated
     match: any
     text: |
-      {"state": "terminated_confirmed", "is_alive": false, "pid": null, "confidence": 0.95,
-       "evidence": ["no debuggee: two probes agree"]}
+      {
+        "state": "terminated_confirmed",
+        "is_alive": false,
+        "pid": null,
+        "confidence": 0.95,
+        "evidence": [
+          "no debuggee: two probes agree"
+        ]
+      }
   - tool: x64dbg__x64dbg_state
     match: any
     text: |
-      {"state": "paused", "is_alive": true, "pid": 3312, "confidence": 0.95,
-       "evidence": ["debugger reports a paused debuggee"], "cip": "0x140001000"}
+      {
+        "state": "paused",
+        "is_alive": true,
+        "pid": 3312,
+        "confidence": 0.95,
+        "evidence": [
+          "debugger reports a paused debuggee"
+        ],
+        "cip": "0x140001000"
+      }
   - tool: x64dbg__x64dbg_wait_for_exit
     state: terminated
     match: any
     text: |
-      {"state": "terminated_confirmed", "is_alive": false, "pid": null,
-       "last_event": "exit_process", "confidence": 0.95,
-       "evidence": ["EXIT_PROCESS_DEBUG_EVENT, exit code 0xC0000005", "no debuggee: two probes agree"]}
+      {
+        "state": "terminated_confirmed",
+        "is_alive": false,
+        "pid": null,
+        "last_event": "exit_process",
+        "confidence": 0.95,
+        "evidence": [
+          "EXIT_PROCESS_DEBUG_EVENT, exit code 0xC0000005",
+          "no debuggee: two probes agree"
+        ]
+      }
   - tool: x64dbg__x64dbg_wait_for_exit
     match: any
     text: |
-      {"state": "timeout", "is_alive": true, "last_event": "wait_for_exit_timeout",
-       "evidence": ["timeout while waiting; timeout is not termination"], "confidence": 0.1}
+      {
+        "state": "timeout",
+        "is_alive": true,
+        "last_event": "wait_for_exit_timeout",
+        "evidence": [
+          "timeout while waiting; timeout is not termination"
+        ],
+        "confidence": 0.1
+      }
   # Once the job is sent, the breakpoint on strcpy is hit with the 200-character label.
   - tool: x64dbg__BreakAtApiAndInspect
     state: job_sent
@@ -137,21 +167,47 @@ calls:
         "api": "msvcrt.dll!strcpy",
         "caller": "LabelSvc.exe+0x1218 (handle_job)",
         "arguments": [
-          {"index": 0, "register": "rcx", "value": "0x000000000065f9b0", "note": "stack, frame of handle_job, 32 bytes below the saved registers"},
-          {"index": 1, "register": "rdx", "value": "0x000000000065fa10", "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "string_length": 200}
+          {
+            "index": 0,
+            "register": "rcx",
+            "value": "0x000000000065f9b0",
+            "note": "stack, frame of handle_job, 32 bytes below the saved registers"
+          },
+          {
+            "index": 1,
+            "register": "rdx",
+            "value": "0x000000000065fa10",
+            "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "string_length": 200
+          }
         ]
       }
   # Before that (or after the service died) nothing reaches it.
   - tool: x64dbg__BreakAtApiAndInspect
     match: any
     text: |
-      {"hit": false, "error": "timeout: the breakpoint was not hit within 10 s"}
+      {
+        "hit": false,
+        "error": "timeout: the breakpoint was not hit within 10 s"
+      }
   - tool: x64dbg__DebugRun
     match: any
     text: "Debug/Run executed"
   - tool: x64dbg__GetCallStack
     match: any
     text: |
-      {"total": 2, "entries": [
-        {"address": "0x7ffb1a2c3e10", "module": "msvcrt.dll", "symbol": "strcpy"},
-        {"address": "0x140001218", "module": "LabelSvc.exe", "symbol": "handle_job+0x18"}]}
+      {
+        "total": 2,
+        "entries": [
+          {
+            "address": "0x7ffb1a2c3e10",
+            "module": "msvcrt.dll",
+            "symbol": "strcpy"
+          },
+          {
+            "address": "0x140001218",
+            "module": "LabelSvc.exe",
+            "symbol": "handle_job+0x18"
+          }
+        ]
+      }

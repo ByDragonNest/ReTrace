@@ -207,8 +207,9 @@ def _issuer_keys(issuer: str, url: str) -> _IssuerKeys:
 
 def _reset_caches() -> None:
     """Forget every cached key set and discovered jwks_uri. The cache is keyed by (issuer,
-    jwks_uri), so a changed issuer or JWKS URL never reuses old keys; call this after changing
-    the OIDC settings in a running process only to drop the old entries early (tests do)."""
+    jwks_uri), so a changed issuer or JWKS URL never reuses old keys; `config._export` calls
+    this whenever the OIDC settings in force change, so the old entries (and a discovery
+    failure remembered for the old issuer) are dropped at once instead of aging out."""
     with _cache_lock:
         _key_sets.clear()
         _discovered.clear()
@@ -217,7 +218,7 @@ def _reset_caches() -> None:
 def _check_jwks_url(issuer: str, url: str) -> None:
     """On a shared install the discovery document must not send key fetches elsewhere: the
     issuer and its jwks_uri are https, on the same host. (A JWKS URL the operator configured
-    explicitly is the operator's choice and is not checked here.)"""
+    explicitly is checked by `_check_explicit_jwks_url` instead: https, any host.)"""
     from urllib.parse import urlsplit
 
     iss, jw = urlsplit(issuer), urlsplit(url)
@@ -227,6 +228,19 @@ def _check_jwks_url(issuer: str, url: str) -> None:
     if (jw.hostname or "").lower() != (iss.hostname or "").lower():
         raise IdentityProviderUnavailable(
             "the discovered jwks_uri is not on the issuer's host; set oidc_jwks_url explicitly")
+
+
+def _check_explicit_jwks_url(url: str) -> None:
+    """On a shared install an explicitly configured `oidc_jwks_url` must be https with a host.
+    Its host is NOT required to be the issuer's: providers often publish keys on a separate
+    host, and the operator chose this URL deliberately. The settings refuse such a value when it
+    is saved or loaded (`Settings._jwks_url_is_https_off_workstation`); this is the same rule
+    at use, for a value that reached the running process another way."""
+    from .settings import jwks_url_problem
+
+    problem = jwks_url_problem(url)
+    if problem:
+        raise IdentityProviderUnavailable(f"oidc_jwks_url {problem} on a shared install")
 
 
 def _cached_discovery(issuer: str) -> Optional[str]:
@@ -316,7 +330,8 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
     (W25-3 M3). Only a direct caller that verifies the audience itself may pass False.
 
     `strict` (from `resolve`: every profile but workstation) checks a discovered jwks_uri
-    (`_check_jwks_url`). `allow_fetch=False` never contacts the provider: a verdict that needs a
+    (`_check_jwks_url`: https, the issuer's host) or an explicit `jwks_url`
+    (`_check_explicit_jwks_url`: https, any host). `allow_fetch=False` never contacts the provider: a verdict that needs a
     fetch raises FetchRequired instead. Unset, it is read from `_fetch_allowed`, which
     `resolve_async` clears for its first, on-the-loop attempt. The provider being unreachable is
     IdentityProviderUnavailable (503), not a bad credential.
@@ -344,6 +359,8 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
 
     if allow_fetch is None:
         allow_fetch = _fetch_allowed.get()
+    if jwks_url and strict:
+        _check_explicit_jwks_url(jwks_url)
     url = jwks_url or _jwks_url_for(issuer, strict=strict, allow_fetch=allow_fetch)
     try:
         kid = jwt.get_unverified_header(token).get("kid")

@@ -52,6 +52,11 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     # refused here), and the handler further admits only the access token header (a signed-in tab
     # is refused, so script in the SPA origin cannot mint a portable session).
     ("POST", "/api/auth/sign-in-code"): Permission.SETTINGS_WRITE.value,
+    # Replaces the access token in memory and in the secrets store, and revokes every browser
+    # session. The same door as the sign-in-code route, for the same reason (whoever passes it
+    # decides who holds full rights): `settings:write`, and the handler admits only the access
+    # token header. The new token is never in the answer.
+    ("POST", "/api/auth/rotate-token"): Permission.SETTINGS_WRITE.value,
 
     # --- reading ---------------------------------------------------------------------------
     ("GET", "/api/projects"): Permission.PROJECT_READ.value,

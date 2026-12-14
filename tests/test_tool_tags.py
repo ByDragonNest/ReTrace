@@ -35,7 +35,7 @@ SHIPPED = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
 MANIFESTS = ROOT / "reforge" / "manifests"
 #: The servers whose vulnerability-path tools carry their own tags (every tool of each, so no
 #: tool of theirs falls back to the server's whole topic list and outranks a tagged one).
-TAGGED = ("ghidra", "x64dbg", "fuzz", "winsec", "driver")
+TAGGED = ("ghidra", "x64dbg", "fuzz", "winsec", "driver", "frida")
 
 
 # --------------------------------------------------------------------------- the manifest field
@@ -401,6 +401,105 @@ def test_the_toctou_view_keeps_its_servers_relevant_topics():
 ARTIFACTS = {"name": "artifacts", "servers": ["procmon", "tshark"]}
 
 
+def _shipped_tags():
+    """{tag: [where]} of every tag the product ships: each manifest's per-tool tags and each
+    catalogue entry's server tags."""
+    found = {}
+    for path in sorted(MANIFESTS.glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        for tool in manifest["tools"]:
+            for tag in tool.get("tags") or ():
+                found.setdefault(tag, []).append(f"{manifest['server']}.{tool['name']}")
+    for server, entry in SHIPPED.items():
+        for tag in entry.get("tags") or ():
+            found.setdefault(tag, []).append(server)
+    return found
+
+
+#: Words a lead's brief uses whatever the task: a stage or mode of the work, the classification
+#: every finding gets, a verb of any request. A shipped tag that is one of them must be generic.
+WORK_WORDS = {"cwe", "triage", "exploitability", "exploit", "runtime", "dynamic", "static",
+              "find", "search", "locate", "identify", "show", "assess", "review", "evidence",
+              "vulnerability", "vuln", "bug", "security", "finding", "issue", "weakness"}
+
+
+def test_every_shipped_tag_that_any_brief_may_say_is_generic():
+    """The census behind GENERIC_TAGS: of every tag the manifests and the catalogue ship, the
+    ones that are words any brief may use (WORK_WORDS) are generic, so they never carry a brief
+    over the floor alone. Every GENERIC_TAGS entry is a tag something ships, and none is a word
+    the brief's query drops anyway (BOILERPLATE_WORDS, function words)."""
+    from reforge.tool_registry import BOILERPLATE_WORDS, GENERIC_TAGS
+    tags = _shipped_tags()
+    work = {t for t in tags if t in WORK_WORDS}
+    assert work <= GENERIC_TAGS, sorted(work - GENERIC_TAGS)
+    assert GENERIC_TAGS <= set(tags), sorted(GENERIC_TAGS - set(tags))
+    assert not GENERIC_TAGS & (BOILERPLATE_WORDS | _FUNCTION_WORDS)
+
+
+@pytest.mark.parametrize("brief, role, gone", [
+    ("Classify the crash and give its CWE.", {"name": "reconstruct", "servers": ["ghidra"]},
+     "ghidra__find_dangerous_imports"),
+    ("Triage the crashes and map each to a CWE.", {"name": "reconstruct", "servers": ["ghidra"]},
+     "ghidra__find_dangerous_imports"),
+    ("Rate each sink by its CWE.", {"name": "fuzz", "servers": ["fuzz"]}, "fuzz__triage_crash"),
+    ("Classify the crash and give its CWE.", {"name": "surface", "servers": ["attack_surface"]},
+     "attack_surface__find_sink_imports"),
+    ("Find race conditions in the installer temp files.",
+     {"name": "reconstruct", "servers": ["ghidra"]}, "ghidra__search_functions_by_name"),
+    ("Confirm at runtime the strcpy in handle_job.", {"name": "dynamic", "servers": ["x64dbg"]},
+     "x64dbg__DisasmGetInstructionRange"),
+])
+def test_a_generic_tag_alone_does_not_carry_a_brief_over_the_floor(live_registry, brief, role,
+                                                                  gone):
+    """The brief names a CWE, a stage ("triage", "at runtime") or a request verb ("Find"); the
+    tool's only match is that generic tag (`cwe`, `triage`, `runtime`, `find`), which does not
+    count toward BRIEF_MIN_SCORE. The tag still ranks a model's own search."""
+    from reforge import team
+    from reforge.tool_registry import GENERIC_TAGS
+    allowed = set(live_registry.all_qualified())
+    assert gone not in team.brief_tools(live_registry, brief, role, allowed)
+    generic = set(live_registry._info[gone].tags) & GENERIC_TAGS
+    assert generic and any(live_registry._words[gone].in_tags(t)
+                           for t in team.brief_query(brief).split())
+    assert gone in live_registry.search(team.brief_query(brief), 20, server=role["servers"][0])
+
+
+@pytest.mark.parametrize("phase", ["", "vuln_hunting"])
+def test_the_decompiler_names_the_decompile_tools(live_registry, phase):
+    """"decompiler" is the agent noun of `decompile` (`_Words.AGENT_NOUN_MIN`): it names
+    decompile_function, which used to rank below the write tool `set_decompiler_comment` and
+    out of the top eight in vuln_hunting."""
+    hits = live_registry.search("use the decompiler on main", 8, phase=phase)
+    assert "ghidra__decompile_function" in hits, hits
+    if "ghidra__set_decompiler_comment" in hits:
+        assert hits.index("ghidra__decompile_function") < hits.index(
+            "ghidra__set_decompiler_comment"), hits
+    w = live_registry._words["ghidra__decompile_function"]
+    assert w.in_name("decompiler") and not w.in_name("decompilers_")
+    # Short words stay apart: "caller" is not "call", "user" not "use".
+    assert not live_registry._words["x64dbg__GetCallStack"].in_name("caller")
+    assert not live_registry._words["ghidra__string_uses"].in_name("user")
+
+
+def test_reading_a_function_in_the_decompiler_preloads_decompile_function(live_registry):
+    from reforge import team
+    role = {"name": "reconstruct", "servers": ["ghidra"]}
+    tools = team.brief_tools(live_registry, "Read handle_job in the decompiler.", role,
+                             set(live_registry.all_qualified()))
+    assert "ghidra__decompile_function" in tools, tools
+
+
+def test_the_cwe_tag_still_ranks_a_models_own_search(live_registry):
+    hits = live_registry.search("cwe", 4, phase="")
+    assert {"ghidra__find_dangerous_imports", "fuzz__triage_crash"} <= set(hits), hits
+    # A brief that names the tool's topic as well as the CWE still preloads it.
+    from reforge import team
+    role = {"name": "reconstruct", "servers": ["ghidra"]}
+    assert "ghidra__find_dangerous_imports" in team.brief_tools(
+        live_registry, "Map each dangerous import to its CWE.", role,
+        set(live_registry.all_qualified()))
+
+
 def test_a_brief_that_names_a_cwe_does_not_preload_the_toctou_view(live_registry):
     """With "cwe" among its tags, "Rate each sink by its CWE" left procmon_toctou_candidates as
     the artifacts role's only preload."""
@@ -431,6 +530,31 @@ def test_a_job_label_preloads_no_data_listing(live_registry):
     assert "x64dbg__BreakAndInspect" in tools
 
 
+#: `roles/dynamic.md`'s servers.
+DYNAMIC_ROLE = {"name": "dynamic", "servers": ["x64dbg", "frida", "fuzz", "ghidra"]}
+
+
+@pytest.mark.parametrize("brief", ["Confirm at runtime the strcpy in handle_job.",
+                                   DEBUGGER_PAUSE_BRIEF])
+def test_a_runtime_confirmation_brief_preloads_trace_sinks(live_registry, brief):
+    """`roles/dynamic.md` prescribes frida's trace_sinks to confirm what reaches a sink at
+    runtime. Its tools had no tags of their own, so they took frida's server tags, whose
+    "runtime" is generic: the brief lost them. Their own compound tag `runtime_confirmation` is
+    a topic, so "at runtime" counts there, while x64dbg's bare `runtime` tag still does not."""
+    from reforge import team
+    tools = team.brief_tools(live_registry, brief, DYNAMIC_ROLE,
+                             set(live_registry.all_qualified()))
+    assert "frida__trace_sinks" in tools, tools
+    assert "x64dbg__DisasmGetInstructionRange" not in tools
+
+
+def test_frida_tools_carry_their_own_topics():
+    meta = tool_meta("frida", "trace_sinks", SHIPPED["frida"])
+    assert {"sink", "arguments", "hook", "runtime_confirmation"} <= set(meta["tags"])
+    assert not {"runtime", "dynamic"} & set(meta["tags"])
+    assert meta["server_tags"] == SHIPPED["frida"]["tags"]
+
+
 @pytest.mark.parametrize("query", ["use after free", "use-after-free", "free", "uaf",
                                    "double free"])
 @pytest.mark.parametrize("phase", ["", "triage", "attack_surface", "vuln_hunting"])
@@ -438,12 +562,37 @@ def test_use_after_free_finds_the_sink_classified_imports(live_registry, query, 
     """`find_dangerous_imports` lists the catalogue's free class (free, HeapFree: CWE-415/416)
     with the sinks; its description says "free" once, which the brief preload's floor does not
     count. Its tags `use_after_free` and `uaf` find it. In vuln_hunting the phase hints
-    ("string_uses", "get_function", "xref") lift string_uses and get_function_xrefs, which match
-    "use" in name or description, above it on "use after free": it stays in the top three."""
+    ("string_uses", "get_function", "xref") used to lift string_uses and get_function_xrefs,
+    which match only "use" (a name segment "uses", a description word), above it to third on
+    "use after free"; "use" is request boilerplate (`BOILERPLATE_WORDS`), and a tool only it
+    matches earns no phase boost. Pinned in the top two in vuln_hunting (it is first today),
+    first everywhere else."""
     hits = live_registry.search(query, 3, phase=phase)
-    assert "ghidra__find_dangerous_imports" in hits, hits
+    assert "ghidra__find_dangerous_imports" in hits[:2], hits
     if phase != "vuln_hunting" or query in ("free", "uaf", "double free"):
         assert hits[0] == "ghidra__find_dangerous_imports", hits
+
+
+@pytest.mark.parametrize("phase", sorted(_PHASE_HINTS))
+def test_a_tool_only_boilerplate_matches_earns_no_phase_boost(live_registry, phase):
+    """"use" still admits `string_uses` (the model's own search keeps every whole-word match),
+    but the vuln_hunting hints that name it lift it only when another word is about it."""
+    assert "ghidra__string_uses" in live_registry.search("use", 4, phase=phase)
+    assert live_registry.search("use after free", 1, phase=phase) == [
+        "ghidra__find_dangerous_imports"]
+    assert live_registry.search("string uses", 1, phase=phase) == ["ghidra__string_uses"]
+
+
+def test_the_phase_boost_still_lifts_a_tool_a_content_word_matches(live_registry):
+    """The same query with and without the boost: "callers" is no boilerplate, so the
+    vuln_hunting hints ("callers", "xref") still lift the tools it matches."""
+    from reforge.tool_registry import BOILERPLATE_WORDS
+    assert "callers" not in BOILERPLATE_WORDS and "use" in BOILERPLATE_WORDS
+    plain = live_registry.search("use callers", 3, phase="")
+    hunting = live_registry.search("use callers", 3, phase="vuln_hunting")
+    assert hunting[0] in ("ghidra__decompile_callers", "ghidra__get_function_xrefs",
+                          "ghidra__get_xrefs_to"), hunting
+    assert set(plain) & set(hunting)
 
 
 @pytest.mark.parametrize("brief", ["Look for a use after free on the error path of handle_job.",
