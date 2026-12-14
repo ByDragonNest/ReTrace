@@ -416,11 +416,13 @@ def runtime_subject(rec: Mapping[str, Any], raw: Optional[str] = None) -> Dict[s
 
 
 class EvidenceRecord(dict):
-    """A record built by `make()`, whose runtime flag was computed on the full tool output.
+    """A record built by `make()`, whose runtime flag and runtime identity were computed on the
+    full tool output.
 
-    `Session.add_evidence` keeps the flag of such a record; for any other dict it recomputes the
-    flag from what it has (the full output if passed, the excerpt if it is complete) or sets it
-    to false. Stored and serialised as a plain dict.
+    `Session.add_evidence` keeps the flag and the identity of such a record; for any other dict
+    it recomputes both from what it has (the full output if passed, the excerpt if it is
+    complete) or sets the flag to false and drops the identity. Stored and serialised as a plain
+    dict.
     """
 
 
@@ -629,6 +631,10 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
     # Evaluated on the FULL output, here where it is still available (the stored excerpt is
     # capped). Only the host observes; target-bound checks are completed by Session.add_evidence.
     rec[RUNTIME_FLAG] = (produced_by == PRODUCED_BY_HOST and runtime_observation(rec, raw))
+    # The image the tool verified and ran, from the server's header (IDENTITY_FIELD): host only.
+    ident = runtime_identity(rec, raw) if produced_by == PRODUCED_BY_HOST else None
+    if ident is not None:
+        rec[IDENTITY_FIELD] = ident
     return rec
 
 
@@ -709,6 +715,139 @@ def is_runtime_record(rec: Mapping[str, Any]) -> bool:
 def is_host_produced(rec: Mapping[str, Any]) -> bool:
     """True only for records ReTrace's own host produced. A missing label means not host."""
     return rec.get("produced_by") == PRODUCED_BY_HOST
+
+
+# --------------------------------------------------------------------------- runtime identity
+# Which image a runtime tool actually ran, as the SERVER verified it (batch 18, P1-1): its SHA-256
+# and, for a library target, the loaded modules that have the target's SHA-256. Read once, from
+# the full output, when the host creates the record (`make`, `Session.add_evidence`), and stored
+# as the host-computed IDENTITY_FIELD; the engine reads only that field
+# (`identity_of`, `identity_matches`), as it reads RUNTIME_FLAG.
+#
+# Only a server's own fixed header lines are read, at fixed positions before any text of the
+# target, so target output cannot forge one:
+#
+# * Frida `trace_sinks` / `trace_custom_apis` (servers/frida_mcp.py `_format`): line 1 is the
+#   title `# Trace sink: ...` / `# Trace custom: ...` (one line: every value in it goes through
+#   `one_line`), line 2 is `instrumented: {json}`, written from the file the server hashed after
+#   its checks (`_identity`). Every event value comes later and is put on one line, after a
+#   prefix (`  - `, `## `, `called from:`), so none can be line 2.
+# * fuzz `triage_crash`: `# Triage: <name>` (one line), an optional `⚠ <fixed note>` line,
+#   `target: \`<path>\`` (one line), then `sha256: <hex>`: the digest the server read through the
+#   descriptor it checked and compared with the SHA-256 the host's per-call record approved
+#   (`run_identity_refusal`). The target's own output is printed at the end, framed.
+#
+# Lines are split on "\n" only (a U+2028 inside a value does not end a line here). A record the
+# host did not produce never carries an identity (a bridge post is the external agent's text).
+#: The host-computed field: `{"sha256", "via"}`, plus `target_modules` (SHA-256s of loaded modules
+#: the server found equal to the project's target) and `modules_complete` when the server checked.
+IDENTITY_FIELD = "runtime_identity"
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_FRIDA_HEADER = re.compile(r"^# Trace (?:sink|custom): [^\n]{1,4000}$")
+_INSTRUMENTED = "instrumented: "
+_TRIAGE_HEADER = re.compile(r"^# Triage: [^\n]{0,4000}$")
+_TRIAGE_NOTE = re.compile(r"^⚠ [^\n]{0,1000}$")
+_TRIAGE_TARGET_LINE = re.compile(r"^target: `[^`\n]{1,4096}`$")
+_TRIAGE_SHA = re.compile(r"^sha256: ([0-9a-f]{64})$")
+#: The longest `instrumented:` line read (the server's is a few hundred characters).
+_IDENTITY_LINE_MAX = 16 * 1024
+#: Module digests kept from one header.
+_IDENTITY_MODULES_MAX = 16
+#: Where each identity is read from, by (server, tool).
+_IDENTITY_TOOLS = {("frida", "trace_sinks"): "frida_instrumented",
+                   ("frida", "trace_custom_apis"): "frida_instrumented",
+                   ("fuzz", "triage_crash"): "triage_header"}
+
+
+def _sha(value: Any) -> str:
+    return value if isinstance(value, str) and _SHA256_HEX.fullmatch(value) else ""
+
+
+def _frida_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
+    if len(lines) < 2 or not _FRIDA_HEADER.match(lines[0]):
+        return None
+    line = lines[1]
+    if not line.startswith(_INSTRUMENTED) or len(line) > _IDENTITY_LINE_MAX:
+        return None
+    doc = _as_json(line[len(_INSTRUMENTED):])
+    digest = _sha((doc or {}).get("sha256"))
+    if not digest:
+        return None
+    out: Dict[str, Any] = {"sha256": digest, "via": "frida_instrumented"}
+    mods = doc.get("target_modules")
+    if isinstance(mods, list):
+        found = [_sha(m.get("sha256")) for m in mods if isinstance(m, Mapping)]
+        out["target_modules"] = list(dict.fromkeys(d for d in found if d))[:_IDENTITY_MODULES_MAX]
+        out["modules_complete"] = doc.get("modules_checked") == "all"
+    return out
+
+
+def _triage_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
+    if not lines or not _TRIAGE_HEADER.match(lines[0]):
+        return None
+    at = 1
+    if len(lines) > at and _TRIAGE_NOTE.match(lines[at]):
+        at += 1
+    if len(lines) <= at + 1 or not _TRIAGE_TARGET_LINE.match(lines[at]):
+        return None
+    m = _TRIAGE_SHA.match(lines[at + 1])
+    return {"sha256": m.group(1), "via": "triage_header"} if m else None
+
+
+def runtime_identity(rec: Mapping[str, Any], raw: Optional[str] = None
+                     ) -> Optional[Dict[str, Any]]:
+    """The identity of the image a runtime tool ran, read from the server's own header lines of
+    the FULL output (`raw`; the excerpt when not given), or None: a tool that reports none, an
+    output without the header where the server writes it, or a malformed digest. Computed when
+    the host creates the record; see the section comment for why target output cannot forge it.
+    """
+    via = _IDENTITY_TOOLS.get((server_of(rec), tool_of(rec)))
+    text = str(raw if raw is not None else rec.get("raw_excerpt") or "")
+    if via is None or not text:
+        return None
+    lines = [ln.rstrip("\r") for ln in text.split("\n", 5)[:5]]
+    try:
+        return _frida_identity(lines) if via == "frida_instrumented" else _triage_identity(lines)
+    except Exception:  # noqa: BLE001 - a header this cannot read identifies nothing
+        return None
+
+
+def identity_of(rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The host-computed identity stored on a record (IDENTITY_FIELD), or None: not a host
+    record, no identity, or a stored value of the wrong shape."""
+    if not is_host_produced(rec):
+        return None
+    ident = rec.get(IDENTITY_FIELD)
+    if not isinstance(ident, Mapping) or not _sha(ident.get("sha256")):
+        return None
+    return ident
+
+
+def identity_matches(rec: Mapping[str, Any], target_sha256: str,
+                     library: Optional[bool]) -> Optional[bool]:
+    """Whether the image this runtime record ran is the project's target, by SHA-256.
+
+    True: the image the server verified has the target's SHA-256, or (a library target) a module
+    it lists as loaded does. False: the record carries an identity and it is another program's
+    (for a library: the server checked every loaded module and none has the target's SHA-256).
+    None: unknown: no identity, no target digest, a library target whose modules were not all
+    checked (a library runs inside a host process, whose own image says nothing about it), or a
+    target of unknown kind with neither match.
+    """
+    ident = identity_of(rec)
+    want = _sha(str(target_sha256 or "").lower())
+    if ident is None or not want:
+        return None
+    if ident["sha256"] == want:
+        return True
+    modules = ident.get("target_modules")
+    if library is not False and isinstance(modules, list) and want in modules:
+        return True
+    if library is False:
+        return False
+    if library is True and isinstance(modules, list) and ident.get("modules_complete") is True:
+        return False
+    return None
 
 
 EvidenceStore = Union[Mapping[str, Mapping[str, Any]], Iterable[Mapping[str, Any]]]

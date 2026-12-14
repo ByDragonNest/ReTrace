@@ -254,7 +254,8 @@ severity, and its CVSS vector.
 - Still open: deriving source-to-sink from evidence records (the Consequences below still
   apply), and tying a runtime record to the claimed function by its bounds and a capture to
   where it came from, and ruling a runtime record out as another program's (it needs the
-  identity of the instrumented image, not its name). A Procmon record of the target process, a
+  identity of the instrumented image, not its name; done for Frida and triage in batch 18, see
+  Consequences). A Procmon record of the target process, a
   Frida trace of the target and a breakpoint, frame or API of the claim are tied by
   `runtime_relevant` (advice only, W25-5, Consequences).
 
@@ -537,6 +538,33 @@ severity, and its CVSS vector.
   identity of the image it actually instrumented (Frida's SHA-256 or inode, W25-2): provenance,
   not a guess from a name. The strcpy/memcpy anti-FP rule is still not lifted by any runtime
   record.
+- Runtime proof from another program is not CONFIRMED_DYNAMIC (batch 18, P1-1). When EVERY cited
+  host runtime record carries a verified image identity and none is the target's SHA-256,
+  `intake.identity_bound` takes their runtime proof away: the finding is stored as
+  CONFIRMED_STATIC with the fixed note "declared CONFIRMED_DYNAMIC, stored as CONFIRMED_STATIC:
+  every cited host runtime record ran another program: neither the image the tool verified nor a
+  module it lists as loaded has the target's SHA-256 (E-....)" under LLM authority, and capped by
+  the gate with the same reason under deterministic authority (analysts' findings too, as rule 3).
+  A record without an identity keeps the name rule above; one matching record, or one without an
+  identity, keeps the status; nothing is raised. The identity is the host-computed
+  `runtime_identity` field (`evidence.runtime_identity`), read once from the full output when
+  the host creates the record (`evidence.make`, `Session.add_evidence`; never from a bridge post
+  or a value the caller put on the record), and only from a server's own header at a fixed
+  position ahead of any target text: Frida's `instrumented:` line 2 (the SHA-256 the server hashed
+  after its checks), and triage's `sha256:` line right after `target:` (the digest the fuzz server
+  read through the checked descriptor and matched against the host's per-call record; that record
+  itself is sent as the call's `_meta` and not kept, so the server's echo is what is stored). A
+  library target (PE DLL, ELF shared object without an interpreter, Mach-O dylib or bundle)
+  matches when Frida lists a loaded module with the target's SHA-256 (`target_modules`, compared
+  against the target the host's record names, by size and then hash); it is another program only
+  when Frida checked every loaded module (`modules_checked: all`); a trace without a module list,
+  or with a partial one, is unidentified. The target's SHA-256 is the static baseline's
+  (`target_profile`), else the file's own; without either, or with a target of unknown kind and
+  no match, the rule is not applied. `runtime_relevant` ties a record by identity first and lists
+  a record of another program as such (still advice). Known limits: x64dbg and Procmon records
+  carry no identity (name rule); the module files are hashed at the end of the trace window, so a
+  library file replaced after it was loaded is the residual, as for the main image on macOS and
+  Windows.
 
 **Release note.**
 - The report and the validator show the lower, evidence-derived verdict immediately, for every

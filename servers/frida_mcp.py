@@ -12,6 +12,7 @@ import atexit
 import json
 import os
 import signal
+import stat
 import sys
 import threading
 from typing import Annotated, Any, Dict, List, Optional, Tuple
@@ -28,7 +29,8 @@ from mcp.server.fastmcp.exceptions import ToolError
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fuzz_mcp import (  # noqa: E402
     check_args_template, confine_binary, confine_binary_stat, expected_sha256, file_key,
-    hash_regular_file, macho_signature, run_file_digest, run_identity_refusal, unchanged)
+    hash_regular_file, host_record, macho_signature, run_file_digest, run_identity_refusal,
+    unchanged)
 from _contract import NAME_CAP, one_line  # noqa: E402
 import _out  # noqa: E402
 
@@ -227,8 +229,28 @@ CFG.hooks.forEach(function (h) {
         send({ _meta: 'hook_failed', api: h.name, error: e.message });
     }
 });
+// The file of every loaded module, read by the server at the end of the window to tell whether
+// the project's target (a library inside a host process) was loaded (`_target_modules`).
+if (typeof rpc !== 'undefined') {
+    rpc.exports = {
+        modules: function () {
+            return Process.enumerateModules().slice(0, %MODULES_MAX%).map(function (m) {
+                return m.path;
+            });
+        }
+    };
+}
 send({ _meta: 'ready' });
 """
+
+
+#: At most: loaded modules the agent lists, modules of the target's size hashed, matches named
+#: in the header. Past either of the first two, `modules_checked` is "partial": a library not
+#: found was not ruled out.
+MODULES_LISTED_MAX = 4096
+MODULES_HASHED_MAX = 16
+TARGET_MODULES_SHOWN = 8
+AGENT_JS = AGENT_JS.replace("%MODULES_MAX%", str(MODULES_LISTED_MAX))
 
 
 #: A value from the target on one line (servers/_contract.py): readCString keeps a "\\n", so a
@@ -586,7 +608,7 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
                 _detach(session)
         finally:
             _kill(frida, pid)
-        return result, ident, ""
+        return result, {**ident, **_target_modules(result.get("modules"))}, ""
     found, refused = _attach_candidate(frida, target)
     if refused:
         return None, {}, refused
@@ -605,7 +627,76 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
         result = _collect(session, script_src, duration)
     finally:
         _detach(session)
-    return result, ident, ""
+    return result, {**ident, **_target_modules(result.get("modules"))}, ""
+
+
+def _loaded_module_paths(script) -> Optional[List[str]]:
+    """The file paths of the modules loaded in the instrumented process, from the agent's
+    `modules` export; None when this frida cannot call it (no RPC, an older agent, a fake)."""
+    try:
+        exports = getattr(script, "exports_sync", None) or script.exports
+        paths = exports.modules()
+    except Exception:  # noqa: BLE001 - no list: the trace says nothing about its modules
+        return None
+    if not isinstance(paths, list):
+        return None
+    return [p for p in paths if isinstance(p, str) and p][:MODULES_LISTED_MAX]
+
+
+def _target_modules(paths: Optional[List[str]]) -> Dict[str, Any]:
+    """Which loaded modules are the project's target, by SHA-256: `{"target_modules": [{name,
+    path, sha256}], "modules_checked": "all" | "partial"}`, or {} when it cannot be told (no
+    module list, no host record naming the target, a target that cannot be hashed).
+
+    For a library target the image this server ran is a host process, whose own hash says
+    nothing about the library; ReTrace counts the trace as the target's when a module listed
+    here has the target's SHA-256 (`evidence.identity_matches`). The target is the one the
+    host's per-call record names (`host_record()["target"]`), never a tool argument. A module of
+    another size cannot be the target and is not hashed; one whose file is not on disk (a
+    library inside the system's shared cache) is not the target's file. "partial" when the list
+    was cut, or a module could not be read or was not hashed (MODULES_HASHED_MAX): a target not
+    found is then not ruled out. The files are hashed at the end of the window, after the
+    process loaded them: a file replaced in between is the residual, as for the main image on
+    macOS and Windows (`_spawned_is_target`)."""
+    if paths is None:
+        return {}
+    record = host_record()
+    target = record.get("target") if record else None
+    if not isinstance(target, str) or not target:
+        return {}
+    try:
+        tst = os.stat(target)
+    except (OSError, ValueError):
+        return {}
+    want, why = hash_regular_file(target, file_key(tst))
+    if why or not want:
+        return {}
+    found: List[Dict[str, Any]] = []
+    complete = len(paths) < MODULES_LISTED_MAX
+    hashed = 0
+    for path in dict.fromkeys(paths):
+        try:
+            real = os.path.realpath(path)
+            st = os.stat(real)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            complete = False
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size != tst.st_size:
+            continue
+        if hashed >= MODULES_HASHED_MAX:
+            complete = False
+            break
+        hashed += 1
+        digest, why = hash_regular_file(real, file_key(st))
+        if why:
+            complete = False
+            continue
+        if digest == want and len(found) < TARGET_MODULES_SHOWN:
+            found.append({"name": _one_line(os.path.basename(real), NAME_CAP),
+                          "path": _one_line(real, 1024), "sha256": digest})
+    return {"target_modules": found, "modules_checked": "all" if complete else "partial"}
 
 
 def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[str, Any]:
@@ -633,11 +724,12 @@ def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[st
     script.on("message", on_message)
     script.load()
     done.wait(timeout=duration)
+    modules = _loaded_module_paths(script)
     try:
         script.unload()
     except Exception:  # noqa: BLE001
         pass
-    return {"events": events, "meta": meta}
+    return {"events": events, "meta": meta, "modules": modules}
 
 
 def _limits(meta: List[Dict[str, Any]], events: List[Dict[str, Any]],
@@ -668,7 +760,10 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
             notes: Optional[List[str]] = None, hint: str = "") -> str:
     """The trace as text. Line 1 is the title, line 2 `instrumented: {json}`: the image this
     server verified and ran (path, name, pid, sha256, device, inode, and the signing identity
-    when known, marked unverified), for provenance by hash rather than by name. Every value from
+    when known, marked unverified), and the loaded modules that are the project's target
+    (`_target_modules`), for provenance by hash rather than by name. ReTrace reads the identity
+    only from this line, at this position (`evidence.runtime_identity`): keep it line 2, written
+    before any value from the target. Every value from
     the target is `_one_line`d. `hint`: cut with the shared truncation marker saying how to ask
     for less (servers/_out.py)."""
     events = result["events"]

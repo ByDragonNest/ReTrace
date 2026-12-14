@@ -451,6 +451,42 @@ def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, An
             "tool_refs": tool_refs, "host_runtime_refs": runtime_refs}
 
 
+def identity_bound(prov: Optional[Dict[str, Any]],
+                   known: Optional[Mapping[str, Mapping[str, Any]]],
+                   grounding: Optional[Any] = None, binary_sha256: str = ""
+                   ) -> Optional[Dict[str, Any]]:
+    """`prov` without the host runtime records that ran another program (batch 18, P1-1).
+
+    A cited host runtime record whose host-computed identity (`evidence.runtime_identity`: the
+    SHA-256 the server verified for the image it ran) is another program's is not runtime proof
+    of the target: it moves from `host_runtime_refs` to `other_image_refs`. So CONFIRMED_DYNAMIC
+    loses its runtime proof only when EVERY cited host runtime record carries an identity and
+    none is the target's (`evidence.identity_matches`; for a library target a loaded module with
+    the target's SHA-256 counts as a match). A record without an identity, or whose identity
+    cannot be compared (no target digest, a target of unknown kind, a library whose modules were
+    not all checked), keeps today's rule. Nothing is ever added: this can only lower.
+
+    The target is read from the grounding Context (`target_digest`, `target_library`), the
+    digest falling back to `binary_sha256`; without either the rule is not applied.
+    """
+    known = known or {}
+    if not prov or not any(r in known and _ev.identity_of(known[r]) is not None
+                           for r in prov.get("host_runtime_refs") or []):
+        return prov
+    digest = grounding.target_digest() if grounding is not None else ""
+    digest = digest or str(binary_sha256 or "").strip().lower()
+    if not digest:
+        return prov
+    library = grounding.target_library() if grounding is not None else None
+    other = [r for r in prov["host_runtime_refs"] if r in known
+             and _ev.identity_matches(known[r], digest, library) is False]
+    if not other:
+        return prov
+    kept = [r for r in prov["host_runtime_refs"] if r not in other]
+    return {**prov, "host_runtime": bool(kept), "host_runtime_refs": kept,
+            "other_image_refs": other}
+
+
 def _evidence_gap(cited: List[str], unresolved: List[str],
                   known: Optional[Mapping[str, Mapping[str, Any]]]) -> str:
     """Name what is missing for a CONFIRMED claim, in words a model can act on."""
@@ -599,6 +635,10 @@ def _provenance_cap(declared: str, prov: Mapping[str, Any], unresolved: List[str
         return st.HYPOTHESIS, f"declared {declared}, stored as HYPOTHESIS: {gap}"
     if declared == st.CONFIRMED_DYNAMIC and not prov.get("host_runtime"):
         # The "confirmed" judgement stays the model's; only the "dynamic" label is corrected.
+        if prov.get("other_image_refs"):
+            return st.CONFIRMED_STATIC, (
+                f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
+                + adapter.no_runtime_reason(prov))
         return st.CONFIRMED_STATIC, (
             f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
             f"{adapter.NO_HOST_RUNTIME} (a bridge-posted or static record does not show "
@@ -824,7 +864,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     declared = st.normalize(merged.get("status"))
     # A note describes THIS write's cap; an earlier one must not be shown again as if it were.
     merged.pop("status_capped_note", None)
-    prov = (provenance(merged.get("evidence_refs") or [], known)
+    prov = (identity_bound(provenance(merged.get("evidence_refs") or [], known), known,
+                           grounding, binary_sha256)
             if owner in UNTRUSTED_ORIGINS else None)
     capped_note = ""
     if origin == ORIGIN_HEURISTIC and st.rank(declared) > st.rank(st.HYPOTHESIS):
@@ -953,7 +994,8 @@ def engine_review(finding: Mapping[str, Any], *,
     refs = [str(r) for r in g.get("evidence_refs") or []]
     resolved = [r for r in refs if r in known] if known is not None else refs
     owner = _origin_of(g)
-    prov = provenance(resolved, known) if owner in UNTRUSTED_ORIGINS else None
+    prov = (identity_bound(provenance(resolved, known), known, grounding)
+            if owner in UNTRUSTED_ORIGINS else None)
     note = ""
     if owner == ORIGIN_LLM and _llm_has_authority():
         g["status_authority"] = "llm"
