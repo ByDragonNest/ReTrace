@@ -18,6 +18,10 @@ The answer is one JSON object on the original standard output: {"ok": the analys
 derived from the target is sent back outside "ok": an exception raised on a hostile file is
 named by its type only, as the guarded readers name theirs (`static_analysis._guarded`).
 
+The child never imports `reforge.config`: it reads no settings, state directory or secrets store
+and writes none (with an empty environment it would have used the package's folder). The
+server masks the secrets it knows in the answer instead.
+
 Bounds set here, on top of the server's kill at the deadline:
 * CPU: RLIMIT_CPU at the budget plus CPU_GRACE seconds on POSIX (macOS enforces it), for a child
   whose server is gone before it could kill it.
@@ -176,6 +180,12 @@ def main() -> int:
         threading.Thread(target=_watch_memory, args=(memory_mb * 1024 * 1024,),
                          daemon=True).start()
     sys.path[:] = _import_path(req["sys_path"])
+    # The settings module reads the state directory and the secrets store, and mints an access
+    # token where there is none: with no REFORGE_STATE_DIR here, in the package's own folder.
+    # Nothing the readers need is in it (the redaction's known-secret lookup is its one user,
+    # and it does without), so it cannot be imported in this process; the server masks its
+    # known secrets in the answer (`static_analysis._mask_known_secrets`).
+    sys.modules["reforge.config"] = None  # type: ignore[assignment]
     result = analyze(req["path"])
     try:
         data = json.dumps(result, separators=(",", ":")).encode("utf-8")

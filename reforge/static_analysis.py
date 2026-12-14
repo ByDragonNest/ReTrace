@@ -596,6 +596,31 @@ def _gap_result(path: str, why: str, deadline: int, memory_mb: int) -> dict[str,
             "stopped": why}
 
 
+def _mask_known_secrets(result: Any) -> Any:
+    """`result` with every secret this process knows (provider keys, the access token: the
+    redaction's `_known_secrets`) masked in each of its strings. In this process the analysis
+    masks them in the text it redacts; the child has none of them to mask (it never loads the
+    settings), so the server does it here, in every string, which is a superset."""
+    from . import redact
+    secrets = [s for s in redact._known_secrets() if s]
+    if not secrets:
+        return result
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            for secret in secrets:
+                if secret in value:
+                    value = value.replace(secret, redact._MASK)
+            return value
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()}
+        return value
+
+    return walk(result)
+
+
 def analyze_bounded(path: str, *, deadline_s: int | None = None,
                     memory_mb: int | None = None) -> dict[str, Any]:
     """`analyze(path)`, run in a child process killed at the deadline: the entry point of every
@@ -611,7 +636,7 @@ def analyze_bounded(path: str, *, deadline_s: int | None = None,
     cap = max(0, int(cap if memory_mb is None else memory_mb))
     result, why = _run_child(path, deadline, cap)
     if result is not None:
-        return result
+        return _mask_known_secrets(result)
     log.warning("static analysis stopped (%s)", why if why in (
         "timeout", "memory", "cpu", "oversize", "malformed") else "crash")
     return _gap_result(path, why, deadline, cap)

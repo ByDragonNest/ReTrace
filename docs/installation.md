@@ -748,17 +748,21 @@ The offline static pass (hashes, mitigations, components, weak crypto, load surf
 surface) reads every target before any model or analyst looks at it, so it runs in a child
 process (`reforge/_static_worker.py`, started with ReTrace's own interpreter and import path, an
 empty environment and none of ReTrace's credentials) that is killed when it passes its limits.
-The agent's baseline, the static-analysis job, `POST /api/analyze`, the artifact overview and the
-binary heuristics all go through it. Two settings (in `settings.json`, or the environment):
+The child never loads ReTrace's settings, state directory or secrets store; ReTrace masks the
+secrets it knows (provider keys, the access token) in the child's answer. The agent's baseline,
+the static-analysis job, `POST /api/analyze`, the artifact overview and the binary heuristics all
+go through it. Two settings (in `settings.json`, or the environment):
 
 | setting | environment | default | meaning |
 |---|---|---|---|
 | `static_analysis_timeout_s` | `REFORGE_STATIC_ANALYSIS_TIMEOUT_S` | `600` (10 to 7200) | wall-clock deadline of one pass, in seconds |
 | `static_analysis_max_memory_mb` | `REFORGE_STATIC_ANALYSIS_MAX_MEMORY_MB` | `4096` (`0`: none) | memory cap of the pass, in MB |
 
-The pass takes about 12 s per 50 MB on an M4 MacBook Air and peaks at about four times the file
-size in memory, so the defaults cover a 1 GiB upload (`max_upload_bytes`) on a fanless machine.
-Raise the memory cap for a larger image; lower both on a machine shared with a local model.
+The pass takes about 40 s per 100 MB on an M4 MacBook Air and peaks at about four times the file
+size in memory, so the defaults cover an ordinary image up to the 1 GiB upload limit
+(`max_upload_bytes`); content built to be slow to scan can take about twice as long and is then
+stopped with a coverage gap. Raise the deadline or the memory cap for a larger image; lower them
+on a machine shared with a local model.
 
 How the cap is enforced depends on the platform. On **Linux** it is an address-space limit
 (`RLIMIT_AS`) and a watch on the resident size. On **macOS**, which enforces no address-space

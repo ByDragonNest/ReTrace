@@ -279,11 +279,15 @@ def test_the_child_has_no_credential_and_runs_isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(static_analysis, "_WORKER", _fake_worker(tmp_path, (
         "real = static_analysis.analyze\n"
         "def spy(path):\n"
+        "    result = real(path)\n"
         f"    open({str(out)!r}, 'w').write(__import__('json').dumps(\n"
         "        {'env': dict(os.environ), 'isolated': sys.flags.isolated,\n"
-        "         'path0': sys.path[0], 'config': 'reforge.config' in sys.modules}))\n"
-        "    return real(path)\n"
+        "         'path0': sys.path[0], 'config': sys.modules.get('reforge.config') is not None}))\n"
+        "    return result\n"
         "static_analysis.analyze = spy")))
+    # This fixture's weak-crypto context goes through the redaction, whose known-secret lookup
+    # imported the settings module in the child (and so wrote a secrets store in the package's
+    # folder) until the worker blocked it.
     assert "stopped" not in static_analysis.analyze_bounded(_binary(tmp_path))
     seen = json.loads(out.read_text())
     env = seen["env"]
@@ -292,7 +296,7 @@ def test_the_child_has_no_credential_and_runs_isolated(tmp_path, monkeypatch):
     assert "sk-ant-test-value" not in json.dumps(env)
     assert seen["isolated"] == 1
     assert seen["path0"] == str(ROOT)              # this checkout's reforge, first
-    assert seen["config"] is False                 # the readers never load the settings/secrets
+    assert seen["config"] is False                 # never the settings, state dir or secrets
 
 
 def test_the_child_environment_is_built_from_nothing(monkeypatch):
@@ -505,3 +509,41 @@ def test_the_atexit_hook_kills_a_running_child(tmp_path):
             static_analysis._CHILDREN.discard(proc)
         for pipe in (proc.stdin, proc.stdout):
             pipe.close()
+
+
+def test_the_child_writes_no_state_into_the_package_folder(tmp_path):
+    """With an empty environment the settings module would take the package's folder as the
+    state directory and write a secrets store there (it did, before the worker blocked it)."""
+    names = (".reforge_secrets.json", ".reforge_secrets.json.lock", "reforge.db", "projects",
+             "jobs", "workspace")
+
+    def state():
+        return {n: (ROOT / n).stat().st_mtime_ns if (ROOT / n).exists() else None for n in names}
+
+    before = state()
+    for name in ("pe_vulnerable_components.exe", "pe_hardcoded_db_password.exe",
+                 "elf_runpath_relative"):
+        assert "stopped" not in static_analysis.analyze_bounded(_binary(tmp_path, name))
+    assert state() == before
+
+
+def test_the_server_masks_the_secrets_it_knows_in_the_answer(tmp_path, monkeypatch):
+    """The child has no secret to mask; the server masks its known ones in every string of the
+    answer (in this process the analysis masked them only in the text it redacted)."""
+    from reforge import config
+
+    secret = "kx" + "Q7vT2mW9pL4sR8nB3"
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", secret)
+    path = tmp_path / "with_secret.exe"
+    seed = next(f for f in corpus.fixtures() if f.name == "pe_hardcoded_db_password.exe").build()
+    path.write_bytes(seed + b"\x00token " + secret.encode() + b"\x00password=" + secret.encode()
+                     + b"\x00")
+    assert secret in json.dumps(static_analysis.analyze(str(path))["strings"])
+    res = static_analysis.analyze_bounded(str(path))
+    assert "stopped" not in res
+    text = json.dumps(res)
+    assert secret not in text
+    assert "token [REDACTED]" in res["strings"]
+    # A secret the server does not know is the child's answer, unchanged.
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
+    assert static_analysis._mask_known_secrets({"a": ["x" + secret]}) == {"a": ["x" + secret]}

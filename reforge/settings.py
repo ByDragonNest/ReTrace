@@ -379,8 +379,8 @@ class Settings(BaseModel):
         600, ge=10, le=7200,
         description="Wall-clock deadline of the offline static pass over one target, in seconds. "
                     "The pass runs in a child process killed at the deadline; the result then "
-                    "carries a coverage gap instead of findings. About 12 s per 50 MB on an M4 "
-                    "laptop, so 600 covers a 1 GiB upload on a fanless machine that throttles.")
+                    "carries a coverage gap instead of findings. About 40 s per 100 MB on an M4 "
+                    "laptop, so 600 covers an ordinary image up to the 1 GiB upload limit.")
     static_analysis_max_memory_mb: int = Field(
         4096, ge=0,
         description="Memory cap of the offline static pass's child process, in MB (0: none). "
