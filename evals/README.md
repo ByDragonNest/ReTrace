@@ -796,11 +796,48 @@ left as committed.
   string searches) are the tape authors' text, partly in shapes the bridge does not print (`name
   @ addr` in a function list, `X from DLL` imports, `[CALL]` reference types, their own
   string_uses layout); the corpus tapes render them in the bridge's shapes. (Closed by batch 17.)
-- Not changed: a call that fails is refused on its fourth identical repeat, as a call that
+- Not changed then: a call that fails is refused on its fourth identical repeat, as a call that
   succeeds is (`REPEAT_CALL_LIMIT`). A model looping on a deterministic miss spends three tool
-  errors before the block (cloud) or the stagnation stop (local). Refusing a failed call sooner
-  needs a transient-versus-deterministic split of tool errors (the bridge's own timeout text says
-  "Retry once"), which is not a small change.
+  errors before the block (cloud) or the stagnation stop (local). Batch 17 (below) splits tool
+  errors into permanent and transient and refuses a permanent one's first repeat.
+
+## Measured: batch 17, a failed call blocked on its first repeat (scripted, deterministic)
+
+`reforge/llm_repeat.py` classifies a failed MCP call from the host's code and, for a tool error
+of the bundled Ghidra server only, the bridge's whole message (FastMCP's prefix naming the tool
+called, the bridge's prefix, one of the plugin's failure replies that endpoint can give or a 2.x
+error code, and the hint the bridge appends; `tests/test_llm_repeat.py` pins the tables to the
+bridge's source). PERMANENT (no function of that name or at that address, a missing argument,
+arguments that fail validation, a tool neither the host nor the catalogue has) is refused on its
+first identical repeat, back to back, with what to do instead, and the hint's read tool
+(`search_functions_by_name`) is offered from the failure on. Once any later call to the same
+server succeeds the failed call may run once more (Ghidra's analysis may have created the
+function the search now lists), and a write there forgets the record. TRANSIENT (a timeout, a
+server busy, stopped or not reachable, a tool the host lost but the catalogue has, the bridge's
+"Retry once") and unknown errors (a tape miss, another server's text) keep `REPEAT_CALL_LIMIT`.
+The harness reads a repeat block from the dispatcher's own mark on the result (`repeat_blocked`),
+no longer from the counter, which a permanent block does not need to pass.
+
+- **Gated metrics did not move** on the 27 runs, scripted or strict replay, against main's
+  committed baselines (d88d473). `license-check/misses` keeps `tool_errors` 2: its reference
+  repeats no failing call.
+- **`license-check/misses` moved, ungated**: after `decompile_function verify_licence` fails,
+  `search_functions_by_name` is offered at once, so the scripted model no longer spends a
+  `search_tools` step to load it: model calls 17 to 16, tool calls 15 to 14,
+  searched_then_called 2 to 1, request tokens max 13,391 to 13,334, mean per step 12,216.5 to
+  12,222.5 (one step fewer, the one left out was below the mean; the run's total is about 12k
+  tokens lower). Its cassette was re-recorded; the other 26 came out identical apart from the
+  commit stamp and wall time and were left as committed. Both baselines were re-recorded: five
+  ungated numbers of that run differ, nothing else.
+- **A model that loops on misses** (`license-check` with a scripted policy calling
+  `decompile_function verify_licence` four times and `decompile_function_by_address
+  0x140003014` three times, then the reference's search, two decompilations and the finding;
+  not in the baselines; its two counts are pinned in `tests/test_llm_repeat.py`): tool errors
+  6 to 2, repeats blocked 1 to 5, model calls 15 to 14 (the search loaded by the hint), recall
+  1.0 in both. Its repeats are back to back, so the one more try after a success elsewhere on
+  the server (the review round) leaves these numbers as they were. A model that alternates a
+  successful read of the same server with the same failing call is not blocked sooner than
+  before: up to `REPEAT_CALL_LIMIT` (three) tool errors, as on main.
 
 ## Measured: batch 17, Ghidra listings rendered from a program (scripted, deterministic)
 
