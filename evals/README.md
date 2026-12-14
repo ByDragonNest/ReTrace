@@ -163,12 +163,18 @@ are the program's functions and the stand-in binary's imports are the program's
 (`tests/test_eval_ghidra_listings.py`). So "no references to X" is served only when no taped code
 calls X, and every decompile_callers answer's sites are the program's calls. The corpus renders
 its listings through the same `listing_answer`. References to an address the program does not
-model (inside a body, a global) are a tape miss. `bridge_format.ASSUMED_LISTINGS` lists what the
-replica assumes of the plugin that nothing in this repository states (its paging, the function
-list in address order, the search and the string filter case-insensitive, imports in program
-order, references in address order); `tests/test_eval_ghidra_listings.py` pins the replica to
-the real bridge on a fake plugin holding the same program (small, empty, past a page, past the
-cap, past the import scan limit, hidden characters) and every seed program's answers too.
+model (inside a body, a global) are a tape miss. No GhidraMCP plugin source is in this
+repository, so what the plugin does is an assumption, listed in `bridge_format.ASSUMED_LISTINGS`
+and pinned by tests: "recalled" (from the upstream 1.x source as remembered: the function list in
+address order; search hits sorted as strings, by name and not by address; strings through the
+plugin's escapeString, quotes and backslashes as is and a non-ASCII character as `\xNN` of its
+low byte, unlike the bridge's 2.x `_escape`) or "assumed" (paging; imports in program order;
+references in address order; a call of an import listed as a reference from its call site).
+What the bridge decides is `BRIDGE_DECIDES`: `_v1_lines`, list_functions paging, the markers,
+the cap, find_dangerous_imports, string_uses. `tests/test_eval_ghidra_listings.py` pins the
+replica to the real bridge on a fake plugin built from those assumptions (small, empty, past a
+page, past the output cap, a line longer than the cap, past the import scan limit, hidden
+characters) and every seed program's answers too; it pins the bridge's code, not the plugin's.
 
 **What the x64dbg answers look like** (batch 13). Under the host `servers/x64dbg.py` hands FastMCP
 each result through `_shown`, and FastMCP writes a dict as `pydantic_core.to_json(indent=2)`: one
@@ -827,13 +833,25 @@ fifteen came out identical apart from the commit stamp and wall time and were le
   large import table numbers past 0x1000, so an import listing "mentioned" small RVAs and file
   offsets a claim could carry (`evidence_relevant`). An EXTERNAL pseudo-address is no longer read
   as an address.
-- Residuals: the plugin behaviour in `ASSUMED_LISTINGS`; imports are referenced as direct calls
-  (`UNCONDITIONAL_CALL` from the call site), where a real PE's calls go through the IAT and Ghidra
-  may show them otherwise; the stand-ins' `.rdata` strings are not the programs' defined strings;
+- Residuals: the plugin behaviour in `ASSUMED_LISTINGS`, recalled or assumed, not read from
+  the plugin's source. In particular, references to imports: the program lists a call of an
+  import as an `UNCONDITIONAL_CALL` from its call site, but the recalled 1.x `function_xrefs`
+  looks the name up among the program's own functions only, so for an import without a thunk
+  of that name the real answer may be "No references found to function: X" (and a real PE's
+  calls go through the import table, a READ or DATA reference to the pointer). The tapes are
+  more generous than Ghidra here, as the corpus's always were; the engine's call-site check runs
+  on these references; the stand-ins' `.rdata` strings are not the programs' defined strings;
   globals are not modelled in the seed programs (a get_xrefs_to on one is a tape miss); the
   corpus's `match: any` listings are rendered at default arguments (a paged call gets the first
   page); string_uses' argument description says "Case as in the binary" while the replica, like the
-  plugin it assumes, filters case-insensitively.
+  plugin it assumes, filters case-insensitively. long-function's references are placed by its
+  renderer through the same code reader that checks them; a plain count of the calls in its code
+  and the truth's overflow range check them apart from it.
+- Fix round: search hits are now sorted as strings and string contents escaped as the recalled
+  plugin does (the corpus tapes' `\\` and `\"` became `\` and `"`, and a search for `main` lists
+  `main` before `mainCRTStartup`); a function or import named without a call is a DATA reference
+  the program must declare; the decompiler's operators and builtins (`CONCAT44`, `halt_baddata`,
+  ...) are not calls; comments before a function's signature are not its body.
 
 ## Live baseline (advisory)
 

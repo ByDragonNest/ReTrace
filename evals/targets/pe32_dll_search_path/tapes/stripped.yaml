@@ -960,9 +960,9 @@ calls:
       00402010: "Scanner pack not installed (error %lu).\n"
       0040203c: "windowscodecs.dll"
       00402060: "Imaging codecs unavailable (error %lu).\n"
-      0040208c: "\\mscms.dll"
+      0040208c: "\mscms.dll"
       004020a4: "GetColorDirectoryW"
-      004020b8: "%s\\page%03d.tif"
+      004020b8: "%s\page%03d.tif"
       004020c8: "wb"
       004020cc: "TwbAcquire"
       004020d8: "TwbRelease"
@@ -981,7 +981,7 @@ calls:
           used at: From 0040104d in FUN_00401030 [DATA]
       0040203c: "windowscodecs.dll"
           used at: From 004010ab in FUN_00401090 [DATA]
-      0040208c: "\\mscms.dll"
+      0040208c: "\mscms.dll"
           used at: From 00401137 in FUN_004010f0 [DATA]
   - tool: ghidra__string_uses
     args: {substring: "twbridge"}
@@ -1007,10 +1007,10 @@ calls:
   - tool: ghidra__string_uses
     args: {substring: "mscms"}
     text: |
-      0040208c: "\\mscms.dll"
+      0040208c: "\mscms.dll"
           used at: From 00401137 in FUN_004010f0 [DATA]
   - tool: ghidra__string_uses
     args: {substring: "tif"}
     text: |
-      004020b8: "%s\\page%03d.tif"
+      004020b8: "%s\page%03d.tif"
           used at: From 0040120a in FUN_004011c0 [DATA]

@@ -60,8 +60,8 @@ calls:
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
     text: |
-      mainCRTStartup @ 00401000
       main @ 00401600
+      mainCRTStartup @ 00401000
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_401000 |
@@ -1288,19 +1288,19 @@ calls:
       004020f0: "\r\n"
       004020f4: "0123456789"
       00402100: "The PIN is 4 to 8 digits."
-      0040211c: "{\"operator\":\"%s\",\"pin\":\"%s\"}"
+      0040211c: "{"operator":"%s","pin":"%s"}"
       0040213c: "/api/v2/session"
       0040215c: "Sign-in refused by the dispatch server."
-      00402184: "\"token\":\""
-      00402190: "\""
+      00402184: ""token":""
+      00402190: """
       00402194: "Override code rejected."
       004021ac: "Supervisor override active."
       004021c8: "Voiding an order needs a supervisor override."
-      004021f8: "{\"order\":%lu,\"token\":\"%s\",\"override\":true}"
+      004021f8: "{"order":%lu,"token":"%s","override":true}"
       00402224: "/api/v2/orders/void"
       0040224c: "The server did not void the order."
       00402270: "Order %lu voided.\n"
-      00402284: "{\"token\":\"%s\",\"state\":\"open\"}"
+      00402284: "{"token":"%s","state":"open"}"
       004022a4: "/api/v2/orders/list"
       004022cc: "Could not fetch the order list."
       004022ec: "FieldDesk console 4.2"
@@ -1321,7 +1321,7 @@ calls:
           used at: From 004014be in desk_override_unlock [DATA]
       004021c8: "Voiding an order needs a supervisor override."
           used at: From 00401500 in desk_void_order [DATA]
-      004021f8: "{\"order\":%lu,\"token\":\"%s\",\"override\":true}"
+      004021f8: "{"order":%lu,"token":"%s","override":true}"
           used at: From 0040151e in desk_void_order [DATA]
       00402324: "override "
           used at: From 0040172e in main [DATA]
@@ -1330,25 +1330,25 @@ calls:
   - tool: ghidra__string_uses
     args: {substring: "token"}
     text: |
-      00402184: "\"token\":\""
+      00402184: ""token":""
           used at: From 004013a1 in desk_sign_in [DATA]
-      004021f8: "{\"order\":%lu,\"token\":\"%s\",\"override\":true}"
+      004021f8: "{"order":%lu,"token":"%s","override":true}"
           used at: From 0040151e in desk_void_order [DATA]
-      00402284: "{\"token\":\"%s\",\"state\":\"open\"}"
+      00402284: "{"token":"%s","state":"open"}"
           used at: From 004015aa in desk_list_orders [DATA]
   - tool: ghidra__string_uses
     args: {substring: "PIN"}
     text: |
       00402100: "The PIN is 4 to 8 digits."
           used at: From 00401435 in desk_sign_in [DATA]
-      0040211c: "{\"operator\":\"%s\",\"pin\":\"%s\"}"
+      0040211c: "{"operator":"%s","pin":"%s"}"
           used at: From 00401323 in desk_sign_in [DATA]
       00402310: "PIN: "
           used at: From 00401676 in main [DATA]
   - tool: ghidra__string_uses
     args: {substring: "Operator"}
     text: |
-      0040211c: "{\"operator\":\"%s\",\"pin\":\"%s\"}"
+      0040211c: "{"operator":"%s","pin":"%s"}"
           used at: From 00401323 in desk_sign_in [DATA]
       00402304: "Operator: "
           used at: From 00401648 in main [DATA]

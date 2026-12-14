@@ -52,8 +52,8 @@ calls:
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
     text: |
-      mainCRTStartup @ 00401000
       main @ 004014d0
+      mainCRTStartup @ 00401000
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_401000 |

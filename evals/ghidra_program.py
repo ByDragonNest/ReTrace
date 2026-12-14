@@ -60,15 +60,52 @@ ENTRY_KEYS = {"tool", "args", "match", "state", FLAG}
 CALL, DATA = "UNCONDITIONAL_CALL", "DATA"
 _TYPES = {CALL, DATA, "READ", "WRITE", "COMPUTED_CALL", "UNCONDITIONAL_JUMP", "PARAM"}
 
-#: Words a decompilation writes before "(" that are not calls.
+#: Words a decompilation writes before "(" that are not calls: C keywords, and the decompiler's
+#: own operators and builtins (p-code ops it prints as functions, e.g. `CONCAT44(a, b)`,
+#: `SUB81(x, 0)`, `halt_baddata()`; the x86 user ops it prints for instructions it does not
+#: lift, e.g. `cpuid_basic_info(0)`, `rdtsc()`, `LOCK()`). None is a function of the program.
 _NOT_CALLS = frozenset({"if", "for", "while", "switch", "return", "sizeof", "do", "else",
-                        "case", "defined"})
+                        "case", "defined",
+                        "halt_baddata", "halt_unimplemented", "halt_illegal", "halt",
+                        "software_interrupt", "swi", "syscall", "LOCK", "UNLOCK", "rdtsc",
+                        "rdtscp", "cpuid", "cpuid_basic_info", "cpuid_Version_info",
+                        "cpuid_cache_tlb_info", "cpuid_serial_info",
+                        "cpuid_Deterministic_Cache_Parameters_info",
+                        "cpuid_MONITOR_MWAIT_Features_info",
+                        "cpuid_Thermal_Power_Management_info",
+                        "cpuid_Extended_Feature_Enumeration_info",
+                        "cpuid_Direct_Cache_Access_info",
+                        "cpuid_Architectural_Performance_Monitoring_info",
+                        "cpuid_Extended_Topology_info",
+                        "cpuid_Processor_Extended_States_info",
+                        "cpuid_Quality_of_Service_info", "cpuid_brand_part1_info",
+                        "cpuid_brand_part2_info", "cpuid_brand_part3_info", "in", "out",
+                        "invalidInstructionException", "xgetbv", "xabort", "pause",
+                        "POPCOUNT", "LZCOUNT", "ABS", "SQRT", "CEIL", "FLOOR", "ROUND",
+                        "TRUNC", "NAN"})
+#: The decompiler's sized p-code operators: CONCAT44, SUB81, ZEXT48, SEXT48, CARRY4, SCARRY8,
+#: SBORROW4, NEG / INT2FLOAT-style conversions with a size suffix.
+_SIZED_OP = re.compile(r"(?:CONCAT|SUB|ZEXT|SEXT|CARRY|SCARRY|SBORROW|NEG|INT2FLOAT|FLOAT2FLOAT"
+                       r"|POPCOUNT|LZCOUNT)\d+\Z")
 #: Comments, string and character literals, identifiers: what a body is read as.
 _TOKEN = re.compile(r"/\*.*?\*/|//[^\n]*|L?\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
                     r"|[A-Za-z_][A-Za-z0-9_]*", re.S)
 _ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)", re.S)
 _SIMPLE = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'",
            "a": "\a", "b": "\b", "f": "\f", "v": "\v", "?": "?"}
+
+
+_OPEN = re.compile(r"/\*.*?\*/|//[^\n]*|L?\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|\{", re.S)
+
+
+def _body_start(text: str) -> int:
+    """The offset of the `{` that opens a decompiled function's body: the first one outside a
+    comment, a string or a character literal (Ghidra writes `/* WARNING: ... */` comments, which
+    may hold braces, before the signature). -1 when there is none."""
+    for m in _OPEN.finditer(text):
+        if m.group(0) == "{":
+            return m.start()
+    return -1
 
 
 class ProgramError(ValueError):
@@ -175,7 +212,7 @@ class Program:
         `fn`, shows, in its order (past its signature). ProgramError for a call or a literal the
         program does not hold."""
         out: list[tuple[Any, str, int]] = []
-        start = text.find("{")
+        start = _body_start(text)
         if start < 0:
             return out
         tokens = [m for m in _TOKEN.finditer(text, start + 1)
@@ -205,9 +242,11 @@ class Program:
             if tok in self._by_name or tok in self._import_names:
                 if call:
                     out.append((tok, CALL, at))
-                elif tok in self._by_name and tok != fn:
-                    out.append((tok, DATA, at))       # a function's address taken
-            elif call and tok not in _NOT_CALLS:
+                elif tok != fn:
+                    # A function's or an import's address taken (`p = strcpy;`): a DATA
+                    # reference the program must declare, like any other the code shows.
+                    out.append((tok, DATA, at))
+            elif call and tok not in _NOT_CALLS and not _SIZED_OP.match(tok):
                 raise ProgramError(f"{fn}'s code calls {tok}, which is no function or import "
                                    "of the program")
         return out

@@ -542,18 +542,44 @@ _LISTING_ARGS = {
     "ghidra__find_dangerous_imports": (),
     "ghidra__string_uses": ("limit", "offset"),
 }
-#: What the replica assumes of the GhidraMCP 1.x plugin's listings that nothing in this
-#: repository states (the line shapes are the bridge's own: see `function_line` and its
-#: neighbours). Pinned by a test, so widening it is a visible change.
+#: What the replica assumes of the GhidraMCP 1.x plugin's listings. No plugin source is in this
+#: repository: "recalled" marks behaviour taken from the upstream plugin's source as remembered
+#: (GhidraMCPPlugin.java 1.x), "assumed" behaviour nothing states. Each is pinned by a test, so
+#: changing one is a visible change. The bridge's own part is `BRIDGE_DECIDES`.
 ASSUMED_LISTINGS = {
-    "paging": "a page is lines[offset:offset + limit], joined with newlines; past the end, ''",
-    "list_functions": "every function, in address order (the bridge pages the whole list)",
-    "searchFunctions": "a case-insensitive substring of the name, in the function list's order",
-    "strings": "defined strings in address order; `filter` a case-insensitive substring of the "
-               "value",
-    "imports": "the external symbols in the program's order; a PE's at EXTERNAL:<8 hex digits>",
-    "references": "in the order of the referring address",
+    "paging": "assumed: a page is lines[offset:offset + limit], joined with newlines; past the "
+              "end, ''",
+    "list_functions": "recalled: every function (getFunctions(true)), in address order, as "
+                      "`<name> at <entry>` lines; the whole list, never paged by the plugin",
+    "searchFunctions": "recalled: a case-insensitive substring of the name; the matching "
+                       "`<name> @ <entry>` lines sorted as strings (Collections.sort: by name, "
+                       "then address), not in address order; none: \"No functions matching 'q'\"",
+    "strings": "recalled: defined strings in address order, `<address>: \"<value>\"`, the value "
+               "through the plugin's escapeString (printable ASCII kept as is, quotes and "
+               "backslashes included; \\n \\r \\t; any other character \\xNN of its low "
+               "byte), not the bridge's 2.x `_escape`; `filter` a case-insensitive substring of "
+               "the value",
+    "imports": "assumed: the external symbols in the program's order; a PE's at EXTERNAL:<8 hex "
+               "digits>, `<name> -> <address>`",
+    "references": "assumed: in the order of the referring address; `From <address> in "
+                  "<function> [<TYPE>]`",
+    "references_to_imports": "assumed against the recalled plugin: a call of an import is a "
+                             "reference from its call site, so function_xrefs of an import "
+                             "lists the calls. The recalled 1.x function_xrefs looks the name up "
+                             "among the program's own functions only (getFunctions(true)): for "
+                             "an import without a thunk of that name the real answer may be "
+                             "\"No references found to function: X\", and a real PE's calls go "
+                             "through the import table (a READ/DATA reference to the pointer)",
 }
+#: What the bridge decides, not the plugin (servers/bridge_mcp_ghidra.py, read by the tests that
+#: run it): the plugin's lines are passed through `_v1_lines` (hidden characters made visible);
+#: list_functions is paged by the bridge (a past-the-end message, a marker with the total);
+#: list_imports and get_xrefs_to get a marker without a total when a page is full; every
+#: `_listing` keeps whole lines below OUTPUT_CAP - 300 and cuts one longer line; the shapes of
+#: the 2.x renderers; find_dangerous_imports (servers/_catalogue.py on the import list);
+#: string_uses' composite, its "(no xref)", its marker and its cap; search's empty query refused.
+BRIDGE_DECIDES = ("_v1_lines", "list_functions paging", "listing marker", "listing cap",
+                  "find_dangerous_imports", "string_uses composite", "empty search query")
 
 
 @lru_cache(maxsize=1)
@@ -586,8 +612,9 @@ def import_line(name: str, address: str) -> str:
 
 
 def escape(value: Any) -> str:
-    """A string's content as the 1.x plugin shows it (the bridge's `_escape`): printable ASCII
-    kept, quotes and backslashes escaped, \\n \\r \\t, then `\\xNN` / `\\uNNNN` for the rest."""
+    """A string's content as the bridge's 2.x renderer writes it (`_escape`): printable ASCII
+    kept, quotes and backslashes escaped, \\n \\r \\t, then `\\xNN` / `\\uNNNN` for the rest.
+    A 1.x plugin's lines carry its own escaping (`plugin_escape`)."""
     out = []
     for ch in str(value or ""):
         code = ord(ch)
@@ -610,9 +637,30 @@ def escape(value: Any) -> str:
     return "".join(out)
 
 
+def plugin_escape(value: Any) -> str:
+    """A string's content as the 1.x plugin's escapeString writes it
+    (`ASSUMED_LISTINGS["strings"]`, recalled): printable ASCII as is (quotes and backslashes
+    too), \\n \\r \\t, any other character `\\xNN` of its low byte."""
+    out = []
+    for ch in str(value or ""):
+        code = ord(ch)
+        if 32 <= code < 127:
+            out.append(ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        else:
+            out.append(f"\\x{code & 0xFF:02x}")
+    return "".join(out)
+
+
 def string_line(address: str, value: str) -> str:
-    """A `strings` line: `<address>: "<escaped content>"`."""
-    return f'{address}: "{escape(value)}"'
+    """A 1.x `strings` line: `<address>: "<content>"`, the content through the plugin's
+    escapeString (the bridge's 2.x renderer has the same shape with `escape`)."""
+    return f'{address}: "{plugin_escape(value)}"'
 
 
 def ref_line(address: str, function: str, rtype: str) -> str:
@@ -820,7 +868,8 @@ def listing_answer(tool: str, args: Mapping[str, Any], world: Any) -> str:
                                              a["filter"] or None)))
     if tool == "ghidra__search_functions_by_name":
         q = a["query"]
-        hits = [search_line(n, ad) for n, ad in world.functions() if q.lower() in n.lower()]
+        hits = sorted(search_line(n, ad) for n, ad in world.functions()
+                      if q.lower() in n.lower())      # ASSUMED_LISTINGS["searchFunctions"]
         if not hits:
             return miss(tool, args)[0]             # the plugin's "No functions matching"
         return listing(_reply(plugin_page(hits, a["offset"], a["limit"])))

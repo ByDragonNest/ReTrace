@@ -94,11 +94,20 @@ class _World:
         return self._at.get(address.lower().removeprefix("0x").removeprefix("ram:"), [])
 
 
+def _escape_string(value):
+    """The 1.x plugin's escapeString as recalled (`ASSUMED_LISTINGS["strings"]`), written here
+    apart from the replica's `plugin_escape`."""
+    named = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    return "".join(c if " " <= c <= "~" else named.get(c) or "\\x%02x" % (ord(c) & 0xFF)
+                   for c in value)
+
+
 class _Plugin:
-    """A GhidraMCP 1.x plugin holding `world`, written from the 1.x plugin's behaviour as the
-    bridge reads it and `bridge_format.ASSUMED_LISTINGS` states it, independently of the
-    replica: lines in the bridge's own 2.x -> 1.x renderer shapes (pinned below), pages
-    lines[offset:offset + limit]."""
+    """A GhidraMCP 1.x plugin holding `world`, written from `bridge_format.ASSUMED_LISTINGS`
+    independently of the replica: lines in the bridge's own 2.x -> 1.x renderer shapes (pinned
+    below), strings through the recalled escapeString, search hits sorted as strings, pages
+    lines[offset:offset + limit]. It pins the replica to the BRIDGE's code given those
+    assumptions; the assumptions themselves are not the plugin's source (none is here)."""
 
     def __init__(self, bridge, world):
         self.bridge, self.world = bridge, world
@@ -126,15 +135,15 @@ class _Plugin:
                                                        for n, a in w.imports()]), params)
         if endpoint == "strings":
             f = params.get("filter")
-            rows = [{"address": a, "value": v} for a, v in w.strings()
-                    if not f or f.lower() in v.lower()]
-            return self._page(self._render("strings", rows), params)
+            lines = [f'{a}: "{_escape_string(v)}"' for a, v in w.strings()
+                     if not f or f.lower() in v.lower()]
+            return self._page(lines, params)
         if endpoint == "searchFunctions":
             q = params["query"]
             rows = [{"name": n, "address": a} for n, a in w.functions() if q.lower() in n.lower()]
             if not rows:
                 return f"No functions matching '{q}'"
-            return self._page(self._render("searchFunctions", rows), params)
+            return self._page(sorted(self._render("searchFunctions", rows)), params)
         if endpoint == "function_xrefs":
             rows = w.references_to_name(params["name"])
             if not rows:
@@ -183,9 +192,14 @@ def test_the_line_shapes_are_the_bridges_renderers(bridge):
     assert r["imports"][3]({"items": [{"name": "strcpy", "address": "EXTERNAL:00000001"}]}) == \
         [bf.import_line("strcpy", "EXTERNAL:00000001")] == ["strcpy -> EXTERNAL:00000001"]
     for value in ('a"b\\c', "tab\there\r\n", "\x01\x7f\xe9", "\u202eevil\u200b", "名前", ""):
+        assert bf.escape(value) == bridge._escape(value)
+        assert r["strings"][3]({"items": [{"address": "401000", "value": value}]}) == \
+            [f'401000: "{bf.escape(value)}"']
+        assert bf.string_line("401000", value) == f'401000: "{_escape_string(value)}"'
+    # The same shape as the 2.x renderer; the content escaped as the 1.x plugin does.
+    for value in ("plain text", "%s: %d\n", "tab\t"):
         assert r["strings"][3]({"items": [{"address": "401000", "value": value}]}) == \
             [bf.string_line("401000", value)]
-        assert bf.escape(value) == bridge._escape(value)
     for rows in ([("140001040", "main", "UNCONDITIONAL_CALL")], [("140001040", "", "DATA")]):
         a, f, t = rows[0]
         item = {"from": a, "from_function": {"name": f} if f else None, "type": t}
@@ -211,8 +225,46 @@ def test_the_constants_are_the_bridges(bridge):
 
 
 def test_what_the_replica_assumes_of_the_plugin_is_pinned():
-    assert set(bf.ASSUMED_LISTINGS) == {"paging", "list_functions", "searchFunctions", "strings",
-                                        "imports", "references"}
+    a = bf.ASSUMED_LISTINGS
+    assert set(a) == {"paging", "list_functions", "searchFunctions", "strings", "imports",
+                      "references", "references_to_imports"}
+    # Which are remembered from the upstream plugin and which nothing states.
+    assert {k for k, v in a.items() if v.startswith("recalled:")} == {
+        "list_functions", "searchFunctions", "strings"}
+    assert all(v.startswith(("recalled:", "assumed")) for v in a.values())
+    assert "sorted" in a["searchFunctions"] and "escapeString" in a["strings"]
+    assert "getFunctions(true)" in a["references_to_imports"]
+    assert set(bf.BRIDGE_DECIDES) >= {"_v1_lines", "list_functions paging", "listing cap"}
+
+
+def test_search_hits_are_sorted_as_strings_not_by_address():
+    """ASSUMED_LISTINGS["searchFunctions"] (recalled Collections.sort over the lines)."""
+    world = _World([("zeta_parse", "140001000"), ("Parse_Body", "140001100"),
+                    ("parse", "140001200"), ("alpha_parse", "140001300")])
+    assert bf.listing_answer("ghidra__search_functions_by_name", {"query": "parse"}, world) == \
+        "Parse_Body @ 140001100\nalpha_parse @ 140001300\nparse @ 140001200\n" \
+        "zeta_parse @ 140001000"
+
+
+def test_strings_are_escaped_as_the_plugin_not_as_the_bridges_2x_renderer():
+    """ASSUMED_LISTINGS["strings"]: quotes and backslashes as is, a character past ASCII as the
+    \\x of its low byte (the bridge's `_escape`, used for a 2.x plugin, differs)."""
+    world = _World(strings=[("140003000", '{"user":"%s"}'), ("140003020", "C:\\Temp"),
+                            ("140003040", "\u202eevil\xe9\n")])
+    assert bf.listing_answer("ghidra__list_strings", {}, world).split("\n") == [
+        '140003000: "{"user":"%s"}"', '140003020: "C:\\Temp"', '140003040: "\\x2eevil\\xe9\\n"']
+    assert bf.escape('"') == '\\"' and bf.plugin_escape('"') == '"'
+
+
+def test_a_call_of_an_import_is_a_reference_from_its_site():
+    """ASSUMED_LISTINGS["references_to_imports"]: the program models a call of an import as an
+    UNCONDITIONAL_CALL from the call site, listed by function_xrefs of the import's name."""
+    raw = {"bits": 64, "functions": [["main", "0x140001000", "0x140001100"]],
+           "imports": {"msvcrt.dll": ["strcpy"]}, "strings": [],
+           "references": {"main": [["0x140001010", "strcpy"]]}}
+    program = gp.Program(raw, {"main": "int main(void)\n{\n  strcpy(a, b);\n}\n"})
+    assert program.answer("ghidra__get_function_xrefs", {"name": "strcpy"}) == \
+        "From 140001010 in main [UNCONDITIONAL_CALL]"
     assert bf.LISTING_TOOLS == ("ghidra__list_functions", "ghidra__list_imports",
                                 "ghidra__list_strings", "ghidra__search_functions_by_name",
                                 "ghidra__get_function_xrefs", "ghidra__get_xrefs_to",
@@ -239,14 +291,41 @@ def _small():
 
 
 def _big():
-    funcs = [(f"FUN_{0x140001000 + i * 16:x}", f"{0x140001000 + i * 16:x}") for i in range(2600)]
+    funcs = [(f"FUN_{0x140001000 + i * 16:x}" + ("_" + "w" * 40 if i % 2 else ""),
+              f"{0x140001000 + i * 16:x}") for i in range(2600)]
     imps = [(f"imp_{i}_" + "x" * 60, f"EXTERNAL:{i + 1:08x}") for i in range(2100)]
     strs = [(f"{0x140100000 + i * 64:x}", f"string number {i} " + "y" * (i % 300))
             for i in range(900)]
     hot = [(f"{0x140001000 + i * 16 + 4:x}", f"FUN_{0x140001000 + i * 16:x}",
             "UNCONDITIONAL_CALL") for i in range(700)]
-    return _World(funcs, imps, strs, {"imp_7_" + "x" * 60: hot},
-                  {f"{0x140100000 + i * 64:x}": hot[:i % 30] for i in range(900)})
+    at = {f"{0x140100000 + i * 64:x}": hot[:i % 30] for i in range(900)}
+    at[f"{0x140100000 + 7 * 64:x}"] = [(f"{0x140001000 + i * 4:x}", "FUN_" + "v" * 120,
+                                        "DATA") for i in range(500)]
+    return _World(funcs, imps, strs, {"imp_7_" + "x" * 60: hot}, at)
+
+
+def _huge_names():
+    """One name longer than the cap, first and further down a list."""
+    long = "L" * 45_000
+    return _World([(long, "140001000"), ("main", "140002000")],
+                  [("a", "EXTERNAL:00000001"), (long, "EXTERNAL:00000002")],
+                  refs={"main": [("140001004", long, "UNCONDITIONAL_CALL")]},
+                  at={"140002000": [("140001004", long, "UNCONDITIONAL_CALL")]})
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("ghidra__list_functions", {}), ("ghidra__list_functions", {"offset": 1}),
+    ("ghidra__list_imports", {}), ("ghidra__list_imports", {"offset": 1}),
+    ("ghidra__get_xrefs_to", {"address": "0x140002000"}),
+    ("ghidra__get_function_xrefs", {"name": "main"}),
+    ("ghidra__search_functions_by_name", {"query": "L"}),
+])
+def test_a_line_longer_than_the_cap_is_cut_as_the_real_bridge(bridge, tool, args):
+    world = _huge_names()
+    mine = bf.listing_answer(tool, args, world)
+    assert (mine, False) == real(bridge, world, tool, args)
+    if tool in ("ghidra__list_functions", "ghidra__list_imports") and not args:
+        assert len(mine) < bf.constants()["OUTPUT_CAP"] and "…" in mine
 
 
 CASES = [
@@ -285,6 +364,9 @@ BIG = [
     ("ghidra__list_functions", {}), ("ghidra__list_functions", {"offset": 2500, "limit": 500}),
     ("ghidra__list_functions", {"offset": 2600}),
     ("ghidra__list_imports", {}), ("ghidra__list_imports", {"offset": 2000, "limit": 500}),
+    # Past the output cap: 1000 lines of about 85 characters, cut whole lines below the cap.
+    ("ghidra__list_imports", {"limit": 1000}), ("ghidra__list_functions", {"limit": 1000}),
+    ("ghidra__get_xrefs_to", {"address": f"{0x140100000 + 7 * 64:x}", "limit": 500}),
     ("ghidra__list_strings", {}), ("ghidra__list_strings", {"offset": 850}),
     ("ghidra__get_function_xrefs", {"name": "imp_7_" + "x" * 60}),
     ("ghidra__get_xrefs_to", {"address": f"{0x140100000 + 29 * 64:x}", "limit": 5}),
@@ -467,3 +549,90 @@ def test_the_corpus_lists_through_the_replica(scenarios):
                 assert not re.search(r"\[CALL\]| from \w+\.dll", e["text"]), (sid, e["tool"])
                 n += 1
     assert n > 100
+
+
+_BASE = {"bits": 64, "functions": [["main", "0x140001000", "0x140001100"],
+                                   ["helper", "0x140001100", "0x140001200"]],
+         "imports": {"msvcrt.dll": ["strcpy", "printf"]}, "strings": []}
+
+
+def test_the_decompilers_operators_and_builtins_are_not_calls():
+    code = {"main": "int main(void)\n{\n  x = CONCAT44(a, b) + SUB81(y, 0) + ZEXT48(z);\n"
+                    "  s = SEXT48(w); c = CARRY4(a, b) || SCARRY8(a, b) || SBORROW4(a, b);\n"
+                    "  n = POPCOUNT(v) + LZCOUNT(v) + ABS(q);\n  cpuid_basic_info(0);\n"
+                    "  t = rdtsc();\n  LOCK();\n  helper();\n  halt_baddata();\n}\n"}
+    program = gp.Program(dict(_BASE, references={"main": [["0x140001010", "helper"]]}), code)
+    assert [(r.target, r.rtype) for r in program.references()] == [("helper", gp.CALL)]
+    # A word that only looks like one is still a call the program must hold.
+    for word in ("CONCAT", "SUBTRACT4x", "halt_and_catch_fire", "my_CONCAT44"):
+        bad = {"main": f"int main(void)\n{{\n  {word}(1);\n}}\n"}
+        with pytest.raises(gp.ProgramError, match="no function or import"):
+            gp.Program(dict(_BASE, references={}), bad)
+
+
+def test_the_body_starts_after_the_comments_before_it():
+    """Ghidra writes `/* WARNING: ... */` comments, which may hold a brace or a call-like word,
+    before the signature: what they hold is not the body."""
+    code = {"main": "/* WARNING: {weird} strcpy(a, b) */\n// also { printf(\"x\")\n"
+                    "int main(void)\n{\n  helper();\n}\n"}
+    program = gp.Program(dict(_BASE, references={"main": [["0x140001010", "helper"]]}), code)
+    assert [r.target for r in program.references()] == ["helper"]
+    assert gp._body_start('/* { */ char *s = "{"; int f(void)\n{\n}') == \
+        len('/* { */ char *s = "{"; int f(void)\n')
+
+
+def test_a_function_or_an_import_named_without_a_call_is_a_data_reference():
+    """`p = strcpy;` takes the import's address: the code shows a DATA reference, which the
+    program must declare (or the section is refused), never silently nothing."""
+    code = {"main": "int main(void)\n{\n  p = strcpy;\n  q = &helper;\n  printf(\"\");\n}\n"}
+    raw = dict(_BASE, strings=[["0x140003000", ""]])
+    with pytest.raises(gp.ProgramError, match="not what its code shows"):
+        gp.Program(dict(raw, references={"main": [["0x140001030", "0x140003000"],
+                                                  ["0x140001040", "printf"]]}), code)
+    program = gp.Program(dict(raw, references={"main": [
+        ["0x140001010", "strcpy"], ["0x140001020", "helper"], ["0x140001030", "0x140003000"],
+        ["0x140001040", "printf"]]}), code)
+    assert [(r.target, r.rtype) for r in program.references()] == [
+        ("strcpy", gp.DATA), ("helper", gp.DATA), (0x140003000, gp.DATA), ("printf", gp.CALL)]
+    assert program.answer("ghidra__get_function_xrefs", {"name": "strcpy"}) == \
+        "From 140001010 in main [DATA]"
+
+
+_STRIP = re.compile(r'/\*.*?\*/|//[^\n]*|L?"(?:\\.|[^"\\\n])*"', re.S)
+
+
+@pytest.mark.parametrize("sid", SEEDS)
+def test_each_programs_calls_are_counted_again_from_the_code(scenarios, sid):
+    """Not through `Program.shown` (which long-function's renderer itself uses to place its
+    references): a plain count of `name(` per function in the taped code, comments and literals
+    removed, equals the program's call references per (function, callee)."""
+    tape = scenarios[sid].tape
+    program = gp.from_tape(tape, sid)
+    names = set(program.entries()) | {n for _d, n in program.import_table()}
+    for fn, code in gp.taped_code(tape).items():
+        body = _STRIP.sub(" ", code[code.index("{"):])
+        counted = {}
+        for m in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s*\(", body):
+            if m.group(1) in names:
+                counted[m.group(1)] = counted.get(m.group(1), 0) + 1
+        refs = {}
+        for r in program.references():
+            if r.function == fn and r.rtype == gp.CALL:
+                refs[r.target] = refs.get(r.target, 0) + 1
+        assert refs == counted, (sid, fn)
+
+
+def test_long_functions_overflow_site_is_where_the_truth_puts_it(scenarios):
+    """The two sites the tape has always named, against truth.yaml (written apart from the
+    program): the overflow's strcpy inside parse_record's known range, the decoy's strncpy in
+    format_header."""
+    program = gp.from_tape(scenarios["long-function"].tape, "long-function")
+    truth = yaml.safe_load((ROOT / "evals" / "scenarios" / "long-function" / "truth.yaml")
+                           .read_text("utf-8"))
+    k1 = next(k for k in truth["known"] if k["id"] == "K1")
+    lo, hi = k1["where"]["rva"]
+    sites = {(r.function, r.target): r.site for r in program.references()}
+    assert lo <= sites[("parse_record", "strcpy")] == 0x140003e2c <= hi
+    assert sites[("format_header", "strncpy")] == 0x140005014
+    assert program.answer("ghidra__get_function_xrefs", {"name": "strcpy"}) == \
+        "From 140003e2c in parse_record [UNCONDITIONAL_CALL]"

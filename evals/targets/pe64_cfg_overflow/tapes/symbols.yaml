@@ -60,8 +60,8 @@ calls:
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
     text: |
-      mainCRTStartup @ 140001000
       main @ 140001620
+      mainCRTStartup @ 140001000
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_140001000 |
@@ -978,7 +978,7 @@ calls:
     match: any
     text: |
       140002000: "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)"
-      140002038: "C:\\ProgramData\\Quillmark\\Agent"
+      140002038: "C:\ProgramData\Quillmark\Agent"
       140002058: "Quillmark Agent"
       140002068: "name"
       140002070: "proxy"
@@ -989,23 +989,23 @@ calls:
       1400020b0: "%s: every %u s"
       1400020c0: ", proxy %s:%u"
       1400020d0: "Cannot prepare the settings directory.\n"
-      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+      1400020f8: "C:\ProgramData\Quillmark\Agent\agent.conf"
       140002124: "No agent.conf: using defaults.\n"
   - tool: ghidra__string_uses
     args: {substring: "conf"}
     text: |
       140002090: "agent.conf:%d: setting ignored\n"
           used at: From 140001575 in conf_load [DATA]
-      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+      1400020f8: "C:\ProgramData\Quillmark\Agent\agent.conf"
           used at: From 14000168a in main [DATA]
       140002124: "No agent.conf: using defaults.\n"
           used at: From 1400016b8 in main [DATA]
   - tool: ghidra__string_uses
     args: {substring: "ProgramData"}
     text: |
-      140002038: "C:\\ProgramData\\Quillmark\\Agent"
+      140002038: "C:\ProgramData\Quillmark\Agent"
           used at: From 140001141 in conf_prepare_dir [DATA]
-      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+      1400020f8: "C:\ProgramData\Quillmark\Agent\agent.conf"
           used at: From 14000168a in main [DATA]
   - tool: ghidra__string_uses
     args: {substring: "proxy"}
@@ -1017,11 +1017,11 @@ calls:
   - tool: ghidra__string_uses
     args: {substring: "Quillmark"}
     text: |
-      140002038: "C:\\ProgramData\\Quillmark\\Agent"
+      140002038: "C:\ProgramData\Quillmark\Agent"
           used at: From 140001141 in conf_prepare_dir [DATA]
       140002058: "Quillmark Agent"
           used at: From 14000119c in conf_defaults [DATA]
-      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+      1400020f8: "C:\ProgramData\Quillmark\Agent\agent.conf"
           used at: From 14000168a in main [DATA]
   - tool: ghidra__string_uses
     args: {substring: "D:P"}

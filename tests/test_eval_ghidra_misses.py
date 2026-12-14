@@ -446,11 +446,15 @@ def test_every_miss_entry_serves_the_real_bridges_answer(scenarios, bridge):
     ("license-check", "ghidra__decompile_function", {"name": "verify_licence"}, "tool_error"),
     # A search the function list matches, a string query the string list matches: the
     # program renders them (batch 17; before, a tape miss because no listing text held them).
-    ("license-check", "ghidra__search_functions_by_name", {"query": "check"}, "text"),
+    ("license-check", "ghidra__search_functions_by_name", {"query": "check"},
+     ("text", "check_license @ 140001120")),
     ("license-check", "ghidra__search_functions_by_name", {"query": "licence"}, "text"),
-    ("license-check", "ghidra__string_uses", {"substring": "PRO features"}, "text"),
+    ("license-check", "ghidra__string_uses", {"substring": "PRO features"},
+     ("text", '140003048: "Pro features unlocked\\n"\n    used at: From 140001508 in '
+              'unlock_pro_features [DATA]')),
     ("license-check", "ghidra__string_uses", {"substring": "password"}, "text"),
-    ("packet-parser", "ghidra__string_uses", {"substring": "%s"}, "text"),
+    ("packet-parser", "ghidra__string_uses", {"substring": "%s"},
+     ("text", '140003020: "peer: %s\\n"\n    used at: From 140001322 in log_peer_name [DATA]')),
     # Callers follow the references the tape holds: called, not a miss; never referenced, a miss.
     ("license-check", bf.CALLERS_TOOL, {"name": "printf"}, "tape_miss"),
     ("license-check", bf.CALLERS_TOOL, {"name": "verify_update"}, "text"),
@@ -459,7 +463,8 @@ def test_every_miss_entry_serves_the_real_bridges_answer(scenarios, bridge):
     # renders them (batch 17; before, a tape miss); callers of it need entry's code, which the
     # tape does not hold. Its own signature is not a call: verify_update is defined in the tape
     # and never called.
-    ("license-check", "ghidra__get_function_xrefs", {"name": "main"}, "text"),
+    ("license-check", "ghidra__get_function_xrefs", {"name": "main"},
+     ("text", "From 140001022 in entry [UNCONDITIONAL_CALL]")),
     ("license-check", bf.CALLERS_TOOL, {"name": "main"}, "tape_miss"),
     ("license-check", "ghidra__get_function_xrefs", {"name": "verify_update"}, "text"),
     ("license-check", "ghidra__get_function_xrefs", {"name": "never_named"}, "text"),
@@ -486,7 +491,12 @@ def test_every_miss_entry_serves_the_real_bridges_answer(scenarios, bridge):
 def test_a_miss_answers_only_when_the_tape_makes_it_true(scenarios, sid, tool, args, expect):
     out = _call(_host(scenarios[sid]), tool, args)
     got = "tape_miss" if out.get("tape_miss") else (out.get("code") or "text")
+    expect, content = expect if isinstance(expect, tuple) else (expect, None)
     assert got == expect, out
+    if content is not None:
+        # What the program holds, not a "nothing found" answer that is also text.
+        assert out["text"] != bf.miss(tool, args)[0]
+        assert out["text"] == content or out["text"].startswith(content + "\n"), out["text"]
 
 
 def test_callers_of_a_function_taken_only_by_pointer_name_the_skipped_reference(scenarios):
