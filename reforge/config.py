@@ -209,14 +209,23 @@ LEGACY_SECRETS_FILE = ROOT / ".reforge_secrets.json"
 
 
 def _load_secrets() -> Dict[str, Any]:
-    """Read the secrets store, preferring the state-dir location over the legacy source-tree one."""
-    for path in (SECRETS_FILE, LEGACY_SECRETS_FILE):
-        if path.is_file():
-            try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-    return {}
+    """Read the secrets store, preferring the state-dir location over the legacy source-tree one.
+
+    The legacy file is read only when there is no state-dir store (missing, or empty). A
+    state-dir store that exists but cannot be read raises `auth.SecretsUnreadable`: falling back
+    to the older copy would bring back a token that was rotated away, and starting on an empty
+    store would mint a new token and drop the provider keys (batch 13 review). An unreadable
+    legacy file is skipped with a warning, as before."""
+    from . import auth as _auth
+
+    state = _auth.read_secrets_file(SECRETS_FILE, nofollow=False)
+    if state is not None:
+        return state
+    try:
+        return _auth.read_secrets_file(LEGACY_SECRETS_FILE, nofollow=False) or {}
+    except _auth.SecretsUnreadable as exc:
+        _log.warning("ignoring the legacy secrets store: %s", exc)
+        return {}
 
 
 def save_secrets(values: Dict[str, Any]) -> None:
@@ -224,24 +233,29 @@ def save_secrets(values: Dict[str, Any]) -> None:
 
     Never writes into the source tree, and never raises: a failure to persist must not take the
     application down, but it is logged rather than swallowed so a read-only state directory is
-    visible to the operator instead of silently rotating the token on every start.
+    visible to the operator instead of silently rotating the token on every start. Written the
+    way a token rotation writes (`auth.atomic_write_json`: temporary file, fsync, rename, 0600)
+    under the same lock (`auth.secrets_lock`), so a rotation and this never interleave. A store
+    that exists but cannot be read is not overwritten.
     """
-    cur = _load_secrets()
-    cur.update({k: v for k, v in values.items() if v is not None})
+    from . import auth as _auth
+
     try:
-        SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SECRETS_FILE.write_text(json.dumps(cur, indent=2), encoding="utf-8")
-    except OSError as exc:
+        with _auth.secrets_lock(SECRETS_FILE.parent):
+            cur = dict(_load_secrets())
+            cur.update({k: v for k, v in values.items() if v is not None})
+            _auth.atomic_write_json(SECRETS_FILE, cur)
+    except (OSError, _auth.SecretsUnreadable) as exc:
         _log.error("could not persist secrets to %s (%s) - credentials will not survive a restart",
                    SECRETS_FILE, exc)
-        return
-    try:
-        _os.chmod(SECRETS_FILE, 0o600)
-    except OSError:
-        pass
 
 
-_secrets = _load_secrets()
+try:
+    _secrets = _load_secrets()
+except Exception as _exc:  # auth.SecretsUnreadable: refuse to start, like an unreadable settings file
+    _log.error("Refusing to start: the secrets store cannot be read (%s). Fix or move it; "
+               "ReTrace does not fall back to an older copy or start on an empty store.", _exc)
+    raise SystemExit(f"ReTrace: the secrets store cannot be read ({_exc}). Fix or move it.")
 
 
 def _warn_if_key_is_a_source_literal() -> None:
@@ -374,6 +388,32 @@ def _export() -> None:
     _wd = Path(s.workspace_dir)
     g["WORKSPACE_DIR"] = _wd if _wd.is_absolute() else (STATE_ROOT / s.workspace_dir)
     g["WORKSPACE_DIR"].mkdir(parents=True, exist_ok=True)
+    _oidc_changed(s)
+
+
+#: The OIDC settings the identity provider's caches were filled under (`_oidc_changed`).
+_OIDC_IN_FORCE: Any = None
+
+
+def _oidc_changed(s) -> None:
+    """Drop the JWKS and discovery caches when the OIDC settings in force change.
+
+    The key-set cache is keyed by (issuer, JWKS URL), so stale keys are never used for a new
+    issuer or URL; this drops them (and a discovery failure remembered for the old issuer) at
+    once instead of letting them age out. Not on the first export: nothing is cached yet, and
+    importing identity_providers from config's own import is avoided."""
+    global _OIDC_IN_FORCE
+    current = (s.identity_provider, s.oidc_issuer, s.oidc_jwks_url, s.oidc_audience,
+               s.deployment_profile)
+    previous, _OIDC_IN_FORCE = _OIDC_IN_FORCE, current
+    if previous is None or previous == current:
+        return
+    try:
+        from . import identity_providers
+    except Exception as exc:  # noqa: BLE001 - never fail a settings change on this
+        _log.warning("OIDC settings changed but the key caches could not be reset: %s", exc)
+        return
+    identity_providers._reset_caches()
 
 
 # Facade surface for the names that have no literal in the legacy block above. _export() assigns

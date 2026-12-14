@@ -310,7 +310,10 @@ does not stay in the address bar, history or any `Referer` header; uvicorn's acc
 the whole query of `/` with `?<redacted>` (gunicorn's or hypercorn's access loggers are not
 covered). Sessions and used codes are per process: several workers are unsupported. `?token=<access token>` links no longer sign in (since
 2026-12-14): the permanent token must not travel in a URL, so that request answers a page
-explaining the one-time link and sets no cookie.
+explaining the one-time link and sets no cookie. If a token leaked (an old bookmark, a log),
+`retrace rotate-token` replaces it (never printed; restart ReTrace to apply), or
+`POST /api/auth/rotate-token` with the current token rotates a running server, signs every
+browser out and closes open event streams; see [docs/installation.md](docs/installation.md).
 
 **An external harness** (Claude Code through `servers/retrace_mcp.py`) authenticates with its own
 harness token (`<state dir>/.reforge_harness_token`, `retrace harness-token`), as the principal

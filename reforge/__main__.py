@@ -7,6 +7,7 @@
     retrace check                 import the app, report the profile and the state directory
     retrace login [--open]        print (and open) a one-time browser sign-in link
     retrace harness-token [path|rotate]   where the external harness's token is, or replace it
+    retrace rotate-token          replace the access token (never printed; restart to apply)
 
 `config set` goes through the same `Settings` model as the file and the environment, so a value
 the server would refuse is refused here too, and `team` hardening applies to it exactly as it
@@ -83,6 +84,23 @@ def cmd_config_set(args: argparse.Namespace) -> int:
     except Exception as exc:  # pydantic ValidationError, kept generic so the message is the model's
         print(f"rejected: {settings_mod.describe_errors(exc)}", file=sys.stderr)
         return 2
+    # Then against the settings in force: some rules depend on another key (an explicit
+    # oidc_jwks_url must be https off the workstation profile, whichever of the two is set
+    # now). Refused here with the model's message, instead of being saved and then dropped at
+    # the next load.
+    try:
+        in_force, _notes, _dropped = settings_mod.load_report(config.STATE_ROOT)
+    except (Exception, SystemExit):  # an unreadable file: `save` below says so
+        in_force = None
+    if in_force is not None:
+        quiet = settings_mod._QUIET.set(True)
+        try:
+            settings_mod.Settings(**{**in_force.model_dump(), key: value})
+        except Exception as exc:  # pydantic ValidationError
+            print(f"rejected: {settings_mod.describe_errors(exc)}", file=sys.stderr)
+            return 2
+        finally:
+            settings_mod._QUIET.reset(quiet)
     try:
         path = settings_mod.Settings().save(config.STATE_ROOT, changes={key: value})
     except ValueError as exc:
@@ -151,6 +169,50 @@ def cmd_harness_token(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rotate_token(args: argparse.Namespace) -> int:
+    """Replace the permanent access token. Never prints it: names the file that holds it.
+
+    Writes the secrets store atomically (0600, other secrets kept) and records the rotation in
+    the audit trail, without the value. A legacy store next to the source that still holds the
+    token has that key removed (its other keys kept); when it cannot be, nothing is written. A
+    ReTrace already running keeps the old token in memory until it restarts (or rotates live
+    through `POST /api/auth/rotate-token`); its browser sessions are in memory too, so the
+    restart signs every browser out. Sign-in links made with the old token stop working
+    wherever the new one is in force. The harness token is a separate credential and is not
+    changed (`retrace harness-token rotate` replaces it).
+    """
+    from . import audit, auth, config
+    from .identity import LOCAL_OPERATOR
+
+    report: dict = {}
+    try:
+        token, path = auth.rotate_access_token(report=report)
+    except (OSError, auth.RotationRefused) as exc:
+        print(f"not rotated: {exc}", file=sys.stderr)
+        return 2
+    audit.record("auth.token_rotated", principal=LOCAL_OPERATOR, outcome="ok", via="cli",
+                 location=str(path), takes_effect="at the next restart",
+                 legacy_cleaned=bool(report.get("legacy_stripped")))
+    tail = auth.masked(token)
+    del token
+    print(f"New access token ({tail}) written to {path} (key '{auth.TOKEN_KEY}', mode 0600).\n"
+          f"It is never printed: read it from that file, which only your user can read.\n"
+          "A running ReTrace still accepts the old token until it is restarted; restart it now. "
+          "The restart signs every browser out; run `retrace login` afterwards for a new "
+          "sign-in link. Sign-in links made before the rotation no longer work.\n"
+          f"A ReTrace started with {auth.TOKEN_ENV} in its own environment keeps using that "
+          "token, whatever the file says: change the variable there.\n"
+          "Update scripts that send the X-Reforge-Token header. The harness token "
+          "(`retrace harness-token`) is separate and unchanged.")
+    if report.get("legacy_stripped"):
+        print(f"note: the previous token was also removed from {report['legacy_stripped']} (an "
+              "older location next to the source); its other keys were kept there and copied "
+              f"to {path}.", file=sys.stderr)
+    if not config.AUTH_REQUIRED:
+        print("note: authentication is off (auth_required=false); the token takes effect when "
+              "it is turned on.", file=sys.stderr)
+    return 0
+
 def cmd_check(args: argparse.Namespace) -> int:
     from . import config
     import reforge.server as server
@@ -200,6 +262,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="where the external harness's token is, or rotate it")
     ht.add_argument("action", choices=("path", "rotate"), nargs="?", default="path")
     ht.set_defaults(func=cmd_harness_token)
+    sub.add_parser("rotate-token",
+                   help="replace the access token (never printed; restart ReTrace to apply)"
+                   ).set_defaults(func=cmd_rotate_token)
     return p
 
 

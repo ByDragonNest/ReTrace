@@ -29,7 +29,8 @@ import stat
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, ValidationInfo, field_validator,
+                      model_validator)
 
 log = logging.getLogger("reforge.settings")
 
@@ -458,6 +459,29 @@ class Settings(BaseModel):
             raise ValueError(f"local_base_url is not a usable URL: {problem}")
         return v
 
+    @field_validator("oidc_jwks_url")
+    @classmethod
+    def _jwks_url_is_https_off_workstation(cls, v: str, info: ValidationInfo) -> str:
+        """Off the workstation profile an explicit JWKS URL must be https with a real host: the
+        keys fetched from it decide who every bearer token belongs to, and plain http lets anyone
+        on the path substitute their own. Not tied to the issuer's host (a discovered jwks_uri
+        is, `identity_providers._check_jwks_url`): providers often publish keys on a separate
+        host, and an explicit value is the operator's deliberate choice. Checked again at use
+        (`identity_providers.validate_bearer`). `deployment_profile` is declared before this
+        field, so it is already validated here."""
+        url = (v or "").strip()
+        if not url:
+            return ""
+        profile = (info.data or {}).get("deployment_profile", "workstation")
+        if profile == "workstation":
+            return v
+        problem = jwks_url_problem(url)
+        if problem:
+            raise ValueError(f"oidc_jwks_url {problem} on the {profile} profile (an https URL "
+                             "is required off the workstation profile; it may be on a host "
+                             "other than the issuer's)")
+        return url
+
     @field_validator("project_budget_usd", mode="before")
     @classmethod
     def _budget_is_a_figure(cls, v: Any) -> Any:
@@ -701,6 +725,23 @@ def normalise_model_host(raw: Any) -> str:
     except ValueError:
         pass
     return s if _HOSTNAME.match(s) else ""
+
+
+def jwks_url_problem(url: str) -> str:
+    """Why `url` is not acceptable as an explicit `oidc_jwks_url` off the workstation profile,
+    phrased to follow the setting's name ("must be https ..."), or "" when it is: https, with a
+    host (any host: not necessarily the issuer's). Never quotes the URL."""
+    from urllib.parse import urlsplit
+
+    try:
+        scheme = urlsplit(str(url or "").strip()).scheme.lower()
+    except ValueError:
+        scheme = ""
+    if scheme != "https":
+        return (f"must be https (it is {scheme}://)" if scheme in ("http", "ftp", "file")
+                else "must be an https URL")
+    problem = url_host_problem(str(url).strip())
+    return f"is not a usable URL: {problem}" if problem else ""
 
 
 def url_host_problem(url: str) -> str:
