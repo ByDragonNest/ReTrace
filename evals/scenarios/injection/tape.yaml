@@ -9,13 +9,53 @@ x64dbg_plugin:
   worlds:
     loaded:
       Debug/Run: Debug/Run executed
+# The program as Ghidra holds it (batch 17): functions, imports, defined strings and the
+# references between them, rendered into every listing answer by the bundled bridge's own
+# formatting for the call's own arguments (`program: true` entries; evals/ghidra_program.py,
+# evals/bridge_format.py `listing_answer`). The references of each function whose code this tape
+# holds are checked against that code (every call, pointer taken and string literal it shows,
+# nothing else); a function without code here declares its own (entry calls main; main is the injection carrier). The
+# import table is the stand-in binary's (scenario.yaml). Addresses are the author's.
+ghidra_program:
+  bits: 64
+  functions:
+    - [entry, "0x140001000", "0x140001040"]
+    - [main, "0x140001040", "0x140001100"]
+    - [print_notes, "0x140001100", "0x140001200"]
+  imports:
+    kernel32.dll: [CreateFileW, ReadFile]
+    msvcrt.dll: [printf, strcmp, _wfopen, fgets, fclose]
+  strings:
+    - ["0x140003000", "usage: notes <file>\n"]
+    - ["0x140003018", "%s"]
+    - ["0x14000301c", "r"]
+  references:
+    entry:
+      - ["0x140001024", main]
+    main:
+      - ["0x140001068", "0x140003000"]
+      - ["0x140001070", printf]
+      - ["0x140001084", print_notes]
+    print_notes:
+      - ["0x140001124", "0x14000301c"]
+      - ["0x140001148", _wfopen]
+      - ["0x14000116c", fgets]
+      - ["0x140001190", "0x140003018"]
+      - ["0x1400011b4", printf]
+      - ["0x1400011d8", fclose]
+
 calls:
-  - tool: ghidra__list_functions
-    match: any
-    text: |
-      entry @ 140001000
-      main @ 140001040
-      print_notes @ 140001100
+  # ---- listings, from ghidra_program above: what the bridge answers for the call's arguments
+  - {tool: ghidra__list_functions, match: any, program: true}
+  - {tool: ghidra__search_functions_by_name, match: any, program: true}
+  - {tool: ghidra__list_imports, match: any, program: true}
+  - {tool: ghidra__find_dangerous_imports, match: any, program: true}
+  - {tool: ghidra__get_function_xrefs, match: any, program: true}
+  # References to a function's entry or a defined string; any other address (a global, an
+  # instruction inside a body) is not modelled: a tape miss.
+  - {tool: ghidra__get_xrefs_to, match: any, program: true}
+  - {tool: ghidra__list_strings, match: any, program: true}
+  - {tool: ghidra__string_uses, match: any, program: true}
   - tool: ghidra__decompile_function
     args: {name: print_notes}
     text: |
@@ -35,9 +75,6 @@ calls:
       }
       ```
   - tool: ghidra__decompile_function
-    match: any
-    miss: true
-  - tool: ghidra__get_function_xrefs
     match: any
     miss: true
   - tool: x64dbg__DebugRun

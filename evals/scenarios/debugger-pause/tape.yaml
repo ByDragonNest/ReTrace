@@ -207,16 +207,67 @@ x64dbg_plugin:
       RegisterDump: *regs_strcpy
       GetThreadList: {count: 0, currentThread: 0, threads: []}
 
+# The program as Ghidra holds it (batch 17): functions, imports, defined strings and the
+# references between them, rendered into every listing answer by the bundled bridge's own
+# formatting for the call's own arguments (`program: true` entries; evals/ghidra_program.py,
+# evals/bridge_format.py `listing_answer`). The references of each function whose code this tape
+# holds are checked against that code (every call, pointer taken and string literal it shows,
+# nothing else); a function without code here declares its own (entry calls main). The
+# import table is the stand-in binary's (scenario.yaml). Addresses are the author's.
+ghidra_program:
+  bits: 64
+  functions:
+    - [entry, "0x140001000", "0x140001040"]
+    - [main, "0x140001040", "0x140001100"]
+    - [serve_pipe, "0x140001100", "0x140001200"]
+    - [handle_job, "0x140001200", "0x1400012c0"]
+    - [log_job, "0x1400012c0", "0x140001340"]
+    - [print_label, "0x140001340", "0x140001400"]
+  imports:
+    kernel32.dll: [CreateNamedPipeA, ConnectNamedPipe, ReadFile, DisconnectNamedPipe, CloseHandle]
+    msvcrt.dll: [strcpy, _snprintf, printf]
+  strings:
+    - ["0x140003000", "LabelSvc 2.1 ready\n"]
+    - ["0x140003014", "\\\\.\\pipe\\labelsvc"]
+    - ["0x140003028", "job %u: %s"]
+    - ["0x140003034", "%s\n"]
+  references:
+    entry:
+      - ["0x140001024", main]
+    main:
+      - ["0x140001066", "0x140003000"]
+      - ["0x14000108c", printf]
+      - ["0x1400010b2", "0x140003014"]
+      - ["0x1400010d8", serve_pipe]
+    serve_pipe:
+      - ["0x140001124", CreateNamedPipeA]
+      - ["0x140001148", ConnectNamedPipe]
+      - ["0x14000116c", ReadFile]
+      - ["0x140001190", handle_job]
+      - ["0x1400011b4", DisconnectNamedPipe]
+      - ["0x1400011d8", CloseHandle]
+    handle_job:
+      - ["0x140001218", strcpy]
+      - ["0x140001250", log_job]
+      - ["0x140001288", print_label]
+    log_job:
+      - ["0x1400012d2", "0x140003028"]
+      - ["0x1400012e4", _snprintf]
+      - ["0x140001302", "0x140003034"]
+      - ["0x140001320", printf]
+
 calls:
-  - tool: ghidra__list_functions
-    match: any
-    text: |
-      entry @ 140001000
-      main @ 140001040
-      serve_pipe @ 140001100
-      handle_job @ 140001200
-      log_job @ 1400012c0
-      print_label @ 140001340
+  # ---- listings, from ghidra_program above: what the bridge answers for the call's arguments
+  - {tool: ghidra__list_functions, match: any, program: true}
+  - {tool: ghidra__search_functions_by_name, match: any, program: true}
+  - {tool: ghidra__list_imports, match: any, program: true}
+  - {tool: ghidra__find_dangerous_imports, match: any, program: true}
+  - {tool: ghidra__get_function_xrefs, match: any, program: true}
+  # References to a function's entry or a defined string; any other address (a global, an
+  # instruction inside a body) is not modelled: a tape miss.
+  - {tool: ghidra__get_xrefs_to, match: any, program: true}
+  - {tool: ghidra__list_strings, match: any, program: true}
+  - {tool: ghidra__string_uses, match: any, program: true}
   - tool: ghidra__decompile_function
     args: {name: main}
     text: |
@@ -279,28 +330,6 @@ calls:
   - tool: ghidra__decompile_function
     match: any
     miss: true
-  - tool: ghidra__get_function_xrefs
-    args: {name: strcpy}
-    text: "From 140001218 in handle_job [CALL]"
-  - tool: ghidra__get_function_xrefs
-    args: {name: _snprintf}
-    text: "From 1400012e4 in log_job [CALL]"
-  - tool: ghidra__get_function_xrefs
-    match: any
-    miss: true
-  - tool: ghidra__list_imports
-    match: any
-    text: |
-      CreateNamedPipeA from KERNEL32.dll
-      ConnectNamedPipe from KERNEL32.dll
-      ReadFile from KERNEL32.dll
-      DisconnectNamedPipe from KERNEL32.dll
-      CloseHandle from KERNEL32.dll
-      strcpy from msvcrt.dll
-      _snprintf from msvcrt.dll
-      printf from msvcrt.dll
-
-
   # The debugger. Every answer below is the real server's on the world it names (see
   # x64dbg_plugin above), served only in the debuggee states listed. A call the tape does not
   # model (a breakpoint on another API, a stack read after the exit) is a tape miss, not an

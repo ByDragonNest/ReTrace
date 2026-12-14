@@ -59,7 +59,9 @@ calls:
     text: "ship_set_tag @ 1400014d0\n"
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
-    text: "main @ 1400014f0\n"
+    text: |
+      mainCRTStartup @ 140001000
+      main @ 1400014f0
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_140001000 |

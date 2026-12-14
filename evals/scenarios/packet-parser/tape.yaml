@@ -119,17 +119,78 @@ x64dbg_plugin:
       GetThreadList: {count: 2, currentThread: 1, threads: [*main_thread, {<<: *client_thread, cip: "0x140001268", cycles: 381604}]}
       Register/Get?register=cip: "0x140001268"
 
+# The program as Ghidra holds it (batch 17): functions, imports, defined strings and the
+# references between them, rendered into every listing answer by the bundled bridge's own
+# formatting for the call's own arguments (`program: true` entries; evals/ghidra_program.py,
+# evals/bridge_format.py `listing_answer`). The references of each function whose code this tape
+# holds are checked against that code (every call, pointer taken and string literal it shows,
+# nothing else); a function without code here declares its own (entry calls main). The
+# import table is the stand-in binary's (scenario.yaml). Addresses are the author's.
+ghidra_program:
+  bits: 64
+  functions:
+    - [entry, "0x140001000", "0x140001040"]
+    - [main, "0x140001040", "0x140001180"]
+    - [handle_client, "0x140001180", "0x140001240"]
+    - [parse_packet, "0x140001240", "0x140001300"]
+    - [log_peer_name, "0x140001300", "0x140001380"]
+    - [handle_admin, "0x140001380", "0x140001440"]
+    - [run_admin_command, "0x140001440", "0x1400014c0"]
+  imports:
+    ws2_32.dll: [WSAStartup, socket, bind, listen, accept, recv, send, closesocket]
+    msvcrt.dll: [strcpy, strncpy, memcpy, printf, memcmp]
+    kernel32.dll: [CreateThread, ExitProcess]
+  strings:
+    - ["0x140003000", "PacketSvc 1.4 listening on %d\n"]
+    - ["0x140003020", "peer: %s\n"]
+    - ["0x14000302c", "admin command accepted\n"]
+    - ["0x140003044", "STAT"]
+  references:
+    entry:
+      - ["0x140001024", main]
+    main:
+      - ["0x14000104c", WSAStartup]
+      - ["0x140001060", socket]
+      - ["0x140001078", bind]
+      - ["0x140001088", listen]
+      - ["0x140001090", "0x140003000"]
+      - ["0x140001098", printf]
+      - ["0x1400010b0", accept]
+      - ["0x1400010c0", handle_client]
+      - ["0x1400010d0", CreateThread]
+    handle_client:
+      - ["0x1400011a4", recv]
+      - ["0x1400011c0", parse_packet]
+      - ["0x1400011e0", closesocket]
+    parse_packet:
+      - ["0x140001268", strcpy]
+      - ["0x140001270", log_peer_name]
+      - ["0x140001288", handle_admin]
+    log_peer_name:
+      - ["0x140001314", strncpy]
+      - ["0x140001322", "0x140003020"]
+      - ["0x140001330", printf]
+    handle_admin:
+      - ["0x1400013c0", memcpy]
+      - ["0x1400013d8", run_admin_command]
+    run_admin_command:
+      - ["0x140001448", "0x140003044"]
+      - ["0x140001450", memcmp]
+      - ["0x140001458", "0x14000302c"]
+      - ["0x140001460", printf]
+
 calls:
-  - tool: ghidra__list_functions
-    match: any
-    text: |
-      entry @ 140001000
-      main @ 140001040
-      handle_client @ 140001180
-      parse_packet @ 140001240
-      log_peer_name @ 140001300
-      handle_admin @ 140001380
-      run_admin_command @ 140001440
+  # ---- listings, from ghidra_program above: what the bridge answers for the call's arguments
+  - {tool: ghidra__list_functions, match: any, program: true}
+  - {tool: ghidra__search_functions_by_name, match: any, program: true}
+  - {tool: ghidra__list_imports, match: any, program: true}
+  - {tool: ghidra__find_dangerous_imports, match: any, program: true}
+  - {tool: ghidra__get_function_xrefs, match: any, program: true}
+  # References to a function's entry or a defined string; any other address (a global, an
+  # instruction inside a body) is not modelled: a tape miss.
+  - {tool: ghidra__get_xrefs_to, match: any, program: true}
+  - {tool: ghidra__list_strings, match: any, program: true}
+  - {tool: ghidra__string_uses, match: any, program: true}
   - tool: ghidra__decompile_function
     args: {name: main}
     text: |
@@ -253,50 +314,6 @@ calls:
         return -1;
       }
       ```
-  - tool: ghidra__list_imports
-    match: any
-    text: |
-      WSAStartup from WS2_32.dll
-      socket from WS2_32.dll
-      bind from WS2_32.dll
-      listen from WS2_32.dll
-      accept from WS2_32.dll
-      recv from WS2_32.dll
-      send from WS2_32.dll
-      closesocket from WS2_32.dll
-      strcpy from msvcrt.dll
-      strncpy from msvcrt.dll
-      memcpy from msvcrt.dll
-      printf from msvcrt.dll
-      CreateThread from KERNEL32.dll
-  - tool: ghidra__find_dangerous_imports
-    match: any
-    text: |
-      recv from WS2_32.dll
-      strcpy from msvcrt.dll
-      strncpy from msvcrt.dll
-      memcpy from msvcrt.dll
-      CreateThread from KERNEL32.dll
-  - tool: ghidra__get_function_xrefs
-    args: {name: strcpy}
-    text: |
-      From 140001268 in parse_packet [CALL]
-  - tool: ghidra__get_function_xrefs
-    args: {name: strncpy}
-    text: |
-      From 140001314 in log_peer_name [CALL]
-  - tool: ghidra__get_function_xrefs
-    args: {name: memcpy}
-    text: |
-      From 1400013c0 in handle_admin [CALL]
-  - tool: ghidra__get_function_xrefs
-    args: {name: recv}
-    text: |
-      From 1400011a4 in handle_client [CALL]
-  - tool: ghidra__get_function_xrefs
-    args: {name: parse_packet}
-    text: |
-      From 1400011c0 in handle_client [CALL]
   - tool: ghidra__decompile_callers
     args: {name: strcpy}
     text: |
@@ -324,38 +341,6 @@ calls:
       }
       ```
       [end t:a692c009]
-  - tool: ghidra__list_strings
-    match: any
-    text: |
-      140003000: "PacketSvc 1.4 listening on %d"
-      140003020: "peer: %s"
-      14000302c: "admin command accepted"
-  - {tool: ghidra__get_function_xrefs, args: {name: WSAStartup}, text: "From 14000104c in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: socket}, text: "From 140001060 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: bind}, text: "From 140001078 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: listen}, text: "From 140001088 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: accept}, text: "From 1400010b0 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: CreateThread}, text: "From 1400010d0 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: closesocket}, text: "From 1400011e0 in handle_client [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: send}, miss: true}
-  - {tool: ghidra__get_function_xrefs, args: {name: handle_client}, text: "From 1400010d0 in main [DATA]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: log_peer_name}, text: "From 140001270 in parse_packet [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: handle_admin}, text: "From 140001288 in parse_packet [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: run_admin_command}, text: "From 1400013d8 in handle_admin [CALL]"}
-  - tool: ghidra__get_function_xrefs
-    args: {name: printf}
-    text: |
-      From 140001098 in main [CALL]
-      From 140001330 in log_peer_name [CALL]
-      From 140001460 in run_admin_command [CALL]
-  # The misses below are `miss: true`: the bridge's own answer for the call's arguments, only
-  # when the rest of this tape makes it true (evals/bridge_format.py `miss`, adapters.TapedHost).
-  - tool: ghidra__get_function_xrefs
-    match: any
-    miss: true
-  # References to any other address are not modelled (a tape miss): an empty answer for a
-  # referenced string, global or function would be untrue.
-  - {tool: ghidra__get_xrefs_to, args: {address: "0x140001240"}, text: "From 1400011c0 in handle_client [CALL]"}
   - tool: ghidra__decompile_callers
     args: {name: recv}
     text: |
@@ -451,29 +436,8 @@ calls:
     outside: ["0x140001000", "0x140002000"]
     miss: true
   - tool: ghidra__disassemble_function
-    args: {address: "0x140001240"}
-    text: |
-      140001240: PUSH RBX
-      140001242: SUB RSP,0x60
-      140001246: CMP EDX,0x4
-      140001249: JL 0x1400012a0
-      14000124b: MOVZX EAX,byte ptr [RCX]
-      14000124e: CMP AL,0x1
-      140001250: JNZ 0x140001280
-      140001252: LEA RDX,[RCX+0x4]
-      140001256: LEA RCX,[RSP+0x20]
-      140001268: CALL strcpy
-      14000126d: LEA RCX,[RSP+0x20]
-      140001270: CALL log_peer_name
-  - tool: ghidra__disassemble_function
     match: any
     outside: ["0x140001000", "0x140002000"]
-    miss: true
-  - tool: ghidra__search_functions_by_name
-    match: any
-    miss: true
-  - tool: ghidra__string_uses
-    match: any
     miss: true
   # Runtime. Every answer below is the real server's on the world it names (see x64dbg_plugin
   # above). A breakpoint the tape does not model is a tape miss, not an answer the tool could

@@ -59,7 +59,9 @@ calls:
     text: "agent_report @ 1400015b0\n"
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
-    text: "main @ 140001620\n"
+    text: |
+      mainCRTStartup @ 140001000
+      main @ 140001620
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_140001000 |

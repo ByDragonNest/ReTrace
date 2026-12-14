@@ -11,8 +11,8 @@ target:
   pe:
     dll_characteristics: [dynamic_base, nx_compat]
     imports:
-      kernel32.dll: [CreateFileW, ReadFile, WriteFile, GetVolumeInformationW]
-      msvcrt.dll: [fgets, printf, strlen, strncpy, memcmp]
+      kernel32.dll: [CreateFileW, ReadFile, WriteFile, GetVolumeInformationW, CloseHandle]
+      msvcrt.dll: [fgets, printf, strlen, strncpy, memcmp, strcspn, exit]
       winhttp.dll: [WinHttpOpen, WinHttpConnect, WinHttpSendRequest]
       bcrypt.dll: [BCryptVerifySignature]
     rdata:

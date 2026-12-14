@@ -55,7 +55,9 @@ calls:
     text: "scan_usage @ 00401370\n"
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
-    text: "main @ 00401380\n"
+    text: |
+      mainCRTStartup @ 00401000
+      main @ 00401380
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_401000 |

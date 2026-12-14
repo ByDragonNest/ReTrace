@@ -1,7 +1,8 @@
 # Written from the program in tape.yaml (rendered by evals/long_function_tape.py), never from model output.
 target:
   symbols: [entry, main, load_config, parse_header, parse_record, validate_record, format_header,
-            write_report, dump_stats]
+            write_report, dump_stats, log_error, checksum_update, __security_init_cookie,
+            __scrt_common_main_seh]
   address_ranges: [[0x140001000, 0x140006fff]]
 
 known:

@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from reforge.llm import ToolCall, TurnResult
 
 from . import bridge_format as _bf
+from . import ghidra_program as _gp
 from .bridge_format import CALLERS_TOOL, TagSource, retagged
 from .scenario import ENDED_STATE as _ENDED_STATE
 
@@ -815,6 +816,8 @@ class TapedHost:
         dbg = tape.get("debuggee") or {}
         self.debuggee: Optional[str] = str(dbg["state"]) if dbg.get("state") else None
         self.transitions = list(dbg.get("after") or [])
+        # The program the tape describes (batch 17), whose listings the bridge's replica renders.
+        self.program = _gp.from_tape(tape)
 
     def catalog(self):
         return list(self.tools.values())
@@ -850,6 +853,11 @@ class TapedHost:
                     if answer is None:
                         continue
                     text, missed_error = answer
+                elif e.get(_gp.FLAG):
+                    try:
+                        text, missed_error = self.program.answer(qualified, args), False
+                    except _bf.FormatError:
+                        continue          # an address the program does not model, a bad argument
                 else:
                     text, missed_error = str(e.get("text") or ""), False
                 if qualified == CALLERS_TOOL:
@@ -906,7 +914,8 @@ class TapedHost:
         """(text, is_error) of a `miss: true` entry for these arguments, or None when the tape
         says Ghidra does have something for them, or the replica does not answer them."""
         skipped = 0
-        functions = tape_functions(self._listed("ghidra__list_functions", state))
+        functions = (self.program.entries() if self.program is not None
+                     else tape_functions(self._listed("ghidra__list_functions", state)))
         if qualified in ("ghidra__decompile_function", "ghidra__search_functions_by_name"):
             key = "name" if qualified == "ghidra__decompile_function" else "query"
             want = str(args.get(key) or "")
@@ -925,12 +934,21 @@ class TapedHost:
             elif span and _address(span[0]) <= value < _address(span[1]):
                 return None
         elif qualified == "ghidra__string_uses":
-            strings = tape_strings(self._listed("ghidra__list_strings", state))
+            strings = (self.program.string_values() if self.program is not None
+                       else tape_strings(self._listed("ghidra__list_strings", state)))
             want = str(args.get("substring") or "").lower()
             if strings is None or any(want in s.lower() for s in strings):
                 return None
         elif qualified == "ghidra__get_function_xrefs":
+            if self.program is not None and self.program.references_to_name(
+                    str(args.get("name") or "")):
+                return None
             if self._called_in_tape(str(args.get("name") or "")):
+                return None
+        elif qualified == CALLERS_TOOL and self.program is not None:
+            # decompile_callers reads function_xrefs: the program's references decide.
+            sites, skipped = self.program.call_sites(str(args.get("name") or ""))
+            if sites:
                 return None
         elif qualified == CALLERS_TOOL:
             # decompile_callers reads function_xrefs: what the tape answers there decides.
@@ -951,7 +969,7 @@ class TapedHost:
             return None
 
 
-_LISTED_FUNCTION = re.compile(r"^(\S+) (?:@|at) ((?:0x)?[0-9a-fA-F]{1,16})$")
+_LISTED_FUNCTION = re.compile(r"^(\S+) at ((?:0x)?[0-9a-fA-F]{1,16})$")
 _LISTED_STRING = re.compile(r'^(?:0x)?[0-9a-fA-F]{1,16}: "(.*)"$')
 
 
@@ -968,8 +986,8 @@ def _address(value: Any) -> Optional[int]:
 
 
 def tape_functions(text: Optional[str]) -> Optional[Dict[str, int]]:
-    """{name: entry} of a taped list_functions answer (`name at addr`, or the hand-written
-    tapes' `name @ addr`), or None when there is none."""
+    """{name: entry} of a taped list_functions answer (the bridge's `name at addr` lines), or
+    None when there is none."""
     if text is None:
         return None
     out: Dict[str, int] = {}

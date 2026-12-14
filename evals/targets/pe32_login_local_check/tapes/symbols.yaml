@@ -59,7 +59,9 @@ calls:
     text: "desk_list_orders @ 00401580\n"
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
-    text: "main @ 00401600\n"
+    text: |
+      mainCRTStartup @ 00401000
+      main @ 00401600
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_401000 |
