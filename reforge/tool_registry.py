@@ -185,12 +185,20 @@ BOILERPLATE_WORDS = frozenset("""
 #: "find"). The tags stay: they are true, and a model's own "cwe" or "find function" search still
 #: ranks by them. No BOILERPLATE_WORDS here ("confirm" is a tag too): the brief's query drops
 #: those before it searches. `tests/test_tool_tags.py` checks the shipped tags against this list.
-#: Only a whole tag is generic: a compound tag is a topic, and each of its words counts
-#: (frida's `runtime_confirmation` carries "Confirm at runtime the strcpy..." to trace_sinks,
-#: which `roles/dynamic.md` prescribes for it). Known residual: a generic word inside a compound
-#: whose topic it is not counts too ("search" in winsec's `search_order`).
+#: A compound tag is a topic, and its own words count (`_Words.specific_words`), except the
+#: request verbs among them (GENERIC_VERBS): winsec's `search_order` (the DLL search order)
+#: carried every "Search for ..." brief over the floor through "search". The whole compound
+#: still counts. A classifier word in a compound ("runtime", "dynamic", "static") is the
+#: compound's topic and keeps counting: frida's `runtime_confirmation` carries "Confirm at
+#: runtime the strcpy..." (through "runtime"; the brief's "confirm" is boilerplate) and "Needs
+#: dynamic confirmation of ..." (through "confirmation", the phrase prompts/static_analysis.md
+#: tells the model to write) to trace_sinks, which `roles/dynamic.md` prescribes for both.
 GENERIC_TAGS = frozenset({"cwe", "triage", "exploitability", "runtime", "dynamic", "static",
                           "find", "search"})
+#: The GENERIC_TAGS that are verbs of a request ("Find ...", "Search for ..."): a brief says them
+#: whatever it asks, so inside a compound tag they name nothing. The other generic tags classify
+#: the work (its stage, its mode), which a compound can be about.
+GENERIC_VERBS = frozenset({"find", "search"})
 
 
 _NAME_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -275,11 +283,21 @@ class _Words:
         for tag in tags or ():
             words = {str(tag).lower()} | _text_words(str(tag))
             tag_words |= words
-            if str(tag).lower() not in GENERIC_TAGS:
-                specific |= words
+            specific |= self.specific_words(tag)
         self.tag_forms = frozenset().union(*(word_forms(t) for t in tag_words))
         self.specific_tag_forms = frozenset().union(*(word_forms(t) for t in specific))
         self.desc_forms = frozenset().union(*(word_forms(t) for t in _text_words(description)))
+
+    @staticmethod
+    def specific_words(tag: str) -> set:
+        """The words of `tag` that count toward a search's `min_score` (the brief floor): none
+        for a GENERIC_TAGS tag; for any other, the whole tag and its words (`_text_words`) less
+        the request verbs (GENERIC_VERBS: "search" of `search_order`). A classifier word keeps
+        counting ("runtime" of `runtime_confirmation`)."""
+        whole = str(tag).lower()
+        if whole in GENERIC_TAGS:
+            return set()
+        return {whole} | (_text_words(str(tag)) - GENERIC_VERBS)
 
     def _names_segment(self, word: str, segment: str) -> bool:
         return (not word_forms(word).isdisjoint(word_forms(segment))

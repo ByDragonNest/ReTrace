@@ -205,8 +205,8 @@ def _path_kind(path: str, operation: str = "") -> str:
 
 def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str:
     if not os.path.isfile(path):
-        raise ToolError(f"Procmon XML not found: {path}. Load an uploaded export with "
-                        "parse_artifact, or pass the absolute path of the XML file.")
+        raise ToolError(f"Procmon XML not found: {one_line(path, PATH_CAP)}. Load an uploaded "
+                        "export with parse_artifact, or pass the absolute path of the XML file.")
     max_events = max(1, min(int(max_events or 60000), 500000))
     process_name = (process_name or "")[:256]
     trace_id = _trace_id(path, process_name, max_events)
@@ -255,8 +255,10 @@ def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str
                     out_of_time = True
                     break
     except ET.ParseError as e:
-        raise ToolError(f"Error parsing the Procmon XML: {e}. Export it again from Procmon as "
-                        "XML (File > Save > XML).") from None
+        # One line, like every other error text here: the parser's message is its own words and a
+        # position today, but it is the one place a reason reaches the answer unescaped.
+        raise ToolError(f"Error parsing the Procmon XML: {one_line(str(e), 600)}. Export it "
+                        "again from Procmon as XML (File > Save > XML).") from None
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"Error loading the Procmon XML: {one_line(str(e), 600)}") from None
 
