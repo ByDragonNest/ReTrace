@@ -298,8 +298,10 @@ def test_frida_caps_the_subject_so_the_title_shape_survives():
     ident = {"mode": "attach", "name": "n\u202e" * 300, "pid": 42}
     title = f"Trace sink: {frida._subject(ident)} ({', '.join(['file', 'process'])})"
     text = frida._format({"events": [], "meta": []}, title, ident)
-    first = text.split("\n")[0]
-    m = evidence._FRIDA_TITLE.match(first)
+    # Batch 18: with an identity the title is line 2, under the `instrumented:` line.
+    lines = text.split("\n")
+    assert lines[0].startswith("instrumented: ") and lines[1] == evidence.frida_title_line(text)
+    m = evidence._FRIDA_TITLE.match(evidence.frida_title_line(text))
     assert m and "(PID 42)" in m.group(1)
 
 

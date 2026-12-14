@@ -17,20 +17,33 @@ so the server keeps answering while angr works, and the host gives it a long tim
 (manifests/reach.json). Every other tool answers from the cache, and without a CFG it says to call
 `build_cfg` first, instead of starting a build of its own that no default timeout could cover.
 
-Builds are bounded three ways. One build runs at a time on this server (a second is refused, not
-queued, and a build the host gave up on keeps its slot until angr returns). A build stops at
-`BUILD_BUDGET` seconds through angr's progress callback, below the host's timeout. And the cache
-keeps the last `MAX_CFGS` graphs, keyed by the file's identity (device, inode, size, mtime), so a
-case variant, a symlink or a second name for the same file is one entry, not another build, and a
-file rewritten in place is a new one.
+**angr runs in a child process (P2-2).** The build itself runs in `_reach_worker.py`, started with
+this server's interpreter, which sends back plain data only (functions, call-graph edges, entry,
+exports); the cache holds that, never an angr object, so this server never imports angr. A thread
+cannot be cancelled, a process can: at the deadline the child is killed and its memory is returned
+at once, instead of a hung CFG holding gigabytes and the build slot until angr gives up.
+
+Builds are bounded four ways. One build runs at a time on this server (a second is refused, not
+queued). A build is killed at its deadline: `BUILD_BUDGET` seconds, below the host's timeout, or
+fewer when the entry's env sets REACH_BUILD_BUDGET. Its memory is capped where the platform
+enforces it (REACH_BUILD_MAX_MEMORY_MB; RLIMIT_AS on Linux only). And the cache keeps the last
+`MAX_CFGS` graphs, keyed by the file's identity (device, inode, size, mtime), so a case variant, a
+symlink or a second name for the same file is one entry, not another build, and a file rewritten
+in place is a new one.
 """
 from __future__ import annotations
 
+import atexit
+import bisect
+import json
 import os
+import subprocess
 import sys
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Iterable, Iterator
+from types import SimpleNamespace
 from typing import Annotated, Any, Dict, List, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -58,21 +71,30 @@ def _readiness() -> "str | None":
 mcp = FastMCP("reach", instructions=_readiness())
 CAP = 14000
 
-#: Cached CFGs, least recently used first, keyed by (st_dev, st_ino, st_size, st_mtime_ns). A CFG of a large binary
-#: holds hundreds of MB, so only the last few are kept.
+#: Cached CFGs, least recently used first, keyed by (st_dev, st_ino, st_size, st_mtime_ns). An
+#: entry is the plain data the build's child process sent back (`_snapshot_ctx`), far smaller than
+#: angr's objects, but a large binary's is still tens of MB, so only the last few are kept.
 MAX_CFGS = 2
 _CACHE: "OrderedDict[Tuple[int, ...], Dict[str, Any]]" = OrderedDict()
 #: Builds running now (file identity -> start time), for the "still being built" answer.
 _BUILDING: Dict[Tuple[int, ...], float] = {}
 _GUARD = threading.Lock()
-#: One angr build at a time on this server, abandoned ones included.
+#: One angr build at a time on this server.
 _BUILD_SLOT = threading.BoundedSemaphore(1)
-#: Wall-clock limit of one build, below build_cfg's timeout_seconds (900) in manifests/reach.json.
+#: Wall-clock limit of one build, below build_cfg's timeout_seconds (900) in manifests/reach.json:
+#: the child process is killed when it is reached. The ceiling: REACH_BUILD_BUDGET can only lower it.
 BUILD_BUDGET = 840
-
-
-class _BudgetExceeded(Exception):
-    """Raised from angr's progress callback to stop a build that ran past BUILD_BUDGET."""
+#: The catalogue entry's env variable that sets a shorter build deadline, in seconds.
+BUILD_BUDGET_ENV = "REACH_BUILD_BUDGET"
+#: The env variable that sets the build's memory cap in MB (0: none). Unset: three quarters of the
+#: machine's memory. Enforced on Linux only (RLIMIT_AS, `_reach_worker._limit`).
+MEMORY_ENV = "REACH_BUILD_MAX_MEMORY_MB"
+#: The most bytes of a build's answer read: far above any real binary's functions and edges.
+MAX_RESULT_BYTES = 256 * 1024 * 1024
+#: The build's child process (`_run_child`), started with this server's interpreter.
+_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_reach_worker.py")
+#: The child running now, killed if this server exits first (`_kill_running`).
+_CHILD: subprocess.Popen[bytes] | None = None
 
 
 #: How many names a list in the reachable_sinks answer shows before it says how many it left out.
@@ -101,18 +123,217 @@ SinkName = Annotated[str, Field(
 MAX_CALLERS_PAGE = 500
 
 
-def _angr():
-    try:
-        import angr
-        import logging
-        # angr is extremely chatty; without this the MCP transport drowns in log lines.
-        for noisy in ("angr", "cle", "pyvex", "claripy", "archinfo"):
-            logging.getLogger(noisy).setLevel(logging.ERROR)
-        return angr
-    except ImportError:
+def _angr() -> None:
+    """Raise the install hint when angr cannot be found in this interpreter. Only looks it up:
+    this server never imports angr, the build's child process does (`_run_child`)."""
+    import importlib.util
+
+    if importlib.util.find_spec("angr") is None:
         raise ToolError("angr is not installed. Install it with: pip install angr\n"
                         "It is a heavy dependency (~1 GB): use a dedicated virtualenv.\n"
-                        "On Windows it may need the Visual C++ Build Tools.") from None
+                        "On Windows it may need the Visual C++ Build Tools.")
+
+
+def build_budget() -> int:
+    """The build's deadline in seconds: REACH_BUILD_BUDGET from the entry's env when it is a
+    whole number, never above BUILD_BUDGET (the host's timeout must stay the longer one) nor
+    below 1; else BUILD_BUDGET."""
+    raw = os.environ.get(BUILD_BUDGET_ENV, "").strip()
+    try:
+        value = int(raw) if raw else BUILD_BUDGET
+    except ValueError:
+        value = BUILD_BUDGET
+    return max(1, min(value, BUILD_BUDGET))
+
+
+def memory_cap_mb() -> int:
+    """The build's memory cap in MB: REACH_BUILD_MAX_MEMORY_MB when it is a whole number (0: no
+    cap), else three quarters of this machine's memory when it can be read, else 0."""
+    raw = os.environ.get(MEMORY_ENV, "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):
+        return 0
+    return int(total * 3 // 4 // (1024 * 1024)) if total > 0 else 0
+
+
+def _kill(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+@atexit.register
+def _kill_running() -> None:
+    """A build still running when this server exits is killed (its child also exits by itself
+    when its standard input closes, `_reach_worker._watch_server`)."""
+    proc = _CHILD
+    if proc is not None and proc.poll() is None:
+        _kill(proc)
+
+
+def _run_child(real: str, budget: int, memory_mb: int) -> dict[str, Any]:
+    """Build the CFG of `real` in a child process (`_reach_worker.py`) and return the plain data
+    it sent back. The child is killed at `budget` seconds. Raises ToolError for a deadline, a
+    failed build, a child that ran out of memory or ended without an answer."""
+    global _CHILD
+    # `-s`, not `-I`: no user site, while PYTHONPATH still counts. Under ReTrace's host a bundled
+    # server is started without any PYTHON* variable of the catalogue's, so the child inherits
+    # none either; run by hand, it is the operator's own (the tests put a fake angr there).
+    proc = subprocess.Popen(
+        [sys.executable, "-s", _WORKER, real, str(budget), str(memory_mb)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, close_fds=True)
+    _CHILD = proc
+    chunks: list[bytes] = []
+    oversize = threading.Event()
+
+    def read() -> None:
+        size = 0
+        try:
+            while proc.stdout is not None:
+                chunk = proc.stdout.read1(1024 * 1024)
+                if not chunk:
+                    return
+                size += len(chunk)
+                if size > MAX_RESULT_BYTES:
+                    oversize.set()
+                    _kill(proc)           # at once: nothing more of it would be read
+                    return
+                chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        try:
+            proc.wait(timeout=budget)
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+            raise ToolError(f"angr did not finish the CFG within {budget}s and the build was "
+                            "stopped (its process was killed). The binary is too large or too "
+                            "obfuscated for a whole-program CFG: work from Ghidra's xrefs on the "
+                            "sinks instead.") from None
+        reader.join(30)
+        if oversize.is_set():
+            raise ToolError("angr built the CFG, but its answer is larger than "
+                            f"{MAX_RESULT_BYTES // (1024 * 1024)} MB and was not read (its "
+                            "process was killed): work from Ghidra's xrefs on the sinks instead.")
+    finally:
+        for pipe in (proc.stdin, proc.stdout):
+            try:
+                if pipe:
+                    pipe.close()
+            except OSError:
+                pass
+        _CHILD = None
+    raw = b"".join(chunks)
+    try:
+        result = json.loads(raw.decode("utf-8")) if raw else None
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        code = proc.returncode
+        how = (f"killed by signal {-code}" if isinstance(code, int) and code < 0
+               else f"exit status {code}")
+        raise ToolError(f"angr's build process ended without a result ({how}). Typical causes: "
+                        "the system ran out of memory (a smaller binary, or a dedicated "
+                        "machine, helps), or a crash in angr on this binary. Call build_cfg "
+                        "again once; if it fails the same way, work from Ghidra's xrefs on the "
+                        "sinks instead.")
+    if result.get("error") == "memory":
+        raise ToolError("angr ran out of memory building the CFG (the build's memory cap: "
+                        f"{one_line(result.get('memory_cap') or '?', 60)}; "
+                        f"{MEMORY_ENV} in the entry's env sets it). The binary is too large "
+                        "for a whole-program CFG here: work from Ghidra's xrefs on the sinks "
+                        "instead.")
+    if result.get("error") == "import":
+        raise ToolError(f"angr could not be imported: {one_line(result.get('detail'), 600)}\n"
+                        "Reinstall it in this server's interpreter: pip install -r "
+                        "requirements-angr.txt (a dedicated virtualenv is usual).")
+    if result.get("error"):
+        raise ToolError(f"angr: could not build the CFG: {one_line(result.get('detail'), 600)}\n"
+                        "Typical causes: packed binary, unsupported format, or an exotic "
+                        "architecture. If the binary is packed, unpack it first.")
+    data = result.get("ok")
+    if not isinstance(data, dict):
+        raise ToolError("angr's build process sent an answer without a CFG. Call build_cfg "
+                        "again once; if it fails the same way, work from Ghidra's xrefs on the "
+                        "sinks instead.")
+    return data
+
+
+# --------------------------------------------------------------------------- the CFG, as data
+class _Function:
+    """A function of the snapshot: what the tools read of angr's Function (address, name)."""
+    __slots__ = ("addr", "name")
+
+    def __init__(self, addr: int, name: str) -> None:
+        self.addr, self.name = addr, name
+
+
+class _Functions:
+    """The parts of angr's FunctionManager the tools use, over the snapshot's plain data:
+    `items()`, `values()`, iteration over addresses, `get(addr)`, `floor_func(addr)` (the
+    function with the greatest address not above `addr`) and `callgraph.edges()`."""
+
+    def __init__(self, names: dict[int, str], edges: Iterable[tuple[int, int]]) -> None:
+        self._by_addr = {a: _Function(a, n) for a, n in sorted(names.items())}
+        self._addrs = list(self._by_addr)
+        edge_list = [(int(a), int(b)) for a, b in edges]
+        self.callgraph = SimpleNamespace(edges=lambda: list(edge_list))
+
+    def items(self):
+        return self._by_addr.items()
+
+    def values(self):
+        return self._by_addr.values()
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._addrs)
+
+    def __len__(self) -> int:
+        return len(self._addrs)
+
+    def get(self, addr: int, default: Any = None) -> Any:
+        return self._by_addr.get(addr, default)
+
+    def floor_func(self, addr: int) -> _Function | None:
+        at = bisect.bisect_right(self._addrs, addr) - 1
+        return self._by_addr[self._addrs[at]] if at >= 0 else None
+
+
+def _snapshot_ctx(data: dict[str, Any], real: str) -> dict[str, Any]:
+    """The cache entry built from a child's answer: {"proj", "cfg", "path"} with the same
+    attributes the tools read of angr's Project and CFG (`proj.entry`, `proj.arch.name`,
+    `proj.loader.main_object.exports[].rebased_addr`, `proj.loader.extern_object` /
+    `kernel_object` ranges, `proj.kb.functions`, `cfg.functions`, `cfg.graph.number_of_nodes()`)."""
+    names = {int(a): str(n) for a, n in (data.get("functions") or {}).items()}
+    functions = _Functions(names, ((e[0], e[1]) for e in data.get("edges") or []))
+    ranges = [SimpleNamespace(min_addr=int(lo), max_addr=int(hi))
+              for lo, hi in (data.get("synthetic") or [])]
+    loader = SimpleNamespace(
+        main_object=SimpleNamespace(exports=[SimpleNamespace(rebased_addr=int(a))
+                                             for a in data.get("exports") or []]),
+        extern_object=ranges[0] if ranges else None,
+        kernel_object=ranges[1] if len(ranges) > 1 else None)
+    nodes = int(data.get("nodes") or 0)
+    proj = SimpleNamespace(entry=int(data.get("entry") or 0),
+                           arch=SimpleNamespace(name=one_line(data.get("arch") or "?", 32)),
+                           loader=loader, kb=SimpleNamespace(functions=functions))
+    cfg = SimpleNamespace(functions=functions,
+                          graph=SimpleNamespace(number_of_nodes=lambda: nodes))
+    return {"proj": proj, "cfg": cfg, "path": real}
 
 
 def _identity(path: str) -> Tuple[Tuple[int, ...], str]:
@@ -138,8 +359,9 @@ def _from_cache(key: Tuple[int, ...]):
 
 
 def _load(path: str, force: bool = False) -> Dict[str, Any]:
-    """Build (and cache) the project and a fast CFG. Only build_cfg calls this."""
-    angr = _angr()
+    """Build (and cache) the project and a fast CFG, in a child process (`_run_child`). Only
+    build_cfg calls this."""
+    _angr()
     key, real = _identity(path)
     if not force:
         entry = _from_cache(key)
@@ -155,30 +377,13 @@ def _load(path: str, force: bool = False) -> Dict[str, Any]:
             if entry is not None:
                 return entry
         _BUILDING[key] = time.monotonic()
-        deadline = time.monotonic() + BUILD_BUDGET
-
-        def progress(*_args: Any, **_kwargs: Any) -> None:
-            if time.monotonic() > deadline:
-                raise _BudgetExceeded()
-
+        data = _run_child(real, build_budget(), memory_cap_mb())
         try:
-            proj = angr.Project(real, auto_load_libs=False)
-            try:
-                cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False,
-                                            progress_callback=progress)
-            except TypeError as e:            # an angr without progress callbacks: unbounded
-                if "progress_callback" not in str(e):
-                    raise
-                cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False)
-        except _BudgetExceeded:
-            raise ToolError(f"angr did not finish the CFG within {BUILD_BUDGET}s and the build was "
-                            "stopped. The binary is too large or too obfuscated for a whole-program "
-                            "CFG: work from Ghidra's xrefs on the sinks instead.") from None
-        except Exception as e:  # noqa: BLE001
-            raise ToolError(f"angr: could not build the CFG: {e}\n"
-                            "Typical causes: packed binary, unsupported format, or an exotic "
-                            "architecture. If the binary is packed, unpack it first.") from None
-        entry = {"proj": proj, "cfg": cfg, "path": real}
+            entry = _snapshot_ctx(data, real)
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
+            raise ToolError("angr's build process sent a malformed answer, so no CFG was cached. "
+                            "Call build_cfg again once; if it fails the same way, work from "
+                            "Ghidra's xrefs on the sinks instead.") from None
         with _GUARD:
             _CACHE[key] = entry
             _CACHE.move_to_end(key)

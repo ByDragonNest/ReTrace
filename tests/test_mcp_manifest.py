@@ -83,6 +83,8 @@ RUNS_A_FIXED_TOOL: Dict[Tuple[str, str], str] = {
     ("winsec", "signature_check"): "runs Get-AuthenticodeSignature with a quoted literal path",
     ("winsec", "full_deployment_audit"): "composes the winsec audits above",
     ("driver", "find_installed_drivers"): "runs a fixed PowerShell CIM query",
+    ("reach", "build_cfg"): ("runs servers/_reach_worker.py with the server's own interpreter: "
+                             "angr loads the target and builds its CFG, never executes it (P2-2)"),
 }
 
 #: (server, tool) -> why a file write is not a write the operator needs to approve.
@@ -94,7 +96,9 @@ SCRATCH_WRITES: Dict[Tuple[str, str], str] = {}
 #: other network call in the same server is scanned like any server's. The scan also checks
 #: that every URL literal in the source is a loopback address (the base's default).
 LOOPBACK_BRIDGES: Dict[str, Tuple[str, str]] = {
-    "x64dbg": ("x64dbg_server_url", "HTTP bridge to the x64dbg plugin on 127.0.0.1"),
+    "x64dbg": ("x64dbg_server_url", "HTTP bridge to the x64dbg plugin on 127.0.0.1; a plugin on "
+               "another machine only with --allow-remote-x64dbg or X64DBG_ALLOW_REMOTE=1 (plain "
+               "HTTP, the operator's explicit choice), else every call is refused"),
     "ghidra": ("ghidra_server_url", "HTTP bridge to the GhidraMCP plugin on 127.0.0.1"),
     "retrace": ("_base()", "HTTP client of ReTrace's own API, 127.0.0.1 by default"),
 }

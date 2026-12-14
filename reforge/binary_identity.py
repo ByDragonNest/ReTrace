@@ -98,6 +98,57 @@ def identify(path: str) -> Dict[str, Any]:
     return out
 
 
+#: version -> SHA-256 of the files `file_digest` hashed. Bounded.
+_DIGESTS: Dict[Tuple[int, ...], str] = {}
+_DIGESTS_MAX = 16
+
+
+def file_version(path: str) -> Optional[Tuple[int, ...]]:
+    """(device, inode, size, mtime, ctime) of the regular file at `path`, the final link not
+    followed; None when it is not one."""
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    import stat as _stat
+    return _version(st) if _stat.S_ISREG(st.st_mode) else None
+
+
+def file_digest(path: str) -> Tuple[str, Optional[Tuple[int, ...]]]:
+    """(SHA-256, version) of the regular file at `path`, or ("", None): read through one
+    descriptor that does not follow a final link or block on a FIFO, at most HASH_MAX_BYTES, and
+    unchanged (size, mtime, ctime) while it was read. Cached per version. For the runtime
+    identity rule (`engine.grounding.Context.target_digest`): call it off the event loop the
+    first time (`grounding.prewarm`)."""
+    try:
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        return "", None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            import stat as _stat
+            if not _stat.S_ISREG(st.st_mode) or st.st_size > HASH_MAX_BYTES:
+                return "", None
+            key = _version(st)
+            hit = _DIGESTS.get(key)
+            if hit:
+                return hit, key
+            h = hashlib.sha256()
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+            if _version(os.fstat(fh.fileno())) != key:
+                return "", None
+    except OSError:
+        return "", None
+    if len(_DIGESTS) >= _DIGESTS_MAX:
+        _DIGESTS.clear()
+    _DIGESTS[key] = h.hexdigest()
+    return _DIGESTS[key], key
+
+
 def signing_identity(path: str) -> Optional[Dict[str, Any]]:
     """The code-signing identity the file carries, unverified, or None."""
     try:

@@ -1873,10 +1873,15 @@ def triage_crash(binary: str = Field(
     shash = _stack_hash(debugger_out)
     rc = r.get("rc")
 
-    lines = [title,
-             f"target: `{one_line(binary)}`",
-             f"crash file: `{one_line(shown)}`",
-             f"exit code: {rc}"]
+    # `sha256:` right after `target:`: the digest of the file that ran, read through the checked
+    # descriptor and equal to the one the host's per-call record approved
+    # (`run_identity_refusal`). ReTrace reads the identity of the image from this line, at this
+    # position, ahead of any output of the target (`evidence.runtime_identity`). Absent when the
+    # call carried no host record (standalone): nothing was compared then.
+    lines = [title, f"target: `{one_line(binary)}`"]
+    if digest:
+        lines.append(f"sha256: {digest}")
+    lines += [f"crash file: `{one_line(shown)}`", f"exit code: {rc}"]
     if cls["class"] == "unknown" and rc == 0:
         lines.append("\n✅ No crash: the target exited normally. "
                      "The input may no longer reproduce (state dependence, "

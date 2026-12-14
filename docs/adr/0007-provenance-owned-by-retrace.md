@@ -254,7 +254,8 @@ severity, and its CVSS vector.
 - Still open: deriving source-to-sink from evidence records (the Consequences below still
   apply), and tying a runtime record to the claimed function by its bounds and a capture to
   where it came from, and ruling a runtime record out as another program's (it needs the
-  identity of the instrumented image, not its name). A Procmon record of the target process, a
+  identity of the instrumented image, not its name; done for Frida and triage in batch 18, see
+  Consequences). A Procmon record of the target process, a
   Frida trace of the target and a breakpoint, frame or API of the claim are tied by
   `runtime_relevant` (advice only, W25-5, Consequences).
 
@@ -537,6 +538,64 @@ severity, and its CVSS vector.
   identity of the image it actually instrumented (Frida's SHA-256 or inode, W25-2): provenance,
   not a guess from a name. The strcpy/memcpy anti-FP rule is still not lifted by any runtime
   record.
+- Runtime proof from another program is not CONFIRMED_DYNAMIC (batch 18, P1-1). When EVERY cited
+  host runtime record carries a verified image identity and none can be the target,
+  `intake.identity_bound` takes their runtime proof away: the finding is stored as
+  CONFIRMED_STATIC with the fixed note "declared CONFIRMED_DYNAMIC, stored as CONFIRMED_STATIC:
+  every cited host runtime record ran another program: neither the image the tool verified nor a
+  module it lists as loaded has the target's SHA-256 (E-....)" under LLM authority, and capped by
+  the gate with the same reason under deterministic authority (analysts' findings too, as rule 3).
+  A record without an identity keeps the name rule above; one matching record, or one without an
+  identity, keeps the status; nothing is raised.
+  - **Where the identity comes from.** The host-computed `runtime_identity` field
+    (`evidence.runtime_identity`), read once from the full output when the host creates the
+    record (`evidence.make`, `Session.add_evidence`; never from a bridge post or a value the
+    caller put on the record), only from a server's own header at a fixed position ahead of any
+    text of the model or the target: Frida's line 1 `instrumented: {json}` (the SHA-256, device,
+    inode, pid and mode of the file the server hashed after its checks, and the module check;
+    numbers, digests and fixed words, under 600 characters, so neither a long title of the
+    model's API names nor long module paths or a signing identifier can push it out of reach;
+    the title is line 2, the image's name, path and signing line 3, and each API name in a
+    `trace_custom_apis` title is capped at 64 characters, eight shown), and triage's `sha256:`
+    line right after `target:` (the digest the fuzz server read through the checked descriptor
+    and matched against the host's per-call record; that record is sent as the call's `_meta`
+    and not kept, so the server's echo is what is stored).
+  - **The module check.** Frida asks the instrumented process for its loaded modules (waited
+    for at most 5 s) and compares each module file with the target the host's per-call record
+    names (by size, then SHA-256; network and device paths are never opened). The list is the
+    target process's own answer and unverified: it can tie a trace to the target only through a
+    hash the server read from the file, and rule the target out only when every listed module
+    was compared (`checked: all`); a late, cut or partly unreadable list is `partial` and decides
+    nothing. A module with the target's SHA-256 counts for any kind of target (a library inside
+    a host process, the main image listed among the modules).
+  - **When the image's own hash decides.** Another program only when the target is a known
+    executable (a PE without the DLL flag, an ELF ET_EXEC, a Mach-O MH_EXECUTE) or the module
+    check is complete. A PE DLL, an ELF shared object (ET_DYN, with or without an interpreter:
+    libc.so.6 and Qt's libraries have one) and a Mach-O dylib or bundle need the complete module
+    check.
+  - **Mach-O: a mismatch is no identity** (option B of the batch-18 review). `codesign -s -`,
+    which macOS needs to run or instrument a copy and which the fuzz server's own advice
+    suggests, changes the file's SHA-256, so a mismatch on a Mach-O target proves nothing and
+    the name rule applies; a match still ties. A signature-insensitive digest (the file without
+    its `LC_CODE_SIGNATURE` blob, the load commands normalised) was not adopted in this round:
+    re-signing an unsigned file adds a load command and pads `__LINKEDIT`, a fat file's offsets
+    move, and the server and the engine would need one shared normaliser; a normaliser that
+    misses a case caps a true finding.
+  - **The target's SHA-256** is the target file's as it is now: the static baseline's hash only
+    while the file is the version it was taken of (`target_profile.file_version`, recorded by
+    `_ensure_static`, which drops the old hash when it starts), otherwise the file is hashed
+    (`binary_identity.file_digest`: one descriptor, no final link, a regular file, at most
+    1 GiB, cached per version; `grounding.prewarm` hashes it in a worker thread before an
+    admission that cites an identified record). Without a grounding context or a readable
+    target the rule is not applied. Admission, the report view, the validator, the model's
+    advice (`agent._evidence_gaps`) and the hand-off export (`counts_as_runtime_proof`,
+    `ran_another_program`) apply the same rule.
+  - **Known limits:** x64dbg and Procmon records carry no identity (name rule); module files
+    are hashed at the end of the trace window, so a library file replaced after it was loaded is
+    the residual, as for the main image on macOS and Windows; a re-signed PE (Authenticode)
+    also changes its hash and is capped like another program (rare in practice: a PE runs
+    unsigned); the per-record labels of the client report and SARIF still say "runtime
+    observation" (the finding's note and the engine-review reasons name the mismatch).
 
 **Release note.**
 - The report and the validator show the lower, evidence-derived verdict immediately, for every

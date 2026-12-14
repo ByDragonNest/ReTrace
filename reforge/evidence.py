@@ -263,10 +263,10 @@ RUNTIME_SUCCESS = {
         lambda t: not is_transport_failure(t) and bool(_HEX_DUMP.match(_first_line(t))),
     # Frida: at least one call intercepted inside the running process.
     ("frida", "trace_sinks"):
-        lambda t: _first_line(t).startswith("# Trace")
+        lambda t: frida_title_line(t).startswith("# Trace")
         and any(int(n) > 0 for n in _FRIDA_EVENTS.findall(t)),
     ("frida", "trace_custom_apis"):
-        lambda t: _first_line(t).startswith("# Trace")
+        lambda t: frida_title_line(t).startswith("# Trace")
         and any(int(n) > 0 for n in _FRIDA_EVENTS.findall(t)),
     # Procmon: events of the captured run, or one of the analyses that found something.
     ("procmon", "procmon_query_events"):
@@ -395,7 +395,7 @@ def runtime_subject(rec: Mapping[str, Any], raw: Optional[str] = None) -> Dict[s
                      if isinstance(e, Mapping)]
             out["processes"] = [n for n in dict.fromkeys(names) if n][:_SUBJECT_MAX]
         elif server == "frida":
-            m = _FRIDA_TITLE.match(_first_line(text))
+            m = _FRIDA_TITLE.match(frida_title_line(text))
             if m:
                 out["processes"] = [_clip_name(m.group(1))]
             out["apis"] = [_clip_name(a.group(1)) for a in
@@ -416,11 +416,13 @@ def runtime_subject(rec: Mapping[str, Any], raw: Optional[str] = None) -> Dict[s
 
 
 class EvidenceRecord(dict):
-    """A record built by `make()`, whose runtime flag was computed on the full tool output.
+    """A record built by `make()`, whose runtime flag and runtime identity were computed on the
+    full tool output.
 
-    `Session.add_evidence` keeps the flag of such a record; for any other dict it recomputes the
-    flag from what it has (the full output if passed, the excerpt if it is complete) or sets it
-    to false. Stored and serialised as a plain dict.
+    `Session.add_evidence` keeps the flag and the identity of such a record; for any other dict
+    it recomputes both from what it has (the full output if passed, the excerpt if it is
+    complete) or sets the flag to false and drops the identity. Stored and serialised as a plain
+    dict.
     """
 
 
@@ -586,6 +588,9 @@ def summary_line(text: str, cap: int = 200) -> str:
     it, unless that line is a server frame's own words, then the first line of the content."""
     stripped = (text or "").strip()
     first = stripped.splitlines()[0] if stripped else ""
+    if first.startswith(_INSTRUMENTED) and "\n" in stripped:
+        # A Frida trace's identity line (batch 18): the summary quotes its title instead.
+        first = frida_title_line(stripped)
     if first and is_frame_line(first):
         first = first_meaningful_line(stripped)
     return first[:cap]
@@ -629,6 +634,10 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
     # Evaluated on the FULL output, here where it is still available (the stored excerpt is
     # capped). Only the host observes; target-bound checks are completed by Session.add_evidence.
     rec[RUNTIME_FLAG] = (produced_by == PRODUCED_BY_HOST and runtime_observation(rec, raw))
+    # The image the tool verified and ran, from the server's header (IDENTITY_FIELD): host only.
+    ident = runtime_identity(rec, raw) if produced_by == PRODUCED_BY_HOST else None
+    if ident is not None:
+        rec[IDENTITY_FIELD] = ident
     return rec
 
 
@@ -709,6 +718,161 @@ def is_runtime_record(rec: Mapping[str, Any]) -> bool:
 def is_host_produced(rec: Mapping[str, Any]) -> bool:
     """True only for records ReTrace's own host produced. A missing label means not host."""
     return rec.get("produced_by") == PRODUCED_BY_HOST
+
+
+# --------------------------------------------------------------------------- runtime identity
+# Which image a runtime tool actually ran, as the SERVER verified it (batch 18, P1-1): its SHA-256
+# and, from Frida, whether the project's target is among the process's loaded modules. Read once,
+# from the full output, when the host creates the record (`make`, `Session.add_evidence`), and
+# stored as the host-computed IDENTITY_FIELD; the engine reads only that field (`identity_of`,
+# `identity_matches`), as it reads RUNTIME_FLAG.
+#
+# Only a server's own fixed header lines are read, at fixed positions before any text of the
+# model or the target, so neither can forge one or push it out of reach:
+#
+# * Frida `trace_sinks` / `trace_custom_apis` (servers/frida_mcp.py `_format`): line 1 is
+#   `instrumented: {json}` (`_identity_line`: the SHA-256, device, inode, pid and mode of the file
+#   the server hashed after its checks, and the module check; numbers, digests and fixed words,
+#   a few hundred characters at most), line 2 the title `# Trace sink: ...` / `# Trace custom:
+#   ...`. Every value from the target comes later, on one line after a prefix.
+# * fuzz `triage_crash`: `# Triage: <name>` (one line), an optional `⚠ <fixed note>` line,
+#   `target: \`<path>\`` (one line), then `sha256: <hex>`: the digest the server read through the
+#   descriptor it checked and compared with the SHA-256 the host's per-call record approved
+#   (`run_identity_refusal`). The target's own output is printed at the end, framed.
+#
+# Lines are split on "\n" only (a U+2028 inside a value does not end a line here). A record the
+# host did not produce never carries an identity (a bridge post is the external agent's text).
+# The module check is the target process's own answer (its module list), so it is used to TIE a
+# trace to the target only through a hash the server read from the file, and to rule the target
+# out only when the server compared every listed module: it can take runtime proof away, never
+# give a status the evidence does not otherwise support.
+#: The host-computed field: `{"sha256", "via"}`, plus `modules` ({"target_sha256", "loaded",
+#: "complete"}) when Frida checked the loaded modules against the project's target.
+IDENTITY_FIELD = "runtime_identity"
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_FRIDA_TITLE_LINE = re.compile(r"^# Trace (?:sink|custom): ")
+_INSTRUMENTED = "instrumented: "
+_TRIAGE_HEADER = re.compile(r"^# Triage: [^\n]{0,4000}$")
+_TRIAGE_NOTE = re.compile(r"^\u26a0 [^\n]{0,1000}$")
+_TRIAGE_TARGET_LINE = re.compile(r"^target: `[^`\n]{1,4096}`$")
+_TRIAGE_SHA = re.compile(r"^sha256: ([0-9a-f]{64})$")
+#: The longest `instrumented:` line read (the server's is under 600 characters).
+_IDENTITY_LINE_MAX = 2048
+#: Where each identity is read from, by (server, tool).
+_IDENTITY_TOOLS = {("frida", "trace_sinks"): "frida_instrumented",
+                   ("frida", "trace_custom_apis"): "frida_instrumented",
+                   ("fuzz", "triage_crash"): "triage_header"}
+
+
+def _sha(value: Any) -> str:
+    return value if isinstance(value, str) and _SHA256_HEX.fullmatch(value) else ""
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else -1
+
+
+def frida_title_line(text: str) -> str:
+    """The title line of a Frida trace: line 2 under an `instrumented:` line 1 (servers since
+    batch 18), else line 1."""
+    first, _sep, rest = str(text or "").strip().partition("\n")
+    if first.rstrip("\r").startswith(_INSTRUMENTED):
+        return rest.split("\n", 1)[0].rstrip("\r")
+    return first.rstrip("\r")
+
+
+def _frida_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
+    if len(lines) < 2 or not _FRIDA_TITLE_LINE.match(lines[1]):
+        return None
+    line = lines[0]
+    if not line.startswith(_INSTRUMENTED) or len(line) > _IDENTITY_LINE_MAX:
+        return None
+    doc = _as_json(line[len(_INSTRUMENTED):])
+    digest = _sha((doc or {}).get("sha256"))
+    if not digest:
+        return None
+    out: Dict[str, Any] = {"sha256": digest, "via": "frida_instrumented"}
+    mods = doc.get("modules")
+    if isinstance(mods, Mapping) and _sha(mods.get("target_sha256")) \
+            and _count(mods.get("loaded")) >= 0:
+        out["modules"] = {"target_sha256": mods["target_sha256"],
+                          "loaded": _count(mods.get("loaded")),
+                          "complete": mods.get("checked") == "all"}
+    return out
+
+
+def _triage_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
+    if not lines or not _TRIAGE_HEADER.match(lines[0]):
+        return None
+    at = 1
+    if len(lines) > at and _TRIAGE_NOTE.match(lines[at]):
+        at += 1
+    if len(lines) <= at + 1 or not _TRIAGE_TARGET_LINE.match(lines[at]):
+        return None
+    m = _TRIAGE_SHA.match(lines[at + 1])
+    return {"sha256": m.group(1), "via": "triage_header"} if m else None
+
+
+def runtime_identity(rec: Mapping[str, Any], raw: Optional[str] = None
+                     ) -> Optional[Dict[str, Any]]:
+    """The identity of the image a runtime tool ran, read from the server's own header lines of
+    the FULL output (`raw`; the excerpt when not given), or None: a tool that reports none, an
+    output without the header where the server writes it, or a malformed digest. Computed when
+    the host creates the record; see the section comment for why target output cannot forge it.
+    """
+    via = _IDENTITY_TOOLS.get((server_of(rec), tool_of(rec)))
+    text = str(raw if raw is not None else rec.get("raw_excerpt") or "")
+    if via is None or not text:
+        return None
+    lines = [ln.rstrip("\r") for ln in text.split("\n", 5)[:5]]
+    try:
+        return _frida_identity(lines) if via == "frida_instrumented" else _triage_identity(lines)
+    except Exception:  # noqa: BLE001 - a header this cannot read identifies nothing
+        return None
+
+
+def identity_of(rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The host-computed identity stored on a record (IDENTITY_FIELD), or None: not a host
+    record, no identity, or a stored value of the wrong shape."""
+    if not is_host_produced(rec):
+        return None
+    ident = rec.get(IDENTITY_FIELD)
+    if not isinstance(ident, Mapping) or not _sha(ident.get("sha256")):
+        return None
+    return ident
+
+
+def identity_matches(rec: Mapping[str, Any], target_sha256: str,
+                     library: Optional[bool], macho: bool = False) -> Optional[bool]:
+    """Whether the image this runtime record ran is the project's target, by SHA-256.
+
+    True: the image the server verified has the target's SHA-256, or a module the server found
+    loaded has it (`modules`, for any kind of target: a library inside a host process, or the
+    main image listed among the modules). False: the record carries an identity and it is
+    another program's: the target is a known executable (`library` False) and the image is not
+    it, or the server compared every loaded module with this same target digest and none is it.
+    None (unknown) otherwise: no identity, no target digest, a library or a target of unknown
+    kind whose modules were not all checked, and any Mach-O target that does not match
+    (`macho`): re-signing a Mach-O (`codesign -s -`, which macOS needs to run or instrument a
+    copy) changes its SHA-256, so a mismatch there proves nothing and today's rule applies.
+    """
+    ident = identity_of(rec)
+    want = _sha(str(target_sha256 or "").lower())
+    if ident is None or not want:
+        return None
+    if ident["sha256"] == want:
+        return True
+    mods = ident.get("modules")
+    mods = mods if isinstance(mods, Mapping) and mods.get("target_sha256") == want else None
+    if mods is not None and _count(mods.get("loaded")) > 0:
+        return True
+    if macho:
+        return None
+    if library is False:
+        return False
+    if mods is not None and _count(mods.get("loaded")) == 0 and mods.get("complete") is True:
+        return False
+    return None
 
 
 EvidenceStore = Union[Mapping[str, Mapping[str, Any]], Iterable[Mapping[str, Any]]]
