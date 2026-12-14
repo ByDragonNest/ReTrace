@@ -4088,7 +4088,7 @@ async def _ensure_static(session: Session) -> None:
     from . import binary_identity as _binary_identity
     version = _binary_identity.file_version(session.target_path)
     try:
-        res = await asyncio.to_thread(static_analysis.analyze, session.target_path)
+        res = await asyncio.to_thread(static_analysis.analyze_bounded, session.target_path)
         # Parse the image map for the grounded review now, off the event loop (W2-9): every
         # later admission then reads it from the cache.
         from .engine import grounding as _grounding

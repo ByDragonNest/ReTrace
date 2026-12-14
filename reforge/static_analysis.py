@@ -10,10 +10,16 @@ behavioural capability taxonomy here: "does this program inject into other proce
 keylog" is a malware-classification question, and ReTrace does not answer it. The question here is
 "can untrusted input reach an operation that breaks this program".
 """
+import atexit
 import hashlib
+import json
+import logging
 import math
 import os
 import re
+import subprocess
+import sys
+import threading
 from typing import Any, Dict, List
 
 from . import hardening
@@ -325,3 +331,287 @@ def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, c
           "CONFIRMED. If the binary is packed, unpack it first — the import table is unreliable "
           "on packed samples.", ""]
     return "\n".join(L)
+
+
+# --------------------------------------------------------------------------- the bounded pass
+# `analyze` reads every target, hostile or not, before any model or analyst looks at it. Run in
+# the caller's process it had no wall-clock limit (threat-model T-2): a reader looping on a
+# crafted header held a worker thread, and its memory, until the server stopped, and a thread
+# cannot be cancelled. `analyze_bounded` runs it in a child process (`_static_worker.py`) that is
+# killed at its deadline; every caller goes through it.
+
+log = logging.getLogger("reforge.static_analysis")
+
+#: The deadline and memory cap when the settings cannot be read (`settings.Settings`
+#: `static_analysis_timeout_s`, `static_analysis_max_memory_mb`, same defaults).
+DEFAULT_DEADLINE_S = 600
+DEFAULT_MEMORY_MB = 4096
+#: The most bytes of the child's answer read. A real result is a few MB at most (2,000 strings,
+#: the findings, the report); past this the answer is refused and the child killed.
+MAX_RESULT_BYTES = 64 * 1024 * 1024
+#: The child's script, from the same tree as this module, so it runs this code.
+_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_static_worker.py")
+#: The child's exit statuses with a meaning (`_static_worker`).
+_ORPHANED, _OUT_OF_MEMORY, _BAD_REQUEST = 70, 71, 72
+#: Children running now, killed if this process exits first (`_kill_running`).
+_CHILDREN: set[subprocess.Popen[bytes]] = set()
+_CHILDREN_LOCK = threading.Lock()
+
+#: The keys of a result of `analyze` and the type of each; an answer of any other shape is
+#: refused. The list keys also fix the type of their items.
+_RESULT_SHAPE: dict[str, type] = {
+    "target": dict, "findings": list, "hardening": dict, "attack_surface": dict,
+    "load_surface": dict, "ioctl_surface": dict, "library_search_path": dict,
+    "analysis_gaps": list, "strings": list, "imports": list, "sections": list,
+    "report_markdown": str, "summary": str}
+_ITEM_TYPE: dict[str, type] = {"findings": dict, "sections": dict, "analysis_gaps": str,
+                               "strings": str, "imports": str}
+
+_ATTACK_SURFACE_NOTE = ("Attack surface / investigation targets — NOT vulnerabilities. Presence "
+                        "of these APIs only tells the analyst where to point static (Ghidra xrefs "
+                        "/ source→sink) and dynamic (x64dbg) analysis. A finding is recorded only "
+                        "once a path is demonstrated.")
+
+
+def limits() -> tuple[int, int]:
+    """(deadline in seconds, memory cap in MB, 0 for none) of the bounded pass, from the
+    settings (`REFORGE_STATIC_ANALYSIS_TIMEOUT_S`, `REFORGE_STATIC_ANALYSIS_MAX_MEMORY_MB` in the
+    environment), else the defaults."""
+    try:
+        from . import config
+        s = config.SETTINGS
+        return int(s.static_analysis_timeout_s), int(s.static_analysis_max_memory_mb)
+    except Exception:  # noqa: BLE001 - no settings in this process: the shipped defaults
+        return DEFAULT_DEADLINE_S, DEFAULT_MEMORY_MB
+
+
+def _child_env() -> dict[str, str]:
+    """The child's whole environment: no credential, token or REFORGE_* value of this process.
+    Windows needs its system folder to start an interpreter at all."""
+    env = {"PATH": os.defpath}
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+    return env
+
+
+def _kill(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+@atexit.register
+def _kill_running() -> None:
+    """A pass still running when this process exits is killed (its child also exits by itself
+    when its standard input closes, `_static_worker._watch_server`)."""
+    with _CHILDREN_LOCK:
+        running = list(_CHILDREN)
+    for proc in running:
+        if proc.poll() is None:
+            _kill(proc)
+
+
+def _well_formed(result: Any) -> bool:
+    """True for an answer shaped like a result of `analyze`: every key, each of its type, or
+    the single "error" text of a file that went away."""
+    if not isinstance(result, dict):
+        return False
+    if set(result) == {"error"}:
+        return isinstance(result["error"], str)
+    if set(result) != set(_RESULT_SHAPE):
+        return False
+    if not all(isinstance(result[k], kind) for k, kind in _RESULT_SHAPE.items()):
+        return False
+    return all(isinstance(item, kind) for k, kind in _ITEM_TYPE.items() for item in result[k])
+
+
+def _how(code: int | None) -> str:
+    import signal
+    if code == _OUT_OF_MEMORY:
+        return "memory"
+    if isinstance(code, int) and code < 0:
+        if -code == getattr(signal, "SIGXCPU", None):
+            return "cpu"
+        return f"killed by signal {-code}"
+    return f"exit status {code}"
+
+
+def _run_child(path: str, deadline: int, memory_mb: int) -> tuple[dict[str, Any] | None, str]:
+    """(the child's analysis, "") or (None, why it has none): "timeout", "memory", "cpu",
+    "oversize", "malformed", or a short account of a crash. Never raises; returns at the
+    deadline at the latest (plus the kill), and leaves no thread blocked behind."""
+    request = json.dumps({"path": path, "budget": deadline, "memory_mb": memory_mb,
+                          "sys_path": [p for p in sys.path if isinstance(p, str)]}).encode()
+    try:
+        # `-I`: no PYTHON* variable, user site or script folder in the child's import path; the
+        # worker sets it to this process's own (`_static_worker._import_path`).
+        proc = subprocess.Popen([sys.executable, "-I", _WORKER], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=_child_env(), close_fds=True)
+    except (OSError, ValueError) as exc:
+        return None, f"could not be started ({type(exc).__name__})"
+    with _CHILDREN_LOCK:
+        _CHILDREN.add(proc)
+    chunks: list[bytes] = []
+    oversize = threading.Event()
+
+    def feed() -> None:
+        # In its own thread: a child that never reads cannot block the caller on a full pipe.
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write(request + b"\n")
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            pass                       # the child is gone: its exit status says why
+
+    def read() -> None:
+        size = 0
+        try:
+            while proc.stdout is not None:
+                chunk = proc.stdout.read1(1024 * 1024)
+                if not chunk:
+                    return
+                size += len(chunk)
+                if size > MAX_RESULT_BYTES:
+                    oversize.set()
+                    _kill(proc)        # at once: nothing more of it would be read
+                    return
+                chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    threading.Thread(target=feed, daemon=True).start()
+    try:
+        try:
+            proc.wait(timeout=deadline)
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+            return None, "timeout"
+        reader.join(30)
+        if oversize.is_set():
+            return None, "oversize"
+    finally:
+        if proc.poll() is None:
+            _kill(proc)
+        for pipe in (proc.stdin, proc.stdout):
+            try:
+                if pipe:
+                    pipe.close()
+            except OSError:
+                pass
+        with _CHILDREN_LOCK:
+            _CHILDREN.discard(proc)
+    raw = b"".join(chunks)
+    if not raw:
+        return None, _how(proc.returncode)
+    try:
+        answer = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None, "malformed"
+    if not isinstance(answer, dict):
+        return None, "malformed"
+    if "ok" in answer and set(answer) == {"ok"}:
+        return (answer["ok"], "") if _well_formed(answer["ok"]) else (None, "malformed")
+    error, detail = answer.get("error"), answer.get("detail")
+    if error == "memory":
+        return None, "memory"
+    if error == "crash" and isinstance(detail, str) and detail.isidentifier():
+        return None, f"failed with {detail}"
+    if error == "import" and isinstance(detail, str):
+        return None, "could not load its readers (" + detail.replace("\n", " ")[:300] + ")"
+    return None, "malformed"
+
+
+def _reason(why: str, deadline: int, memory_mb: int) -> str:
+    if why == "timeout":
+        return (f"did not finish within {deadline} s and was stopped (its process was killed; "
+                "static_analysis_timeout_s sets the deadline)")
+    if why == "memory":
+        return (f"passed its memory cap of {memory_mb} MB and was stopped "
+                "(static_analysis_max_memory_mb sets the cap)")
+    if why == "cpu":
+        return "passed its CPU-time limit and was stopped"
+    if why == "oversize":
+        return (f"produced a result larger than {MAX_RESULT_BYTES // (1024 * 1024)} MB, which "
+                "was not read")
+    if why == "malformed":
+        return "returned a malformed result, which was not used"
+    return f"ended without a result ({why})"
+
+
+def _head(path: str) -> bytes:
+    """The first four bytes of the regular file at `path`, or b"" (never blocks on a FIFO)."""
+    import stat as _stat
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except (OSError, ValueError):
+        return b""
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            return b""
+        return os.read(fd, 4)
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
+
+
+def _gap_result(path: str, why: str, deadline: int, memory_mb: int) -> dict[str, Any]:
+    """The result of a pass that was stopped: the file's identity, no reader's output, and one
+    coverage gap that says why (in `analysis_gaps` and the report, as a failed reader's is)."""
+    from . import binary_identity
+    head = _head(path)
+    fmt = "PE" if head[:2] == b"MZ" else "ELF" if head == b"\x7fELF" else "non-PE"
+    sha256, _version = binary_identity.file_digest(path)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    gap = (f"Static analysis {_reason(why, deadline, memory_mb)}. None of its results "
+           "(mitigations, components, weak crypto, load surface, attack surface, strings) are "
+           "in this report: analyse the binary in Ghidra, or raise the limit and run the "
+           "analysis again.")
+    target = {"file": os.path.basename(path), "path": path, "size": size, "format": fmt,
+              "arch": "?", "md5": "", "sha256": sha256, "entropy": None, "import_count": 0,
+              "pefile": False}
+    report = "\n".join([
+        "# Static Triage Report — " + target["file"], "", "*Offline analysis (no LLM).*", "",
+        "## Target profile", "", f"- File: `{target['file']}`  ({size} bytes)",
+        f"- Format: {fmt}", f"- SHA256: `{sha256 or 'not read'}`", "",
+        "## Coverage gaps", "", f"- {gap}", ""])
+    return {"target": target, "findings": [], "hardening": {},
+            "attack_surface": {"sinks": {}, "sources": {}, "note": _ATTACK_SURFACE_NOTE},
+            "load_surface": {}, "ioctl_surface": {}, "library_search_path": {},
+            "analysis_gaps": [gap], "strings": [], "imports": [], "sections": [],
+            "report_markdown": report, "summary": f"{fmt}, static analysis stopped ({why})",
+            "stopped": why}
+
+
+def analyze_bounded(path: str, *, deadline_s: int | None = None,
+                    memory_mb: int | None = None) -> dict[str, Any]:
+    """`analyze(path)`, run in a child process killed at the deadline: the entry point of every
+    caller (the agent's baseline, the static job, `/api/analyze`, the artifact overview, the
+    binary heuristics). The same result as `analyze` when the pass finishes. When it is stopped
+    (deadline, memory cap, CPU limit, crash, an oversize or malformed answer) the result keeps
+    the file's identity, has no findings, and carries a coverage gap saying why, with
+    `stopped` naming the cause; the project goes on. Never raises."""
+    if not os.path.isfile(path):
+        return {"error": f"File not found: {path}"}
+    deadline, cap = limits()
+    deadline = max(1, int(deadline if deadline_s is None else deadline_s))
+    cap = max(0, int(cap if memory_mb is None else memory_mb))
+    result, why = _run_child(path, deadline, cap)
+    if result is not None:
+        return result
+    log.warning("static analysis stopped (%s)", why if why in (
+        "timeout", "memory", "cpu", "oversize", "malformed") else "crash")
+    return _gap_result(path, why, deadline, cap)

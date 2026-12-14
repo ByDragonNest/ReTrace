@@ -242,7 +242,7 @@ def overview_binary(path: str) -> Dict[str, Any]:
     """Reuse the offline static triage for a PE/ELF target and compress it to an overview."""
     try:
         from . import static_analysis as sa
-        res = sa.analyze(path)
+        res = sa.analyze_bounded(path)
     except Exception as exc:  # noqa: BLE001
         return {"kind": "binary", "error": str(exc)}
     if res.get("error"):

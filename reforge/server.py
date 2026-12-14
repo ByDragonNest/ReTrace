@@ -2651,7 +2651,7 @@ async def analyze(body: AnalyzeIn, request: Request):
     Run in a worker thread, as `agent._ensure_static` does: the analysis is CPU-bound and linear
     in the file size, and on the event loop a large file blocked every other request."""
     resolved = str(require_path_project(request, body.file_path))
-    return await asyncio.to_thread(static_analysis.analyze, resolved)
+    return await asyncio.to_thread(static_analysis.analyze_bounded, resolved)
 
 
 class SettingsIn(BaseModel):

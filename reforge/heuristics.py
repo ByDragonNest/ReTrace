@@ -626,7 +626,7 @@ def analyze_binary(path: str) -> Dict[str, Any]:
     """Reuse the static-analysis findings (already vuln-oriented) as heuristic findings."""
     try:
         from . import static_analysis as sa
-        res = sa.analyze(path)
+        res = sa.analyze_bounded(path)
     except Exception as exc:  # noqa: BLE001
         return {"kind": "binary", "error": str(exc), "findings": [], "stats": {}}
     if res.get("error"):
