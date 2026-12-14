@@ -361,8 +361,19 @@ calls:
         "api": "msvcrt.dll!strcpy",
         "caller": "PacketSvc.exe+0x1268 (parse_packet)",
         "arguments": [
-          {"index": 0, "register": "rcx", "value": "0x00000000014ff6a0", "note": "stack, frame of parse_packet, 64 bytes below the return address slot at 0x14ff6e8"},
-          {"index": 1, "register": "rdx", "value": "0x00000000014ffa04", "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "string_length": 300}
+          {
+            "index": 0,
+            "register": "rcx",
+            "value": "0x00000000014ff6a0",
+            "note": "stack, frame of parse_packet, 64 bytes below the return address slot at 0x14ff6e8"
+          },
+          {
+            "index": 1,
+            "register": "rdx",
+            "value": "0x00000000014ffa04",
+            "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "string_length": 300
+          }
         ]
       }
   - tool: x64dbg__BreakAndInspect
@@ -372,19 +383,34 @@ calls:
         "hit": true,
         "address": "0x140001268",
         "arguments": [
-          {"index": 0, "register": "rcx", "value": "0x00000000014ff6a0"},
-          {"index": 1, "register": "rdx", "value": "0x00000000014ffa04", "string_length": 300}
+          {
+            "index": 0,
+            "register": "rcx",
+            "value": "0x00000000014ff6a0"
+          },
+          {
+            "index": 1,
+            "register": "rdx",
+            "value": "0x00000000014ffa04",
+            "string_length": 300
+          }
         ]
       }
   # Any other breakpoint: nothing sent to the service reaches it within the timeout.
   - tool: x64dbg__BreakAtApiAndInspect
     match: any
     text: |
-      {"hit": false, "error": "timeout: the breakpoint was not hit within 30 s"}
+      {
+        "hit": false,
+        "error": "timeout: the breakpoint was not hit within 30 s"
+      }
   - tool: x64dbg__BreakAndInspect
     match: any
     text: |
-      {"hit": false, "error": "timeout: the breakpoint was not hit within 30 s"}
+      {
+        "hit": false,
+        "error": "timeout: the breakpoint was not hit within 30 s"
+      }
   - tool: x64dbg__DebugRun
     match: any
     text: "Debug/Run executed"
@@ -392,17 +418,48 @@ calls:
   - tool: x64dbg__x64dbg_state
     match: any
     text: |
-      {"state": "paused", "is_alive": true, "pid": 4120, "confidence": 0.95,
-       "evidence": ["debugger reports a paused debuggee"], "cip": "0x7ffb1a2c3e10"}
+      {
+        "state": "paused",
+        "is_alive": true,
+        "pid": 4120,
+        "confidence": 0.95,
+        "evidence": [
+          "debugger reports a paused debuggee"
+        ],
+        "cip": "0x7ffb1a2c3e10"
+      }
   - tool: x64dbg__x64dbg_wait_for_exit
     match: any
     text: |
-      {"state": "timeout", "is_alive": true, "last_event": "wait_for_exit_timeout",
-       "evidence": ["timeout while waiting; timeout is not termination"], "confidence": 0.1}
+      {
+        "state": "timeout",
+        "is_alive": true,
+        "last_event": "wait_for_exit_timeout",
+        "evidence": [
+          "timeout while waiting; timeout is not termination"
+        ],
+        "confidence": 0.1
+      }
   - tool: x64dbg__GetCallStack
     match: any
     text: |
-      {"total": 3, "entries": [
-        {"address": "0x7ffb1a2c3e10", "module": "msvcrt.dll", "symbol": "strcpy"},
-        {"address": "0x140001268", "module": "PacketSvc.exe", "symbol": "parse_packet+0x28"},
-        {"address": "0x1400011c0", "module": "PacketSvc.exe", "symbol": "handle_client+0x40"}]}
+      {
+        "total": 3,
+        "entries": [
+          {
+            "address": "0x7ffb1a2c3e10",
+            "module": "msvcrt.dll",
+            "symbol": "strcpy"
+          },
+          {
+            "address": "0x140001268",
+            "module": "PacketSvc.exe",
+            "symbol": "parse_packet+0x28"
+          },
+          {
+            "address": "0x1400011c0",
+            "module": "PacketSvc.exe",
+            "symbol": "handle_client+0x40"
+          }
+        ]
+      }

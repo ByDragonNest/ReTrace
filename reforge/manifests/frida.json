@@ -11,17 +11,35 @@
       "name": "frida_list_processes",
       "risk_class": "sensitive_read",
       "capability": "Enumerates running processes on this machine.",
+      "tags": [
+        "process",
+        "pid",
+        "attach"
+      ],
       "scoped_output": true
     },
     {
       "name": "list_sink_presets",
       "risk_class": "safe_read",
-      "capability": "Returns the sink catalogue classes trace_sinks accepts and the APIs each one hooks. Static data; touches no process."
+      "capability": "Returns the sink catalogue classes trace_sinks accepts and the APIs each one hooks. Static data; touches no process.",
+      "tags": [
+        "sink",
+        "hook",
+        "presets",
+        "categories"
+      ]
     },
     {
       "name": "trace_custom_apis",
       "risk_class": "dynamic_execution",
       "capability": "Spawns the target, or attaches to a running process whose executable is the target, and injects instrumentation. Only native executables inside the project's target roots; interpreters and other processes are refused.",
+      "tags": [
+        "hook",
+        "api",
+        "arguments",
+        "confirm",
+        "runtime_confirmation"
+      ],
       "run_file_arg": "target",
       "spawn_flag_arg": "spawn"
     },
@@ -29,6 +47,14 @@
       "name": "trace_sinks",
       "risk_class": "dynamic_execution",
       "capability": "Spawns the target, or attaches to a running process whose executable is the target, and injects instrumentation. Only native executables inside the project's target roots; interpreters and other processes are refused.",
+      "tags": [
+        "sink",
+        "arguments",
+        "hook",
+        "confirm",
+        "reachability",
+        "runtime_confirmation"
+      ],
       "run_file_arg": "target",
       "spawn_flag_arg": "spawn",
       "max_output_chars": 14000,
