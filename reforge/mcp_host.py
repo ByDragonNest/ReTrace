@@ -574,6 +574,117 @@ def plugin_listening(host: str, port: int) -> bool:
     return up
 
 
+#: The x64dbg HTTP plugin an x64dbg bridge talks to when its entry does not say: the bridge's own
+#: default (`servers/x64dbg.py` DEFAULT_X64DBG_SERVER).
+X64DBG_PLUGIN_DEFAULT = "http://127.0.0.1:8888/"
+#: The plugin endpoint the readiness probe reads: a debugger-state read that changes nothing and
+#: answers with or without a debuggee (`{"isRunning": false}`), the one `x64dbg_state` reads.
+X64DBG_PROBE_ENDPOINT = "IsDebugActive"
+#: The whole probe's bound (connect + one small read). The plugin answers on loopback at once;
+#: the bound only matters for a port that accepts and then says nothing.
+X64DBG_PROBE_TIMEOUT = 0.5
+#: The most bytes of the probe's answer read: the plugin's is a few bytes of JSON.
+X64DBG_PROBE_READ = 4096
+#: Probe answers, by plugin base URL: (when, "up" / "down" / "foreign").
+_X64DBG_PROBES: dict[str, tuple[float, str]] = {}
+
+
+def x64dbg_plugin_url(name: str, spec: dict[str, Any]) -> str | None:
+    """The base URL of the x64dbg plugin behind an x64dbg bridge entry, else None, read the way
+    the bridge reads it (`servers/x64dbg.py` `_resolve_server_url_from_args_env`): the entry's
+    `env` X64DBG_URL when it starts with `http`, else the argument right after the script when it
+    does, else the bridge's default. With a trailing `/`, as the bridge adds one.
+
+    A bridge entry is one named `x64dbg` or one whose script is `x64dbg.py`. The bridge never
+    reads ReTrace's own environment: the host starts a server with its entry's `env` only (and
+    the MCP SDK's few safe defaults), so a X64DBG_URL set for ReTrace does not reach it."""
+    args = [str(a) for a in (spec.get("args") or [])]
+    at = next((i for i, a in enumerate(args) if os.path.basename(a) == "x64dbg.py"), None)
+    if at is None:
+        if name != "x64dbg":
+            return None
+        at = script_arg_index(args)
+    url = X64DBG_PLUGIN_DEFAULT
+    env_url = str((spec.get("env") or {}).get("X64DBG_URL") or "")
+    if env_url.startswith("http"):
+        url = env_url
+    elif at is not None and at + 1 < len(args) and args[at + 1].startswith("http"):
+        url = args[at + 1]
+    return url if url.endswith("/") else url + "/"
+
+
+def _x64dbg_plugin_host(url: str) -> tuple[str, int]:
+    """(host, port) of a plugin base URL; ("", 0) when it cannot be read."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+        return (parts.hostname or "").lower(), parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return "", 0
+
+
+def _x64dbg_answer_is_plugin(status: int, body: bytes) -> bool:
+    """Whether an HTTP answer to X64DBG_PROBE_ENDPOINT is the x64dbg plugin's: 200 with
+    `{"isRunning": <bool>}`, or a bare `true`/`false` (a build that answers in text). Anything
+    else on the port (a 404, a login page, another program's JSON) is not the plugin: port 8888
+    is also Jupyter's default."""
+    if status != 200:
+        return False
+    import json
+
+    text = body.decode("utf-8", "replace").strip()
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text.lower() in ("true", "false")
+    if isinstance(value, dict):
+        return isinstance(value.get("isRunning"), bool)
+    return isinstance(value, bool)
+
+
+def x64dbg_plugin_probe(url: str) -> str:
+    """What answers at an x64dbg plugin base URL on this machine: "up" (the plugin), "down"
+    (nothing accepts or answers in time) or "foreign" (something answers, not as the plugin).
+    One GET of X64DBG_PROBE_ENDPOINT, the bridge's own `{url}{endpoint}`, bounded by
+    X64DBG_PROBE_TIMEOUT, at most X64DBG_PROBE_READ bytes read, no proxy, cached for
+    PLUGIN_PROBE_TTL. Loopback only: a remote URL is never asked and reads "down" here (the
+    caller does not probe one, `server_state`)."""
+    import http.client
+
+    now = time.monotonic()
+    cached = _X64DBG_PROBES.get(url)
+    if cached and now - cached[0] < PLUGIN_PROBE_TTL:
+        return cached[1]
+    host, port = _x64dbg_plugin_host(url)
+    answer = "down"
+    if host in _LOOPBACK_HOSTS and port:
+        from urllib.parse import urlsplit
+
+        path = (urlsplit(url).path or "/") + X64DBG_PROBE_ENDPOINT
+        conn = http.client.HTTPConnection(host, port, timeout=X64DBG_PROBE_TIMEOUT)
+        try:
+            conn.request("GET", path, headers={"Connection": "close"})
+            response = conn.getresponse()
+            body = response.read(X64DBG_PROBE_READ)
+            answer = "up" if _x64dbg_answer_is_plugin(response.status, body) else "foreign"
+        except (OSError, http.client.HTTPException):
+            answer = "down"
+        finally:
+            conn.close()
+    _X64DBG_PROBES[url] = (now, answer)
+    return answer
+
+
+#: The fixed reasons of an x64dbg bridge's plugin readiness (`server_state`).
+X64DBG_PLUGIN_DOWN = ("the x64dbg plugin is not answering; open the target in x64dbg with the "
+                      "HTTP plugin loaded")
+X64DBG_PLUGIN_FOREIGN = ("another program answers on the x64dbg plugin's port; point the "
+                         "entry's X64DBG_URL in mcp.servers.json at the plugin")
+X64DBG_PLUGIN_UNKNOWN = ("the x64dbg plugin is on another machine, so whether it answers is not "
+                         "checked")
+
+
 #: `sys.platform` prefixes per catalogue `platforms` value.
 _PLATFORM_PREFIX = {"windows": "win", "macos": "darwin", "linux": "linux"}
 
@@ -1448,11 +1559,17 @@ class MCPHost:
 
     def server_state(self, name: str) -> Tuple[str, str]:
         """(state, reason) of one server, in ReTrace's words: `connected`, `degraded` (up, but
-        a dependency it reported missing, or the Ghidra plugin behind a Ghidra bridge not
+        a dependency it reported missing, or the plugin behind a Ghidra or x64dbg bridge not
         answering on its loopback port), `offline` (it was started and failed, or stopped),
         `disabled` (in the catalogue, not started) or `not_configured`. The reason is a fixed
         phrase, never the error text: that can carry paths and a server's own words, and it goes
-        to a model (team.server_report)."""
+        to a model (team.server_report).
+
+        A `connected` server has no reason, except an x64dbg bridge whose plugin is on another
+        machine: its readiness is unknown (X64DBG_PLUGIN_UNKNOWN). It stays `connected`, so a
+        role may use it and the report does not list it as unavailable, and the reason says that
+        nobody checked: the role report (`team.format_server_report`) and the Servers panel
+        show it."""
         if name not in self._servers:
             return "not_configured", "not in the server catalogue"
         conn = self._conns.get(name)
@@ -1479,6 +1596,17 @@ class MCPHost:
             if plugin and not plugin_listening(*plugin):
                 return "degraded", ("the GhidraMCP plugin is not answering; open the target in "
                                     "Ghidra with the plugin enabled")
+            # The x64dbg bridge too connects whether or not x64dbg runs: ask its plugin the
+            # same way (bounded, cached), on this machine only.
+            x64 = x64dbg_plugin_url(name, spec)
+            if x64:
+                if _x64dbg_plugin_host(x64)[0] not in _LOOPBACK_HOSTS:
+                    return "connected", X64DBG_PLUGIN_UNKNOWN
+                answer = x64dbg_plugin_probe(x64)
+                if answer == "down":
+                    return "degraded", X64DBG_PLUGIN_DOWN
+                if answer == "foreign":
+                    return "degraded", X64DBG_PLUGIN_FOREIGN
             return "connected", ""
         error = (self.errors.get(name) or conn.error or "").lower()
         if not error:

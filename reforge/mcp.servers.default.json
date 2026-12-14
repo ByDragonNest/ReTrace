@@ -47,7 +47,7 @@
       "args": [
         "servers/reach_mcp.py"
       ],
-      "comment": "Reachability with angr: is a sink reachable from an entry point or export, and by which call chain. Call build_cfg first (minutes on a mid-sized binary). Needs angr and mcp in the interpreter that runs it (pip install -r requirements-angr.txt; angr is about 1 GB, so a separate venv is usual: then set this entry's command to that venv's python). Without angr the server still connects and every tool answers with the install hint.",
+      "comment": "Reachability with angr: is a sink reachable from an entry point or export, and by which call chain. Call build_cfg first (minutes on a mid-sized binary). Needs angr and mcp in the interpreter that runs it (pip install -r requirements-angr.txt; angr is about 1 GB, so a separate venv is usual: then set this entry's command to that venv's python). Without angr the server still connects and every tool answers with the install hint. The build runs in a child process killed after 840 s; REACH_BUILD_BUDGET (seconds) in this entry's env sets a shorter deadline, REACH_BUILD_MAX_MEMORY_MB its memory cap (enforced on Linux only).",
       "tags": [
         "reachability",
         "call_graph",
@@ -200,7 +200,7 @@
       "args": [
         "servers/x64dbg.py"
       ],
-      "comment": "Start x64dbg with the HTTP plugin and the target loaded. Its x64dbg_state tool says whether the debuggee is alive: ReTrace asks it before pausing for a reload. Windows only: not started by default on macOS or Linux; enable it in the Servers panel to drive x64dbg on a remote Windows machine (point the bridge at its plugin).",
+      "comment": "Start x64dbg with the HTTP plugin and the target loaded. Its x64dbg_state tool says whether the debuggee is alive: ReTrace asks it before pausing for a reload. Windows only: not started by default on macOS or Linux; enable it in the Servers panel to drive x64dbg on a remote Windows machine (point the bridge at its plugin: set X64DBG_URL in this entry's env, e.g. http://192.0.2.10:8888/). ReTrace checks a plugin on this machine and reports the server degraded while it does not answer; a remote plugin is not checked.",
       "tags": [
         "debug",
         "dynamic",

@@ -271,6 +271,8 @@ def test_snapshot_reports_the_deterministic_workflow_phase():
     snap = A.snapshot(s)
     assert snap["workflow"]["phase"] in [p["key"] for p in snap["workflow"]["phases"]]
     assert snap["coverage"]["phases_total"] == len(snap["workflow"]["phases"])
+    # P3-02: no screen read a phase percentage; the counts above are what the dashboard shows.
+    assert "phase_pct" not in snap["coverage"]
 
 
 def test_activity_is_newest_first_and_bounded():

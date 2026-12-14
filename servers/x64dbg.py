@@ -24,12 +24,21 @@ from mcp.server.fastmcp.exceptions import ToolError as _ToolError
 
 DEFAULT_X64DBG_SERVER = "http://127.0.0.1:8888/"
 
+def _with_slash(url: str) -> str:
+    """A base URL that ends with `/`: every call is `{base}{endpoint}`, so
+    `http://127.0.0.1:8888` would ask `http://127.0.0.1:8888IsDebugActive`."""
+    return url if url.endswith("/") else url + "/"
+
+
 def _resolve_server_url_from_args_env() -> str:
+    """The plugin's base URL: X64DBG_URL (the catalogue entry's `env`), else a first argument
+    that starts with `http` (`servers/x64dbg.py http://host:port/`), else the default. ReTrace's
+    host reads it the same way for its readiness probe (`mcp_host.x64dbg_plugin_url`)."""
     env_url = os.getenv("X64DBG_URL")
     if env_url and env_url.startswith("http"):
-        return env_url
+        return _with_slash(env_url)
     if len(sys.argv) > 1 and isinstance(sys.argv[1], str) and sys.argv[1].startswith("http"):
-        return sys.argv[1]
+        return _with_slash(sys.argv[1])
     return DEFAULT_X64DBG_SERVER
 
 x64dbg_server_url = _resolve_server_url_from_args_env()
@@ -38,7 +47,7 @@ _X64DBG_LAST_STATE: Dict[str, Any] = {}
 def set_x64dbg_server_url(url: str) -> None:
     global x64dbg_server_url
     if url and url.startswith("http"):
-        x64dbg_server_url = url
+        x64dbg_server_url = _with_slash(url)
 
 mcp = FastMCP("x64dbg-mcp")
 
@@ -1941,12 +1950,13 @@ def BreakAtApiAndInspect(module: str, api: str, arg_count: int = 4, as_strings: 
 
 if __name__ == "__main__":
     # Modes:
-    #  - "serve" or "--serve", or no argument: run the MCP server
+    #  - "serve" or "--serve", no argument, or the plugin's URL as the first argument (read by
+    #    `_resolve_server_url_from_args_env`): run the MCP server
     #  - otherwise: the operator's tool-invocation CLI (one call, typed by a person)
     # There is no model loop here: a model reaches these tools only through an MCP client,
     # which is where ReTrace's gate (approval, risk class, VM isolation) applies.
     if len(sys.argv) > 1:
-        if sys.argv[1] in ("--serve", "serve"):
+        if sys.argv[1] in ("--serve", "serve") or sys.argv[1].startswith("http"):
             mcp.run()
         else:
             main_cli()

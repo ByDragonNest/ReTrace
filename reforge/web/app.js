@@ -5312,8 +5312,9 @@ async function loadServers(){
       `<label class="switch" title="${esc("Enable or disable this server")}">`+
         `<input type="checkbox" ${s.enabled?"checked":""} aria-label="${esc(s.name)}"><span class="slider"></span></label></div>`+
       // The host's fixed phrase for anything but plain "connected": "degraded: the GhidraMCP
-      // plugin is not answering; ...", "offline: its script is missing".
-      (s.state && s.state!=="connected" && s.state_reason
+      // plugin is not answering; ...", "offline: its script is missing", and a connected x64dbg
+      // bridge whose plugin is on another machine ("... whether it answers is not checked").
+      (s.state && s.state_reason
         ? `<div class="srv-reason">${esc(s.state_reason)}</div>` : "")+
       (s.error ? `<details class="srv-err"><summary>${icon("chevron-right")}${esc("Why it is offline")}</summary>`+
                  `<pre>${esc(s.error)}</pre></details>` : "")+

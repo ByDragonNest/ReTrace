@@ -83,6 +83,8 @@ RUNS_A_FIXED_TOOL: Dict[Tuple[str, str], str] = {
     ("winsec", "signature_check"): "runs Get-AuthenticodeSignature with a quoted literal path",
     ("winsec", "full_deployment_audit"): "composes the winsec audits above",
     ("driver", "find_installed_drivers"): "runs a fixed PowerShell CIM query",
+    ("reach", "build_cfg"): ("runs servers/_reach_worker.py with the server's own interpreter: "
+                             "angr loads the target and builds its CFG, never executes it (P2-2)"),
 }
 
 #: (server, tool) -> why a file write is not a write the operator needs to approve.
