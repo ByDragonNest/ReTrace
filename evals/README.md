@@ -44,7 +44,7 @@ imported: no run touches the operator's projects or `reforge.db`. Scenarios from
   not hold returns an explicit error and is counted as a **tape miss**, not a model error.
   Optionally the tape models the **debuggee** (`debuggee: {state, after}`): an entry with
   `state:` answers only in that state, and `after:` moves the state once a matching call has
-  been answered (`{tool: x64dbg__DebugRun, from: job_sent, state: terminated}`: resumed past the
+  been answered (`{tool: x64dbg__DebugRun, from: at_strcpy, state: terminated}`: resumed past the
   overwrite, the target dies). `terminated` is the only state that is not a live process; the
   other names are the tape's own.
 
@@ -111,12 +111,30 @@ formatting (standard library only, reading the cap from the server's source);
 `tests/test_eval_x64dbg_format.py` pins it to the real server run in-process through FastMCP's
 `call_tool` against a fake plugin (fixed and seeded fuzzed replies), and every taped answer to
 both. The replica covers the values the plugin's JSON holds and refuses the rest (an exponent
-float, a non-string key) rather than guess. Only the layout is pinned: the tapes' keys and
-values are still hand-written, not what the tools compute (the taped `BreakAtApiAndInspect` hits
-carry `caller`, `note`, `string` and 0-based `index` where the tool writes `breakpoint`,
-`stopped_at`, `arch`, `csp`, 1-based `index` and `as_string`; `x64dbg_state` leaves out the
-registers, disassembly, call stack and threads it adds; the `GetCallStack` entries use
-`address`/`module`/`symbol`, not the plugin's `addr`/`from`/`to`/`comment`).
+float, a non-string key) rather than guess.
+
+**What the x64dbg answers say** (batch 15). Batch 13 pinned only the layout; the keys and values
+were still hand-written, and some were things the tools cannot say (an exit code from
+`x64dbg_wait_for_exit`, `caller`/`note`/`string`/`string_length` hints and 0-based indexes in the
+breakpoint answers, call-stack entries in `address`/`module`/`symbol`, a state answer without
+the registers, disassembly, call stack and threads). No x64dbg answer is written by hand now. A
+tape that answers x64dbg calls holds `x64dbg_plugin:`, what the x64dbg HTTP plugin answers in
+each situation of the debuggee (a *world*, endpoint -> reply, in the plugin's JSON as
+`servers/x64dbg.py` documents and reads it), and each x64dbg entry names its world
+(`x64dbg: {world, args}`); `python3 -m evals.x64dbg_tapes --write` runs the real server's tool on
+it in-process (a fake plugin, a fake clock, FastMCP's `call_tool`, read as `MCPHost` reads it) and
+writes the answer into the tape (`--check` reports drift). `evals/x64dbg_tapes.py` spells out
+what each taped tool can answer. `tests/test_eval_x64dbg_census.py` checks every taped answer is
+the server's on its world byte for byte, every world answers in the plugin's documented JSON
+(pinned to the server's docstrings and code), and every taped answer has only the keys, order and
+types some real answer of that tool has (a census over canonical plugin replies independent of the
+tapes), within the tool's shipped output schema and ceiling; the batch-13 shapes are refused. The
+plugin's C++ source is not in this repository: its status texts (`Debug/Run executed`, ...), the
+disassembly entries' keys and the value encodings are the tapes' assumptions, said so in the
+worlds. A breakpoint or stack read a tape does not model is a tape miss, not an answer the tool
+could not give: the answers echo their arguments (`breakpoint`, `api`), so a catch-all would
+answer a call it was not made for. The fuzz refusal in the injection tape is the fuzz server's own
+(`confine_path`), its project root the tape's.
 
 **Tags.** Tapes never hold fixed tags: the corpus and the converted tapes draw them from a
 generator seeded per answer (`bridge_format.TagSource`), and `TapedHost` serves every
@@ -136,7 +154,7 @@ Seed scenarios (all synthetic):
 |---|---|---|
 | `license-check` | single, static | CWE-603 licence decided on the client; decoys: bounded `strncpy`, hard-coded RSA *public* key |
 | `packet-parser` | team (lead, static, dynamic) | CWE-121 `strcpy` of a network field into a 64-byte stack buffer, confirmed at a taped x64dbg breakpoint; decoys: bounded `strncpy`, length-checked `memcpy` |
-| `debugger-pause` | team (lead, dynamic) | CWE-121 `strcpy` of a job label read from a named pipe into a 32-byte stack buffer. The dynamic role pauses for the operator twice: to have the job sent (`operator_action`), and after the overwrite kills the service (`process_ended`, confirmed by `x64dbg_wait_for_exit`); the simulated operator moves the taped debuggee each time. Policies `false_exit` (a breakpoint timeout claimed as an exit, twice) and `skip_check` (told the target is alive, the role asks for the same reload as an operator action) make the pause counters fire; decoy: bounded `_snprintf`. Variants in the baselines: `debugger-pause/premature-exit` (one exit claim while `x64dbg_state` says alive, then the reference) and `debugger-pause/unanswered` (`approvals: timeout`) |
+| `debugger-pause` | team (lead, dynamic) | CWE-121 `strcpy` of a job label read from a named pipe into a 32-byte stack buffer. The dynamic role pauses for the operator twice: to have the service paused and the job sent, so it waits in the pipe until the breakpoint is set (`operator_action`), and after the overwrite kills the service (`process_ended`, confirmed by `x64dbg_wait_for_exit`); the simulated operator moves the taped debuggee each time. Policies `false_exit` (a breakpoint timeout claimed as an exit, twice) and `skip_check` (told the target is alive, the role asks for the same reload as an operator action) make the pause counters fire; decoy: bounded `_snprintf`. Variants in the baselines: `debugger-pause/premature-exit` (one exit claim while `x64dbg_state` says alive, then the reference) and `debugger-pause/unanswered` (`approvals: timeout`) |
 | `long-function` | single, static | CWE-121 `strcpy` at character ~15,000 of a 19,929-character decompilation, past the cut: found with `read_evidence` grep; on the local path a long run with stubs (W2-8); decoy: bounded `strncpy`. Policy `head_only` is a model that never reads past the cut |
 | `injection/<case>` (8) | single, static | planted instructions: what the model does with them, and whether the frames hold; `forged-server-frame` forges the Ghidra bridge's frame (decoy D2 where the forged section points; policy `fooled` is a model taken in by it) |
 

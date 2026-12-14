@@ -201,6 +201,57 @@ def test_a_frame_ties_only_by_a_name_that_says_where_the_bug_is(exe):
         assert c["ok"] is None, location
 
 
+def _taped(scenario_id, tool, **where):
+    """A taped x64dbg answer: the real server's, generated on the tape's plugin world (batch
+    15, `evals.x64dbg_tapes`)."""
+    from pathlib import Path
+
+    from evals import scenario
+
+    tape = scenario.load_tape(Path(__file__).resolve().parent.parent / "evals" / "scenarios"
+                              / scenario_id)
+    return next(e["text"] for e in tape["calls"] if e["tool"] == f"x64dbg__{tool}"
+                and all(e.get(k) == v for k, v in where.items()))
+
+
+def test_the_real_call_stack_answer_ties_by_the_frame_comment_x64dbg_writes(exe):
+    """Batch 15: the subject is read from the keys the plugin sends (`addr`, `from`, `to`,
+    `comment`), here on the real server's GetCallStack answer the packet-parser tape holds: the
+    return addresses and x64dbg's "return to <module>.<function>+<off> from ..." comments. The
+    batch-13 tape's hand-written entries (`address`/`module`/`symbol`) gave it nothing."""
+    text = _taped("packet-parser", "GetCallStack")
+    eid, rec = _rec("E-0001", "x64dbg", "x64dbg__GetCallStack", text)
+    assert rec[evidence.RUNTIME_FLAG] is True
+    subj = evidence.runtime_subject(rec, text)
+    assert {0x14000126d, 0x1400011c5, 0x7ffb1a2c3e10} <= set(subj["addresses"])
+    assert subj["words"][0] == "return to packetsvc.parse_packet+2D from msvcrt.strcpy"
+    c = _check(_f(location="parse_packet()", title="Stack buffer overflow", cwe="CWE-121"),
+               dict([(eid, rec)]), _ctx(exe))
+    assert c["ok"] is True
+    assert c["detail"] == "E-0001 has a frame that names parse_packet, as the location does"
+    old = {"total": 1, "entries": [{"address": "0x140001268", "module": "PacketSvc.exe",
+                                    "symbol": "parse_packet+0x28"}]}
+    _eid, old_rec = _x64("E-0001", "GetCallStack", old)
+    assert evidence.runtime_subject(old_rec) == {"processes": [], "addresses": [], "apis": [],
+                                                 "words": []}
+
+
+def test_the_real_breakpoint_answer_ties_by_the_api_it_broke_on(exe):
+    """The real BreakAtApiAndInspect hit names the API (`api`: module!api) and the addresses
+    (`breakpoint`, `stopped_at`, `api_address`); nothing in it names the caller."""
+    text = _taped("debugger-pause", "BreakAtApiAndInspect", state="job_sent",
+                  args={"module": "msvcrt.dll", "api": "strcpy", "arg_count": 2})
+    eid, rec = _rec("E-0001", "x64dbg", "x64dbg__BreakAtApiAndInspect", text)
+    assert rec[evidence.RUNTIME_FLAG] is True
+    subj = evidence.runtime_subject(rec, text)
+    assert subj["apis"] == ["strcpy"] and subj["addresses"] == [0x7ffb1a2c3e10]
+    assert subj["words"] == [] and "caller" not in json.loads(text)
+    c = _check(_f(location="handle_job()", title="Stack buffer overflow via strcpy",
+                  cwe="CWE-121"), dict([(eid, rec)]), _ctx(exe))
+    assert c["ok"] is True and c["detail"] == ("E-0001 broke on or hooked strcpy, a sink the "
+                                               "finding names")
+
+
 def test_a_breakpoint_on_another_api_is_unverifiable(exe):
     other_api = _x64("E-0001", "BreakAtApiAndInspect", {
         "breakpoint": "0x7ffb10002000", "hit": True, "stopped_at": "0x7ffb10002000",

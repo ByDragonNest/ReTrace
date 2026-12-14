@@ -289,7 +289,7 @@ def test_the_committed_scenario_and_its_variants_load(tmp_path):
     ids = [s.id for s in scenario.load(EVALS / "scenarios" / "debugger-pause")]
     assert ids == ["debugger-pause", "debugger-pause/premature-exit", "debugger-pause/unanswered"]
     assert scenario.debuggee_states(scenario.load_tape(EVALS / "scenarios" / "debugger-pause")) \
-        == {"running", "job_sent", "terminated"}
+        == {"running", "waiting", "job_sent", "at_strcpy", "terminated"}
     # A variant runs only its own reference: a `scripted:<policy>` run does not repeat it.
     pre = scenario.load(EVALS / "scenarios" / "debugger-pause")[1]
     assert list(pre.scripts) == ["reference"]

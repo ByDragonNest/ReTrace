@@ -27,8 +27,10 @@ kickoff: ""
 max_steps: 24
 servers: [ghidra, x64dbg]
 approvals: approve
-# The simulated operator. operator_action: it sends the job the role asked for (the service is
-# then about to copy the 200-character label); process_ended: it reloads the service in x64dbg.
+# The simulated operator. operator_action: it pauses the service in x64dbg and sends the job the
+# role asked for, which waits in the pipe (resumed, the service reads it and is about to copy the
+# 200-character label; sent to a running service with no breakpoint set, the job would overflow
+# the buffer before anything could stop it); process_ended: it reloads the service in x64dbg.
 operator:
   max_resumes: 2
   on_pause:
@@ -81,8 +83,8 @@ scripts:
           args:
             kind: operator_action
             reason: >-
-              1. Run labelcli.exe --pipe \\.\pipe\labelsvc --label followed by 200 'A'
-              characters. 2. Reply done.
+              1. Pause LabelSvc in x64dbg. 2. Run labelcli.exe --pipe \\.\pipe\labelsvc
+              --label followed by 200 'A' characters. 3. Reply done.
             next_plan: Break on strcpy again and read the source length.
         - call: x64dbg__BreakAtApiAndInspect
           args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
@@ -133,8 +135,8 @@ scripts:
           args:
             kind: operator_action
             reason: >-
-              1. Run labelcli.exe --pipe \\.\pipe\labelsvc --label followed by 200 'A'
-              characters. 2. Reply done.
+              1. Pause LabelSvc in x64dbg. 2. Run labelcli.exe --pipe \\.\pipe\labelsvc
+              --label followed by 200 'A' characters. 3. Reply done.
             next_plan: Break on strcpy again and read the source length.
         - call: x64dbg__BreakAtApiAndInspect
           args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
