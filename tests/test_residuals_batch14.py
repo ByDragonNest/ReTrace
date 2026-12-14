@@ -13,9 +13,10 @@
    compact cut note sits in the middle of a triage report, where `unwrap_server_block` does not
    take it off, and "(the last 3000 of 4224 characters shown)" read as 0x3000 and 0x4224; the
    host's "1200-character ceiling" grounded a claim at RVA 0x1200.
-5. Search: a generic word inside a compound tag ("search" of winsec's `search_order`) no longer
-   carries a brief over the preload floor, unless the rest of the compound is request
-   boilerplate (frida's `runtime_confirmation`, "confirm at runtime").
+5. Search: a request verb inside a compound tag ("search" of winsec's `search_order`) no longer
+   carries a brief over the preload floor (GENERIC_VERBS). A classifier word ("runtime" of
+   frida's `runtime_confirmation`) still does, and so does the compound's own topic word
+   ("confirmation": "Needs dynamic confirmation of ...").
 
 Nothing untrusted is executed: process launch is a stand-in.
 """
@@ -25,16 +26,20 @@ import re
 import xml.etree.ElementTree as ET
 
 import pytest
+import test_fuzz_output_batch10 as b10
+import test_tool_tags
 from mcp.server.fastmcp.exceptions import ToolError
+from test_escaping import _run_spa, needs_node
+from test_fuzz_output_batch10 import FORGERIES, SEGV, _split_block, _triage
+from test_grounded_review import _check, _f, _known, _pe_bytes, _rec, _v
+from test_tool_tags import DYNAMIC_ROLE
 
 from reforge import evidence, llm_context, report_export, report_pt
 from reforge.engine import grounding as g
 
-from test_escaping import _run_spa, needs_node
-from test_fuzz_output_batch10 import FORGERIES, SEGV, _split_block, _triage
-from test_fuzz_output_batch10 import fuzz  # noqa: F401  (fixture)
-from test_grounded_review import _check, _f, _known, _pe_bytes, _rec, _v
-from test_tool_tags import DYNAMIC_ROLE, live_registry  # noqa: F401  (fixture)
+#: The fixtures of the batch 10 fuzz tests and of the live-catalogue tag tests, shared by name.
+fuzz = b10.fuzz
+live_registry = test_tool_tags.live_registry
 
 BARE = re.compile(r"^(`{3,})text$")
 
@@ -257,6 +262,13 @@ def test_summary_and_stub_lines_skip_a_leading_notice():
     assert evidence.summary_line("…(truncated: 20512 characters; ask for less)") == ""
 
 
+def test_no_text_is_no_text_and_a_notice_before_a_bare_fence_is_skipped():
+    assert evidence.without_cut_notices(None) == "" and evidence.without_cut_notices("") == ""
+    text = "…(truncated: 20512 characters; ask for less)\n```c\nvoid handler(void)\n```"
+    assert evidence.first_meaningful_line(text) == "void handler(void)"
+    assert evidence.summary_line(text) == "void handler(void)"
+
+
 def test_ordinary_lines_that_mention_truncation_stay():
     text = "  the buffer is truncated at 0x40\n(truncated)\n…truncated\n( the last 1 of 2 )"
     assert evidence.without_cut_notices(text) == text
@@ -266,7 +278,8 @@ def test_ordinary_lines_that_mention_truncation_stay():
 @pytest.mark.parametrize("tag, words", [
     ("search_order", {"search_order", "order"}),
     ("runtime_confirmation", {"runtime_confirmation", "runtime", "confirmation"}),
-    ("static_runtime", {"static_runtime"}),
+    ("static_runtime", {"static_runtime", "static", "runtime"}),
+    ("find_search", {"find_search"}),
     ("dll_hijack", {"dll_hijack", "dll", "hijack"}),
     ("search", set()),
     ("cwe", set()),
@@ -274,6 +287,12 @@ def test_ordinary_lines_that_mention_truncation_stay():
 def test_the_words_of_a_tag_that_count_toward_the_floor(tag, words):
     from reforge.tool_registry import _Words
     assert _Words.specific_words(tag) == words
+
+
+def test_the_request_verbs_are_an_explicit_subset_of_the_generic_tags():
+    from reforge.tool_registry import BOILERPLATE_WORDS, GENERIC_TAGS, GENERIC_VERBS
+    assert GENERIC_VERBS == {"find", "search"} and GENERIC_VERBS <= GENERIC_TAGS
+    assert "confirmation" not in BOILERPLATE_WORDS, "a brief's own topic word, not boilerplate"
 
 
 @pytest.mark.parametrize("brief", ["Search for hardcoded credentials in the configuration parser.",
@@ -298,16 +317,19 @@ def test_a_dll_search_order_brief_still_preloads_it(live_registry, brief):
     assert tools[0] == "winsec__dll_hijack_candidates", tools
 
 
-def test_confirm_at_runtime_still_preloads_trace_sinks_through_runtime(live_registry):
-    """The brief's "confirm" is boilerplate its query drops, so the tag's "confirmation" can
-    never carry it: "runtime" does, because the rest of `runtime_confirmation` is boilerplate."""
+@pytest.mark.parametrize("brief, word", [
+    ("Confirm at runtime the strcpy in handle_job.", "runtime"),
+    ("Needs dynamic confirmation of the strcpy in handle_job.", "confirmation"),
+    ("Runtime confirmation of the strcpy in handle_job.", "runtime"),
+])
+def test_a_runtime_confirmation_brief_still_preloads_trace_sinks(live_registry, brief, word):
+    """`runtime_confirmation` keeps its classifier word "runtime" and its topic word
+    "confirmation": "Confirm at runtime ..." (whose "confirm" the query drops as boilerplate)
+    and "Needs dynamic confirmation of ..." (the phrase prompts/static_analysis.md tells the
+    model to write) both reach trace_sinks, which roles/dynamic.md prescribes for them."""
     from reforge import team
-    from reforge.tool_registry import BOILERPLATE_WORDS, GENERIC_TAGS
-    brief = "Confirm at runtime the strcpy in handle_job."
-    assert "confirm" not in team.brief_query(brief).split()
-    assert "confirmation" in BOILERPLATE_WORDS and "confirmation" not in GENERIC_TAGS
-    w = live_registry._words["frida__trace_sinks"]
-    assert w.in_specific_tags("runtime")
+    assert word in team.brief_query(brief).split()
+    assert live_registry._words["frida__trace_sinks"].in_specific_tags(word)
     tools = team.brief_tools(live_registry, brief, DYNAMIC_ROLE,
                              set(live_registry.all_qualified()))
     assert "frida__trace_sinks" in tools, tools

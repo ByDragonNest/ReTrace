@@ -398,7 +398,8 @@ def without_cut_notices(text: str) -> str:
     and the call it suggests are not target evidence. Dropping a look-alike the target printed
     only takes words away from grounding, never adds any. Not for display: a report excerpt
     keeps the notice, which tells its reader what is missing."""
-    lines = str(text or "").split("\n")
+    text = str(text or "")
+    lines = text.split("\n")
     kept = [line for line in lines if not is_cut_notice(line)]
     return text if len(kept) == len(lines) else "\n".join(kept)
 
@@ -496,8 +497,10 @@ def open_fence(text: str) -> str:
 def first_meaningful_line(text: str) -> str:
     """The first non-blank line of `text` once the server frames are off (the C signature of a
     decompile, not its label or its fence), stripped."""
-    for line in unwrap_server_block(text).split("\n"):
-        if line.strip() and not is_cut_notice(line):
+    # Notices off first: a notice before a bare fence would otherwise leave the fence as the
+    # first line (the unwrap takes a bare fence off only as the output's first line).
+    for line in unwrap_server_block(without_cut_notices(text)).split("\n"):
+        if line.strip():
             return line.strip()
     return ""
 

@@ -166,14 +166,12 @@ _FUNCTION_WORDS = frozenset("""
 #: nobody asked for. Not "resume": "resume the debuggee" asks for one. "label" too: a job label
 #: or a field label is the data a brief talks about, and as a query word it gave ghidra's
 #: `list_data_items` (tag `labels`) a slot in debugger-pause ("a job with a 200-character label").
-#: "confirmation" is the noun of "confirm", as "analysis" is of "analyse" ("needs dynamic
-#: confirmation" asks for no tool by that word).
 BOILERPLATE_WORDS = frozenset("""
     able analyse analysis analyst analyze binary check confirm confirmed decide determine each
     every finding findings first investigate lead look make need needs next operator please
     program record report result results role summarise summary summarize sure target task
     then use using verify want
-    acted continue continued continues continuing proceed label labels confirmation
+    acted continue continued continues continuing proceed label labels
 """.split())
 
 #: Tags that name the kind of work, its stage or a classification every finding has, or a verb
@@ -187,16 +185,20 @@ BOILERPLATE_WORDS = frozenset("""
 #: "find"). The tags stay: they are true, and a model's own "cwe" or "find function" search still
 #: ranks by them. No BOILERPLATE_WORDS here ("confirm" is a tag too): the brief's query drops
 #: those before it searches. `tests/test_tool_tags.py` checks the shipped tags against this list.
-#: A compound tag is a topic, and its own words count, except the ones that are themselves
-#: generic: winsec's `search_order` (the DLL search order) carried every "Search for ..." brief
-#: over the floor through "search" (`_Words.specific_words`). The whole compound still counts.
-#: One shape keeps its generic word: a compound whose other words are all request boilerplate
-#: names that kind of work as its topic. frida's `runtime_confirmation` is "confirm at
-#: runtime", and its "runtime" carries "Confirm at runtime the strcpy..." to trace_sinks, which
-#: `roles/dynamic.md` prescribes for it; the brief's "confirm" is boilerplate its query drops,
-#: so "confirmation" could never carry it.
+#: A compound tag is a topic, and its own words count (`_Words.specific_words`), except the
+#: request verbs among them (GENERIC_VERBS): winsec's `search_order` (the DLL search order)
+#: carried every "Search for ..." brief over the floor through "search". The whole compound
+#: still counts. A classifier word in a compound ("runtime", "dynamic", "static") is the
+#: compound's topic and keeps counting: frida's `runtime_confirmation` carries "Confirm at
+#: runtime the strcpy..." (through "runtime"; the brief's "confirm" is boilerplate) and "Needs
+#: dynamic confirmation of ..." (through "confirmation", the phrase prompts/static_analysis.md
+#: tells the model to write) to trace_sinks, which `roles/dynamic.md` prescribes for both.
 GENERIC_TAGS = frozenset({"cwe", "triage", "exploitability", "runtime", "dynamic", "static",
                           "find", "search"})
+#: The GENERIC_TAGS that are verbs of a request ("Find ...", "Search for ..."): a brief says them
+#: whatever it asks, so inside a compound tag they name nothing. The other generic tags classify
+#: the work (its stage, its mode), which a compound can be about.
+GENERIC_VERBS = frozenset({"find", "search"})
 
 
 _NAME_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -290,18 +292,12 @@ class _Words:
     def specific_words(tag: str) -> set:
         """The words of `tag` that count toward a search's `min_score` (the brief floor): none
         for a GENERIC_TAGS tag; for any other, the whole tag and its words (`_text_words`) less
-        the generic ones ("search" of `search_order`), unless every other word of the tag is
-        request boilerplate (BOILERPLATE_WORDS): then the generic word is what the tag is about
-        ("runtime" of `runtime_confirmation`). A tag made of generic words only counts whole."""
+        the request verbs (GENERIC_VERBS: "search" of `search_order`). A classifier word keeps
+        counting ("runtime" of `runtime_confirmation`)."""
         whole = str(tag).lower()
         if whole in GENERIC_TAGS:
             return set()
-        parts = _text_words(str(tag)) - {whole}
-        generic = parts & GENERIC_TAGS
-        rest = parts - generic
-        if generic and not (rest and rest <= BOILERPLATE_WORDS):
-            parts = rest
-        return {whole} | parts
+        return {whole} | (_text_words(str(tag)) - GENERIC_VERBS)
 
     def _names_segment(self, word: str, segment: str) -> bool:
         return (not word_forms(word).isdisjoint(word_forms(segment))
