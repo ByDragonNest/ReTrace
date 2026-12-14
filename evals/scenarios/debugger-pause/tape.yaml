@@ -22,15 +22,18 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: main}
     text: |
+      ```c
       int main(void)
       {
         printf("LabelSvc 2.1 ready\n");
         serve_pipe("\\\\.\\pipe\\labelsvc");
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: serve_pipe}
     text: |
+      ```c
       void serve_pipe(char *name)
       {
         HANDLE h;
@@ -48,9 +51,11 @@ calls:
           CloseHandle(h);
         }
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: handle_job}
     text: |
+      ```c
       int handle_job(JOB *job)
       {
         char label[32];
@@ -59,9 +64,11 @@ calls:
         log_job(job->id, label);
         return print_label(label, job->copies);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: log_job}
     text: |
+      ```c
       void log_job(uint id, char *label)
       {
         char line[64];
@@ -70,6 +77,7 @@ calls:
         line[sizeof(line) - 1] = '\0';
         printf("%s\n", line);
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     text: "Function not found"

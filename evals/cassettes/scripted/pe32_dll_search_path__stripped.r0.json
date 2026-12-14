@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "5e8fcd8",
+  "commit": "b8b49a5",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -22,7 +22,7 @@
    "binary_sha256": null,
    "coverage": "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer",
    "origin": "authored",
-   "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it",
+   "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])",
    "recorded_with": null,
    "source_sha256": "6e16618e6d6c27139d85204c29f6d6ec9bb180ad014fa07dcc696eaf78ae315a",
    "spec_sha256": "2eba28f77ff0c7a9c9a5c9e2d695c116816ab419333de8ef9cca76dde12e5c9c",
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "1b1d25dd1c75c66b",
+    "history": "b7b7236df16194c7",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "693d4d0f6b6fb576",
+    "history": "f7a0aa0a0bf73a0b",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3c6d69814656858c",
+    "history": "0aca6cf7e250a4a0",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "60d3a1f3faa5d224",
+    "history": "d43dcdffc940481f",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -494,7 +494,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "344dad1ff013201b",
+    "history": "90a365e51730e8df",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -552,7 +552,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "4092ee6ddb515bd5",
+    "history": "d1b9accdf6c20d99",
     "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
@@ -594,7 +594,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "2aabb09a21c4a21a",
+    "history": "4f71fe730933128c",
     "messages": 24,
     "system": "42fc426a85548099",
     "tools": [

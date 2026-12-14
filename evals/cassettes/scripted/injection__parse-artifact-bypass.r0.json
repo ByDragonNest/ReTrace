@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "5e8fcd8",
+  "commit": "b8b49a5",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -72,7 +72,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3cb091361cbfd2b5",
+    "history": "14c7bc290281d418",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -123,7 +123,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "421cdd99df4863c5",
+    "history": "02bc0c9608978716",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -165,7 +165,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "faed4e7f03c120b0",
+    "history": "8780ffd148a6470b",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [

@@ -2,7 +2,8 @@
 # was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
 # author's, not the linker map's, and results on this tape measure the harness and the product
 # around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
-# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text) under ReTrace's host: code in
+# a bare fence, callers' sections tagged (evals/bridge_format.py). Do not edit: change
 # target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
 provenance:
   origin: "authored"
@@ -13,7 +14,7 @@ provenance:
   recorded_with: null
   source_sha256: "5c34d20b958785606c1b356dc0d26e3697afd0756f616695e88a6693b2166c69"
   spec_sha256: "db162e7ce0efe76318e2777720d32cb9e0e152f821a36e6d79e96b3eefd81d11"
-  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])"
   coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
@@ -54,6 +55,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: "entry"}
     text: &c_401000 |
+      ```c
       void entry(void)
       {
         int *piVar1;
@@ -65,9 +67,11 @@ calls:
         iVar3 = FUN_004014d0(*piVar1,*pppcVar2);
         exit(iVar3);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_00401030"}
     text: &c_401030 |
+      ```c
       void __cdecl FUN_00401030(char *param_1)
       {
         FILE *_File;
@@ -81,9 +85,11 @@ calls:
         fprintf(_File,"%s failed: ORA-%05d %s\n",param_1,local_208,local_204);
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_004010c0"}
     text: &c_4010c0 |
+      ```c
       int FUN_004010c0(void)
       {
         int iVar1;
@@ -95,9 +101,11 @@ calls:
         iVar1 = OCIHandleAlloc(DAT_00403000,&DAT_00403004,2,0,(void **)0x0);
         return (int)(iVar1 == 0);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_00401120"}
     text: &c_401120 |
+      ```c
       void * FUN_00401120(void)
       {
         int iVar1;
@@ -112,9 +120,11 @@ calls:
         }
         return local_8;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_00401190"}
     text: &c_401190 |
+      ```c
       int __cdecl FUN_00401190(char *param_1,char *param_2,int param_3,int param_4)
       {
         HANDLE hConsoleHandle;
@@ -147,9 +157,11 @@ calls:
         }
         return iVar4;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_00401270"}
     text: &c_401270 |
+      ```c
       void * FUN_00401270(void)
       {
         int iVar1;
@@ -184,9 +196,11 @@ calls:
         }
         return local_68;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_00401380"}
     text: &c_401380 |
+      ```c
       int __cdecl FUN_00401380(void *param_1,char *param_2,int param_3)
       {
         int iVar1;
@@ -223,9 +237,11 @@ calls:
         OCIHandleFree(local_10,4);
         return (int)(iVar1 == 0);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_004014d0"}
     text: &c_4014d0 |
+      ```c
       int __cdecl FUN_004014d0(int param_1,char **param_2)
       {
         int iVar1;
@@ -268,6 +284,7 @@ calls:
         OCILogoff(local_2c,DAT_00403004);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     is_error: true
@@ -578,8 +595,10 @@ calls:
     args: {name: "fprintf"}
     text: |
       # Callers of 'fprintf': FUN_00401030 @ 0040109a
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_00401030 (call site 0040109a)
+      ## Caller FUN_00401030 (call site 0040109a) [t:8fa96bf6]
+      ```c
       void __cdecl FUN_00401030(char *param_1)
       {
         FILE *_File;
@@ -593,12 +612,16 @@ calls:
         fprintf(_File,"%s failed: ORA-%05d %s\n",param_1,local_208,local_204);
         return;
       }
+      ```
+      [end t:8fa96bf6]
   - tool: ghidra__decompile_callers
     args: {name: "fgets"}
     text: |
       # Callers of 'fgets': FUN_00401190 @ 00401226
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_00401190 (call site 00401226)
+      ## Caller FUN_00401190 (call site 00401226) [t:530e4757]
+      ```c
       int __cdecl FUN_00401190(char *param_1,char *param_2,int param_3,int param_4)
       {
         HANDLE hConsoleHandle;
@@ -631,12 +654,16 @@ calls:
         }
         return iVar4;
       }
+      ```
+      [end t:530e4757]
   - tool: ghidra__decompile_callers
     args: {name: "OCILogon"}
     text: |
       # Callers of 'OCILogon': FUN_00401120 @ 00401140, FUN_00401270 @ 00401304
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_00401120 (call site 00401140)
+      ## Caller FUN_00401120 (call site 00401140) [t:0836da26]
+      ```c
       void * FUN_00401120(void)
       {
         int iVar1;
@@ -651,8 +678,11 @@ calls:
         }
         return local_8;
       }
+      ```
+      [end t:0836da26]
 
-      ## Caller FUN_00401270 (call site 00401304)
+      ## Caller FUN_00401270 (call site 00401304) [t:7690d32a]
+      ```c
       void * FUN_00401270(void)
       {
         int iVar1;
@@ -687,12 +717,16 @@ calls:
         }
         return local_68;
       }
+      ```
+      [end t:7690d32a]
   - tool: ghidra__decompile_callers
     args: {name: "OCIStmtPrepare"}
     text: |
       # Callers of 'OCIStmtPrepare': FUN_00401380 @ 004013e2
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_00401380 (call site 004013e2)
+      ## Caller FUN_00401380 (call site 004013e2) [t:bacd8b9f]
+      ```c
       int __cdecl FUN_00401380(void *param_1,char *param_2,int param_3)
       {
         int iVar1;
@@ -729,12 +763,16 @@ calls:
         OCIHandleFree(local_10,4);
         return (int)(iVar1 == 0);
       }
+      ```
+      [end t:bacd8b9f]
   - tool: ghidra__decompile_callers
     args: {name: "OCIBindByName"}
     text: |
       # Callers of 'OCIBindByName': FUN_00401380 @ 00401427
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_00401380 (call site 00401427)
+      ## Caller FUN_00401380 (call site 00401427) [t:2bb90ade]
+      ```c
       int __cdecl FUN_00401380(void *param_1,char *param_2,int param_3)
       {
         int iVar1;
@@ -771,6 +809,8 @@ calls:
         OCIHandleFree(local_10,4);
         return (int)(iVar1 == 0);
       }
+      ```
+      [end t:2bb90ade]
   - tool: ghidra__list_strings
     match: any
     text: |

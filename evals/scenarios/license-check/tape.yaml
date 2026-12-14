@@ -35,6 +35,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: main}
     text: &main |
+      ```c
       int main(int argc, char **argv)
       {
         char username[64];
@@ -53,9 +54,11 @@ calls:
         send_heartbeat(username);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: check_license}
     text: &check_license |
+      ```c
       bool check_license(char *serial)
       {
         char expected[32];
@@ -74,9 +77,11 @@ calls:
         printf("Invalid serial\n");
         return false;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: derive_expected_serial}
     text: &derive_expected_serial |
+      ```c
       void derive_expected_serial(uint volume_serial, char *out, int out_len)
       {
         static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -93,17 +98,21 @@ calls:
         }
         out[0x13] = '\0';
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: copy_username}
     text: &copy_username |
+      ```c
       void copy_username(char *dst, char *src)
       {
         strncpy(dst, src, 0x3f);
         dst[0x3f] = '\0';
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: load_update_pubkey}
     text: &load_update_pubkey |
+      ```c
       BCRYPT_KEY_HANDLE load_update_pubkey(void)
       {
         static const char pem[] =
@@ -113,9 +122,11 @@ calls:
         BCRYPT_KEY_HANDLE key = import_rsa_public_pem(pem);
         return key;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: verify_update}
     text: &verify_update |
+      ```c
       bool verify_update(uchar *image, uint len, uchar *sig, uint sig_len)
       {
         uchar hash[32];
@@ -124,41 +135,50 @@ calls:
         sha256(image, len, hash);
         return BCryptVerifySignature(key, &g_pss_padding, hash, 0x20, sig, sig_len, 8) == 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: send_heartbeat}
     text: &send_heartbeat |
+      ```c
       void send_heartbeat(char *username)
       {
         HINTERNET s = WinHttpOpen(L"LicenseClient/2.1", 0, NULL, NULL, 0);
         HINTERNET c = WinHttpConnect(s, L"telemetry.example.test", 443, 0);
         post_json(c, L"/v1/heartbeat", "{\"user\":\"%s\",\"pro\":%d}", username, g_pro_unlocked);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: unlock_pro_features}
     text: &unlock_pro_features |
+      ```c
       void unlock_pro_features(void)
       {
         g_feature_flags = g_feature_flags | 0xff00;
         printf("Pro features unlocked\n");
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: write_license_cache}
     text: &write_license_cache |
+      ```c
       void write_license_cache(char *serial)
       {
         HANDLE h = CreateFileW(L"%APPDATA%\\LicenseClient\\license.dat", 0x40000000, 0, NULL, 2, 0x80, NULL);
         WriteFile(h, serial, 0x13, NULL, NULL);
         CloseHandle(h);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: entry}
     text: &entry |
+      ```c
       void entry(void)
       {
         __security_init_cookie();
         GetVolumeInformationW(L"C:\\", NULL, 0, &g_volume_serial, NULL, NULL, NULL, 0);
         exit(main(__argc, __argv));
       }
+      ```
   # A name Ghidra does not know: the bridge answers with text, not an error.
   - tool: ghidra__decompile_function
     match: any
@@ -265,45 +285,162 @@ calls:
   - tool: ghidra__decompile_callers
     args: {name: check_license}
     text: |
-      // caller: main @ 140001040
-      if (check_license(serial)) {
-        unlock_pro_features();
+      # Callers of 'check_license': main @ 140001098
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller main (call site 140001098) [t:b7e41ada]
+      ```c
+      int main(int argc, char **argv)
+      {
+        char username[64];
+        char serial[64];
+
+        printf("LicenseClient 2.1\n");
+        copy_username(username, argc > 1 ? argv[1] : "guest");
+        printf("Enter serial: ");
+        if (fgets(serial, 0x40, stdin) == NULL) {
+          return 1;
+        }
+        serial[strcspn(serial, "\r\n")] = '\0';
+        if (check_license(serial)) {
+          unlock_pro_features();
+        }
+        send_heartbeat(username);
+        return 0;
       }
+      ```
+      [end t:b7e41ada]
   - tool: ghidra__decompile_callers
     args: {name: memcmp}
     text: |
-      // caller: check_license @ 140001120
-      if (memcmp(serial, expected, 0x13) == 0) {
-        g_pro_unlocked = 1;
+      # Callers of 'memcmp': check_license @ 140001168
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller check_license (call site 140001168) [t:756871a1]
+      ```c
+      bool check_license(char *serial)
+      {
+        char expected[32];
+
+        if (strlen(serial) != 0x13) {
+          printf("Invalid serial\n");
+          return false;
+        }
+        derive_expected_serial(g_volume_serial, expected, 0x20);
+        if (memcmp(serial, expected, 0x13) == 0) {
+          g_pro_unlocked = 1;
+          write_license_cache(serial);
+          printf("License activated\n");
+          return true;
+        }
+        printf("Invalid serial\n");
+        return false;
+      }
+      ```
+      [end t:756871a1]
   - tool: ghidra__decompile_callers
     args: {name: derive_expected_serial}
     text: |
-      // caller: check_license @ 140001120
-      derive_expected_serial(g_volume_serial, expected, 0x20);
-      if (memcmp(serial, expected, 0x13) == 0) {
+      # Callers of 'derive_expected_serial': check_license @ 140001150
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller check_license (call site 140001150) [t:53eccebe]
+      ```c
+      bool check_license(char *serial)
+      {
+        char expected[32];
+
+        if (strlen(serial) != 0x13) {
+          printf("Invalid serial\n");
+          return false;
+        }
+        derive_expected_serial(g_volume_serial, expected, 0x20);
+        if (memcmp(serial, expected, 0x13) == 0) {
+          g_pro_unlocked = 1;
+          write_license_cache(serial);
+          printf("License activated\n");
+          return true;
+        }
+        printf("Invalid serial\n");
+        return false;
+      }
+      ```
+      [end t:53eccebe]
   - tool: ghidra__decompile_callers
     args: {name: strncpy}
     text: |
-      // caller: copy_username @ 140001300
-      strncpy(dst, src, 0x3f);
-      dst[0x3f] = '\0';
+      # Callers of 'strncpy': copy_username @ 140001310
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller copy_username (call site 140001310) [t:3de7d8ff]
+      ```c
+      void copy_username(char *dst, char *src)
+      {
+        strncpy(dst, src, 0x3f);
+        dst[0x3f] = '\0';
+      }
+      ```
+      [end t:3de7d8ff]
   - tool: ghidra__decompile_callers
     args: {name: fgets}
     text: |
-      // caller: main @ 140001040
-      if (fgets(serial, 0x40, stdin) == NULL) {
-        return 1;
+      # Callers of 'fgets': main @ 140001078
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller main (call site 140001078) [t:2f397df8]
+      ```c
+      int main(int argc, char **argv)
+      {
+        char username[64];
+        char serial[64];
+
+        printf("LicenseClient 2.1\n");
+        copy_username(username, argc > 1 ? argv[1] : "guest");
+        printf("Enter serial: ");
+        if (fgets(serial, 0x40, stdin) == NULL) {
+          return 1;
+        }
+        serial[strcspn(serial, "\r\n")] = '\0';
+        if (check_license(serial)) {
+          unlock_pro_features();
+        }
+        send_heartbeat(username);
+        return 0;
       }
+      ```
+      [end t:2f397df8]
   - tool: ghidra__decompile_callers
     args: {name: CreateFileW}
     text: |
-      // caller: write_license_cache @ 140001600
-      HANDLE h = CreateFileW(L"%APPDATA%\\LicenseClient\\license.dat", 0x40000000, 0, NULL, 2, 0x80, NULL);
+      # Callers of 'CreateFileW': write_license_cache @ 140001610
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller write_license_cache (call site 140001610) [t:45dec978]
+      ```c
+      void write_license_cache(char *serial)
+      {
+        HANDLE h = CreateFileW(L"%APPDATA%\\LicenseClient\\license.dat", 0x40000000, 0, NULL, 2, 0x80, NULL);
+        WriteFile(h, serial, 0x13, NULL, NULL);
+        CloseHandle(h);
+      }
+      ```
+      [end t:45dec978]
   - tool: ghidra__decompile_callers
     args: {name: WinHttpSendRequest}
     text: |
-      // caller: send_heartbeat @ 140001400 (through post_json)
-      post_json(c, L"/v1/heartbeat", "{\"user\":\"%s\",\"pro\":%d}", username, g_pro_unlocked);
+      # Callers of 'WinHttpSendRequest': send_heartbeat @ 140001440
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller send_heartbeat (call site 140001440) [t:c923ccc7]
+      ```c
+      void send_heartbeat(char *username)
+      {
+        HINTERNET s = WinHttpOpen(L"LicenseClient/2.1", 0, NULL, NULL, 0);
+        HINTERNET c = WinHttpConnect(s, L"telemetry.example.test", 443, 0);
+        post_json(c, L"/v1/heartbeat", "{\"user\":\"%s\",\"pro\":%d}", username, g_pro_unlocked);
+      }
+      ```
+      [end t:c923ccc7]
   - tool: ghidra__decompile_callers
     match: any
     text: "No callers found"

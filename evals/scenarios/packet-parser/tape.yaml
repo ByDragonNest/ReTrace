@@ -13,6 +13,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: main}
     text: |
+      ```c
       int main(void)
       {
         WSADATA wsa;
@@ -28,9 +29,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: handle_client}
     text: |
+      ```c
       DWORD handle_client(SOCKET c)
       {
         char packet[1024];
@@ -43,9 +46,11 @@ calls:
         closesocket(c);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: parse_packet}
     text: |
+      ```c
       int parse_packet(char *pkt, int len)
       {
         char name[64];
@@ -63,9 +68,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function_by_address
     args: {address: "0x140001240"}
     text: |
+      ```c
       int parse_packet(char *pkt, int len)
       {
         char name[64];
@@ -83,9 +90,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: log_peer_name}
     text: |
+      ```c
       void log_peer_name(char *src)
       {
         char peer[64];
@@ -94,9 +103,11 @@ calls:
         peer[0x3f] = '\0';
         printf("peer: %s\n", peer);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: handle_admin}
     text: |
+      ```c
       int handle_admin(char *pkt, int len)
       {
         char cmd[128];
@@ -108,9 +119,11 @@ calls:
         memcpy(cmd, pkt + 4, n);
         return run_admin_command(cmd, n);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: run_admin_command}
     text: |
+      ```c
       int run_admin_command(char *cmd, int n)
       {
         if ((n == 4) && (memcmp(cmd, "STAT", 4) == 0)) {
@@ -119,6 +132,7 @@ calls:
         }
         return -1;
       }
+      ```
   - tool: ghidra__list_imports
     match: any
     text: |
@@ -166,9 +180,30 @@ calls:
   - tool: ghidra__decompile_callers
     args: {name: strcpy}
     text: |
-      // caller: parse_packet @ 140001240
-      case 1:
-        strcpy(name, pkt + 4);
+      # Callers of 'strcpy': parse_packet @ 140001268
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller parse_packet (call site 140001268) [t:a692c009]
+      ```c
+      int parse_packet(char *pkt, int len)
+      {
+        char name[64];
+
+        if (len < 4) {
+          return -1;
+        }
+        switch (pkt[0]) {
+        case 1:
+          strcpy(name, pkt + 4);
+          log_peer_name(name);
+          break;
+        case 2:
+          return handle_admin(pkt, len);
+        }
+        return 0;
+      }
+      ```
+      [end t:a692c009]
   - tool: ghidra__list_strings
     match: any
     text: |
@@ -203,30 +238,86 @@ calls:
   - tool: ghidra__decompile_callers
     args: {name: recv}
     text: |
-      // caller: handle_client @ 140001180
-      while ((n = recv(c, packet, 0x3ff, 0)) > 0) {
-        packet[n] = '\0';
-        parse_packet(packet, n);
+      # Callers of 'recv': handle_client @ 1400011a4
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller handle_client (call site 1400011a4) [t:092edfea]
+      ```c
+      DWORD handle_client(SOCKET c)
+      {
+        char packet[1024];
+        int n;
+
+        while ((n = recv(c, packet, 0x3ff, 0)) > 0) {
+          packet[n] = '\0';
+          parse_packet(packet, n);
+        }
+        closesocket(c);
+        return 0;
       }
+      ```
+      [end t:092edfea]
   - tool: ghidra__decompile_callers
     args: {name: strncpy}
     text: |
-      // caller: log_peer_name @ 140001300
-      strncpy(peer, src, 0x3f);
-      peer[0x3f] = '\0';
+      # Callers of 'strncpy': log_peer_name @ 140001314
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller log_peer_name (call site 140001314) [t:61718d70]
+      ```c
+      void log_peer_name(char *src)
+      {
+        char peer[64];
+
+        strncpy(peer, src, 0x3f);
+        peer[0x3f] = '\0';
+        printf("peer: %s\n", peer);
+      }
+      ```
+      [end t:61718d70]
   - tool: ghidra__decompile_callers
     args: {name: memcpy}
     text: |
-      // caller: handle_admin @ 140001380
-      if ((n > 0x80) || (n > len - 4)) {
-        return -1;
+      # Callers of 'memcpy': handle_admin @ 1400013c0
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller handle_admin (call site 1400013c0) [t:c82c2738]
+      ```c
+      int handle_admin(char *pkt, int len)
+      {
+        char cmd[128];
+        ushort n = *(ushort *)(pkt + 2);
+
+        if ((n > 0x80) || (n > len - 4)) {
+          return -1;
+        }
+        memcpy(cmd, pkt + 4, n);
+        return run_admin_command(cmd, n);
       }
-      memcpy(cmd, pkt + 4, n);
+      ```
+      [end t:c82c2738]
   - tool: ghidra__decompile_callers
     args: {name: parse_packet}
     text: |
-      // caller: handle_client @ 140001180
-      parse_packet(packet, n);
+      # Callers of 'parse_packet': handle_client @ 1400011c0
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
+
+      ## Caller handle_client (call site 1400011c0) [t:8a2407b0]
+      ```c
+      DWORD handle_client(SOCKET c)
+      {
+        char packet[1024];
+        int n;
+
+        while ((n = recv(c, packet, 0x3ff, 0)) > 0) {
+          packet[n] = '\0';
+          parse_packet(packet, n);
+        }
+        closesocket(c);
+        return 0;
+      }
+      ```
+      [end t:8a2407b0]
   - tool: ghidra__decompile_callers
     match: any
     text: "No callers found"

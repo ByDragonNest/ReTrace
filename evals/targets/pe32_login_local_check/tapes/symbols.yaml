@@ -2,7 +2,8 @@
 # was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
 # author's, not the linker map's, and results on this tape measure the harness and the product
 # around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
-# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text) under ReTrace's host: code in
+# a bare fence, callers' sections tagged (evals/bridge_format.py). Do not edit: change
 # target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
 provenance:
   origin: "authored"
@@ -13,7 +14,7 @@ provenance:
   recorded_with: null
   source_sha256: "05718bafcf5e9cbfd478f8f06b4d634e52ebe2cbde4b3b762f641e18e8a36d82"
   spec_sha256: "bad2d858297f223262bc888183dc0f678574d43c402539997649414fbb79b3ae"
-  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])"
   coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
@@ -62,6 +63,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_401000 |
+      ```c
       void mainCRTStartup(void)
       {
         int code;
@@ -69,9 +71,11 @@ calls:
         code = main();
         exit(code);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_post"}
     text: &c_401020 |
+      ```c
       int __cdecl desk_post(wchar_t *path,char *body,char *reply,DWORD reply_len)
       {
         HINTERNET session;
@@ -122,9 +126,11 @@ calls:
         }
         return result;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_valid_name"}
     text: &c_4011e0 |
+      ```c
       int __cdecl desk_valid_name(char *s)
       {
         size_t n;
@@ -137,9 +143,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_prompt"}
     text: &c_401230 |
+      ```c
       int __cdecl desk_prompt(char *label,char *buf,int cap)
       {
         FILE *stream;
@@ -159,9 +167,11 @@ calls:
         buf[n] = '\0';
         return 1;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_sign_in"}
     text: &c_4012a0 |
+      ```c
       int __cdecl desk_sign_in(char *user,char *pin)
       {
         size_t n;
@@ -204,9 +214,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_code_digest"}
     text: &c_401450 |
+      ```c
       uint __cdecl desk_code_digest(char *s)
       {
         char c;
@@ -221,9 +233,11 @@ calls:
         }
         return h;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_override_unlock"}
     text: &c_401480 |
+      ```c
       int __cdecl desk_override_unlock(char *code)
       {
         uint digest;
@@ -237,9 +251,11 @@ calls:
         puts("Supervisor override active.");
         return 1;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_void_order"}
     text: &c_4014d0 |
+      ```c
       int __cdecl desk_void_order(ulong order_id)
       {
         int status;
@@ -259,9 +275,11 @@ calls:
         printf("Order %lu voided.\n",order_id);
         return 1;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "desk_list_orders"}
     text: &c_401580 |
+      ```c
       void desk_list_orders(void)
       {
         int status;
@@ -278,9 +296,11 @@ calls:
         }
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "main"}
     text: &c_401600 |
+      ```c
       int __cdecl main(void)
       {
         int ok;
@@ -340,6 +360,7 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     is_error: true
@@ -707,8 +728,10 @@ calls:
     args: {name: "WinHttpOpen"}
     text: |
       # Callers of 'WinHttpOpen': desk_post @ 0040108f
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_post (call site 0040108f)
+      ## Caller desk_post (call site 0040108f) [t:ee6aa8a6]
+      ```c
       int __cdecl desk_post(wchar_t *path,char *body,char *reply,DWORD reply_len)
       {
         HINTERNET session;
@@ -759,12 +782,16 @@ calls:
         }
         return result;
       }
+      ```
+      [end t:ee6aa8a6]
   - tool: ghidra__decompile_callers
     args: {name: "WinHttpSendRequest"}
     text: |
       # Callers of 'WinHttpSendRequest': desk_post @ 00401106
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_post (call site 00401106)
+      ## Caller desk_post (call site 00401106) [t:6cea0ab8]
+      ```c
       int __cdecl desk_post(wchar_t *path,char *body,char *reply,DWORD reply_len)
       {
         HINTERNET session;
@@ -815,12 +842,16 @@ calls:
         }
         return result;
       }
+      ```
+      [end t:6cea0ab8]
   - tool: ghidra__decompile_callers
     args: {name: "WinHttpReceiveResponse"}
     text: |
       # Callers of 'WinHttpReceiveResponse': desk_post @ 00401134
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_post (call site 00401134)
+      ## Caller desk_post (call site 00401134) [t:9296d6a9]
+      ```c
       int __cdecl desk_post(wchar_t *path,char *body,char *reply,DWORD reply_len)
       {
         HINTERNET session;
@@ -871,12 +902,16 @@ calls:
         }
         return result;
       }
+      ```
+      [end t:9296d6a9]
   - tool: ghidra__decompile_callers
     args: {name: "strncpy"}
     text: |
       # Callers of 'strncpy': main @ 004016c9
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller main (call site 004016c9)
+      ## Caller main (call site 004016c9) [t:ebeadbba]
+      ```c
       int __cdecl main(void)
       {
         int ok;
@@ -936,12 +971,16 @@ calls:
         }
         return 0;
       }
+      ```
+      [end t:ebeadbba]
   - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
     text: |
       # Callers of 'memcpy': desk_sign_in @ 004013e3
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_sign_in (call site 004013e3)
+      ## Caller desk_sign_in (call site 004013e3) [t:35063193]
+      ```c
       int __cdecl desk_sign_in(char *user,char *pin)
       {
         size_t n;
@@ -984,12 +1023,16 @@ calls:
         }
         return 0;
       }
+      ```
+      [end t:35063193]
   - tool: ghidra__decompile_callers
     args: {name: "fgets"}
     text: |
       # Callers of 'fgets': desk_prompt @ 00401278
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_prompt (call site 00401278)
+      ## Caller desk_prompt (call site 00401278) [t:7434140a]
+      ```c
       int __cdecl desk_prompt(char *label,char *buf,int cap)
       {
         FILE *stream;
@@ -1009,12 +1052,16 @@ calls:
         buf[n] = '\0';
         return 1;
       }
+      ```
+      [end t:7434140a]
   - tool: ghidra__decompile_callers
     args: {name: "printf"}
     text: |
       # Callers of 'printf': desk_void_order @ 00401569
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_void_order (call site 00401569)
+      ## Caller desk_void_order (call site 00401569) [t:710d6484]
+      ```c
       int __cdecl desk_void_order(ulong order_id)
       {
         int status;
@@ -1034,12 +1081,16 @@ calls:
         printf("Order %lu voided.\n",order_id);
         return 1;
       }
+      ```
+      [end t:710d6484]
   - tool: ghidra__decompile_callers
     args: {name: "snprintf"}
     text: |
       # Callers of 'snprintf': desk_sign_in @ 0040131a, desk_void_order @ 00401518, desk_list_orders @ 004015a3
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_sign_in (call site 0040131a)
+      ## Caller desk_sign_in (call site 0040131a) [t:779ac309]
+      ```c
       int __cdecl desk_sign_in(char *user,char *pin)
       {
         size_t n;
@@ -1082,8 +1133,11 @@ calls:
         }
         return 0;
       }
+      ```
+      [end t:779ac309]
 
-      ## Caller desk_void_order (call site 00401518)
+      ## Caller desk_void_order (call site 00401518) [t:69a18753]
+      ```c
       int __cdecl desk_void_order(ulong order_id)
       {
         int status;
@@ -1103,8 +1157,11 @@ calls:
         printf("Order %lu voided.\n",order_id);
         return 1;
       }
+      ```
+      [end t:69a18753]
 
-      ## Caller desk_list_orders (call site 004015a3)
+      ## Caller desk_list_orders (call site 004015a3) [t:d2420ed4]
+      ```c
       void desk_list_orders(void)
       {
         int status;
@@ -1121,12 +1178,16 @@ calls:
         }
         return;
       }
+      ```
+      [end t:d2420ed4]
   - tool: ghidra__decompile_callers
     args: {name: "desk_post"}
     text: |
       # Callers of 'desk_post': desk_sign_in @ 00401340, desk_void_order @ 0040153a, desk_list_orders @ 004015c0
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller desk_sign_in (call site 00401340)
+      ## Caller desk_sign_in (call site 00401340) [t:1a816452]
+      ```c
       int __cdecl desk_sign_in(char *user,char *pin)
       {
         size_t n;
@@ -1169,8 +1230,11 @@ calls:
         }
         return 0;
       }
+      ```
+      [end t:1a816452]
 
-      ## Caller desk_void_order (call site 0040153a)
+      ## Caller desk_void_order (call site 0040153a) [t:ef7a8850]
+      ```c
       int __cdecl desk_void_order(ulong order_id)
       {
         int status;
@@ -1190,8 +1254,11 @@ calls:
         printf("Order %lu voided.\n",order_id);
         return 1;
       }
+      ```
+      [end t:ef7a8850]
 
-      ## Caller desk_list_orders (call site 004015c0)
+      ## Caller desk_list_orders (call site 004015c0) [t:a1cdd5f8]
+      ```c
       void desk_list_orders(void)
       {
         int status;
@@ -1208,6 +1275,8 @@ calls:
         }
         return;
       }
+      ```
+      [end t:a1cdd5f8]
   - tool: ghidra__list_strings
     match: any
     text: |

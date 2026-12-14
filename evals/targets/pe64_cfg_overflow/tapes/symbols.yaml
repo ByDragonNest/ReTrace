@@ -2,7 +2,8 @@
 # was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
 # author's, not the linker map's, and results on this tape measure the harness and the product
 # around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
-# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text) under ReTrace's host: code in
+# a bare fence, callers' sections tagged (evals/bridge_format.py). Do not edit: change
 # target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
 provenance:
   origin: "authored"
@@ -13,7 +14,7 @@ provenance:
   recorded_with: null
   source_sha256: "e75a36f2c1574ff4030db1210c21cc39c757a2b50673a97ea0bc7bfb7d94e048"
   spec_sha256: "51245f0651e4f78f8841a5183074a54236157ff23f94df292a6559ddcde871dd"
-  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])"
   coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
@@ -62,6 +63,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_140001000 |
+      ```c
       void mainCRTStartup(void)
       {
         int code;
@@ -69,9 +71,11 @@ calls:
         code = main();
         exit(code);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "conf_trim"}
     text: &c_140001030 |
+      ```c
       void conf_trim(char *s)
       {
         char c;
@@ -96,9 +100,11 @@ calls:
         }
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "conf_prepare_dir"}
     text: &c_1400010d0 |
+      ```c
       int conf_prepare_dir(void)
       {
         BOOL ok;
@@ -125,9 +131,11 @@ calls:
         LocalFree(sd);
         return result;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "conf_defaults"}
     text: &c_140001170 |
+      ```c
       void conf_defaults(agent_conf *conf)
       {
         memset(conf,0,0x7c);
@@ -135,9 +143,11 @@ calls:
         conf->interval_s = 300;
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "conf_set_display_name"}
     text: &c_1400011c0 |
+      ```c
       int conf_set_display_name(agent_conf *conf,char *value)
       {
         char name [48];
@@ -150,9 +160,11 @@ calls:
         memcpy(conf->display_name,name,0x30);
         return 1;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "conf_set_proxy"}
     text: &c_140001250 |
+      ```c
       int conf_set_proxy(agent_conf *conf,char *value)
       {
         char *colon;
@@ -173,9 +185,11 @@ calls:
         conf->proxy_port = (ushort)port;
         return 1;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "conf_apply"}
     text: &c_140001320 |
+      ```c
       int conf_apply(agent_conf *conf,char *key,char *value)
       {
         int cmp;
@@ -205,9 +219,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "conf_load"}
     text: &c_140001430 |
+      ```c
       int conf_load(char *path,agent_conf *conf)
       {
         errno_t err;
@@ -250,9 +266,11 @@ calls:
         fclose(f);
         return bad;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "agent_report"}
     text: &c_1400015b0 |
+      ```c
       void agent_report(agent_conf *conf)
       {
         printf("%s: every %u s",conf->display_name,(ulonglong)conf->interval_s);
@@ -262,9 +280,11 @@ calls:
         putchar(10);
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "main"}
     text: &c_140001620 |
+      ```c
       int main(void)
       {
         int ok;
@@ -288,6 +308,7 @@ calls:
         }
         return (int)(0 < bad);
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     is_error: true
@@ -565,8 +586,10 @@ calls:
     args: {name: "memmove"}
     text: |
       # Callers of 'memmove': conf_trim @ 14000107f
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_trim (call site 14000107f)
+      ## Caller conf_trim (call site 14000107f) [t:cd4ae34d]
+      ```c
       void conf_trim(char *s)
       {
         char c;
@@ -591,12 +614,16 @@ calls:
         }
         return;
       }
+      ```
+      [end t:cd4ae34d]
   - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
     text: |
       # Callers of 'memcpy': conf_set_display_name @ 14000122e
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_set_display_name (call site 14000122e)
+      ## Caller conf_set_display_name (call site 14000122e) [t:c8b697b6]
+      ```c
       int conf_set_display_name(agent_conf *conf,char *value)
       {
         char name [48];
@@ -609,12 +636,16 @@ calls:
         memcpy(conf->display_name,name,0x30);
         return 1;
       }
+      ```
+      [end t:c8b697b6]
   - tool: ghidra__decompile_callers
     args: {name: "strcpy"}
     text: |
       # Callers of 'strcpy': conf_set_proxy @ 14000128b
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_set_proxy (call site 14000128b)
+      ## Caller conf_set_proxy (call site 14000128b) [t:c2163f14]
+      ```c
       int conf_set_proxy(agent_conf *conf,char *value)
       {
         char *colon;
@@ -635,12 +666,16 @@ calls:
         conf->proxy_port = (ushort)port;
         return 1;
       }
+      ```
+      [end t:c2163f14]
   - tool: ghidra__decompile_callers
     args: {name: "fopen_s"}
     text: |
       # Callers of 'fopen_s': conf_load @ 14000148a
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_load (call site 14000148a)
+      ## Caller conf_load (call site 14000148a) [t:49f1b067]
+      ```c
       int conf_load(char *path,agent_conf *conf)
       {
         errno_t err;
@@ -683,12 +718,16 @@ calls:
         fclose(f);
         return bad;
       }
+      ```
+      [end t:49f1b067]
   - tool: ghidra__decompile_callers
     args: {name: "fgets"}
     text: |
       # Callers of 'fgets': conf_load @ 1400014aa
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_load (call site 1400014aa)
+      ## Caller conf_load (call site 1400014aa) [t:57534ced]
+      ```c
       int conf_load(char *path,agent_conf *conf)
       {
         errno_t err;
@@ -731,12 +770,16 @@ calls:
         fclose(f);
         return bad;
       }
+      ```
+      [end t:57534ced]
   - tool: ghidra__decompile_callers
     args: {name: "fprintf"}
     text: |
       # Callers of 'fprintf': conf_load @ 14000156e
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_load (call site 14000156e)
+      ## Caller conf_load (call site 14000156e) [t:bc3f26e6]
+      ```c
       int conf_load(char *path,agent_conf *conf)
       {
         errno_t err;
@@ -779,12 +822,16 @@ calls:
         fclose(f);
         return bad;
       }
+      ```
+      [end t:bc3f26e6]
   - tool: ghidra__decompile_callers
     args: {name: "printf"}
     text: |
       # Callers of 'printf': agent_report @ 1400015c4
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller agent_report (call site 1400015c4)
+      ## Caller agent_report (call site 1400015c4) [t:567f1c87]
+      ```c
       void agent_report(agent_conf *conf)
       {
         printf("%s: every %u s",conf->display_name,(ulonglong)conf->interval_s);
@@ -794,12 +841,16 @@ calls:
         putchar(10);
         return;
       }
+      ```
+      [end t:567f1c87]
   - tool: ghidra__decompile_callers
     args: {name: "strncpy_s"}
     text: |
       # Callers of 'strncpy_s': conf_defaults @ 14000118e, conf_set_display_name @ 1400011f0, conf_set_proxy @ 1400012ea
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_defaults (call site 14000118e)
+      ## Caller conf_defaults (call site 14000118e) [t:6e59eb60]
+      ```c
       void conf_defaults(agent_conf *conf)
       {
         memset(conf,0,0x7c);
@@ -807,8 +858,11 @@ calls:
         conf->interval_s = 300;
         return;
       }
+      ```
+      [end t:6e59eb60]
 
-      ## Caller conf_set_display_name (call site 1400011f0)
+      ## Caller conf_set_display_name (call site 1400011f0) [t:91314ebc]
+      ```c
       int conf_set_display_name(agent_conf *conf,char *value)
       {
         char name [48];
@@ -821,8 +875,11 @@ calls:
         memcpy(conf->display_name,name,0x30);
         return 1;
       }
+      ```
+      [end t:91314ebc]
 
-      ## Caller conf_set_proxy (call site 1400012ea)
+      ## Caller conf_set_proxy (call site 1400012ea) [t:5c2118b5]
+      ```c
       int conf_set_proxy(agent_conf *conf,char *value)
       {
         char *colon;
@@ -843,12 +900,16 @@ calls:
         conf->proxy_port = (ushort)port;
         return 1;
       }
+      ```
+      [end t:5c2118b5]
   - tool: ghidra__decompile_callers
     args: {name: "CreateDirectoryA"}
     text: |
       # Callers of 'CreateDirectoryA': conf_prepare_dir @ 14000113d
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_prepare_dir (call site 14000113d)
+      ## Caller conf_prepare_dir (call site 14000113d) [t:f1eb60ad]
+      ```c
       int conf_prepare_dir(void)
       {
         BOOL ok;
@@ -875,12 +936,16 @@ calls:
         LocalFree(sd);
         return result;
       }
+      ```
+      [end t:f1eb60ad]
   - tool: ghidra__decompile_callers
     args: {name: "ConvertStringSecurityDescriptorToSecurityDescriptorA"}
     text: |
       # Callers of 'ConvertStringSecurityDescriptorToSecurityDescriptorA': conf_prepare_dir @ 1400010fb
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller conf_prepare_dir (call site 1400010fb)
+      ## Caller conf_prepare_dir (call site 1400010fb) [t:3004037d]
+      ```c
       int conf_prepare_dir(void)
       {
         BOOL ok;
@@ -907,6 +972,8 @@ calls:
         LocalFree(sd);
         return result;
       }
+      ```
+      [end t:3004037d]
   - tool: ghidra__list_strings
     match: any
     text: |

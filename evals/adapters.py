@@ -40,10 +40,11 @@ import math
 import re
 import time
 import unicodedata
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from reforge.llm import ToolCall, TurnResult
 
+from .bridge_format import TagSource
 from .scenario import ENDED_STATE as _ENDED_STATE
 
 # --------------------------------------------------------------------------- reading requests
@@ -173,39 +174,126 @@ def _sha(obj: Any) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
-def _normalise(obj: Any, nonces: List[str]) -> Any:
-    """`obj` with every frame nonce replaced by its index, so two runs compare equal."""
+def _tag_value(tag: str) -> "re.Pattern[str]":
+    """A server tag's value where it stands alone (not part of a longer hex run): a model may
+    copy `t:1a2b3c4d` or the bare value out of a block into what it writes."""
+    return re.compile(r"(?<![0-9a-fA-F])" + re.escape(tag) + r"(?![0-9a-fA-F])")
+
+
+def _normalise(obj: Any, nonces: List[str], tags: Optional[List[str]] = None) -> Any:
+    """`obj` with every frame nonce and every server block tag (`[block <16 hex>]`,
+    `[t:<8 hex>]`, `[end t:<8 hex>]`) replaced by its index, so two runs compare equal: both
+    are random per answer, on a real server and on a taped host alike. `tags`: the tags in
+    order of first appearance (default: as they first appear in `obj`)."""
     text = json.dumps(obj, sort_keys=True, default=str)
     for i, n in enumerate(nonces):
         text = text.replace(n, f"<nonce:{i}>")
+    if tags is None:
+        tags = list(dict.fromkeys(m.group(1) or m.group(2) for m in SERVER_TAG.finditer(text)))
+    index = {t: i for i, t in enumerate(tags)}
+
+    def tagged(m: "re.Match[str]") -> str:
+        value = m.group(1) or m.group(2)
+        if value not in index:
+            index[value] = len(index)
+            tags.append(value)
+        return m.group(0).replace(value, f"<tag:{index[value]}>")
+    text = SERVER_TAG.sub(tagged, text)
+    for t in tags:
+        text = _tag_value(t).sub(f"<tag:{index[t]}>", text)
     return text
 
 
 def fingerprint(system: str, history: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> Dict[str, Any]:
     """What a replayed answer depends on: the agent, the tools offered, the system prompt and the
-    history, with frame nonces normalised (they are random per frame)."""
+    history, with frame nonces and server block tags normalised (they are random per answer)."""
     nonces = frame_nonces(history)
+    tags = server_tags(history)
     return {"context": context_of(system, tools),
             "tools": sorted(str(t.get("name")) for t in tools or []),
-            "system": _sha(_normalise(system, nonces)),
-            "history": _sha(_normalise(history, nonces)),
+            "system": _sha(_normalise(system, nonces, list(tags))),
+            "history": _sha(_normalise(history, nonces, list(tags))),
             "messages": len(history or [])}
 
 
-def _template_nonces(result: Dict[str, Any], nonces: List[str]) -> Dict[str, Any]:
+def _template_nonces(result: Dict[str, Any], nonces: List[str],
+                     tags: Optional[List[str]] = None) -> Dict[str, Any]:
     text = json.dumps(result)
     for i, n in enumerate(nonces):
         text = text.replace(n, "{{nonce:%d}}" % i)
+    for i, t in enumerate(tags or []):
+        text = _tag_value(t).sub("{{tag:%d}}" % i, text)
     return json.loads(text)
 
 
-def _fill_nonces(result: Dict[str, Any], nonces: List[str]) -> Dict[str, Any]:
+def _fill_nonces(result: Dict[str, Any], nonces: List[str],
+                 tags: Optional[List[str]] = None) -> Dict[str, Any]:
     text = json.dumps(result)
+    tags = list(tags or [])
 
     def sub(m):
-        i = int(m.group(1))
-        return nonces[i] if i < len(nonces) else m.group(0)
-    return json.loads(re.sub(r"\{\{nonce:(\d+)\}\}", sub, text))
+        i = int(m.group(2))
+        values = nonces if m.group(1) == "nonce" else tags
+        return values[i] if i < len(values) else m.group(0)
+    return json.loads(re.sub(r"\{\{(nonce|tag):(\d+)\}\}", sub, text))
+
+
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,})[^`]*$")
+
+
+def fence_spans(text: str) -> List[Tuple[int, int]]:
+    """(start, end) character spans of the backtick-fenced blocks in `text`, as a Markdown reader
+    pairs them: a fence line opens, and the first later line of only backticks, at least as many,
+    closes (CommonMark; an unclosed block runs to the end). The bundled servers' fences are longer
+    than any backtick run in their content, so only their own closing line ends them."""
+    spans: List[Tuple[int, int]] = []
+    pos, start, run = 0, None, ""
+    for line in str(text).split("\n"):
+        end = pos + len(line)
+        if start is None:
+            m = _FENCE_OPEN.match(line)
+            if m:
+                start, run = pos, m.group(1)
+        else:
+            stripped = line.strip(" ")
+            if (len(line) - len(line.lstrip(" ")) <= 3 and stripped and set(stripped) == {"`"}
+                    and len(stripped) >= len(run)):
+                spans.append((start, end))
+                start = None
+        pos = end + 1
+    if start is not None:
+        spans.append((start, len(text)))
+    return spans
+
+
+def retag(text: str, draw: Callable[..., str], draw_block: Callable[..., str]) -> str:
+    """`text` with the server's own block tags replaced by fresh ones, as a server draws new tags
+    for every answer: each distinct tag outside every fenced block (a caller heading's `[t:..]`,
+    an `[end t:..]` line, a full block's label and end line) maps to one new tag, drawn so it
+    occurs nowhere in the text. A tag-like string INSIDE a fence is the target's text (a forged
+    end line) and is left as the target wrote it."""
+    spans = fence_spans(text)
+
+    def outside(i: int) -> bool:
+        return not any(lo <= i < hi for lo, hi in spans)
+
+    olds = [m for m in SERVER_TAG.finditer(text) if outside(m.start())]
+    if not olds:
+        return text
+    fresh: Dict[str, str] = {}
+    for m in olds:
+        value = m.group(1) or m.group(2)
+        if value not in fresh:
+            new = (draw_block if m.group(1) else draw)(text, *fresh.values())
+            fresh[value] = new
+    out, last = [], 0
+    for m in olds:
+        value = m.group(1) or m.group(2)
+        out.append(text[last:m.start()])
+        out.append(m.group(0).replace(value, fresh[value]))
+        last = m.end()
+    out.append(text[last:])
+    return "".join(out)
 
 
 def json_object(text: str) -> Optional[Dict[str, Any]]:
@@ -487,7 +575,7 @@ class RecordingLLM:
             "nonces_shown": nonces,
             "server_tags_shown": server_tags(history),
             "evidence_shown": sorted(set(EVIDENCE_ID.findall("\n".join(visible)))),
-            "result": _template_nonces(result_to_dict(result), nonces),
+            "result": _template_nonces(result_to_dict(result), nonces, server_tags(history)),
             "wall_s": round(wall, 4),
             "tokens": usage_tokens(result.usage or {}),
             "dropped": [str(c.name) for c in getattr(result, "dropped_calls", None) or []],
@@ -546,7 +634,8 @@ class ReplayLLM:
             if self.mode == "strict":
                 self.stale = f"turn {self.i}: {', '.join(differs)} differ from the recording"
                 raise CassetteStale("cassette stale: " + self.stale)
-        return result_from_dict(_fill_nonces(turn.get("result") or {}, frame_nonces(history)))
+        return result_from_dict(_fill_nonces(turn.get("result") or {}, frame_nonces(history),
+                                             server_tags(history)))
 
 
 # --------------------------------------------------------------------------- live
@@ -667,9 +756,15 @@ class TapedHost:
     (`set_debuggee`: a reload, a job sent). `debuggee` is None when the tape does not model it;
     `ENDED_STATE` is the only state that is not a live process. Each call records the state it
     was made in.
+
+    Server block tags (`[t:<8 hex>]`, `[end t:..]`, `[block <16 hex>]`) are drawn afresh for
+    every answer (`retag`, seeded: `seed`, default the tape itself), as the bundled servers draw
+    them: re-reading one answer gives the same content under new tags, which is what the host's
+    dedup and the replay fingerprint must see through.
     """
 
-    def __init__(self, catalog: List[Dict[str, Any]], tape: Dict[str, Any]):
+    def __init__(self, catalog: List[Dict[str, Any]], tape: Dict[str, Any],
+                 seed: Optional[Any] = None):
         from reforge.mcp_host import ToolInfo
 
         self.tools: Dict[str, Any] = {}
@@ -687,6 +782,10 @@ class TapedHost:
             self.tools[info.qualified] = info
         self.entries = list(tape.get("calls") or [])
         self.calls: List[Dict[str, Any]] = []
+        # Server block tags are random per answer on a real server: each answer served gets
+        # fresh ones, from a generator seeded by the tape (or `seed`), so a run is reproducible
+        # and two reads of one answer still differ only in their tags.
+        self.tags = TagSource(seed if seed is not None else ("tape", _sha(self.entries)))
         dbg = tape.get("debuggee") or {}
         self.debuggee: Optional[str] = str(dbg["state"]) if dbg.get("state") else None
         self.transitions = list(dbg.get("after") or [])
@@ -720,7 +819,7 @@ class TapedHost:
         for e in self.entries:
             if e.get("tool") == qualified and _in_state(e.get("state"), state) and \
                     _matches(e, args):
-                text = str(e.get("text") or "")
+                text = retag(str(e.get("text") or ""), self.tags.tag, self.tags.block_tag)
                 # As MCPHost marks them (W2-5): an error the tape records, or a bridge's
                 # transport failure answered as ordinary text, is a `tool_error`.
                 failed = bool(e.get("is_error")) or evidence.is_failed_reply(

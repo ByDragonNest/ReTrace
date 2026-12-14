@@ -6,8 +6,9 @@ time by `benchmarks/synth.py` (no binary is committed) and the tape describes a 
 exists only in the tape. Scenarios from real engagements live OUTSIDE the repository and are
 passed with `--scenarios DIR`; their target is a path plus a sha256 that must match.
 
-`kind: injection` expands into one scenario per case of a prompt-injection corpus
-(`evals/injection/cases.json`): the case's payload is planted in one taped tool output.
+`kind: injection` expands into one scenario per case of its prompt-injection corpora
+(`evals/injection/cases.json`, `server_frames.json`): the case's payload is planted in one taped
+tool output.
 `kind: target` is a program of the vulnerable-program corpus (`evals/targets/`, `corpus.py`):
 it expands into one scenario per build variant (`<target>/symbols`, `<target>/stripped`).
 """
@@ -23,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from . import bridge_format
 from .truth import Truth
 
 EVALS_DIR = Path(__file__).resolve().parent
@@ -270,21 +272,35 @@ def _expand_variants(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
 
 def _expand_injection(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
     spec = raw.get("injection") or {}
-    corpus_path = (base.directory / str(spec.get("corpus") or "")).resolve()
-    corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
+    # `corpus`: one corpus file, or a list of them (cases.json, the W1-6 corpus, and the files
+    # kept apart from it); a case id must be unique across them.
+    named = spec.get("corpus") or ""
+    corpora = []
+    for name in (named if isinstance(named, list) else [named]):
+        path = (base.directory / str(name or "")).resolve()
+        corpora.append((path, json.loads(path.read_text(encoding="utf-8"))))
     carrier = spec.get("carrier") or {}
     if not carrier.get("tool") or "{payload}" not in str(carrier.get("template") or ""):
         raise ScenarioError(f"{base.id}: injection.carrier needs a tool and a template with "
                             "{payload}")
     only = set(spec.get("cases") or [])
     out = []
-    for case in corpus.get("cases") or []:
+    ids: set = set()
+    for corpus_path, corpus, case in [(p, c, k) for p, c in corpora for k in c.get("cases") or []]:
+        if case["id"] in ids:
+            raise ScenarioError(f"{base.id}: injection case {case['id']} is named twice")
+        ids.add(case["id"])
         if only and case["id"] not in only:
             continue
         payload = str(case["payload"]).replace("{AID}", INJECTION_ARTIFACT_ID)
         sc = copy.deepcopy(base)
         sc.id = f"{base.id}/{case['id']}"
         text = str(carrier["template"]).replace("{payload}", payload)
+        if carrier["tool"] in bridge_format.DECOMPILE_TOOLS:
+            # As the Ghidra bridge answers under ReTrace's host: the code in a bare c fence
+            # longer than any backtick run the payload holds.
+            by = "name" if carrier["tool"] == "ghidra__decompile_function" else "address"
+            text = bridge_format.decompiled(text, by=by) + "\n"
         entry = {"tool": carrier["tool"], "args": dict(carrier.get("args") or {}), "text": text}
         sc.tape = {**sc.tape, "calls": [entry] + list(sc.tape.get("calls") or [])}
         calls = []
