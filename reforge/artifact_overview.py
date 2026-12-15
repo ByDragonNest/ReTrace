@@ -248,6 +248,10 @@ def overview_binary(path: str) -> Dict[str, Any]:
     if res.get("error"):
         return {"kind": "binary", "error": res["error"]}
     target = res.get("target", {})
+    if res.get("stopped"):
+        # Not analysed: a "0 findings" headline would read as a clean file.
+        return {"kind": "binary", "error": sa.stopped_note(res), "stopped": res["stopped"],
+                "format": target.get("format")}
     findings = res.get("findings", [])
     notable = sorted({f.get("title") for f in findings
                       if f.get("severity") in ("CRITICAL", "HIGH", "MEDIUM")})

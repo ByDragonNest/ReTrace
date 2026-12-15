@@ -139,14 +139,28 @@ def _request(line: bytes) -> dict[str, Any] | None:
     return req
 
 
+def _same_dir(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
 def _import_path(server_path: list[str]) -> list[str]:
-    """This package's folder, then the server's absolute import path entries, in its order."""
+    """The server's absolute import path entries in its order, with this package's folder where
+    the server has it. Put first, the folder would come before the standard library and shadow
+    any module of the same name in it (the folder is site-packages for an installed copy). When
+    the server finds this package some other way (an editable install's finder), the folder
+    goes just before the first entry holding another `reforge`, else last: this code is what
+    runs, and nothing else moves."""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    out = [root]
+    out: list[str] = []
     for entry in server_path:
         if entry and os.path.isabs(entry) and entry not in out:
             out.append(entry)
-    return out
+    if any(_same_dir(entry, root) for entry in out):
+        return out
+    for i, entry in enumerate(out):
+        if os.path.exists(os.path.join(entry, "reforge")):
+            return out[:i] + [root] + out[i:]
+    return out + [root]
 
 
 def analyze(path: str) -> dict[str, Any]:

@@ -202,6 +202,9 @@ class Session:
         self.updated = self.created
         self.target_path: Optional[str] = None       # binary under audit (drives always-on static analysis)
         self.static_done = False                     # static analysis already run for this target
+        # Why that pass did not complete (`static_analysis.analyze_bounded` stopped it, or it
+        # failed), else None: its empty result is then "not analysed", never "nothing found".
+        self.static_stopped: str | None = None
         # The application's name as the analyst knows it (W3-4): the original file name of an
         # uploaded target (stored under a generated `A-....bin` name), None for a local path,
         # whose own file name is the name. The report cover and the Overview print it.
@@ -928,6 +931,7 @@ class Session:
             "schema": self.SCHEMA,
             "id": self.id, "name": self.name, "created": self.created, "updated": self.updated,
             "target_path": self.target_path, "static_done": self.static_done,
+            "static_stopped": self.static_stopped,
             "target_name": self.target_name, "upload_names": dict(self.upload_names),
             "owner": self.owner, "members": dict(self.members),
             "target_profile": self.target_profile, "mode": self.mode,
@@ -998,6 +1002,8 @@ class Session:
         s.updated = d.get("updated", s.created)
         s.target_path = d.get("target_path")
         s.static_done = d.get("static_done", False)
+        stopped = d.get("static_stopped")
+        s.static_stopped = stopped[:500] if isinstance(stopped, str) and stopped else None
         s.target_name = clean_name(d.get("target_name")) or None
         names = d.get("upload_names")
         s.upload_names = {str(k): clean_name(v) for k, v in names.items()

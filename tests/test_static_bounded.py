@@ -62,6 +62,14 @@ def _no_child_left():
     assert not static_analysis._CHILDREN
 
 
+@pytest.fixture(autouse=True)
+def _no_reused_result():
+    """Each test asks its own child: no result kept from another test's pass."""
+    static_analysis._RESULTS.clear()
+    yield
+    static_analysis._RESULTS.clear()
+
+
 # --------------------------------------------------------------------------- the same result
 def test_the_bounded_pass_returns_the_in_process_result_on_every_benchmark_binary(tmp_path):
     binaries = [f for f in corpus.fixtures() if f.kind == "binary"]
@@ -161,6 +169,7 @@ def test_the_installation_guide_documents_both_limits():
     for name in ("static_analysis_timeout_s", "REFORGE_STATIC_ANALYSIS_TIMEOUT_S",
                  "static_analysis_max_memory_mb", "REFORGE_STATIC_ANALYSIS_MAX_MEMORY_MB"):
         assert name in text, name
+    assert "static_analysis_max_parallel" in text and "REFORGE_STATIC_ANALYSIS_MAX_PARALLEL" in text
 
 
 # --------------------------------------------------------------------------- crash, memory, CPU
@@ -282,7 +291,8 @@ def test_the_child_has_no_credential_and_runs_isolated(tmp_path, monkeypatch):
         "    result = real(path)\n"
         f"    open({str(out)!r}, 'w').write(__import__('json').dumps(\n"
         "        {'env': dict(os.environ), 'isolated': sys.flags.isolated,\n"
-        "         'path0': sys.path[0], 'config': sys.modules.get('reforge.config') is not None}))\n"
+        "         'path': sys.path, 'reforge': static_analysis.__file__,\n"
+        "         'config': sys.modules.get('reforge.config') is not None}))\n"
         "    return result\n"
         "static_analysis.analyze = spy")))
     # This fixture's weak-crypto context goes through the redaction, whose known-secret lookup
@@ -295,7 +305,9 @@ def test_the_child_has_no_credential_and_runs_isolated(tmp_path, monkeypatch):
     assert not any(k.startswith(("REFORGE_", "PYTHON")) for k in env), sorted(env)
     assert "sk-ant-" "test-value" not in json.dumps(env)
     assert seen["isolated"] == 1
-    assert seen["path0"] == str(ROOT)              # this checkout's reforge, first
+    # This checkout's reforge, with the server's import path in the server's order.
+    assert Path(seen["reforge"]).resolve() == ROOT / "reforge" / "static_analysis.py"
+    assert seen["path"] == _static_worker._import_path(sys.path)
     assert seen["config"] is False                 # never the settings, state dir or secrets
 
 
@@ -547,3 +559,138 @@ def test_the_server_masks_the_secrets_it_knows_in_the_answer(tmp_path, monkeypat
     # A secret the server does not know is the child's answer, unchanged.
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
     assert static_analysis._mask_known_secrets({"a": ["x" + secret]}) == {"a": ["x" + secret]}
+
+
+# --------------------------------------------------------------------------- slots and reuse
+def test_the_parallel_limit_comes_from_the_settings(monkeypatch):
+    from reforge import config
+    from reforge import settings as settings_mod
+
+    s = settings_mod.Settings()
+    assert s.static_analysis_max_parallel == 1 == static_analysis.DEFAULT_MAX_PARALLEL
+    monkeypatch.setattr(config, "SETTINGS", s.model_copy(update={"static_analysis_max_parallel": 3}))
+    assert static_analysis.max_parallel() == 3
+    values, problems = settings_mod.env_overrides({"REFORGE_STATIC_ANALYSIS_MAX_PARALLEL": "2"})
+    assert values == {"static_analysis_max_parallel": 2} and not problems
+    for bad in (0, 9):
+        with pytest.raises(ValueError):
+            settings_mod.Settings(static_analysis_max_parallel=bad)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_no_more_children_run_at_once_than_the_limit(tmp_path, monkeypatch, limit):
+    monkeypatch.setattr(static_analysis, "max_parallel", lambda: limit)
+    lock = threading.Lock()
+    running, peak = [0], [0]
+    ok = _valid_result(tmp_path)
+
+    def child(path, deadline, cap):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.3)
+        with lock:
+            running[0] -= 1
+        return dict(ok), ""
+
+    monkeypatch.setattr(static_analysis, "_run_child", child)
+    paths = []
+    for i in range(4):
+        p = tmp_path / f"t{i}.bin"
+        p.write_bytes(b"MZ" + bytes([i]) * 64)
+        paths.append(str(p))
+    threads = [threading.Thread(target=static_analysis.analyze_bounded, args=(p,)) for p in paths]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert peak[0] == limit
+    assert static_analysis._SLOTS.running == 0
+
+
+def test_one_pass_serves_every_caller_of_an_unchanged_file(tmp_path, monkeypatch):
+    """The upload runs the overview and the heuristics, and the agent's baseline reads the same
+    file: one child for all three. Each caller gets its own copy."""
+    from reforge import artifact_overview, heuristics
+
+    real, calls = static_analysis._run_child, []
+
+    def counted(path, deadline, cap):
+        calls.append(path)
+        return real(path, deadline, cap)
+
+    monkeypatch.setattr(static_analysis, "_run_child", counted)
+    path = _binary(tmp_path)
+    first = static_analysis.analyze_bounded(path)
+    artifact_overview.overview_binary(path)
+    heuristics.analyze_binary(path)
+    second = static_analysis.analyze_bounded(path)
+    assert len(calls) == 1 and first == second
+    first["findings"].clear()
+    assert static_analysis.analyze_bounded(path)["findings"] == second["findings"] != []
+    # Changed: analysed again.
+    with open(path, "ab") as fh:
+        fh.write(b"\x00")
+    static_analysis.analyze_bounded(path)
+    assert len(calls) == 2
+
+
+def test_a_stopped_pass_is_not_reused(tmp_path, monkeypatch):
+    calls = []
+
+    def stopped(path, deadline, cap):
+        calls.append(path)
+        return None, "timeout"
+
+    monkeypatch.setattr(static_analysis, "_run_child", stopped)
+    path = _binary(tmp_path)
+    assert static_analysis.analyze_bounded(path)["stopped"] == "timeout"
+    assert static_analysis.analyze_bounded(path)["stopped"] == "timeout"
+    assert len(calls) == 2
+
+
+def test_a_reused_result_is_masked_like_a_fresh_one(tmp_path, monkeypatch):
+    from reforge import config
+
+    secret = "kx" + "Q7vT2mW9pL4sR8nB3"
+    path = tmp_path / "with_secret.exe"
+    seed = next(f for f in corpus.fixtures() if f.name == "pe_hardcoded_db_password.exe").build()
+    path.write_bytes(seed + b"\x00token " + secret.encode() + b"\x00")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
+    assert secret in json.dumps(static_analysis.analyze_bounded(str(path)))
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", secret)
+    assert secret not in json.dumps(static_analysis.analyze_bounded(str(path)))
+
+
+def test_a_file_changed_during_the_pass_is_not_kept(tmp_path, monkeypatch):
+    real, calls = static_analysis._run_child, []
+    path = _binary(tmp_path)
+
+    def changing(p, deadline, cap):
+        calls.append(p)
+        out = real(p, deadline, cap)
+        if len(calls) == 1:
+            with open(p, "ab") as fh:
+                fh.write(b"\x00")
+        return out
+
+    monkeypatch.setattr(static_analysis, "_run_child", changing)
+    static_analysis.analyze_bounded(path)
+    static_analysis.analyze_bounded(path)
+    assert len(calls) == 2
+
+
+# --------------------------------------------------------------------------- the child's path
+def test_the_child_keeps_the_servers_import_order(tmp_path):
+    root = str(ROOT)
+    stdlib, site = str(tmp_path / "stdlib"), str(tmp_path / "site")
+    # The package's folder where the server has it, never moved in front of the stdlib.
+    assert _static_worker._import_path([stdlib, site, root]) == [stdlib, site, root]
+    assert _static_worker._import_path(["", "rel", stdlib, root + os.sep, site]) == [
+        stdlib, root + os.sep, site]
+    # Found another way (an editable finder): just before another copy of reforge, else last.
+    other = tmp_path / "other"
+    (other / "reforge").mkdir(parents=True)
+    assert _static_worker._import_path([stdlib, str(other), site]) == [
+        stdlib, root, str(other), site]
+    assert _static_worker._import_path([stdlib, site]) == [stdlib, site, root]

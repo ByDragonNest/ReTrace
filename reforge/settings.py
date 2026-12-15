@@ -388,6 +388,12 @@ class Settings(BaseModel):
                     "(address space and resident size) and macOS (peak resident size, checked "
                     "while it runs); "
                     "Windows has the deadline only.")
+    static_analysis_max_parallel: int = Field(
+        1, ge=1, le=8,
+        description="How many offline static passes run at once, across every project. Each "
+                    "can take up to its memory cap, so 1 suits a 16 GB laptop; a pass waits "
+                    "for a slot before its deadline starts. A file already analysed and not "
+                    "changed since is not analysed again.")
 
     # ---- where dangerous work may run ----------------------------------------------------------
     allow_unisolated_execution: bool = Field(

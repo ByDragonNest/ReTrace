@@ -631,6 +631,11 @@ def analyze_binary(path: str) -> Dict[str, Any]:
         return {"kind": "binary", "error": str(exc), "findings": [], "stats": {}}
     if res.get("error"):
         return {"kind": "binary", "error": res["error"], "findings": [], "stats": {}}
+    if res.get("stopped"):
+        # Not analysed: no findings here is not "nothing found" (`static_analysis.stopped_note`).
+        target = res.get("target", {})
+        return {"kind": "binary", "error": sa.stopped_note(res), "stopped": res["stopped"],
+                "findings": [], "stats": {"format": target.get("format")}}
     findings = []
     for f in res.get("findings", []):
         sev = (f.get("severity") or "info").lower()

@@ -374,6 +374,8 @@ log = logging.getLogger("reforge.static_analysis")
 #: `static_analysis_timeout_s`, `static_analysis_max_memory_mb`, same defaults).
 DEFAULT_DEADLINE_S = 600
 DEFAULT_MEMORY_MB = 4096
+#: Passes at once when the settings cannot be read (`static_analysis_max_parallel`).
+DEFAULT_MAX_PARALLEL = 1
 #: The most bytes of the child's answer read. A real result is a few MB at most (2,000 strings,
 #: the findings, the report); past this the answer is refused and the child killed.
 MAX_RESULT_BYTES = 64 * 1024 * 1024
@@ -411,6 +413,88 @@ def limits() -> tuple[int, int]:
         return int(s.static_analysis_timeout_s), int(s.static_analysis_max_memory_mb)
     except Exception:  # noqa: BLE001 - no settings in this process: the shipped defaults
         return DEFAULT_DEADLINE_S, DEFAULT_MEMORY_MB
+
+
+def max_parallel() -> int:
+    """How many bounded passes may run at once (`static_analysis_max_parallel`), else 1."""
+    try:
+        from . import config
+        return max(1, int(config.SETTINGS.static_analysis_max_parallel))
+    except Exception:  # noqa: BLE001 - no settings in this process: one at a time
+        return DEFAULT_MAX_PARALLEL
+
+
+class _Slots:
+    """At most `max_parallel()` children at once, process-wide. The limit is read at each
+    acquire, so a settings change applies to the next pass."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self.running = 0
+
+    def __enter__(self) -> "_Slots":
+        with self._cond:
+            while self.running >= max_parallel():
+                self._cond.wait()
+            self.running += 1
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        with self._cond:
+            self.running -= 1
+            self._cond.notify_all()
+
+
+_SLOTS = _Slots()
+
+
+def _file_key(path: str) -> tuple[Any, ...] | None:
+    """What identifies the file's content without reading it: device, inode, size and both
+    change times (any write moves the status-change time). None when it cannot be read."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return (os.path.realpath(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+            st.st_ctime_ns)
+
+
+class _Results:
+    """The last few finished passes, by `_file_key`: the agent's baseline, the artifact
+    overview and the binary heuristics read the same upload, and one pass serves all three. A
+    stopped pass is not kept (the next caller tries again). Each hit is a fresh copy."""
+
+    def __init__(self, size: int = 8) -> None:
+        self._lock = threading.Lock()
+        self._size = size
+        self._items: dict[tuple[Any, ...], str] = {}
+
+    def get(self, key: tuple[Any, ...] | None) -> dict[str, Any] | None:
+        if key is None:
+            return None
+        with self._lock:
+            text = self._items.pop(key, None)
+            if text is None:
+                return None
+            self._items[key] = text            # most recent last
+        return json.loads(text)
+
+    def put(self, key: tuple[Any, ...] | None, result: dict[str, Any]) -> None:
+        if key is None:
+            return
+        text = json.dumps(result)
+        with self._lock:
+            self._items.pop(key, None)
+            self._items[key] = text
+            while len(self._items) > self._size:
+                self._items.pop(next(iter(self._items)))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+_RESULTS = _Results()
 
 
 def _child_env() -> dict[str, str]:
@@ -621,7 +705,17 @@ def _gap_result(path: str, why: str, deadline: int, memory_mb: int) -> dict[str,
             "load_surface": {}, "ioctl_surface": {}, "library_search_path": {},
             "analysis_gaps": [gap], "strings": [], "imports": [], "sections": [],
             "report_markdown": report, "summary": f"{fmt}, static analysis stopped ({why})",
-            "stopped": why}
+            "stopped": why, "stopped_reason": _reason(why, deadline, memory_mb)}
+
+
+def stopped_note(res: dict[str, Any]) -> str:
+    """One sentence for a caller of `analyze_bounded` whose pass was stopped (`stopped` set):
+    no findings then means "not analysed", never "nothing found". Empty when it finished."""
+    if not isinstance(res, dict) or not res.get("stopped"):
+        return ""
+    reason = str(res.get("stopped_reason") or f"ended without a result ({res['stopped']})")
+    return (f"Static analysis {reason}: the file was not analysed, so the absence of findings "
+            "is not a clean result.")
 
 
 def _mask_known_secrets(result: Any) -> Any:
@@ -656,14 +750,31 @@ def analyze_bounded(path: str, *, deadline_s: int | None = None,
     binary heuristics). The same result as `analyze` when the pass finishes. When it is stopped
     (deadline, memory cap, CPU limit, crash, an oversize or malformed answer) the result keeps
     the file's identity, has no findings, and carries a coverage gap saying why, with
-    `stopped` naming the cause; the project goes on. Never raises."""
+    `stopped` naming the cause and `stopped_reason` saying it in words (`stopped_note`); the
+    project goes on. Never raises.
+
+    At most `static_analysis_max_parallel` children run at once (a caller waits for a slot
+    before its deadline starts), and a finished pass is reused while the file is unchanged
+    (`_file_key`): the upload's overview, its heuristics and the agent's baseline share one."""
     if not os.path.isfile(path):
         return {"error": f"File not found: {path}"}
     deadline, cap = limits()
     deadline = max(1, int(deadline if deadline_s is None else deadline_s))
     cap = max(0, int(cap if memory_mb is None else memory_mb))
-    result, why = _run_child(path, deadline, cap)
+    key = _file_key(path)
+    result = _RESULTS.get(key)
     if result is not None:
+        return _mask_known_secrets(result)
+    with _SLOTS:
+        # Another caller may have analysed the same file while this one waited for a slot.
+        result = _RESULTS.get(key)
+        if result is not None:
+            return _mask_known_secrets(result)
+        result, why = _run_child(path, deadline, cap)
+    if result is not None:
+        # Kept only when the file did not change while it was read.
+        if key is not None and _file_key(path) == key:
+            _RESULTS.put(key, result)
         return _mask_known_secrets(result)
     log.warning("static analysis stopped (%s)", why if why in (
         "timeout", "memory", "cpu", "oversize", "malformed") else "crash")

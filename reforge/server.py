@@ -2275,6 +2275,7 @@ async def set_target(pid: str, body: TargetIn, request: Request):
     # read from this project's own uploads; any other path's file name is its name.
     session.target_name = session.upload_name_for(resolved, artifacts_mod.artifacts_dir(pid))
     session.static_done = False
+    session.static_stopped = None
     session.persist()
     await agent._ensure_static(session)        # always-on static analysis, even with no LLM
     return {"ok": True, "target": session.target_path, "target_name": session.target_name,
@@ -2360,7 +2361,7 @@ async def upload_artifact(pid: str, request: Request, file: UploadFile = File(..
     # no live MCP server. Large files defer to an explicit "Analyze" action to bound CPU/time.
     if overview_mod.should_auto_run(rec):
         rec["overview"] = await asyncio.to_thread(overview_mod.build_overview, rec)
-        rec["overview_status"] = "done"
+        rec["overview_status"] = "error" if rec["overview"].get("error") else "done"
         # Offline heuristic behavioral analysis (deterministic, no LLM) for trace/binary types,
         # scoped to the project target's process (W4-3); its results wait as pending leads.
         rec["heuristics"] = await asyncio.to_thread(

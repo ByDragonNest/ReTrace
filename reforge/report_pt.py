@@ -816,9 +816,10 @@ def report_view(session) -> Dict[str, Any]:
       sections            {finding id: "7A.1" | "7B.2" | "7C.1"}
       cvss                {"confirmed": n, "scored": n}: confirmed findings with a complete vector
       authority           "llm" | "deterministic" (the current setting)
-      coverage_limits     report-level coverage gaps (`schema.REPORT_COVERAGE_LIMIT` entries of
-                          any finding not refuted, e.g. a packed image), without the prefix: while
-                          one stands, the report never reads as a clean result
+      coverage_limits     report-level coverage gaps: a static pass that did not complete
+                          (`static_pass_limits`), then the `schema.REPORT_COVERAGE_LIMIT` entries
+                          of any finding not refuted (e.g. a packed image), without the prefix:
+                          while one stands, the report never reads as a clean result
       stored              {view id: index in `session.findings` of the entry's base record}, so
                           a reader can name the stored finding behind an entry (W3-4 readiness)
     """
@@ -887,7 +888,7 @@ def report_view(session) -> Dict[str, Any]:
         "sections": sections,
         "cvss": {"confirmed": len(buckets["confirmed"]), "scored": scored},
         "authority": _authority(),
-        "coverage_limits": coverage_limits(findings),
+        "coverage_limits": (static_pass_limits(session) + coverage_limits(findings))[:5],
         "stored": stored,
     }
 
@@ -899,6 +900,19 @@ def _limit_sentence(gap: str) -> str:
         return ""
     text = text[0].upper() + text[1:]
     return text if text.endswith((".", "!", "?")) else text + "."
+
+
+def static_pass_limits(session) -> list[str]:
+    """The report-level coverage limit of a static pass that did not complete
+    (`session.static_stopped`: stopped at its deadline or memory cap, or failed), else nothing.
+    Its empty result is "not analysed", so the report must not read as a clean result. The
+    reason is ReTrace's own wording (`static_analysis._reason`), never text from the target."""
+    why = getattr(session, "static_stopped", None)
+    if not (isinstance(why, str) and why.strip()):
+        return []
+    return [_one_line(f"the offline static pass did not complete (static analysis {why}), so "
+                      "none of its results (mitigations, components, weak crypto, load surface, "
+                      "attack surface) are in this report").strip()]
 
 
 def coverage_limits(findings: List[Dict[str, Any]]) -> List[str]:
