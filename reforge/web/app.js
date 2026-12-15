@@ -7014,14 +7014,14 @@ function mbRowHtml(st, v, k, i, errs){
       `<label class="sr-only" for="mbM${i}">Model for ${esc(mbKeyName(k))}</label>`+
       `<input id="mbM${i}" class="field-in mono mb-model" data-mb="m" data-i="${i}" type="text" maxlength="${MB_MODEL_MAX}" spellcheck="false" autocomplete="off" value="${esc(inherits ? "" : r.model)}" placeholder="${esc(placeholder)}"${dM || inherits ? " disabled" : ""}${show && e.model ? ' aria-invalid="true"' : ""} aria-describedby="mbME${i}"></div>`+
       `<p id="mbME${i}" class="af-err mb-err">${show && e.model ? esc(e.model) : ""}</p>${codeWarn}${unread}</td>`+
-    `<td class="mb-class-cell" id="mbC${i}">${mbClassHtml(c)}${inherits && MB_FAMILY[prim.provider] ? `<span class="mb-via">via ${esc(via)}</span>` : ""}</td>`+
+    `<td class="mb-class-cell" id="mbCls${i}">${mbClassHtml(c)}${inherits && MB_FAMILY[prim.provider] ? `<span class="mb-via">via ${esc(via)}</span>` : ""}</td>`+
     `<td class="mb-cell">${isProj ? mbSrcHtml(r.srcFallback) : ""}<div class="mb-ed">`+
       `<label class="sr-only" for="mbFP${i}">Fallback provider for ${esc(mbKeyName(k))}</label>`+
       `<select id="mbFP${i}" class="field-in mb-prov" data-mb="fp" data-i="${i}"${dF ? " disabled" : ""}>${mbFallbackOptionsHtml(fam, r.fb)}</select>`+
       `<label class="sr-only" for="mbFM${i}">Fallback model for ${esc(mbKeyName(k))}</label>`+
       `<input id="mbFM${i}" class="field-in mono mb-model" data-mb="fm" data-i="${i}" type="text" maxlength="${MB_MODEL_MAX}" spellcheck="false" autocomplete="off" value="${esc(r.fb === "none" ? "" : r.fbModel)}" placeholder="${esc(r.fb === "none" ? "none" : "model name")}"${dF || r.fb === "none" ? " disabled" : ""}${show && e.fallback ? ' aria-invalid="true"' : ""} aria-describedby="mbFME${i}"></div>`+
       `<p id="mbFME${i}" class="af-err mb-err">${show && e.fallback ? esc(e.fallback) : ""}</p>`+
-      `<div class="mb-fc" id="mbFC${i}">${fc ? mbClassHtml(fc) : ""}</div>${dropped}</td></tr>`;
+      `<div class="mb-fc" id="mbFCls${i}">${fc ? mbClassHtml(fc) : ""}</div>${dropped}</td></tr>`;
 }
 /* The scope line: the install's profile (read here, set in the settings file), or the project's
    override, profile and which fields come from where. */
@@ -7111,8 +7111,8 @@ function mbPaintRow(i){
     if(msg) msg.textContent = st.show && err ? err : "";
   }
   const prim = mbPrimary(v.rows, k, st.single);
-  set("mbC" + i, mbClassHtml(mbClass(prim.provider, prim.model, mbKnownClass(st, prim.provider, prim.model))));
-  set("mbFC" + i, r.fb !== "none" ? mbClassHtml(mbClass(r.fb, r.fbModel, mbKnownClass(st, r.fb, r.fbModel))) : "");
+  set("mbCls" + i, mbClassHtml(mbClass(prim.provider, prim.model, mbKnownClass(st, prim.provider, prim.model))));
+  set("mbFCls" + i, r.fb !== "none" ? mbClassHtml(mbClass(r.fb, r.fbModel, mbKnownClass(st, r.fb, r.fbModel))) : "");
   set("mbChecks", mbMsgsHtml("check", "Before you save", mbChecks(st)));
 }
 /* The rows the open tab edits (the project's own copy, or the install's). */
