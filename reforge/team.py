@@ -287,10 +287,14 @@ def project_status(session) -> str:
             review = (f.get("deterministic_review") or {})
             wrong = [c for c in review.get("grounding") or []
                      if isinstance(c, dict) and c.get("ok") is False]
+            held = agent.held_rejection_text(f)
             if _adapter.is_rejection(f):
                 # A rejection always agrees (adapter.review), also on a review stored before
                 # that rule, and a failed grounding check supports it: no flag.
                 flag = ""
+            elif held:
+                # A rejection the engine holds open (batch 21): say what holds it (batch 22).
+                flag = f" [{held}]"
             elif wrong:
                 # The grounded review (W2-9): which fact the engine found wrong in the binary.
                 from .engine import grounding as _grounding
@@ -306,6 +310,13 @@ def project_status(session) -> str:
         lines.append("No findings recorded yet.")
     if _static_project(session):
         lines.append(STATIC_PROJECT_NOTE)
+    queue = agent.llm_context.runtime_queue_lines(session, fresh=True)
+    if queue:
+        # The call-site ledger (batch 22): what still needs a runtime outcome, and who can give
+        # it now (the routing itself is ReTrace's line outside this frame, `agent.lead_queue_note`).
+        connected = agent.debugger_connected(session)
+        lines.append(f"x64dbg: {'connected' if connected else 'not connected'}.")
+        lines.extend(queue)
     leads = getattr(session, "leads", []) or []
     if leads:
         lines.append(f"Deterministic leads awaiting review: {len(leads)} (the recon role reviews them).")
@@ -324,7 +335,9 @@ def lead_system_prompt(base: str) -> str:
             "order: recon and deployment first; reconstruct if the decompilation is poor (Delphi, "
             "undefined code, sinks without xrefs); static per attack surface; dynamic for what needs "
             "runtime proof; artifacts for uploaded captures; validator over the recorded findings. A "
-            "runtime check the validator names is a task for dynamic.\n"
+            "runtime check the validator names is a task for dynamic. Runtime-queue items (ledger "
+            "ids C-…, in project_status) go to dynamic; when project_status says nothing can run "
+            "at runtime, they need no delegation.\n"
             "3. Read each result, decide the next delegation from it.\n"
             "4. If a role result says PAUSED, stop and tell the operator exactly what to do; on the "
             "next message delegate to the same role with resume=true.\n"
@@ -414,6 +427,22 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     static_dynamic = _static_project(session) and role.get("mode") == "dynamic"
     if static_dynamic:
         brief = f"{STATIC_ROLE_NOTE}\n{brief}"
+    if not getattr(session, "_lead_mode", False):
+        session._block_said = set()         # a run of its own: its own turn (agent.block_said)
+    if not resume:
+        # The call-site ledger's runtime queue goes with the delegation (batch 22): to the role
+        # that drives a connected debugger; a project block is said once instead.
+        try:
+            kind, rows = await asyncio.to_thread(runtime_handoff, session, ctx, role, servers)
+        except Exception as exc:  # noqa: BLE001 - the brief stands without it
+            log.warning("[%s] runtime queue not handed over (%s)", getattr(session, "id", "?"),
+                        type(exc).__name__)
+            kind, rows = "", []
+        if kind:
+            brief = (f"{brief}\n\n"
+                     + (RUNTIME_HANDOFF_DYNAMIC if kind == "dynamic"
+                        else RUNTIME_HANDOFF_BLOCKED)
+                     + agent.frame_untrusted("runtime_queue", "\n".join(rows), session=session))
     session.messages = thread + [{"role": "user", "content": brief}]
     registry = ctx["registry"]
     allowed = _allowed_tools(registry, role)
@@ -646,6 +675,48 @@ def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> dict
             "model_ms": t["model_ms"], "tool_ms": t["tool_ms"],
             "duration_ms": int(round((time.perf_counter() - t_role) * 1000)),
             "budget_stopped": getattr(session, "_budget_refusal", None) is not None}
+
+
+#: What a role is told about the runtime queue it is handed (fixed text: the counts, ids and
+#: items are in the frame after it).
+RUNTIME_HANDOFF_DYNAMIC = ("[ReTrace: the call-site ledger's runtime queue is listed in the block "
+                           "below. x64dbg is connected: check each item at runtime and record "
+                           "what you saw (add_finding by finding_id), or settle it with "
+                           "settle_callsite as its description allows.]")
+#: Nothing in the project can run (`ledger.runtime_block`): said once, with the ids and the
+#: block, and no per-item settling asked for (the ledger counts the block for each item).
+RUNTIME_HANDOFF_BLOCKED = ("[ReTrace: the call-site ledger's runtime queue (block below) cannot be "
+                           "worked: nothing in this project can be checked at runtime now, as "
+                           "the block says. ReTrace counts that for every item, so do not settle "
+                           "them one by one; settle one only when evidence you cite shows it "
+                           "refuted or not applicable.]")
+
+
+def runtime_handoff(session, ctx: dict[str, Any], role: dict[str, Any],
+                    servers: list[dict[str, Any]] | None = None) -> tuple[str, list[str]]:
+    """The runtime queue for a role's brief (batch 22): (kind, data lines), ("", []) for none.
+    The items go to a role that drives the debugger while it is connected (its own server row
+    says so: "dynamic"). When nothing in the project can run (`ledger.runtime_block`), the
+    validator and a debugger role are told so once ("blocked": the ids and the block, no item
+    lines, no per-item settling). The lines go in a frame: an item's API, function and reason
+    are the target's or a model's words. Reads the ledger afresh and asks the host (bounded):
+    call it off the loop."""
+    from . import agent
+    rows = agent.llm_context.runtime_queue_lines(session, fresh=True)
+    if not rows:
+        return "", []
+    debugger = set(role.get("servers") or ()) & set(agent._DEBUGGER_SERVERS)
+    if debugger and not _static_project(session):
+        rows_srv = servers if servers is not None else server_report(ctx, role)
+        if any(r.get("server") in debugger and r.get("state") == "connected" and r.get("tools")
+               for r in rows_srv or []):
+            return "dynamic", rows
+    block = agent.llm_context.queue_blocked(session, fresh=True)
+    if block and (debugger or role.get("name") == "validator"):
+        if agent.block_said(session, str(role.get("name") or "role"), block):
+            return "", []
+        return "blocked", agent.llm_context.queue_block_lines(session, fresh=True)
+    return "", []
 
 
 def _last_text(messages: list[dict[str, Any]]) -> str:

@@ -26,7 +26,8 @@ persistence, audit and resume.
 * While anything is shortened, a working memory closes the view: step count, what was left out,
   loaded Procmon trace ids, and inside a frame the target line, attack-surface sinks, the call
   sites the xref job located (where to start reading), findings recorded so far with their
-  evidence ids, and the tool and argument of each left-out record.
+  evidence ids, the call-site ledger's runtime queue (batch 22), and the tool and argument of
+  each left-out record.
   It is rebuilt every step from the session, never from the history.
 
 Deterministic, no model call: an LLM summary of old turns would be an unverifiable claim. A stub
@@ -35,6 +36,7 @@ against the session's evidence, which this module never touches).
 """
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import re
@@ -802,6 +804,10 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
                         + (f"; cites {', '.join(refs[:6])}" if refs else "; cites no evidence"))
     else:
         lines.append("No finding recorded yet.")
+    queue_rows = runtime_queue_lines(session)
+    if queue_rows:
+        lines.append(queue_head(session, lead=_is_lead(session)))
+        data.extend(queue_rows)
     if named:
         data.append("Not shown, by evidence id:")
         data.extend(_record_line(session, eid) for eid in named)
@@ -987,3 +993,178 @@ def _data_address(session: Any):
 def safe_tool_label(name: Any) -> str:
     """A tool name as a frame source or a log label: the frame's own alphabet, clipped."""
     return _SAFE_NAME.sub("_", str(name or ""))[:48] or "tool"
+
+
+# --------------------------------------------------------------------------- the ledger (batch 22)
+#: The call-site ledger (`reforge/engine/ledger.py`): every dangerous sink call site and every
+#: open HIGH/CRITICAL lead ends with an outcome. Imported by name when used, so an install (or a
+#: test) without it simply shows no queue.
+LEDGER_MODULE = "reforge.engine.ledger"
+#: Runtime-queue items listed wherever the queue is shown (working memory, project_status, the
+#: completion check, a role's brief).
+QUEUE_SHOWN = 8
+_ENTRY_ID = re.compile(r"C-[0-9a-f]{8}")
+#: The outcomes the model may record (`settle_callsite`); "open" is where an item starts.
+SETTLE_OUTCOMES = ("needs_runtime", "confirmed", "refuted", "blocked", "not_applicable")
+
+
+def ledger_module() -> Any:
+    """The ledger module, or None when this install has none."""
+    try:
+        return importlib.import_module(LEDGER_MODULE)
+    except ImportError:
+        return None
+
+
+#: The settled outcomes: an entry that reaches one of them leaves the runtime queue for good
+#: (needs_runtime puts it back on).
+SETTLED_OUTCOMES = ("confirmed", "refuted", "blocked", "not_applicable")
+_EMPTY_VIEW = {"total": 0, "queue": [], "queued": 0, "blocked": ""}
+
+
+def read_ledger(session: Any) -> dict[str, Any]:
+    """{"total": entries, "queue": [items], "queued": the queue's full length, "blocked": why
+    nothing in the project can be checked at runtime now ("" when it can)}, from the ledger's
+    `queue_state` and `summary`. Nothing is cached here: the ledger memoises its derivation per
+    project (a hit costs well under a millisecond), but a cold read can take seconds, so a step
+    reads it once off the event loop (`refresh_ledger`). Empty on any failure: a hint, never a
+    reason to fail a step."""
+    led = ledger_module()
+    if led is None:
+        return dict(_EMPTY_VIEW)
+    try:
+        state = led.queue_state(session) or {}
+        queue = [e for e in state.get("items") or [] if isinstance(e, dict)
+                 and _ENTRY_ID.fullmatch(str(e.get("id") or ""))]
+        queued = max(int(state.get("total") or 0), len(queue))
+        blocked = state.get("blocked") if isinstance(state.get("blocked"), str) else ""
+        total = int((led.summary(session) or {}).get("total") or 0)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("ledger not read: %s", type(exc).__name__)
+        return dict(_EMPTY_VIEW)
+    return {"total": max(total, queued), "queue": queue, "queued": queued, "blocked": blocked}
+
+
+def refresh_ledger(session: Any) -> dict[str, Any]:
+    """Read the ledger for this step (`read_ledger`) and keep it as the step's view: the menu,
+    the working memory and the completion check use it. Blocking: call it off the event loop,
+    once at the start of each step and after an outcome is recorded."""
+    view = read_ledger(session)
+    session._ledger_step = view
+    return view
+
+
+def drop_ledger_step(session: Any) -> None:
+    """The agent loop ended: its step view is no longer current."""
+    session._ledger_step = None
+
+
+def _ledger_view(session: Any, fresh: bool = False) -> dict[str, Any]:
+    """The step's view (`refresh_ledger`), or a fresh read when there is none or `fresh` (a
+    caller mid-step, after tools may have changed the findings: off the event loop)."""
+    view = None if fresh else getattr(session, "_ledger_step", None)
+    return view if isinstance(view, dict) else read_ledger(session)
+
+
+def runtime_queue(session: Any, fresh: bool = False) -> list[dict[str, Any]]:
+    """The ledger's runtime queue (`ledger.queue_state` items): items with a well-formed id."""
+    return list(_ledger_view(session, fresh)["queue"])
+
+
+def queue_length(session: Any, fresh: bool = False) -> int:
+    """The runtime queue's full length (0 without a ledger)."""
+    return int(_ledger_view(session, fresh)["queued"])
+
+
+def ledger_total(session: Any, fresh: bool = False) -> int:
+    """How many entries the ledger has (0 without one)."""
+    return int(_ledger_view(session, fresh)["total"])
+
+
+def queue_blocked(session: Any, fresh: bool = False) -> str:
+    """Why nothing in the project can be checked at runtime now (`ledger.runtime_block`, the
+    ledger's fixed wording, only while the queue holds items), else ""."""
+    return str(_ledger_view(session, fresh)["blocked"] or "")
+
+
+def entry_outcome(session: Any, entry_id: str) -> str | None:
+    """A ledger entry's effective outcome now (`ledger.entries`), None when the ledger does not
+    list it or cannot say. Blocking: off the event loop."""
+    led = ledger_module()
+    try:
+        rows = led.entries(session) if led is not None else []
+    except Exception:  # noqa: BLE001 - unknown
+        return None
+    for e in rows or []:
+        if isinstance(e, dict) and e.get("id") == entry_id:
+            return str(e.get("outcome") or "") or None
+    return None
+
+
+def describe(item: dict[str, Any]) -> str:
+    """One item in ReTrace's own words (`ledger.describe`: its id, canonical sink, address and
+    finding id, never a function name); its id alone when the ledger cannot say."""
+    led = ledger_module()
+    try:
+        text = led.describe(item) if led is not None else ""
+    except Exception:  # noqa: BLE001
+        text = ""
+    eid = str(item.get("id") or "")
+    return str(text or (eid if _ENTRY_ID.fullmatch(eid) else "an entry"))
+
+
+#: ReTrace's line after the queue's ids in the working memory, by who reads it and whether the
+#: project can run anything (`queue_head`).
+QUEUE_HEAD_WORK = ("Check each at runtime and record what you saw, or settle it with "
+                   "settle_callsite.")
+QUEUE_HEAD_LEAD = "Delegate them: project_status says to which role."
+QUEUE_HEAD_BLOCKED = ("Nothing in this project can be checked at runtime now (the block says "
+                      "why), and ReTrace counts that for every item: do not settle them one by "
+                      "one.")
+
+
+def queue_head(session: Any, *, lead: bool = False) -> str:
+    """ReTrace's line before the framed queue: the count and the ledger ids, nothing else. A team
+    lead runs no tool on them: it delegates. Under a project block nobody settles them one by
+    one: ReTrace counts the block for each."""
+    view = _ledger_view(session)
+    ids = [str(e["id"]) for e in view["queue"][:QUEUE_SHOWN]]
+    more = view["queued"] - len(ids)
+    return (f"Runtime queue: {view['queued']} ledger item(s) still need a runtime outcome ("
+            + ", ".join(ids) + (f" and {more} more" if more > 0 else "") + "), listed in the "
+            "block below. " + (QUEUE_HEAD_BLOCKED if view["blocked"] else QUEUE_HEAD_LEAD if lead
+                               else QUEUE_HEAD_WORK))
+
+
+def runtime_queue_lines(session: Any, limit: int = QUEUE_SHOWN, fresh: bool = False) -> list[str]:
+    """The runtime queue as data lines, for a frame, [] when it is empty: the count, why nothing
+    can run now (the ledger's fixed wording), and per item `ledger.describe`, its outcome, the
+    function it is in and its reason (the target's or a model's words: framed)."""
+    view = _ledger_view(session, fresh)
+    queue = view["queue"]
+    if not queue:
+        return []
+    out = [f"Runtime queue: {view['queued']} ledger item(s) that need a runtime outcome:"]
+    if view["blocked"]:
+        out.append(f"Blocked now: {_clip(view['blocked'], 200)}.")
+    for e in queue[:limit]:
+        fn = f" in {_clip(e.get('function'), 60)}" if e.get("function") else ""
+        reason = _clip(e.get("reason"), 120)
+        out.append(f"- {describe(e)}: {_clip(e.get('outcome'), 16)}{fn}"
+                   + (f"; {reason}" if reason else ""))
+    if view["queued"] > limit:
+        out.append(f"... {view['queued'] - limit} more")
+    return out
+
+
+def queue_block_lines(session: Any, fresh: bool = False) -> list[str]:
+    """The block over the whole queue, stated once (batch 22): the count with the ids and why
+    nothing can run, no per-item lines (nobody settles them one by one). [] without a block."""
+    view = _ledger_view(session, fresh)
+    if not (view["queue"] and view["blocked"]):
+        return []
+    ids = [str(e["id"]) for e in view["queue"][:QUEUE_SHOWN]]
+    more = view["queued"] - len(ids)
+    return [f"Runtime queue: {view['queued']} ledger item(s): " + ", ".join(ids)
+            + (f" and {more} more" if more > 0 else "") + ".",
+            f"Blocked now: {_clip(view['blocked'], 200)}."]

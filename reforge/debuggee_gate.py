@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 #: The `state` values of the server contract of batch 21: `x64dbg_state` answers paused, running,
@@ -52,6 +53,25 @@ WAIT_READERS = frozenset({"WaitForBreak", "x64dbg_wait_for_exit"})
 BLOCKING = frozenset({"no_debuggee", "terminated", "missing_file", "other_file"})
 
 OK, WARN, REFUSE = "ok", "warn", "refuse"
+
+#: The polling guard (batch 22, from the ARTEX study): wait answers in a row that say the debuggee
+#: is still running (WaitForBreak's timeout, x64dbg_wait_for_exit's `timeout`) before the next
+#: wait is refused. Waiting again changes nothing: a break that did not come needs a breakpoint
+#: where the input is used, or the operator to give the program its input.
+POLL_LIMIT = 3
+POLL_INSTEAD = ("Stop polling. Instead, set a breakpoint where the input is used and run again, "
+                "or call wait_for_reload with kind=\"operator_action\" and numbered steps if "
+                "the operator must give the program input or act in its window.")
+#: The next wait, refused.
+POLL_REFUSAL = ("Not run: your last {n} waits on the debugger all timed out with the debuggee "
+                "still running, and nothing has changed since. " + POLL_INSTEAD)
+#: After the answer of the wait that reaches the limit.
+POLL_NOTE = ("\n[ReTrace: {n} waits in a row timed out with no change; another wait will be "
+             "refused. " + POLL_INSTEAD + "]")
+#: Added when settle_callsite is offered. A wait that timed out is no reason to record the item
+#: as blocked (the ledger takes blocked only after a runtime call for it was refused or denied).
+POLL_SETTLE = (" If the runtime check cannot be done now, say so in the concerned finding's "
+               "missing_validation_steps; settle_callsite only as its description allows.")
 
 #: Why a call was refused, by the key `decide` returns. Fixed text only.
 WHY = {
@@ -95,6 +115,15 @@ WARNINGS = {
                  "debugger did not report which file it is debugging.)\n"),
     "no_project_hash": ("(ReTrace could not verify that x64dbg is debugging this project's "
                         "target: the project's own SHA-256 is not known.)\n"),
+    # x64dbg in a VM (batch 22): no SHA-256, a guest path, and a file name that is not the
+    # project's. A name is weak evidence either way (an 8.3 short name, a renamed copy): the
+    # call runs, and the expected names follow in a frame (`agent._target_gate`).
+    "other_name": ("(ReTrace could not verify that x64dbg is debugging this project's target: the "
+                   "debugger did not report the file's SHA-256, and the file it debugs is not "
+                   "named as expected (the expected name is in the block below). A short 8.3 "
+                   "name or a renamed copy of the target is fine; if it is another program, call "
+                   "wait_for_reload with kind=\"operator_action\" so the operator loads the "
+                   "target before you rely on this result.)\n"),
     "host_process": ("(x64dbg's main image is not this project's target, which is a library: you "
                      "are debugging through a host process. Confirm the target module is loaded "
                      "(GetModuleList) before you rely on this result.)\n"),
@@ -166,11 +195,54 @@ def state_from_refusal(text: Any) -> dict[str, Any] | None:
     return {"state": state, "alive": state in ALIVE, "pid": None, "image": None}
 
 
+def basename(path: Any) -> str:
+    """The last component of a path as the debugger reports it: split on both separators, since
+    x64dbg runs on Windows (often in a VM) whatever the host ReTrace runs on."""
+    return re.split(r"[\\/]", str(path or "").strip())[-1].strip()
+
+
+def _unhashed(image: Any) -> bool:
+    return isinstance(image, dict) and (not image.get("sha256") or image["sha256"] == UNVERIFIED)
+
+
+def name_key(name: Any) -> str:
+    """A file name as compared (batch 22): `session.clean_name` (the last path component, NFC,
+    no format or control characters, whitespace collapsed), then NFC again, format characters
+    stripped, whitespace collapsed and casefolded, so the uploader's name and the name the
+    debugger reports are normalised the same way. Windows file names are case-insensitive."""
+    from .session import clean_name
+    text = unicodedata.normalize("NFC", clean_name(str(name or "").strip()))
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return " ".join(text.split()).casefold()
+
+
+def name_differs(image: Any, names: tuple[str, ...] | list[str] = ()) -> bool:
+    """The debugger reported a path but no SHA-256, and the path's file name is none of the
+    project's file names (`names`: the original upload name, the run copy's), both normalised by
+    `name_key`. Unknown either way (no path, no names) is not a difference."""
+    if not _unhashed(image) or not isinstance(image.get("path"), str):
+        return False
+    shown = name_key(basename(image["path"]))
+    known = {name_key(basename(n)) for n in names or ()} - {""}
+    return bool(shown and known) and shown not in known
+
+
+def why(key: str, reading: dict[str, Any] | None = None) -> str:
+    """The fixed reason for a REFUSE key."""
+    return WHY.get(key, WHY["unknown"])
+
+
 def decide(reading: dict[str, Any], project_sha256: str = "",
-           library: bool = False) -> tuple[str, str]:
+           library: bool = False, names: tuple[str, ...] | list[str] = ()) -> tuple[str, str]:
     """(OK | WARN | REFUSE, key). REFUSE keys are in WHY, WARN keys in WARNINGS. For a library
     target (`library`), the debugger's main image is the host process that loads it: a hash that
-    differs is a warning to check the module, not a refusal."""
+    differs is a warning to check the module, not a refusal.
+
+    `names`: the project target's file names (its original upload name and the run copy's).
+    When the debugger reports the file's path but not its SHA-256 (x64dbg in a VM), a name that
+    matches keeps the `unverified` warning (a name is not a hash), and one that does not is the
+    `other_name` warning: the call runs (an owner's decision, batch 22: a short 8.3 name or a
+    renamed copy in the guest is common, and a name never proves the file either way)."""
     state = reading.get("state")
     if state not in ALIVE:
         return REFUSE, state if state in WHY else "unknown"
@@ -182,6 +254,8 @@ def decide(reading: dict[str, Any], project_sha256: str = "",
     sha = image.get("sha256")
     project = str(project_sha256 or "").strip().lower()
     if not sha or sha == UNVERIFIED:
+        if name_differs(image, names):
+            return WARN, ("host_process" if library else "other_name")
         return WARN, "unverified"
     if not _SHA256.fullmatch(project):
         return WARN, "no_project_hash"
@@ -203,3 +277,18 @@ def changes_state(bare: str, risk_class: str) -> bool:
 def gone(reading: dict[str, Any] | None) -> bool:
     """The reading says there is no debuggee to talk to."""
     return bool(reading) and reading.get("state") in ("no_debuggee", "terminated")
+
+
+def idle_wait(bare: str, result: Any) -> bool:
+    """A wait tool's answer that says nothing changed: WaitForBreak timed out without a break, or
+    x64dbg_wait_for_exit timed out (never an exit). Read from the tool's own top-level fields."""
+    if bare not in WAIT_READERS:
+        return False
+    if isinstance(result, dict) and result.get("is_error"):
+        return False
+    obj = _as_obj(result)
+    if obj is None:
+        return False
+    if bare == "x64dbg_wait_for_exit":
+        return str(obj.get("state") or "").strip().lower() == "timeout"
+    return obj.get("timeout") is True and obj.get("paused") is not True
