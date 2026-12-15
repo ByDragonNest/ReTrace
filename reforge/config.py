@@ -732,8 +732,12 @@ def current_settings() -> dict[str, Any]:
 
 
 def model_for(provider: str | None) -> str:
-    """The configured model id of `provider` (the resolved provider when None)."""
+    """The configured model id of `provider` (the resolved provider when None); "" for "none":
+    no model is in force, and the Anthropic default name was never going to be called (the
+    status probe used to say "none / claude-sonnet-4-5")."""
     provider = provider or LLM_PROVIDER
+    if provider == "none":
+        return ""
     if provider == "local":
         return LOCAL_MODEL
     if provider == "openrouter":

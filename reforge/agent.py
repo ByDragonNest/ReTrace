@@ -2784,6 +2784,11 @@ async def _handle_vuln_checklist(session, args) -> str:
     key = _kb.resolve_class(asked) if asked else "overview"
     unknown = key is None
     vc = _kb.vuln_classes().get(key or "overview")
+    if unknown and vc is not None:
+        # Which checklists to write next (batch 23): the key only, in a key's shape, bounded per
+        # project (`knowledge.note_miss`); a request of another shape is only counted. Not on a
+        # damaged install (no checklist at all): every key would read as missing.
+        session.checklist_misses = _kb.note_miss(getattr(session, "checklist_misses", None), asked)
     if vc is None:
         # A damaged install: the package's knowledge/checklists directory is missing.
         return "No checklists are installed with this copy of ReTrace; use consult_methodology."

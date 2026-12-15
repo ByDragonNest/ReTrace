@@ -164,7 +164,11 @@ def test_playbook_loading():
 
 def test_playbook_required_fields():
     va = pb.get("vulnerability_audit")
-    assert va["safety_mode"] in pb.VALID_SAFETY
+    # Batch 23: a playbook carries no safety mode of its own (the install's applies), and the
+    # fields that had no effect are gone; whether it needs dynamic tools is derived.
+    assert not {"safety_mode", "expected_outputs", "min_validation"} & set(va)
+    assert va["requires_dynamic"] is False
+    assert pb.get("dynamic_confirmation")["requires_dynamic"] is True
     assert isinstance(va["steps"], list) and va["steps"]
 
 

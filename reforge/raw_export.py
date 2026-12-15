@@ -893,10 +893,16 @@ def build_markdown(session) -> str:
 
     # ---- Token usage ------------------------------------------------------
     usage = [u for u in getattr(session, "llm_usage", None) or [] if isinstance(u, dict)]
-    if usage:
+    roles = rp._roles_used(session)
+    if usage or roles:
         parts.append(_h(2, "10. LLM usage"))
-        parts += _usage_md(usage)
+        if usage:
+            parts += _usage_md(usage)
+        parts += _roles_md(roles)
         parts.append("\n")
+
+    # ---- Checklists the model asked for and ReTrace does not have -----------
+    parts += _misses_md(getattr(session, "checklist_misses", None), key)
 
     parts.append("---\n_End of export. Document generated offline by ReTrace._\n")
     return "".join(parts)
@@ -1030,6 +1036,8 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
             "outcome": "paused, waiting for the operator" if r.get("paused") else "finished",
             "tool_calls": r.get("tool_calls"), "findings_added": r.get("findings_added"),
             "steps": r.get("steps"),
+            # Who answered and what it cost (batch 23); absent from reports written before.
+            **_delegation_usage(r),
         })
     for j, f in enumerate(getattr(session, "findings", None) or []):
         if not isinstance(f, dict):
@@ -1048,6 +1056,31 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
         ev.pop("seq", None)
         ev["when"] = rp._when(ev["ts"]) if ev["ts"] is not None else ""
     return events
+
+
+_USAGE_INTS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+               "cache_read_input_tokens", "local_calls", "unpriced_calls")
+
+
+def _delegation_usage(r: dict[str, Any]) -> dict[str, Any]:
+    """A delegation report's model use, as `team._role_usage` stored it: the provider and model
+    of its calls, tokens, the estimated cost (null: none priced) and the calls not priced."""
+    from . import llm_cost
+    if not isinstance(r.get("models"), list):
+        return {}
+    t = llm_cost.totals([])
+    t.update({k: r[k] for k in _USAGE_INTS
+              if isinstance(r.get(k), int) and not isinstance(r.get(k), bool) and r[k] >= 0})
+    t["estimated_cost_usd"] = llm_cost._cost(r.get("estimated_cost_usd"))
+    t["models"] = [{"provider": llm_cost._name(m.get("provider")),
+                    "model": llm_cost._name(m.get("model")),
+                    "calls": m["calls"] if isinstance(m.get("calls"), int)
+                    and not isinstance(m.get("calls"), bool) and m["calls"] >= 0 else 0}
+                   for m in r.get("models") or [] if isinstance(m, dict)]
+    out = {k: t[k] for k in ("models", *_USAGE_INTS, "estimated_cost_usd")}
+    out["model_text"] = llm_cost.models_text(t["models"])
+    out["cost_text"] = llm_cost.cost_text(t)
+    return out
 
 
 def _log_kind(ev: dict[str, Any]) -> str:
@@ -1089,6 +1122,9 @@ def _log_detail(ev: dict[str, Any]) -> str:
                          ("findings_added", "new finding")):
             if isinstance(ev.get(k), int):
                 bits.append(f"{ev[k]} {words}{'' if ev[k] == 1 else 's'}")
+        if ev.get("model_text"):
+            bits.append(f"{ev['model_text']}, {ev['input_tokens']} input / "
+                        f"{ev['output_tokens']} output tokens, cost {ev['cost_text']}")
         brief = ev["as_stored_unverified"].get("brief") or ""
         return ("; ".join(bits) + (f"; brief (by the lead AI model): {brief[:LOG_DETAIL_CHARS]}"
                                    if brief else ""))
@@ -1106,38 +1142,77 @@ def usage_totals(usage: list[dict[str, Any]]) -> dict[str, Any]:
     return llm_cost.summarize([u for u in usage or [] if isinstance(u, dict)])
 
 
-def _cost_text(t: dict[str, Any]) -> str:
-    cost = t.get("estimated_cost_usd")
-    unpriced = []
-    if t.get("local_calls"):
-        unpriced.append(f"{t['local_calls']} on the analyst's own compute")
-    if t.get("unpriced_calls"):
-        unpriced.append(f"{t['unpriced_calls']} with no recorded price")
-    tail = f" ({'; '.join(unpriced)} not priced)" if unpriced else ""
-    if cost is None:
-        return "not priced" + tail
-    return f"USD {cost:.4f} (estimated){tail}"
-
-
 def _usage_md(usage: list[dict[str, Any]]) -> list[str]:
+    from . import llm_cost
     t = usage_totals(usage)
     out = [_kv("Model calls recorded (one per agent step)", t["calls"]),
+           _kv("Provider · model", llm_cost.models_text(t["models"])),
            _kv("Total input tokens", t["input_tokens"]),
            _kv("Total output tokens", t["output_tokens"])]
     if t["cache_creation_input_tokens"] or t["cache_read_input_tokens"]:
         out.append(_kv("Cache tokens (written / read)",
                        f"{t['cache_creation_input_tokens']} / {t['cache_read_input_tokens']}"))
-    out.append(_kv("Estimated cost", _cost_text(t)))
+    out.append(_kv("Estimated cost", llm_cost.cost_text(t)))
     if t["provisional_calls"]:
         out.append(_kv("Calls still provisional (cut short, tokens estimated)",
                        t["provisional_calls"]))
     roles = t.get("by_role") or {}
     if len(roles) > 1 or (roles and next(iter(roles)) not in ("other", "single")):
-        out.append("\n_By role_\n\n")
-        out.append(_table(["role", "model calls", "input tokens", "output tokens", "cost"],
-                          [[name, r["calls"], r["input_tokens"], r["output_tokens"],
-                            _cost_text(r)] for name, r in sorted(roles.items())]))
+        out.append("\n_By role (the lead, each team role, or the purpose of a call made outside "
+                   "the agent loop)_\n\n")
+        out.append(_table(["role", "provider · model", "model calls", "input tokens",
+                           "output tokens", "cache tokens (written / read)", "cost"],
+                          [[rp._who_text(name), llm_cost.models_text(r["models"]), r["calls"],
+                            r["input_tokens"], r["output_tokens"],
+                            f"{r['cache_creation_input_tokens']} / "
+                            f"{r['cache_read_input_tokens']}", llm_cost.cost_text(r)]
+                           for name, r in sorted(roles.items(),
+                                                 key=lambda kv: (kv[0] != "lead", kv[0]))]))
     return out
+
+
+def _roles_md(roles: list[dict[str, Any]]) -> list[str]:
+    """The team roles the delegations ran (`report_pt._roles_used`): origin and role-text hash."""
+    if not roles:
+        return []
+    return ["\n_Team roles used (origin of each role's text and the SHA-256 of the role file as "
+            "it ran; an analyst override replaces the built-in role of the same name)_\n\n",
+            _table(["role", "origin", "role text SHA-256", "delegations"],
+                   [[r["role"], r["origin"], r["sha256"] or "not recorded", r["delegations"]]
+                    for r in roles])]
+
+
+def misses_json(record: Any, key: Any = None) -> dict[str, Any]:
+    """The checklists the model asked for and ReTrace does not have (`knowledge.load_misses`):
+    keys, most asked first, with how often, secret-looking values masked with the project's key
+    (`key`, as the timeline); requests of another shape counted, never quoted."""
+    from . import knowledge
+    rec = knowledge.load_misses(record)
+    return {"keys": [{"key": _masked(k, key), "requests": n}
+                     for k, n in sorted(rec["keys"].items(), key=lambda kv: (-kv[1], kv[0]))],
+            "malformed_requests": rec["malformed"], "requests_beyond_cap": rec["dropped"]}
+
+
+def _misses_md(record: Any, key: Any) -> list[str]:
+    from . import knowledge
+    data = misses_json(record, key)
+    if not (data["keys"] or data["malformed_requests"] or data["requests_beyond_cap"]):
+        return []
+    out = [_h(2, "11. Checklists requested but not available"),
+           "_The vulnerability classes the AI model asked vuln_checklist for that have no "
+           "checklist in ReTrace: what to write next. Only a request in a key's shape is "
+           f"recorded, at most {knowledge.MISSES_MAX} keys per project._\n\n"]
+    if data["keys"]:
+        out.append(_table(["requested key", "requests"],
+                          [[rp._code(r["key"]), r["requests"]]
+                           for r in data["keys"]]))
+    if data["malformed_requests"]:
+        out.append(_kv("Requests not in a key's shape (counted, not recorded)",
+                       data["malformed_requests"]))
+    if data["requests_beyond_cap"]:
+        out.append(_kv(f"Requests for further keys beyond the {knowledge.MISSES_MAX} recorded",
+                       data["requests_beyond_cap"]))
+    return out + ["\n"]
 
 
 # ------------------------------------------------------------------ JSON bundle
@@ -1356,7 +1431,17 @@ def build_bundle(session) -> dict[str, Any]:
                   "time. "
                   "llm_usage is the model use on record: calls (one per agent step), tokens, "
                   "estimated_cost_usd (null when no call carries a price; local_calls and "
-                  "unpriced_calls are not priced), overall and by_role. "
+                  "unpriced_calls are not priced and not included), models (the provider and "
+                  "model each call was sent to, with its calls), overall and by_role (lead, each "
+                  "team role, or the purpose of a call made outside the agent loop); "
+                  "reproducibility.model_use is the same by role, and reproducibility.roles the "
+                  "team roles the delegations ran, with origin (built-in, analyst override, "
+                  "analyst-defined; 'not recorded' before ReTrace kept it) and the SHA-256 of "
+                  "the role file used. "
+                  "checklists_requested_not_available lists the checklist keys the AI model "
+                  "asked vuln_checklist for that ReTrace does not have, with the number of "
+                  "requests; a request not in a key's shape is only counted "
+                  "(malformed_requests). "
                   "ledger is the call-site ledger (null when this ReTrace has none): every "
                   "located dangerous-sink call site and open HIGH or CRITICAL lead with its "
                   "outcome (open, needs_runtime, confirmed, refuted, blocked, not_applicable), "
@@ -1389,6 +1474,8 @@ def build_bundle(session) -> dict[str, Any]:
         "timeline": timeline(session, rp.project_fp_key(session)),
         "llm_usage": {k: v for k, v in usage_totals(
             getattr(session, "llm_usage", None) or []).items() if k != "by_phase"},
+        "checklists_requested_not_available": misses_json(
+            getattr(session, "checklist_misses", None), rp.project_fp_key(session)),
     }
 
 

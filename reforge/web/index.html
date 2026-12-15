@@ -11,7 +11,7 @@
 <meta name="color-scheme" content="dark light">
 <link rel="preload" href="/fonts/IBMPlexSansVar-Roman-Latin1.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/IBMPlexMono-Regular-Latin1.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/styles.css?v=8.1">
+<link rel="stylesheet" href="/styles.css?v=8.2">
 </head>
 <body>
 <!-- Skip link: the first thing a keyboard user reaches. Without it, getting to the content means
@@ -42,6 +42,7 @@
 <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.9"/><path d="M19 12a7 7 0 0 0-.1-1.2l1.8-1.3-1.8-3.1-2.1.8a7 7 0 0 0-2-1.2l-.3-2.2h-3.6l-.3 2.2a7 7 0 0 0-2 1.2l-2.1-.8-1.8 3.1 1.8 1.3a7 7 0 0 0 0 2.4l-1.8 1.3 1.8 3.1 2.1-.8a7 7 0 0 0 2 1.2l.3 2.2h3.6l.3-2.2a7 7 0 0 0 2-1.2l2.1.8 1.8-3.1-1.8-1.3A7 7 0 0 0 19 12z"/></symbol>
 <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4"/></symbol>
 <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.4A8.3 8.3 0 0 1 9.6 4 8.5 8.5 0 1 0 20 14.4z"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
 <symbol id="i-close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></symbol>
 <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M15.2 5.3l3.5 3.5L8.5 19H5v-3.5z"/><path d="M13 7.5l3.5 3.5"/></symbol>
 <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
@@ -140,7 +141,7 @@
     <div class="rail-model" title="Active language model"><span id="model">…</span></div>
     <div class="rail-foot-row">
       <button id="settingsBtn" class="gear" type="button" title="Settings" aria-label="Settings"><svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg></button>
-      <button id="themeToggle" class="theme-toggle" type="button" title="Switch theme" aria-label="Switch between light and dark theme"><svg class="ic" aria-hidden="true"><use href="#i-sun"/></svg></button>
+      <button id="themeToggle" class="theme-toggle" type="button" title="Theme: dark, light or system" aria-label="Theme: dark, light or system"><svg class="ic" aria-hidden="true"><use href="#i-moon"/></svg></button>
       <span class="ver">Local</span>
     </div>
   </div>
@@ -164,7 +165,10 @@
         <span>Search</span><kbd class="omni-kbd">⌘K</kbd>
       </button>
       <span id="safetyBadge" class="safety-badge warn" title="Which actions the agent may take without asking you"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-posture"/></svg><span>Safety</span>&nbsp;<b>Assisted</b></span>
-      <span id="costBadge" class="cost-badge" hidden title="Estimated spend on the Anthropic API for this project">Claude <b>$0.0000</b></span>
+      <!-- Who answered the project's model calls and the estimated spend; filled by app.js
+           (renderCostBadge), never a default provider. Opens the model use by role. -->
+      <button id="costBadge" class="cost-badge" type="button" hidden aria-haspopup="dialog" aria-controls="usagePanel" aria-expanded="false" aria-label="Model use and estimated spend" title="Model use and estimated spend"></button>
+      <div id="usagePanel" class="usage-panel" role="dialog" aria-label="Model use by role" hidden></div>
       <button id="stopBtn" class="stop" type="button" hidden><svg class="ic ic-sm" aria-hidden="true"><use href="#i-stop"/></svg>Stop</button>
       <button id="exportRawTop" class="ghost-btn" type="button" title="Download everything recorded for this assessment as raw Markdown"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-file-down"/></svg>Raw .md</button>
       <button id="reportBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-reports"/></svg>Report</button>
@@ -388,11 +392,8 @@
         <div class="pb-editor-grid">
           <label>Name<input id="pbName" type="text" placeholder="E.g. Quick network triage"></label>
           <label>ID (optional)<input id="pbId" type="text" placeholder="auto from name (a-z, 0-9, -, _)"></label>
-          <label>Safety mode
-            <select id="pbSafety"><option value="safe">safe</option><option value="assisted">assisted</option><option value="autonomous">autonomous</option><option value="dangerous">dangerous</option></select>
-          </label>
-          <label class="pb-check"><input id="pbDynamic" type="checkbox"> Requires dynamic analysis</label>
         </div>
+        <p class="faint-note">A playbook runs under the safety mode set in Settings. ReTrace marks it "requires dynamic tools" when one of its steps drives the debugger.</p>
         <label>Description<input id="pbDesc" type="text" placeholder="What this playbook does"></label>
         <label>Steps (one per line)<textarea id="pbSteps" rows="5" placeholder="recon&#10;strings_review&#10;graph_projection"></textarea></label>
         <label>Linked modules<div id="pbModules" class="pb-mod-checks"></div></label>
@@ -676,8 +677,8 @@
   </div>
 </div>
 
-<script src="/app.js?v=8.1"></script>
-<script src="/assessment.js?v=8.1"></script>
-<script src="/palette.js?v=8.1"></script>
+<script src="/app.js?v=8.2"></script>
+<script src="/assessment.js?v=8.2"></script>
+<script src="/palette.js?v=8.2"></script>
 </body>
 </html>

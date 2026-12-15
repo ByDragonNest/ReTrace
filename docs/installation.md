@@ -743,6 +743,12 @@ finding's title and location in the project (redacted, as untrusted data) to the
 it, whatever the role's `servers` or `artifacts` scope; give it only to roles meant to see all
 findings.
 
+Each delegation records which text of its role ran: `built-in`, `analyst override` (a file in
+`$REFORGE_STATE_DIR/roles/` replacing the built-in role of the same name) or `analyst-defined`
+(a role ReTrace does not ship), with the SHA-256 of the role file. The report's reproducibility
+section and the raw export list them ("Team roles used"), so a changed role file shows as a
+different hash. Delegations recorded before this was kept read "not recorded".
+
 ## OpenRouter (many models through one cloud API)
 
 OpenRouter is a cloud provider: every request leaves this machine. It is classified, redacted,
@@ -833,6 +839,18 @@ The ceiling must be a finite amount. If a configured value cannot be read at sta
 does not fall back to "unlimited": every call that is not on your own compute is refused until
 the value is corrected and ReTrace restarted, and the status banner and Settings say so. For the
 other settings see [Settings that cannot be read](#settings-that-cannot-be-read).
+
+### Who answered, and what it cost
+
+Every model call is recorded with the provider and model it was sent to and who made it (the
+team lead, a team role, a single agent, or the purpose of a call made outside the agent loop).
+The topbar's cost badge names the provider and model of the latest call
+("OpenRouter · anthropic/claude-sonnet-4.5", "local · qwen3:8b"; "none" when no provider is
+configured) and opens the model use by role. Each role block in the Assistant shows its
+delegation's model, calls, tokens (input, output, cache) and estimated cost, and the report's
+reproducibility section and the raw export carry the same figures by role. A call ReTrace
+cannot price (a model missing from the price table, or one on your own compute) is counted and
+said, never shown as a cost of 0.
 
 ## Request size limits
 
