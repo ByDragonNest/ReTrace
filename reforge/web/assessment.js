@@ -182,8 +182,28 @@ function heroHtml(snap) {
                  + "surface is where to look, not a count of defects.",
                  `${snap.attack_surface.sinks.length} sink classes · ${(snap.attack_surface.sources || []).length} input sources`)}
       ${readinessTileHtml(snap.readiness)}
+      ${callSitesRowHtml(snap.call_sites)}
     </div>
   </section>`;
+}
+
+/* The call-site ledger in one line under the tiles (batch 22): how many call sites, how many wait
+   for a runtime check, how many are settled. One click opens the Call-site outcomes tab. */
+function callSitesRowHtml(cs) {
+  if (!cs || typeof cs !== "object" || !Number(cs.total)) return "";
+  const by = cs.by_outcome || {};
+  const n = (k) => Number(by[k]) || 0;
+  const queue = Number(cs.runtime_queue) || 0;
+  const settled = n("confirmed") + n("refuted") + n("not_applicable");
+  const parts = [
+    `<span class="hero-cs-v mono">${esc(String(Number(cs.total)))}</span> call sites and leads`,
+    queue ? `<span class="hero-cs-gate"><span class="mono">${queue}</span> waiting for a runtime check</span>` : "none waiting for a runtime check",
+    `<span class="mono">${n("open")}</span> open`,
+    n("blocked") ? `<span class="mono">${n("blocked")}</span> blocked` : "",
+    `<span class="mono">${settled}</span> settled`,
+  ].filter(Boolean);
+  return `<button class="hero-cs" type="button" data-ledger-open title="Open the call-site outcomes: the runtime queue, then every call site with its outcome">
+    <span class="tile-k">Call sites</span><span class="hero-cs-line">${parts.join(" · ")}</span>${icon("arrow-right")}</button>`;
 }
 
 /* The readiness tile (W3-4): the same blocking count the Reports view and the report preview
@@ -198,7 +218,7 @@ function readinessTileHtml(rd) {
     value = "—"; foot = "No findings recorded";
   } else if (rd.counts.blocking) {
     value = `<span class="ready-n">${esc(String(rd.counts.blocking))}</span> <span class="tile-of">blocking</span>`;
-    foot = readinessKinds(rd.counts.by_kind) || "Open the list";
+    foot = readinessKinds(rd.counts.by_kind, rd) || "Open the list";
   } else {
     value = `<span class="ready-ok">Ready</span>`;
     foot = rd.counts.advisory ? `${rd.counts.advisory} advisory` : "Nothing blocks delivery";
@@ -260,6 +280,11 @@ function nextActionsHtml(snap) {
 }
 
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-ledger-open]")) {
+    switchTab("findings");
+    if (typeof showFindingsTab === "function") showFindingsTab("ledger", true);
+    return;
+  }
   const btn = e.target.closest("[data-action-view]");
   if (!btn) return;
   const prompt = btn.dataset.actionPrompt;
@@ -842,30 +867,52 @@ const READY_KIND = {
   decided_over_engine: "Decided over the engine", unreviewed: "Not reviewed",
   capped: "Status lowered", no_confirmed: "Nothing confirmed",
   coverage_limit: "Coverage limit", scope_limit: "Scope limit", truncated: "Truncated output",
-  hardening: "Hardening",
+  hardening: "Hardening", runtime_pending: "Runtime check pending",
 };
 /* Blocking reasons in the order the headline names them. */
-const READY_BLOCK_ORDER = ["not_examined", "contested", "dispute", "unjudged", "no_evidence", "no_location"];
+const READY_BLOCK_ORDER = ["not_examined", "runtime_pending", "contested", "dispute", "unjudged", "no_evidence", "no_location"];
 
-function readinessKinds(byKind) {
+/* The blocking reasons, counted ("1 not examined · 2 contested"). The counts by kind count the
+   advisory items too, and a project-level kind (`not_examined`, `runtime_pending`) can be either:
+   `runtime_pending` is advisory when no runtime tool can run the check. Given the readiness
+   (`rd`), a project-level kind is named only when it blocks: from the list's project-level
+   items, else from the counts (`not_examined` always blocks; any other project blocker is
+   `runtime_pending`). `list`: the blocking project-level kinds as an array instead. */
+function readinessKinds(byKind, rd, list) {
   const k = byKind || {};
-  return READY_BLOCK_ORDER.filter(x => k[x])
+  const projectKinds = ["not_examined", "runtime_pending"];
+  let project = projectKinds.filter(x => k[x]);
+  if (rd && Array.isArray(rd.blocking)) {
+    project = [...new Set(rd.blocking.filter(i => i && !i.finding_id)
+      .flatMap(i => (i.reasons || []).map(r => r && r.kind)).filter(Boolean))];
+  } else if (rd && rd.counts && rd.counts.project_blocking != null) {
+    const p = Number(rd.counts.project_blocking) || 0, ne = k.not_examined ? 1 : 0;
+    project = [...(ne && p ? ["not_examined"] : []), ...(p - ne > 0 ? ["runtime_pending"] : [])];
+  }
+  if (list) return project;
+  return READY_BLOCK_ORDER.filter(x => k[x] && (!projectKinds.includes(x) || project.includes(x)))
     .map(x => `${k[x]} ${(READY_KIND[x] || x).toLowerCase()}`).join(" · ");
 }
 
 /* What blocks delivery, in words: the blocked findings, and the assessment itself when a
-   project-level blocker stands (readiness `not_examined`: no code of the target was examined).
-   `still` reads "still block" (the export confirmation). */
+   project-level blocker stands, named by its kind (`not_examined`: no code of the target was
+   examined; `runtime_pending`: call sites still wait for a runtime check). The kinds come from
+   the list's project-level items (no finding id), else from the counts by kind. `still` reads
+   "still block" (the export confirmation). */
 function readinessHeadline(rd, still) {
   if (!rd) return "";
+  const why = {not_examined: "no code of the target was examined",
+    runtime_pending: "high or critical call sites still wait for a runtime check"};
+  const named = readinessKinds(rd.counts.by_kind, rd, true)
+    .map(k => why[k] || (READY_KIND[k] || k).toLowerCase()).join("; ");
   const b = rd.counts.blocking, a = rd.counts.advisory;
   if (rd.state === "empty") return "No findings recorded.";
   const adv = a && !still ? ` · ${a} advisory` : "";
   if (!b) return `Nothing blocks delivery.${a ? ` ${a} advisory item${a === 1 ? "" : "s"}.` : ""}`;
   const p = Math.min(rd.counts.project_blocking || 0, b), f = b - p, s = still ? "still " : "";
   const fs = `${f} finding${f === 1 ? "" : "s"}`;
-  if (p && f) return `The assessment itself and ${fs} ${s}block delivery${adv}`;
-  if (p) return `The assessment itself ${s}blocks delivery: no code of the target was examined${adv}`;
+  if (p && f) return `The assessment itself${named ? ` (${named})` : ""} and ${fs} ${s}block delivery${adv}`;
+  if (p) return `The assessment itself ${s}blocks delivery${named ? `: ${named}` : ""}${adv}`;
   return `${fs} ${s}block${f === 1 ? "s" : ""} delivery${adv}`;
 }
 
@@ -891,7 +938,7 @@ function confirmExportWithBlockers(pid, rd) {
   const now = readinessBlockers(r);
   const agreed = _readyConfirmed.get(pid);
   if (now && agreed && now.every(x => agreed.has(x))) return true;
-  const kinds = readinessKinds(r.counts.by_kind);
+  const kinds = readinessKinds(r.counts.by_kind, r);
   const ok = window.confirm(readinessHeadline(r, true)
     + (kinds ? ` (${kinds})` : "") + ". The report prints them as they stand now, with their "
     + "current status. Export anyway?");

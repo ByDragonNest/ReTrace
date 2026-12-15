@@ -189,7 +189,13 @@ async function api(path, init){
   if(text){ try{ body = JSON.parse(text); parsed = true; }catch(e){ /* not JSON */ } }
   if(!r.ok){
     const env = body && typeof body.error === "object" && body.error ? body.error : {};
-    const message = env.message || (body && typeof body.detail === "string" ? body.detail : "") || r.statusText;
+    // `detail`: a route's own sentence (422 `{"detail": msg}`), or the request validator's list.
+    const detail = body ? body.detail : null;
+    const message = env.message || (typeof detail === "string" ? detail
+      : Array.isArray(detail) ? detail.map(d => d && typeof d === "object"
+          ? [Array.isArray(d.loc) ? d.loc[d.loc.length - 1] : "", d.msg || ""].filter(Boolean).join(": ")
+          : String(d)).filter(Boolean).join("; ")
+      : "") || r.statusText;
     throw apiProblem(new ApiError(r.status, env.code || "", message, method, path));
   }
   if(!parsed) throw apiProblem(new ApiError(r.status, "unreadable_answer", "the answer is not JSON", method, path));
@@ -596,6 +602,8 @@ function switchTab(name){
   if(name==="servers") loadServers();
   if(name==="projects") loadProjects();
   if(name==="evidence") loadEvidence();
+  // The Findings view's tab says how many call sites there are and how many wait for a runtime check.
+  if(name==="findings" && typeof loadLedger==="function") loadLedger(false);
   if(name==="toollog") loadToollog();
   if(name==="strings") loadStrings();
   if(name==="graph") loadGraph();
@@ -2971,6 +2979,7 @@ function findingCardHTML(f){
       `<span class="f-class f-class-${cls}">${esc(FINDING_CLASS_LABEL[cls])}</span>`+
       (f.cwe?`<span class="cwe">${esc(f.cwe)}</span>`:"")+
       (role?`<span class="f-role" title="${esc("Proposed by the "+role+" role")}">${esc(role)}</span>`:"")+
+      analystBadgeHtml(f)+
       reviewChipsHtml(f)+
     `</div>`+
     `<div class="f-foot">`+
@@ -3156,6 +3165,7 @@ function resetFindings(){
   _cf={key:null, open:new Set(), lines:new Set(), full:new Map(), msg:""};
   staleFindingAux();
   _evReloadedFor=null;
+  if(typeof resetLedger==="function") resetLedger();
   renderFindings();
 }
 
@@ -3695,6 +3705,8 @@ async function openFinding(idx){
           ${f.potential_severity&&String(f.potential_severity).toUpperCase()!==sevUp
             ? `<span class="cf-pot" title="Worst case if this is reachable from untrusted input">worst case ${esc(f.potential_severity)}</span>`:""}
           ${role?`<span class="f-role" title="${esc("Proposed by the "+role+" role")}">${esc(role)}</span>`:""}
+          ${analystBadgeHtml(f)}
+          ${caseEditHtml(f)}
         </div>
         <h2 class="cf-title">${esc(localizeFindingText(f.title||""))}</h2>
         ${f.location?`<div class="cf-loc mono">${esc(f.location)}</div>`:""}
@@ -3710,6 +3722,8 @@ async function openFinding(idx){
         <h3 class="cf-h">Evidence <span class="cf-h-n${(f.evidence_refs||[]).length?"":" zero"}">${(f.evidence_refs||[]).length}</span></h3>
         <div class="cf-ev-wrap">${evidenceHtml(f)}</div>
       </section>
+
+      ${runtimeQuotesHtml(f)}
 
       <section class="cf-sec" data-cf-sec="verdict">
         <h3 class="cf-h">Verdict</h3>
@@ -3783,6 +3797,9 @@ async function openFinding(idx){
     });
     bindReview(body, idx);
     bindCaseEvidence(body, idx);
+    bindQuotes(body, idx);
+    const edit=body.querySelector("#cfEdit");
+    if(edit) edit.onclick=()=>openFindingForm(idx);
   };
   bind();
 
@@ -4398,6 +4415,924 @@ async function submitReview(body, idx){
   }
 }
 
+/* ---------- analyst-authored findings (batch 22) ----------
+   "New finding" in the Findings view and "Edit" in a case file open one form. A new finding is
+   POSTed to /api/projects/{pid}/findings; an edit of the analyst's own finding PATCHes
+   /api/projects/{pid}/findings/{fid} with only the fields that changed. A finding the AI model or
+   an analyzer wrote is not the analyst's to rewrite: its "Edit" is a decision on its status (keep
+   it, reject it, reopen it) with a reason of 10 characters or more, PATCHed as {status, reason}. Both go through admission on the server (origin `human`), so a
+   confirmed status still needs cited evidence: the form enables CONFIRMED_* only once a record is
+   picked, and a 422 `detail` from the server is shown in the form, as text. The bounds below are
+   the server's: title 200 characters, each text 8000, at most 20 evidence records. */
+const AF_MAX = {title:200, text:8000, location:300, cwe:12, refs:20};
+const AF_SEVERITIES = ["CRITICAL","HIGH","MEDIUM","LOW","INFO"];
+const AF_STATUSES = ["HYPOTHESIS","CONFIRMED_STATIC","CONFIRMED_DYNAMIC","REJECTED"];
+const AF_STATUS_LABEL = {HYPOTHESIS:"Hypothesis", CONFIRMED_STATIC:"Confirmed (static)",
+  CONFIRMED_DYNAMIC:"Confirmed (runtime)", REJECTED:"Rejected"};
+const AF_TEXTS = [["description","Technical analysis","What the defect is and how the code reaches it."],
+  ["impact","Impact","What an attacker gains, and under which conditions."],
+  ["recommendation","Remediation","What the developer should change."]];
+const AF_EV_SHOWN = 60;
+let _af = null;      // the open form: {mode, idx, orig, refs, errors, serverError, busy, query, note}
+
+/* Who wrote it and who may rewrite it, as the server says (`written_by_the_analyst`,
+   `editable_by_you`); a server without the flags is read from the origin. */
+function isAnalystFinding(f){
+  if(f && typeof f.written_by_the_analyst === "boolean") return f.written_by_the_analyst;
+  return String((f && f.origin) || "") === "human";
+}
+function editableByYou(f){
+  if(f && typeof f.editable_by_you === "boolean") return f.editable_by_you;
+  return isAnalystFinding(f);
+}
+/* The records an edit cannot drop: those the stored finding already cites. Removing one is a
+   decision with a reason ("Remove as wrongly cited" in the case file); the server refuses it
+   here with `evidence_removal`. */
+function afCited(st){
+  return st && st.mode === "edit" && st.orig && Array.isArray(st.orig.evidence_refs)
+    ? st.orig.evidence_refs.map(String) : [];
+}
+function afIsConfirmed(status){ return /^CONFIRMED_/.test(String(status || "")); }
+/* The form's starting values: a new finding, or the stored one as it is. */
+function afValuesOf(f){
+  if(!f) return {title:"", severity:"", cwe:"", location:"", description:"", impact:"",
+    recommendation:"", evidence_refs:[], status:"HYPOTHESIS"};
+  const st = String(f.status || "").toUpperCase();
+  const refs = Array.isArray(f.evidence_refs) ? f.evidence_refs.map(String) : [];
+  return {title:String(f.title || ""), severity:String(f.severity || "").toUpperCase(),
+    cwe:String(f.cwe || ""), location:String(f.location || ""),
+    description:String(f.description || ""), impact:String(f.impact || ""),
+    recommendation:String(f.recommendation || f.remediation || ""),
+    evidence_refs:refs, status:AF_STATUSES.includes(st) ? st : ""};
+}
+/* Trimmed, the CWE upper-cased, the evidence ids once each in the order picked. */
+function afNormal(v){
+  const s = (x) => String(x == null ? "" : x).trim();
+  const refs = [];
+  (Array.isArray(v.evidence_refs) ? v.evidence_refs : []).forEach(r => {
+    const id = s(r); if(id && !refs.includes(id)) refs.push(id);
+  });
+  return {title:s(v.title), severity:s(v.severity).toUpperCase(), cwe:s(v.cwe).toUpperCase(),
+    location:s(v.location), description:s(v.description), impact:s(v.impact),
+    recommendation:s(v.recommendation), evidence_refs:refs, status:s(v.status).toUpperCase()};
+}
+/* What is wrong with the values, field by field ({} when nothing). `keepStatus`: an edit whose
+   stored status is none of the four keeps it (status ""). */
+function findingFormErrors(values, keepStatus){
+  const v = afNormal(values), e = {};
+  if(!v.title) e.title = "A title is required.";
+  else if(v.title.length > AF_MAX.title) e.title = `At most ${AF_MAX.title} characters (now ${v.title.length}).`;
+  if(!AF_SEVERITIES.includes(v.severity)) e.severity = "Choose a severity.";
+  if(v.cwe && !/^CWE-[0-9]{1,5}$/.test(v.cwe)) e.cwe = "Write it as CWE- and a number, for example CWE-121.";
+  else if(v.cwe.length > AF_MAX.cwe) e.cwe = `At most ${AF_MAX.cwe} characters.`;
+  if(v.location.length > AF_MAX.location) e.location = `At most ${AF_MAX.location} characters (now ${v.location.length}).`;
+  AF_TEXTS.forEach(([k]) => {
+    if(v[k].length > AF_MAX.text) e[k] = `At most ${AF_MAX.text} characters (now ${v[k].length}).`;
+  });
+  if(v.evidence_refs.length > AF_MAX.refs) e.evidence_refs = `At most ${AF_MAX.refs} evidence records (now ${v.evidence_refs.length}).`;
+  if(!(keepStatus && !v.status) && !AF_STATUSES.includes(v.status)) e.status = "Choose a status.";
+  else if(afIsConfirmed(v.status) && !v.evidence_refs.length) e.status = "A confirmed status needs at least one evidence record.";
+  return e;
+}
+/* The request body. A new finding: title, severity and status, and each optional field that is
+   filled. An edit (`orig` is the stored finding): only what differs from it, so the analyst's
+   decision records what they changed and nothing else; null when nothing changed. */
+function findingFormBody(values, orig){
+  const v = afNormal(values);
+  if(!orig){
+    const body = {title:v.title, severity:v.severity, status:v.status || "HYPOTHESIS"};
+    ["cwe","location","description","impact","recommendation"].forEach(k => { if(v[k]) body[k] = v[k]; });
+    if(v.evidence_refs.length) body.evidence_refs = v.evidence_refs;
+    return body;
+  }
+  const was = afNormal(afValuesOf(orig)), body = {};
+  ["title","severity","cwe","location","description","impact","recommendation"].forEach(k => {
+    if(v[k] !== was[k]) body[k] = v[k];
+  });
+  // Cited ids stay: an edit only adds (removing one is a decision, see afCited).
+  const refs = [...was.evidence_refs, ...v.evidence_refs.filter(r => !was.evidence_refs.includes(r))];
+  if(refs.length !== was.evidence_refs.length) body.evidence_refs = refs;
+  if(v.status && v.status !== String(orig.status || "").toUpperCase()) body.status = v.status;
+  return Object.keys(body).length ? body : null;
+}
+/* An evidence record as one line of the picker: id, tool, location, summary. */
+function afEvidenceText(e){
+  return [e.tool_name || e.source || "", evidenceLocationText(e.location), e.summary || ""]
+    .filter(Boolean).join(" · ");
+}
+function afEvidenceMatches(query){
+  const q = String(query || "").trim().toLowerCase();
+  const all = (evidenceData || []).filter(e => e && e.id);
+  if(!q) return all;
+  return all.filter(e => (String(e.id) + " " + afEvidenceText(e)).toLowerCase().includes(q));
+}
+function afPickedHtml(st){
+  if(!st.refs.length) return `<p class="af-none">No evidence record picked. The finding stays a hypothesis until one supports it.</p>`;
+  const cited = afCited(st);
+  return `<ul class="af-picked">${st.refs.map(id => {
+    const e = evidenceById(id);
+    return `<li class="af-chip${cited.includes(id) ? " af-chip-cited" : ""}"><span class="mono">${esc(id)}</span>`
+      + (e ? `<span class="af-chip-sum">${esc(firstLine(e.summary || e.tool_name || ""))}</span>` : `<span class="af-chip-sum">not in this tab's evidence list</span>`)
+      + (cited.includes(id)
+        ? `<span class="af-chip-k" title="Cited already: to remove it, use Remove as wrongly cited in the case file's Evidence section">cited</span>`
+        : `<button class="af-chip-x" type="button" data-af-unpick="${esc(id)}" aria-label="${esc("Remove " + id)}" title="${esc("Remove " + id)}">${icon("close")}</button>`)
+      + `</li>`;
+  }).join("")}</ul>`
+    + (cited.length ? `<p class="af-hint">Records the finding already cites stay cited here. To remove one, use “Remove as wrongly cited” in the case file's Evidence section: it is a decision with a reason.</p>` : "");
+}
+function afOptionsHtml(st){
+  if(evidenceLoadError) return apiErrorHtml("Evidence records could not be loaded, so none can be picked.", evidenceLoadError);
+  const all = (evidenceData || []).filter(e => e && e.id);
+  if(!all.length) return `<p class="af-none">${_evLoading ? "Loading evidence records…" : "No evidence records in this project yet."}</p>`;
+  const hits = afEvidenceMatches(st.query);
+  if(!hits.length) return `<p class="af-none">No evidence record matches “${esc(st.query)}”.</p>`;
+  const full = st.refs.length >= AF_MAX.refs;
+  const cited = afCited(st);
+  const shown = hits.slice(0, AF_EV_SHOWN);
+  return `<ul class="af-opts">${shown.map(e => {
+    const id = String(e.id), on = st.refs.includes(id), fixed = cited.includes(id);
+    return `<li><label class="af-opt${on ? " on" : ""}"${fixed ? ` title="Cited already: use Remove as wrongly cited in the case file"` : ""}><input type="checkbox" data-af-pick="${esc(id)}"${on ? " checked" : ""}${(full && !on) || fixed ? " disabled" : ""}>`
+      + `<span class="af-opt-id mono">${esc(id)}</span><span class="af-opt-sum">${esc(afEvidenceText(e))}</span></label></li>`;
+  }).join("")}</ul>`
+    + (hits.length > shown.length ? `<p class="af-none">Showing ${shown.length} of ${hits.length}. Narrow the search to see the rest.</p>` : "");
+}
+function afStatusOptionsHtml(st){
+  const keep = st.mode === "edit" && !AF_STATUSES.includes(String(st.orig.status || "").toUpperCase());
+  const cur = st.status;
+  return (keep ? `<option value=""${cur === "" ? " selected" : ""}>${esc("Keep current: " + (findingStatusLabel(st.orig.status) || "not set"))}</option>` : "")
+    + AF_STATUSES.map(s => {
+      const off = afIsConfirmed(s) && !st.refs.length;
+      return `<option value="${s}"${cur === s ? " selected" : ""}${off ? " disabled" : ""}>${esc(AF_STATUS_LABEL[s] + (off ? " (pick evidence first)" : ""))}</option>`;
+    }).join("");
+}
+const AF_REASON_MIN = 10, AF_REASON_MAX = 2000;
+/* The decisions open on another author's finding: the server reads the status sent. The current
+   status accepts it, REJECTED rejects it, the status it had before a rejection reopens it. */
+function afDecisions(f){
+  const st = String((f && f.status) || "").toUpperCase();
+  if(st === "REJECTED"){
+    const pre = preRejectionStatus(f) || "HYPOTHESIS";
+    return [{status:"REJECTED", label:"Confirm the rejection", hint:"It stays in Refuted in the report."},
+      {status:pre, label:`Reopen it (${findingStatusLabel(pre)})`, hint:"It returns to the status it had before the rejection, re-checked against the evidence."}];
+  }
+  return [{status:st || "HYPOTHESIS", label:`Accept it as stated (${findingStatusLabel(st) || "not set"})`, hint:"The status does not change; your acceptance is recorded."},
+    {status:"REJECTED", label:"Reject it as a false positive", hint:"It moves to Refuted in the report, with your reason."}];
+}
+function decisionFormErrors(values, f){
+  const e = {};
+  const allowed = afDecisions(f).map(d => d.status);
+  if(!allowed.includes(String(values.status || ""))) e.status = "Choose a decision.";
+  const n = String(values.reason || "").trim().length;
+  if(n < AF_REASON_MIN) e.reason = `A reason of at least ${AF_REASON_MIN} characters is required (now ${n}).`;
+  else if(n > AF_REASON_MAX) e.reason = `At most ${AF_REASON_MAX} characters (now ${n}).`;
+  return e;
+}
+function decisionFormBody(values){
+  return {status:String(values.status), reason:String(values.reason || "").trim()};
+}
+function decideAuthor(f){
+  const o = String((f && f.origin) || "");
+  return o === "llm" ? "the AI model" : (ANALYZER_LABEL[o] || "an analyzer").replace(/^set by /, "");
+}
+function decisionFormHtml(st){
+  const f = st.orig, e = st.errors || {};
+  const decisions = afDecisions(f);
+  const n = String(st.reason || "").trim().length;
+  const rejecting = st.status === "REJECTED" && String(f.status || "").toUpperCase() !== "REJECTED";
+  return `<form class="af-form" id="afForm" novalidate>
+    <p class="af-owner" role="note">Your edit is recorded as the analyst's decision. This finding was written by ${esc(decideAuthor(f))}, not by an analyst: you decide its status, with a reason; its other fields stay as its author wrote them.</p>
+    <dl class="kv-grid af-ro">
+      <dt>Title</dt><dd>${esc(localizeFindingText(f.title || ""))}</dd>
+      <dt>Severity</dt><dd class="mono">${esc(String(f.severity || "INFO").toUpperCase())}</dd>
+      ${f.cwe ? `<dt>CWE</dt><dd class="mono">${esc(f.cwe)}</dd>` : ""}
+      <dt>Location</dt><dd class="mono">${esc(f.location || "not resolved")}</dd>
+      <dt>Status now</dt><dd>${esc(findingStatusLabel(f.status) || "not set")}</dd>
+    </dl>
+    <fieldset class="af-decide" aria-describedby="afStatusErr">
+      <legend class="af-label">Decision</legend>
+      ${decisions.map((d, i) => `<label class="af-decide-opt"><input type="radio" name="afDecision" id="afDecide${i}" value="${esc(d.status)}" data-af-decide${st.status === d.status ? " checked" : ""}${e.status && i === 0 ? ` aria-invalid="true"` : ""}>`
+        + `<span class="af-decide-text"><span class="af-decide-label">${esc(d.label)}</span><span class="af-hint">${esc(d.hint)}</span></span></label>`).join("")}
+      <p class="af-err" id="afStatusErr"${e.status ? "" : " hidden"}>${esc(e.status || "")}</p>
+    </fieldset>
+    <div class="af-field"><label class="af-label" for="afReason">Reason</label>
+      <textarea id="afReason" class="field-in af-text" rows="3" maxlength="${AF_REASON_MAX}" aria-describedby="afReasonHint${e.reason ? " afReasonErr" : ""}"${e.reason ? ` aria-invalid="true"` : ""} placeholder="Why? This text appears in the report next to the decision.">${esc(st.reason || "")}</textarea>
+      <p class="af-hint" id="afReasonHint"><span id="afReasonCount">${n < AF_REASON_MIN ? `${n} / ${AF_REASON_MIN} characters minimum` : `${n} characters`}</span></p>
+      <p class="af-err" id="afReasonErr"${e.reason ? "" : " hidden"}>${esc(e.reason || "")}</p></div>
+    <p class="af-note" id="afNote" role="status" aria-live="polite">${esc(st.note || "")}</p>
+    ${st.serverError ? `<div class="rv-msg" role="alert" id="afServerErr">${esc(st.serverError)}</div>` : ""}
+    <div class="af-foot">
+      <span class="af-keys"><kbd>Ctrl</kbd> or <kbd>⌘</kbd> + <kbd>Enter</kbd> to record · <kbd>Esc</kbd> to cancel</span>
+      <button class="btn-sm" type="button" id="afCancel"${st.busy ? " disabled" : ""}>Cancel</button>
+      <button class="${rejecting ? "btn no" : "solid-btn"}" type="submit" id="afSubmit"${st.busy ? " disabled" : ""}>${esc(st.busy ? "Recording…" : "Record decision")}</button>
+    </div>
+  </form>`;
+}
+/* One labelled field; its error, when there is one, is named by aria-describedby. */
+function afFieldHtml(id, label, control, err, hint){
+  const errId = id + "Err", hintId = id + "Hint";
+  const described = [hint ? hintId : "", err ? errId : ""].filter(Boolean).join(" ");
+  const ctl = control.replace("data-af-ctl", (described ? `aria-describedby="${described}"` : "") + (err ? ` aria-invalid="true"` : ""));
+  return `<div class="af-field" data-af-field="${id}"><label class="af-label" for="${id}">${esc(label)}</label>${ctl}`
+    + (hint ? `<p class="af-hint" id="${hintId}">${esc(hint)}</p>` : "")
+    + `<p class="af-err" id="${errId}"${err ? "" : " hidden"}>${esc(err || "")}</p></div>`;
+}
+function findingFormHtml(st){
+  if(st.mode === "decide") return decisionFormHtml(st);
+  const v = st.values, e = st.errors || {};
+  const edit = st.mode === "edit";
+  const modelOwned = edit && !editableByYou(st.orig);
+  const sev = AF_SEVERITIES.map(s => `<option value="${s}"${v.severity === s ? " selected" : ""}>${s}</option>`).join("");
+  return `<form class="af-form" id="afForm" novalidate>
+    ${modelOwned ? `<p class="af-owner" role="note">Your edit is recorded as the analyst's decision. The finding was written by ${esc(statusSetBy(st.orig).replace(/^set by /, ""))}; after your edit the AI model can only propose changes to it, which you apply or dismiss.</p>` : ""}
+    <div class="af-cols"><div class="af-col">
+    <div class="af-grid">
+      ${afFieldHtml("afTitle", "Title", `<input id="afTitle" class="field-in" type="text" required maxlength="${AF_MAX.title}" autocomplete="off" value="${esc(v.title)}" data-af-ctl>`, e.title)}
+      ${afFieldHtml("afSeverity", "Severity", `<select id="afSeverity" class="tm-select" required data-af-ctl><option value=""${v.severity ? "" : " selected"}>Choose…</option>${sev}</select>`, e.severity)}
+      ${afFieldHtml("afCwe", "CWE", `<input id="afCwe" class="field-in mono" type="text" maxlength="${AF_MAX.cwe}" autocomplete="off" spellcheck="false" placeholder="e.g. CWE-121" value="${esc(v.cwe)}" data-af-ctl>`, e.cwe)}
+      ${afFieldHtml("afLocation", "Location (function or address)", `<input id="afLocation" class="field-in mono" type="text" maxlength="${AF_MAX.location}" autocomplete="off" spellcheck="false" placeholder="e.g. FUN_00401200 @ 0x00401234" value="${esc(v.location)}" data-af-ctl>`, e.location)}
+    </div>
+    ${AF_TEXTS.map(([k, label, hint]) => {
+      const id = "af" + k[0].toUpperCase() + k.slice(1);
+      return afFieldHtml(id, label, `<textarea id="${id}" class="field-in af-text" rows="${k === "description" ? 5 : 3}" maxlength="${AF_MAX.text}" data-af-ctl>${esc(v[k])}</textarea>`, e[k], hint);
+    }).join("")}
+    </div><div class="af-col">
+    <fieldset class="af-ev" aria-describedby="afEvHint${e.evidence_refs ? " afEvErr" : ""}">
+      <legend class="af-label">Evidence records <span class="af-ev-n mono" id="afEvCount">${st.refs.length} / ${AF_MAX.refs}</span></legend>
+      <p class="af-hint" id="afEvHint">Pick the stored records that support this finding. At most ${AF_MAX.refs}.</p>
+      <div id="afPicked">${afPickedHtml(st)}</div>
+      <label class="af-label af-sub" for="afEvSearch">Search evidence records</label>
+      <input id="afEvSearch" class="field-in" type="search" autocomplete="off" placeholder="Id, tool, location or summary" aria-controls="afOpts" value="${esc(st.query)}">
+      <div id="afOpts" class="af-opts-wrap">${afOptionsHtml(st)}</div>
+      <p class="af-err" id="afEvErr"${e.evidence_refs ? "" : " hidden"}>${esc(e.evidence_refs || "")}</p>
+    </fieldset>
+    ${afFieldHtml("afStatus", "Status", `<select id="afStatus" class="tm-select" data-af-ctl>${afStatusOptionsHtml(st)}</select>`, e.status,
+      "Hypothesis by default. A confirmed status needs at least one evidence record, and the server checks that the records support it.")}
+    </div></div>
+    <p class="af-note" id="afNote" role="status" aria-live="polite">${esc(st.note || "")}</p>
+    ${st.serverError ? `<div class="rv-msg" role="alert" id="afServerErr">${esc(st.serverError)}</div>` : ""}
+    <div class="af-foot">
+      <span class="af-keys"><kbd>Ctrl</kbd> or <kbd>⌘</kbd> + <kbd>Enter</kbd> to ${edit ? "save" : "record"} · <kbd>Esc</kbd> to cancel</span>
+      <button class="btn-sm" type="button" id="afCancel"${st.busy ? " disabled" : ""}>Cancel</button>
+      <button class="solid-btn" type="submit" id="afSubmit"${st.busy ? " disabled" : ""}>${esc(st.busy ? (edit ? "Saving…" : "Recording…") : (edit ? "Save changes" : "Record finding"))}</button>
+    </div>
+  </form>`;
+}
+/* The values as typed now (the picker keeps its ids in the state). */
+function afReadForm(root, st){
+  const val = (id) => { const el = root.querySelector("#" + id); return el ? el.value : ""; };
+  return {title:val("afTitle"), severity:val("afSeverity"), cwe:val("afCwe"), location:val("afLocation"),
+    description:val("afDescription"), impact:val("afImpact"), recommendation:val("afRecommendation"),
+    evidence_refs:st.refs.slice(), status:val("afStatus")};
+}
+/* The picker changed: redraw its parts and the status options, never the fields being typed in. */
+function afRefsChanged(root, st){
+  const status = root.querySelector("#afStatus");
+  st.status = status ? status.value : st.status;
+  if(afIsConfirmed(st.status) && !st.refs.length){
+    st.status = "HYPOTHESIS";
+    st.note = "Status set back to hypothesis: a confirmed status needs at least one evidence record.";
+  }else st.note = "";
+  const picked = root.querySelector("#afPicked"); if(picked) picked.innerHTML = afPickedHtml(st);
+  const opts = root.querySelector("#afOpts"); if(opts) opts.innerHTML = afOptionsHtml(st);
+  const n = root.querySelector("#afEvCount"); if(n) n.textContent = `${st.refs.length} / ${AF_MAX.refs}`;
+  if(status) status.innerHTML = afStatusOptionsHtml(st);
+  const note = root.querySelector("#afNote"); if(note) note.textContent = st.note;
+}
+function afShowErrors(root, errors){
+  const ids = {title:"afTitle", severity:"afSeverity", cwe:"afCwe", location:"afLocation",
+    description:"afDescription", impact:"afImpact", recommendation:"afRecommendation", status:"afStatus",
+    evidence_refs:"afEvSearch", reason:"afReason"};
+  // The decision form's status is a radio group: its first choice takes the focus.
+  const radios = !root.querySelector("#afStatus") && root.querySelector("#afDecide0");
+  if(radios) ids.status = "afDecide0";
+  let first = null;
+  Object.entries(ids).forEach(([k, id]) => {
+    const ctl = root.querySelector("#" + id);
+    const err = root.querySelector("#" + (k === "evidence_refs" ? "afEvErr" : k === "status" ? "afStatusErr" : id + "Err"));
+    const msg = errors[k] || "";
+    if(err){ err.textContent = msg; err.hidden = !msg; }
+    if(ctl && k !== "evidence_refs" && id !== "afDecide0"){
+      if(msg) ctl.setAttribute("aria-invalid", "true"); else ctl.removeAttribute("aria-invalid");
+      const hint = root.querySelector("#" + id + "Hint");
+      const by = [hint ? id + "Hint" : "", msg ? id + "Err" : ""].filter(Boolean).join(" ");
+      if(by) ctl.setAttribute("aria-describedby", by); else ctl.removeAttribute("aria-describedby");
+    }
+    if(ctl && id === "afDecide0"){ if(msg) ctl.setAttribute("aria-invalid", "true"); else ctl.removeAttribute("aria-invalid"); }
+    if(msg && !first) first = ctl;
+  });
+  return first;
+}
+/* What a refused write means, in the form. A 422 carries the server's own sentence. */
+function afErrorText(e){
+  if(!(e instanceof ApiError)) return String((e && e.message) || e);
+  if(e.code === "evidence_removal") return "The server refused it: a cited record cannot be removed by an edit. Use “Remove as wrongly cited” in the case file's Evidence section, with a reason.";
+  if(e.status === 422) return "The server refused it: " + (e.message || "the finding is not valid.");
+  if(e.code === "project_busy") return "The agent is working on this project. Try again when the turn ends.";
+  if(e.code === "not_the_analysts_finding" || e.message === "not_the_analysts_finding")
+    return "This finding was not written by an analyst: only its status can be decided, with a reason. Close the form and reopen the case file.";
+  if(e.status === 409) return "The server refused it: " + (e.message || "it conflicts with a finding already recorded.");
+  if(e.code === "session_required") return apiErrorText(e);
+  if(e.status === 403) return "Your role cannot write findings (finding:write).";
+  if(e.status === 404) return "This finding is no longer in the project. Reload the project.";
+  return "Not recorded: " + apiErrorText(e);
+}
+function openFindingForm(idx){
+  if(!sessionId){ switchTab("projects"); return; }
+  const orig = idx == null ? null : findingsData[idx];
+  if(idx != null && !orig) return;
+  const values = afValuesOf(orig);
+  const mode = !orig ? "new" : editableByYou(orig) ? "edit" : "decide";
+  _af = {mode, idx:orig ? idx : null, orig, values, refs:values.evidence_refs.slice(),
+    status:mode === "decide" ? "" : values.status, reason:"", errors:{}, serverError:"", busy:false,
+    query:"", note:"", pid:sessionId};
+  const modal = $("#findingFormModal"), body = $("#findingFormBody"), title = $("#findingFormTitle");
+  if(!modal || !body) return;
+  if(title) title.textContent = mode === "new" ? "New finding" : mode === "edit" ? "Edit finding" : "Decide on this finding";
+  modal.__opener = document.activeElement;
+  body.innerHTML = findingFormHtml(_af);
+  modal.hidden = false;
+  bindFindingForm(body);
+  const first = body.querySelector(mode === "decide" ? "#afDecide0" : "#afTitle"); if(first) first.focus();
+  if(mode === "decide") return;
+  // The picker lists the project's evidence ids: read them once if this tab has none yet.
+  if(!(evidenceData || []).length && !evidenceLoadError && !_evLoading){
+    _evLoading = true;
+    const st = _af;
+    loadEvidence().finally(() => { _evLoading = false; if(_af === st) afRefsChanged(body, st); });
+    afRefsChanged(body, st);
+  }
+}
+function bindFindingForm(body){
+  const st = _af; if(!st) return;
+  const form = body.querySelector("#afForm"); if(!form) return;
+  form.addEventListener("submit", (e) => { e.preventDefault(); submitFindingForm(body); });
+  form.addEventListener("keydown", (e) => {
+    if(e.key === "Enter" && (e.ctrlKey || e.metaKey)){ e.preventDefault(); submitFindingForm(body); }
+  });
+  form.addEventListener("change", (e) => {
+    const t = e.target;
+    if(t && t.dataset && t.dataset.afPick != null){
+      const id = t.dataset.afPick;
+      if(t.checked){ if(!st.refs.includes(id) && st.refs.length < AF_MAX.refs) st.refs.push(id); }
+      else if(!afCited(st).includes(id)) st.refs = st.refs.filter(r => r !== id);
+      afRefsChanged(body, st);
+      const again = body.querySelector(`[data-af-pick="${CSS.escape(id)}"]`); if(again) again.focus();
+    }else if(t && t.id === "afStatus") st.status = t.value;
+    else if(t && t.dataset && t.dataset.afDecide != null){
+      st.status = t.value;
+      // Rejecting is the destructive choice: the button says so in its weight.
+      const submit = body.querySelector("#afSubmit");
+      if(submit) submit.className = st.status === "REJECTED" && String(st.orig.status || "").toUpperCase() !== "REJECTED" ? "btn no" : "solid-btn";
+    }
+  });
+  form.addEventListener("input", (e) => {
+    const t = e.target;
+    if(t && t.id === "afReason"){
+      st.reason = t.value;
+      const n = t.value.trim().length, c = body.querySelector("#afReasonCount");
+      if(c) c.textContent = n < AF_REASON_MIN ? `${n} / ${AF_REASON_MIN} characters minimum` : `${n} characters`;
+    }
+    if(t && t.id === "afEvSearch"){
+      st.query = t.value;
+      const opts = body.querySelector("#afOpts"); if(opts) opts.innerHTML = afOptionsHtml(st);
+      return;
+    }
+    // A field being corrected loses its error as soon as it is valid.
+    if(t && t.id && st.errors && Object.keys(st.errors).length){
+      st.errors = st.mode === "decide" ? decisionFormErrors({status:st.status, reason:st.reason}, st.orig)
+        : findingFormErrors(afReadForm(body, st), st.mode === "edit");
+      afShowErrors(body, st.errors);
+    }
+  });
+  form.addEventListener("click", (e) => {
+    const x = e.target.closest("[data-af-unpick]");
+    if(!x) return;
+    const id = x.dataset.afUnpick;
+    if(afCited(st).includes(id)) return;
+    st.refs = st.refs.filter(r => r !== id);
+    afRefsChanged(body, st);
+    const search = body.querySelector("#afEvSearch"); if(search) search.focus();
+  });
+  const cancel = body.querySelector("#afCancel");
+  if(cancel) cancel.onclick = () => closeModal($("#findingFormModal"));
+}
+async function submitFindingForm(body){
+  const st = _af; if(!st || st.busy) return;
+  let payload;
+  if(st.mode === "decide"){
+    const reason = body.querySelector("#afReason");
+    if(reason) st.reason = reason.value;
+    const values = {status:st.status, reason:st.reason};
+    st.errors = decisionFormErrors(values, st.orig);
+    const first = afShowErrors(body, st.errors);
+    if(first){ first.focus(); return; }
+    payload = decisionFormBody(values);
+  }else{
+    const values = afReadForm(body, st);
+    st.values = values; st.status = values.status;
+    st.errors = findingFormErrors(values, st.mode === "edit");
+    const first = afShowErrors(body, st.errors);
+    if(first){ first.focus(); return; }
+    payload = findingFormBody(values, st.orig);
+  }
+  // The edit lands on the version the analyst read, or the server answers 409 finding_changed.
+  const seen = st.orig ? Number(st.orig.updated_at) : NaN;
+  if(payload && st.mode !== "new" && Number.isFinite(seen) && seen > 0) payload.seen_updated_at = seen;
+  if(!payload){
+    st.note = "Nothing changed: there is nothing to save.";
+    const note = body.querySelector("#afNote"); if(note) note.textContent = st.note;
+    return;
+  }
+  const pid = st.pid;
+  if(pid !== sessionId){ closeModal($("#findingFormModal")); return; }
+  st.busy = true; st.serverError = ""; st.note = "";
+  body.innerHTML = findingFormHtml(st); bindFindingForm(body);
+  let r;
+  try{
+    r = st.mode !== "new"
+      ? await api(`/api/projects/${pid}/findings/${encodeURIComponent(st.orig.id || "")}`, {method:"PATCH", json:payload})
+      : await api(`/api/projects/${pid}/findings`, {json:payload});
+  }catch(e){
+    if(_af !== st) return;
+    st.busy = false; st.serverError = afErrorText(e);
+    body.innerHTML = findingFormHtml(st); bindFindingForm(body);
+    afShowErrors(body, st.errors);
+    const alert = body.querySelector("#afServerErr"); if(alert) alert.scrollIntoView && alert.scrollIntoView({block:"nearest"});
+    const submit = body.querySelector("#afSubmit"); if(submit) submit.focus();
+    return;
+  }
+  if(_af !== st || sessionId !== pid) return;
+  _af = null;
+  const modal = $("#findingFormModal"); if(modal) modal.hidden = true;
+  const saved = (r && r.finding) || null;
+  staleFindingAux();
+  await refreshFindingsFromServer().catch(() => {});
+  if(sessionId !== pid) return;
+  if(_ledger.forSession === pid) loadLedger(true);
+  if(!saved) return;
+  // What the server did is said at the top of the case file, like a review decision.
+  const ref = {key:findingKey(saved), id:saved.id};
+  const at = findingIndexByRef(ref);
+  if(at != null) _rv = Object.assign(rvFresh(at), {done:{text:afOutcomeText(st.mode, r, saved), capped:!!(r.outcome && r.outcome.capped)}});
+  openFindingRef(ref, null, false);
+}
+/* One sentence on what the write did: the status it holds now, what changed, what the server did
+   not take. */
+function afOutcomeText(mode, r, saved){
+  const o = (r && r.outcome && typeof r.outcome === "object") ? r.outcome : {};
+  const st = String(o.status || (saved && saved.status) || "").toUpperCase();
+  let text;
+  if(mode === "decide" && o.decision) text = outcomeText(o, saved || {});
+  else if(mode === "decide") text = `Decision recorded. Status ${findingStatusLabel(st) || "not set"}.`;
+  else if(mode === "new") text = `Finding recorded. Status ${findingStatusLabel(st) || "not set"}.`;
+  else text = `Changes saved. Status ${findingStatusLabel(st) || "not set"}.`;
+  if(!(mode === "decide" && o.decision) && o.capped) text += " The evidence gate holds the status there" + (o.capped_note ? `: ${o.capped_note}.` : ".");
+  const changed = Array.isArray(r && r.changed) ? r.changed.map(String) : [];
+  if(mode === "edit" && changed.length) text += ` Changed: ${changed.join(", ")}.`;
+  const ignored = Array.isArray(r && r.ignored_fields) ? r.ignored_fields.map(String) : [];
+  if(ignored.length) text += ` Not taken by the server: ${ignored.join(", ")}.`;
+  return text;
+}
+/* The "written by the analyst" badge: the list row and the case file. */
+function analystBadgeHtml(f){
+  return isAnalystFinding(f)
+    ? `<span class="f-author" title="Recorded by an analyst, not by the AI model or an analyzer">written by the analyst</span>` : "";
+}
+/* Edit, in the case file's header. Another author's finding says what the edit means. */
+function caseEditHtml(f){
+  const other = !editableByYou(f);
+  return `<span class="cf-edit">${other ? `<span class="cf-edit-note" id="cfEditNote">Your edit is recorded as the analyst's decision</span>` : ""}`
+    + `<button class="btn-sm" type="button" id="cfEdit"${other ? ` aria-describedby="cfEditNote" title="Not written by an analyst: you decide its status, with a reason"` : ` title="Edit the finding you wrote"`}>${icon("pencil")}Edit</button></span>`;
+}
+
+/* ---------- verbatim runtime quotes (batch 22) ----------
+   `runtime_quotes_verified` holds only what admission checked: each text is found word for word
+   in the stored output of the host runtime record it cites. Shown as quotations, as text, each
+   with its record id; the id opens that record in place when the finding cites it. */
+function runtimeQuotesHtml(f){
+  const qs = (Array.isArray(f && f.runtime_quotes_verified) ? f.runtime_quotes_verified : [])
+    .filter(q => q && typeof q === "object" && String(q.text || "").trim());
+  if(!qs.length) return "";
+  return `<section class="cf-sec cf-quotes" data-cf-sec="quotes">
+    <h3 class="cf-h">Verbatim from runtime records <span class="cf-h-n">${qs.length}</span></h3>
+    <p class="cf-note">Each quotation was checked when the finding was admitted: it appears word for word in the stored output of the runtime record named under it.</p>
+    ${qs.map(q => {
+      const id = String(q.evidence_id || "");
+      return `<figure class="cf-quote"><blockquote class="cf-quote-text">${esc(String(q.text))}</blockquote>`
+        + `<figcaption class="cf-quote-src">${id
+          ? `from <button class="cf-ev-link mono" type="button" data-quote-ev="${esc(id)}" title="${esc("Show " + id + ", the record this is quoted from")}">${esc(id)}</button>`
+          : "record not named"}</figcaption></figure>`;
+    }).join("")}
+  </section>`;
+}
+/* A quote's record: opened in place in the evidence section when the finding cites it,
+   otherwise in the Evidence view. */
+function bindQuotes(body, idx){
+  body.querySelectorAll("[data-quote-ev]").forEach(b => { b.onclick = () => {
+    const f = findingsData[idx]; const id = b.dataset.quoteEv;
+    if(f && (f.evidence_refs || []).map(String).includes(id)){
+      _cf.open.add(id);
+      rerenderCaseEvidence(body, idx);
+      const row = body.querySelector(`[data-ev-toggle="${CSS.escape(id)}"]`);
+      if(row){ if(row.scrollIntoView) row.scrollIntoView({block:"center"}); row.focus(); }
+      return;
+    }
+    const proxy = document.createElement("button");
+    proxy.type = "button"; proxy.hidden = true; proxy.dataset.evOpen = id;
+    body.appendChild(proxy); proxy.click(); proxy.remove();
+  }; });
+}
+
+/* ---------- call-site outcomes (batch 22) ----------
+   GET /api/projects/{pid}/ledger: every dangerous sink call site and every open HIGH/CRITICAL lead,
+   each with an outcome. The runtime queue (what waits for a debugger run) comes first, then the
+   counts by outcome, then one filterable table. The analyst sets an outcome with a reason
+   (POST .../ledger/{entry_id}); an analyst's outcome is marked and the AI model cannot overwrite
+   it. Every value from the model or the target (api, function, reason) is drawn as text. */
+const LEDGER_OUTCOMES = ["open","needs_runtime","confirmed","refuted","blocked","not_applicable"];
+const LEDGER_LABEL = {open:"open", needs_runtime:"needs runtime", confirmed:"confirmed", refuted:"refuted",
+  blocked:"blocked", not_applicable:"not applicable"};
+const LEDGER_BY = {engine:"engine", llm:"AI model", analyst:"analyst"};
+const LEDGER_REASON_MIN = 10, LEDGER_REASON_MAX = 2000;
+let _ledger = {forSession:null, data:null, error:null, loading:false,
+  filter:{q:"", outcome:"", by:""}, form:null, msg:""};
+
+function ledgerOutcomeHtml(o){
+  const k = LEDGER_OUTCOMES.includes(o) ? o : "open";
+  return `<span class="led-out led-${k}">${esc(LEDGER_LABEL[k])}</span>`;
+}
+function ledgerByHtml(e){
+  const by = String(e.decided_by || "");
+  if(by === "analyst") return `<span class="led-by-analyst" title="Set by an analyst: the AI model cannot overwrite it">analyst</span>`;
+  return `<span class="led-by">${esc(LEDGER_BY[by] || "not decided")}</span>`;
+}
+/* Counts by outcome: the summary's when it has them, else counted from the entries. */
+function ledgerCounts(data){
+  const by = (data && data.summary && data.summary.by_outcome) || null;
+  const out = {};
+  LEDGER_OUTCOMES.forEach(o => { out[o] = 0; });
+  if(by && typeof by === "object") LEDGER_OUTCOMES.forEach(o => { out[o] = Number(by[o]) || 0; });
+  else ((data && data.entries) || []).forEach(e => { if(e && out[e.outcome] != null) out[e.outcome]++; });
+  return out;
+}
+function ledgerMatches(e, filter){
+  if(!e) return false;
+  if(filter.outcome && e.outcome !== filter.outcome) return false;
+  if(filter.by && String(e.decided_by || "none") !== filter.by) return false;
+  const q = String(filter.q || "").trim().toLowerCase();
+  if(q){
+    const hay = [e.id, e.api, e.address, e.function, e.finding_id, e.severity, e.reason]
+      .map(x => String(x || "")).join(" ").toLowerCase();
+    if(!hay.includes(q)) return false;
+  }
+  return true;
+}
+function ledgerFindingHtml(e){
+  if(!e.finding_id) return `<span class="led-none">none</span>`;
+  const idx = findingIndexByRef({id:e.finding_id});
+  return idx == null ? `<span class="mono led-fid">${esc(e.finding_id)}</span>`
+    : `<button class="btn-link mono led-fid" type="button" data-led-finding="${esc(e.finding_id)}" title="${esc("Open the case file: " + localizeFindingText(findingsData[idx].title || ""))}">${esc(e.finding_id)}</button>`;
+}
+function ledgerSevHtml(e){
+  const s = String(e.severity || "").toUpperCase();
+  return SEV_ORDER[s] != null ? `<span class="sev sev-${s}">${s}</span>` : `<span class="led-none">—</span>`;
+}
+function ledgerApiHtml(e){
+  if(e.api) return `<span class="mono led-api">${esc(e.api)}</span>`;
+  return `<span class="led-kind">${esc(e.kind === "lead" ? "lead" : "call site")}</span>`;
+}
+function ledgerRowHtml(e){
+  const open = _ledger.form && _ledger.form.id === e.id && _ledger.form.where === "table";
+  return `<tr class="led-row${e.decided_by === "analyst" ? " led-analyst" : ""}" data-led-id="${esc(e.id)}">
+    <td>${ledgerSevHtml(e)}</td>
+    <td>${ledgerApiHtml(e)}</td>
+    <td class="mono">${esc(e.address || "")}</td>
+    <td class="mono led-fn">${esc(e.function || "")}</td>
+    <td>${ledgerFindingHtml(e)}</td>
+    <td>${ledgerOutcomeHtml(e.outcome)}</td>
+    <td class="led-reason">${esc(e.reason || "")}</td>
+    <td>${ledgerByHtml(e)}</td>
+    <td class="led-act"><button class="btn-sm" type="button" data-led-set="${esc(e.id)}" data-led-where="table" aria-expanded="${open ? "true" : "false"}" aria-label="${esc("Set the outcome of " + e.id)}">Set outcome</button></td>
+  </tr>${open ? `<tr class="led-form-row"><td colspan="9">${ledgerFormHtml(e)}</td></tr>` : ""}`;
+}
+function ledgerQueueRowHtml(e){
+  const where = e.outcome === "open" || e.outcome === "needs_runtime" ? "queue" : "model";
+  const open = _ledger.form && _ledger.form.id === e.id && _ledger.form.where === where;
+  const at = [e.address, e.function].filter(Boolean).map(String);
+  return `<li class="led-q-row">
+    <div class="led-q-main">
+      ${ledgerSevHtml(e)}${ledgerApiHtml(e)}
+      ${at.length ? `<span class="mono led-q-where">${esc(at.join(" in "))}</span>` : ""}
+      <span class="led-q-f">finding ${ledgerFindingHtml(e)}</span>
+      ${ledgerOutcomeHtml(e.outcome)}
+      <button class="btn-sm" type="button" data-led-set="${esc(e.id)}" data-led-where="${where}" aria-expanded="${open ? "true" : "false"}" aria-label="${esc("Set the outcome of " + e.id)}">Set outcome</button>
+    </div>
+    ${e.reason ? `<p class="led-q-reason">${esc(e.reason)}</p>` : ""}
+    ${open ? ledgerFormHtml(e) : ""}
+  </li>`;
+}
+/* The outcome form for one entry. `confirmed` needs a confirmed finding at the entry: offered only
+   when the linked finding is one, as this tab knows it (the server decides). */
+function ledgerFormHtml(e){
+  const st = _ledger.form;
+  const linked = e.finding_id != null ? findingIndexByRef({id:e.finding_id}) : null;
+  const confirmedOk = linked != null && afIsConfirmed(String(findingsData[linked].status || "").toUpperCase());
+  const opts = LEDGER_OUTCOMES.map(o => {
+    const off = o === "confirmed" && !confirmedOk;
+    return `<option value="${o}"${st.outcome === o ? " selected" : ""}${off ? " disabled" : ""}>${esc(LEDGER_LABEL[o] + (off ? " (needs a confirmed finding)" : ""))}</option>`;
+  }).join("");
+  const n = String(st.reason || "").trim().length;
+  return `<form class="led-form" id="ledForm" novalidate aria-label="${esc("Outcome of " + e.id)}">
+    ${e.decided_by === "analyst" ? `<p class="af-hint">An analyst set this outcome. Recording a new one replaces it.</p>` : ""}
+    <div class="led-form-grid">
+      <div class="af-field"><label class="af-label" for="ledOutcome">Outcome</label>
+        <select id="ledOutcome" class="tm-select">${opts}</select></div>
+      <div class="af-field"><label class="af-label" for="ledRefs">Evidence ids (optional)</label>
+        <input id="ledRefs" class="field-in mono" type="text" autocomplete="off" spellcheck="false" maxlength="400" placeholder="e.g. E-0012, E-0013" value="${esc(st.refs || "")}"></div>
+    </div>
+    <div class="af-field"><label class="af-label" for="ledReason">Reason</label>
+      <textarea id="ledReason" class="field-in rv-reason" rows="2" maxlength="${LEDGER_REASON_MAX}" aria-describedby="ledReasonHint" placeholder="Why this outcome? A blocked outcome says what stopped the check.">${esc(st.reason || "")}</textarea>
+      <p class="af-hint" id="ledReasonHint">Required, ${LEDGER_REASON_MIN} to ${LEDGER_REASON_MAX} characters. Recorded with your outcome, as yours.</p></div>
+    ${st.error ? `<div class="rv-msg" role="alert">${esc(st.error)}</div>` : ""}
+    <div class="rv-form-foot">
+      <span class="rv-count" id="ledCount">${n < LEDGER_REASON_MIN ? `${n} / ${LEDGER_REASON_MIN} characters minimum` : `${n} characters`}</span>
+      <button class="btn-sm" type="button" id="ledCancel"${st.busy ? " disabled" : ""}>Cancel</button>
+      <button class="solid-btn" type="submit" id="ledSubmit"${st.busy || n < LEDGER_REASON_MIN ? " disabled" : ""}>${esc(st.busy ? "Recording…" : "Record outcome")}</button>
+    </div>
+  </form>`;
+}
+/* The body of POST .../ledger/{entry_id}, or the reason it cannot be sent. */
+function ledgerBody(outcome, reason, refsText){
+  const o = String(outcome || "");
+  if(!LEDGER_OUTCOMES.includes(o)) return {error:"Choose an outcome."};
+  const r = String(reason || "").trim();
+  if(r.length < LEDGER_REASON_MIN) return {error:`A reason of at least ${LEDGER_REASON_MIN} characters is required.`};
+  if(r.length > LEDGER_REASON_MAX) return {error:`At most ${LEDGER_REASON_MAX} characters in the reason.`};
+  const refs = [];
+  String(refsText || "").split(/[\s,;]+/).map(x => x.trim()).filter(Boolean)
+    .forEach(x => { if(!refs.includes(x)) refs.push(x); });
+  const bad = refs.filter(x => !/^E-[A-Za-z0-9_-]{1,36}$/.test(x));
+  if(bad.length) return {error:`Not an evidence id: ${bad.join(", ")}. Evidence ids look like E-0012.`};
+  if(refs.length > AF_MAX.refs) return {error:`At most ${AF_MAX.refs} evidence ids.`};
+  const body = {outcome:o, reason:r};
+  if(refs.length) body.evidence_refs = refs;
+  return {body};
+}
+function ledgerHtml(){
+  const L = _ledger;
+  if(!sessionId) return `<p class="led-empty">Open a project to see its call sites.</p>`;
+  if(L.error && !L.data) return apiErrorHtml("Call-site outcomes could not be loaded.", L.error);
+  if(!L.data) return `<p class="led-empty" role="status">Loading call-site outcomes…</p>`;
+  const entries = Array.isArray(L.data.entries) ? L.data.entries.filter(e => e && e.id) : [];
+  const queue = Array.isArray(L.data.runtime_queue) ? L.data.runtime_queue.filter(e => e && e.id) : [];
+  const counts = ledgerCounts(L.data);
+  const total = (L.data.summary && Number(L.data.summary.total)) || entries.length;
+  const shown = entries.filter(e => ledgerMatches(e, L.filter));
+  const f = L.filter;
+  let html = "";
+  if(L.error) html += apiErrorHtml("The last refresh failed; this is the previous answer.", L.error);
+  const block = ledgerBlock(L.data);
+  const modelOnly = ledgerModelSettled(entries);
+  html += `<section class="led-queue${queue.length ? "" : " led-queue-empty"}" aria-labelledby="ledQueueH">
+    <div class="led-head"><h3 class="leads-h" id="ledQueueH">Runtime queue <span class="cf-h-n${queue.length ? " led-n-gate" : ""}">${queue.length}</span></h3>
+    <p class="leads-sub">${queue.length
+      ? "Call sites that need a debugger run before they can be settled: marked as needing runtime, or open under a high or critical finding not confirmed at runtime. The exploitability phase is done when this queue is empty."
+      : "Nothing waits for a runtime check."}</p></div>
+    ${queue.length && block ? `<p class="led-block" role="note"><span class="led-block-k">Blocked for the whole project</span> ${esc(block)} Each item below waits on this: lift the block and run the checks, or record a blocked outcome with this reason.</p>` : ""}
+    ${queue.length ? `<ul class="led-q">${queue.map(ledgerQueueRowHtml).join("")}</ul>` : ""}
+  </section>`;
+  if(modelOnly.length){
+    html += `<section class="led-model" aria-labelledby="ledModelH">
+      <div class="led-head"><h3 class="leads-h" id="ledModelH">High and critical, settled by the AI model only <span class="cf-h-n">${modelOnly.length}</span></h3>
+      <p class="leads-sub">No analyst has looked at these outcomes. The report says so; confirm each one, or record your own with a reason.</p></div>
+      <ul class="led-q">${modelOnly.map(ledgerQueueRowHtml).join("")}</ul>
+    </section>`;
+  }
+  html += `<div class="led-counts" role="group" aria-label="Filter by outcome">
+    <span class="led-total"><strong class="mono">${total}</strong> entr${total === 1 ? "y" : "ies"}</span>
+    ${LEDGER_OUTCOMES.map(o => `<button class="led-count" type="button" data-led-outcome="${o}" aria-pressed="${f.outcome === o ? "true" : "false"}">`
+      + `${ledgerOutcomeHtml(o)}<span class="mono">${counts[o]}</span></button>`).join("")}
+  </div>`;
+  html += `<div class="f-filters led-filters">
+    <input id="ledSearch" class="field-in" type="search" placeholder="Filter by api, address, function, finding or reason" aria-label="Filter call sites" value="${esc(f.q)}">
+    <select id="ledOutcomeFilter" class="tm-select" aria-label="Outcome filter"><option value="">All outcomes</option>
+      ${LEDGER_OUTCOMES.map(o => `<option value="${o}"${f.outcome === o ? " selected" : ""}>${esc(LEDGER_LABEL[o])}</option>`).join("")}</select>
+    <select id="ledByFilter" class="tm-select" aria-label="Decided by filter"><option value="">Decided by anyone</option>
+      ${[["analyst","an analyst"],["llm","the AI model"],["engine","the engine"],["none","not decided"]].map(([k, l]) => `<option value="${k}"${f.by === k ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>
+    <button class="btn-sm" type="button" id="ledRefresh">Refresh</button>
+    <span class="led-shown" role="status" aria-live="polite">${shown.length === entries.length ? "" : `showing ${shown.length} of ${entries.length}`}</span>
+  </div>`;
+  if(!entries.length){
+    html += `<p class="led-empty">No call site or lead recorded yet. Located call sites and high or critical leads appear here once the static pass or the xref job has run.</p>`;
+  }else if(!shown.length){
+    html += `<p class="led-empty">No entry matches these filters.</p>`;
+  }else{
+    html += `<div class="tbl-wrap led-wrap"><table class="data-tbl led-tbl">
+      <caption class="sr-only">Call sites and leads with their outcomes</caption>
+      <thead><tr><th scope="col">Sev</th><th scope="col">API</th><th scope="col">Address</th><th scope="col">Function</th>
+        <th scope="col">Finding</th><th scope="col">Outcome</th><th scope="col">Reason</th><th scope="col">Decided by</th>
+        <th scope="col"><span class="sr-only">Action</span></th></tr></thead>
+      <tbody>${shown.map(ledgerRowHtml).join("")}</tbody></table></div>`;
+  }
+  const omitted = Number(L.data.summary && L.data.summary.omitted) || 0;
+  if(omitted) html += `<p class="led-empty">${omitted} more entr${omitted === 1 ? "y is" : "ies are"} not listed: the ledger lists the queued entries first, up to its limit.</p>`;
+  html += `<p class="leads-msg" role="status" aria-live="polite">${esc(L.msg || "")}</p>`;
+  return html;
+}
+/* Why nothing in this project can be checked at runtime (a static project, no runtime tool, the
+   operator's denial, the target-state gate), or "". Every queued item carries the same block;
+   it is said once. */
+function ledgerBlock(data){
+  const s = data && data.summary && typeof data.summary.blocked === "string" ? data.summary.blocked : "";
+  if(s) return s;
+  const q = (data && Array.isArray(data.runtime_queue)) ? data.runtime_queue : [];
+  const hit = q.find(e => e && typeof e.blocked === "string" && e.blocked);
+  return hit ? hit.blocked : "";
+}
+/* HIGH and CRITICAL entries whose outcome only the AI model decided (`decided_by` "llm", settled:
+   not open, not waiting for runtime). The ledger payload carries no list of its own; derived
+   from the entries it lists. */
+function ledgerModelSettled(entries){
+  return (entries || []).filter(e => e && e.decided_by === "llm"
+    && ["HIGH", "CRITICAL"].includes(String(e.severity || "").toUpperCase())
+    && !["open", "needs_runtime"].includes(e.outcome));
+}
+function renderLedger(){
+  const box = $("#ledgerBody"); if(!box) return;
+  const L = _ledger;
+  const n = $("#ledgerCount");
+  if(n){
+    const q = L.data && Array.isArray(L.data.runtime_queue) ? L.data.runtime_queue.length : 0;
+    const total = L.data ? ((L.data.summary && Number(L.data.summary.total)) || (L.data.entries || []).length) : 0;
+    n.hidden = !L.data;
+    n.textContent = q ? `${total} · ${q} runtime` : String(total);
+    n.classList.toggle("f-tab-attn", q > 0);
+  }
+  const keep = document.activeElement && box.contains(document.activeElement) ? document.activeElement.id : "";
+  box.innerHTML = ledgerHtml();
+  bindLedger(box);
+  if(keep){ const el = box.querySelector("#" + CSS.escape(keep)); if(el){ el.focus(); if(el.id === "ledSearch" && el.setSelectionRange){ const v = el.value.length; el.setSelectionRange(v, v); } } }
+}
+let _ledgerTimer = null;
+/* A finding, a settled call site or the end of a turn: the ledger is read again, now when its tab
+   is on screen, else the next time it is shown. */
+function staleLedger(){
+  if(_ledger.forSession !== sessionId || !_ledger.data) return;
+  _ledger.stale = true;
+  const view = $("#view-findings");
+  if(_findingsTab === "ledger" && view && view.classList.contains("active")){
+    clearTimeout(_ledgerTimer);
+    _ledgerTimer = setTimeout(() => loadLedger(false), 800);
+  }
+}
+async function loadLedger(force){
+  if(!sessionId) return;
+  const pid = sessionId;
+  if(!force && _ledger.forSession === pid && ((_ledger.data && !_ledger.stale) || _ledger.loading)) return;
+  if(_ledger.forSession !== pid) _ledger = {forSession:pid, data:null, error:null, loading:false,
+    filter:{q:"", outcome:"", by:""}, form:null, msg:""};
+  _ledger.loading = true;
+  renderLedger();
+  try{
+    const r = await api(`/api/projects/${pid}/ledger`);
+    if(_ledger.forSession !== pid) return;
+    _ledger.data = r || {entries:[], runtime_queue:[], summary:{}};
+    _ledger.error = null; _ledger.stale = false;
+  }catch(e){
+    if(_ledger.forSession !== pid) return;
+    _ledger.error = e;
+  }
+  _ledger.loading = false;
+  renderLedger();
+}
+function resetLedger(){
+  _ledger = {forSession:null, data:null, error:null, loading:false, filter:{q:"", outcome:"", by:""}, form:null, msg:""};
+  renderLedger();
+}
+function ledgerEntry(id){
+  const d = _ledger.data || {};
+  return (d.entries || []).find(e => e && e.id === id) || (d.runtime_queue || []).find(e => e && e.id === id) || null;
+}
+function bindLedger(box){
+  const L = _ledger;
+  const search = box.querySelector("#ledSearch");
+  if(search) search.addEventListener("input", () => { L.filter.q = search.value; renderLedger(); });
+  const of = box.querySelector("#ledOutcomeFilter");
+  if(of) of.addEventListener("change", () => { L.filter.outcome = of.value; renderLedger(); });
+  const bf = box.querySelector("#ledByFilter");
+  if(bf) bf.addEventListener("change", () => { L.filter.by = bf.value; renderLedger(); });
+  const rf = box.querySelector("#ledRefresh");
+  if(rf) rf.onclick = () => loadLedger(true);
+  box.querySelectorAll("[data-led-outcome]").forEach(b => { b.onclick = () => {
+    L.filter.outcome = L.filter.outcome === b.dataset.ledOutcome ? "" : b.dataset.ledOutcome;
+    renderLedger();
+    const again = box.querySelector(`[data-led-outcome="${b.dataset.ledOutcome}"]`); if(again) again.focus();
+  }; });
+  box.querySelectorAll("[data-led-finding]").forEach(b => { b.onclick = () => openFindingRef({id:b.dataset.ledFinding}, "evidence", false); });
+  box.querySelectorAll("[data-led-set]").forEach(b => { b.onclick = () => {
+    const id = b.dataset.ledSet, where = b.dataset.ledWhere;
+    if(L.form && L.form.id === id && L.form.where === where){ L.form = null; renderLedger(); return; }
+    const e = ledgerEntry(id); if(!e) return;
+    L.form = {id, where, outcome:e.outcome || "open", reason:"", refs:"", busy:false, error:""};
+    L.msg = "";
+    renderLedger();
+    const sel = box.querySelector("#ledOutcome"); if(sel) sel.focus();
+  }; });
+  const form = box.querySelector("#ledForm");
+  if(!form || !L.form) return;
+  const st = L.form;
+  const reason = form.querySelector("#ledReason"), refs = form.querySelector("#ledRefs"), sel = form.querySelector("#ledOutcome");
+  if(sel) sel.addEventListener("change", () => { st.outcome = sel.value; });
+  if(refs) refs.addEventListener("input", () => { st.refs = refs.value; });
+  if(reason) reason.addEventListener("input", () => {
+    st.reason = reason.value;
+    const n = reason.value.trim().length;
+    const c = form.querySelector("#ledCount"); if(c) c.textContent = n < LEDGER_REASON_MIN ? `${n} / ${LEDGER_REASON_MIN} characters minimum` : `${n} characters`;
+    const s = form.querySelector("#ledSubmit"); if(s) s.disabled = n < LEDGER_REASON_MIN || st.busy;
+  });
+  form.addEventListener("keydown", (e) => {
+    if(e.key === "Enter" && (e.ctrlKey || e.metaKey)){ e.preventDefault(); submitLedgerOutcome(); }
+    if(e.key === "Escape"){ e.preventDefault(); e.stopPropagation(); L.form = null; renderLedger(); }
+  });
+  form.addEventListener("submit", (e) => { e.preventDefault(); submitLedgerOutcome(); });
+  const cancel = form.querySelector("#ledCancel");
+  if(cancel) cancel.onclick = () => { const id = st.id; L.form = null; renderLedger();
+    const b = box.querySelector(`[data-led-set="${CSS.escape(id)}"]`); if(b) b.focus(); };
+}
+async function submitLedgerOutcome(){
+  const L = _ledger, st = L.form;
+  if(!st || st.busy) return;
+  const built = ledgerBody(st.outcome, st.reason, st.refs);
+  if(built.error){ st.error = built.error; renderLedger(); return; }
+  const pid = L.forSession, id = st.id;
+  st.busy = true; st.error = ""; renderLedger();
+  try{
+    const entry = await api(`/api/projects/${pid}/ledger/${encodeURIComponent(id)}`, {json:built.body});
+    if(_ledger !== L || L.form !== st) return;
+    L.form = null;
+    L.msg = `${id}: outcome recorded as ${LEDGER_LABEL[(entry && entry.outcome) || built.body.outcome] || built.body.outcome}.`;
+    await loadLedger(true);
+    const b = $("#ledgerBody") && $("#ledgerBody").querySelector(`[data-led-set="${CSS.escape(id)}"]`); if(b) b.focus();
+  }catch(e){
+    if(_ledger !== L || L.form !== st) return;
+    st.busy = false;
+    st.error = e instanceof ApiError && e.status === 422
+      ? "The server refused this outcome: " + (e.message || "not valid for this entry.")
+      : e instanceof ApiError && (e.code === "project_busy" || e.status === 409)
+        ? "The agent is working on this project. Try again when the turn ends."
+      : e instanceof ApiError && e.status === 404
+        ? "This entry is no longer in the ledger. Refresh the list."
+        : e instanceof ApiError && e.code === "session_required" ? apiErrorText(e)
+        : "Not recorded: " + apiErrorText(e);
+    renderLedger();
+  }
+}
+
+/* ---------- the Findings area's two tabs ----------
+   "Findings" (the list) and "Call-site outcomes" (the ledger). Arrow keys move between the tabs,
+   as in any tab list; the ledger is read the first time its tab is shown. */
+let _findingsTab = "list";
+function showFindingsTab(name, focus){
+  _findingsTab = name === "ledger" ? "ledger" : "list";
+  [["list", "#fTabList", "#fPanelList"], ["ledger", "#fTabLedger", "#fPanelLedger"]].forEach(([k, tab, panel]) => {
+    const t = $(tab), p = $(panel), on = k === _findingsTab;
+    if(t){ t.setAttribute("aria-selected", on ? "true" : "false"); t.tabIndex = on ? 0 : -1; if(on && focus) t.focus(); }
+    if(p) p.hidden = !on;
+  });
+  if(_findingsTab === "ledger") loadLedger(false);
+}
+{
+  const tabs = [$("#fTabList"), $("#fTabLedger")].filter(Boolean);
+  tabs.forEach((t, i) => {
+    t.addEventListener("click", () => showFindingsTab(t.id === "fTabLedger" ? "ledger" : "list"));
+    t.addEventListener("keydown", (e) => {
+      let j = null;
+      if(e.key === "ArrowRight") j = (i + 1) % tabs.length;
+      else if(e.key === "ArrowLeft") j = (i - 1 + tabs.length) % tabs.length;
+      else if(e.key === "Home") j = 0;
+      else if(e.key === "End") j = tabs.length - 1;
+      if(j == null) return;
+      e.preventDefault();
+      showFindingsTab(tabs[j].id === "fTabLedger" ? "ledger" : "list", true);
+    });
+  });
+  const nf = $("#newFinding");
+  if(nf) nf.addEventListener("click", () => openFindingForm(null));
+  const close = $("#closeFindingForm");
+  if(close) close.addEventListener("click", () => closeModal($("#findingFormModal")));
+  /* "n" in the Findings view opens the form, as long as nothing else has the keyboard. */
+  document.addEventListener("keydown", (e) => {
+    if(e.key !== "n" || e.ctrlKey || e.metaKey || e.altKey) return;
+    const view = $("#view-findings");
+    if(!view || !view.classList.contains("active")) return;
+    if(document.querySelector(".modal:not([hidden])") || ($("#palette") && !$("#palette").hidden)) return;
+    const t = e.target;
+    if(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;
+    e.preventDefault();
+    openFindingForm(null);
+  });
+}
+
 /* ---------- SSE ---------- */
 function handle(e){
   // After a reload, the stream replays what it held: role events already in the restored run
@@ -4421,7 +5356,7 @@ function handle(e){
     case "ctx_warning": addNote(`Context at ${Math.round(e.pct*100)}% of ${e.ctx} tokens — truncation is possible.`,"warn",true); break;
     // A new or changed finding, or new evidence, changes the engine's review: the next case file
     // asks the validator again instead of showing the verdict it read before.
-    case "finding": staleFindingAux(); runFinding(e); addFinding(e.finding||{});
+    case "finding": staleFindingAux(); if(typeof staleLedger==="function") staleLedger(); runFinding(e); addFinding(e.finding||{});
       if(typeof refreshReadinessViews==="function") refreshReadinessViews(1500); break;
     case "evidence": if(e.evidence){ staleFindingAux(); evidenceData.push(e.evidence); setEcount(evidenceData.length); syncCitedBy(); if($("#view-evidence").classList.contains("active")) renderEvidence($("#evSearch")?$("#evSearch").value:""); } break;
     case "usage": renderUsage(e.summary, e.last); break;
@@ -4437,6 +5372,8 @@ function handle(e){
       if(toolReplayed(e)) break;
       addTool(e); break; }
     case "tool_result": {
+      // settle_callsite changed an outcome: the ledger is read again.
+      if(/settle_callsite$/.test(String(e.tool||"")) && typeof staleLedger==="function") staleLedger();
       const own=toolCardFor(e, false);
       if(e.meta){ if(e.tool==="delegate") runDelegateResult(e); else if(own) toolFill(own, e); break; }
       if(!own && toolReplayed(e)) break;
@@ -4472,7 +5409,7 @@ function handle(e){
       if(replayBefore(e) && replayTake(replaySeen.user, e.text)) break;
       addMsg("user",e.text);
       break; }
-    case "done": endAssistant(); runClose("ended"); decisionsTurnOver(false, eventTime(e)); setIdle(); break;
+    case "done": if(typeof staleLedger==="function") staleLedger(); endAssistant(); runClose("ended"); decisionsTurnOver(false, eventTime(e)); setIdle(); break;
   }
 }
 /* A pause has two kinds (W2-12): the process ended and must be reloaded, or the operator must do
