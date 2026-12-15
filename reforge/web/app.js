@@ -165,6 +165,7 @@ class ApiError extends Error {
     this.method = method;
     // The path only: a query string can carry a token or a filter, and this text is shown.
     this.path = String(path || "").split(/[?#]/)[0];
+    this.details = [];             // a 422's messages, one each (api() fills it)
   }
 }
 async function api(path, init){
@@ -191,12 +192,16 @@ async function api(path, init){
     const env = body && typeof body.error === "object" && body.error ? body.error : {};
     // `detail`: a route's own sentence (422 `{"detail": msg}`), or the request validator's list.
     const detail = body ? body.detail : null;
-    const message = env.message || (typeof detail === "string" ? detail
+    // Each message on its own (a form lists a 422's messages one per line), and joined.
+    const details = typeof detail === "string" ? (detail ? [detail] : [])
       : Array.isArray(detail) ? detail.map(d => d && typeof d === "object"
           ? [Array.isArray(d.loc) ? d.loc[d.loc.length - 1] : "", d.msg || ""].filter(Boolean).join(": ")
-          : String(d)).filter(Boolean).join("; ")
-      : "") || r.statusText;
-    throw apiProblem(new ApiError(r.status, env.code || "", message, method, path));
+          : String(d ?? "")).filter(Boolean)
+      : [];
+    const message = env.message || details.join("; ") || r.statusText;
+    const err = new ApiError(r.status, env.code || "", message, method, path);
+    err.details = details;
+    throw apiProblem(err);
   }
   if(!parsed) throw apiProblem(new ApiError(r.status, "unreadable_answer", "the answer is not JSON", method, path));
   return body;
@@ -581,6 +586,12 @@ function usageWho(provider, model){
   return m ? `${label} · ${m}` : label;
 }
 function usageNum(v){ const n=Number(v); return Number.isFinite(n) && n>0 ? Math.floor(n) : 0; }
+/* The model a fallback replaced, as "provider:model" (a usage row's `fallback_from`, a string or
+   {provider, model}), cleaned like any recorded name; "" when there is none. */
+function usageFallbackFrom(v){
+  const s=typeof v==="string" ? v : v && typeof v==="object" ? [v.provider, v.model].filter(Boolean).join(":") : "";
+  return String(s).replace(/[^A-Za-z0-9_.:\/@+-]/g, "").slice(0, 160);
+}
 function usageCalls(n){ return `${n} call${n===1?"":"s"}`; }
 /* The `models` of a usage summary in words: one alone, else each with its calls. */
 function usageModelsText(models){
@@ -646,6 +657,10 @@ function costBadgeParts(summary, configured){
 function renderCostBadge(){
   const badge = $("#costBadge"); if(!badge) return;
   const b=costBadgeParts(usageLast, usageConfigured);
+  // Before any call the badge would name the configured model, which the model chip already
+  // shows (batch 24): it waits for a call, and then says who answered and what it cost.
+  const chip=$("#modelChip");
+  if(!usageNum(usageLast.calls) && chip && !chip.hidden) b.hidden=true;
   badge.hidden=b.hidden;
   if(b.hidden){ const p=$("#usagePanel"); if(p) p.hidden=true; return; }
   badge.innerHTML = `<span class="cost-who">${esc(b.text)}</span>` + (b.cost ? `&nbsp;<b>${esc(b.cost)}</b>` : "");
@@ -694,6 +709,14 @@ function toggleUsagePanel(open){
 function renderUsage(summary, last){
   usageLast = summary || {};
   renderCostBadge();
+  // A call its fallback answered (D4): said once, and marked on the running role's block.
+  const fbFrom = last && last.fallback_from ? usageFallbackFrom(last.fallback_from) : "";
+  if(fbFrom){
+    addNote(`Fallback used: ${fbFrom} failed; ${usageWho(last.provider, last.model)} answered.`);
+    if(typeof runLive!=="undefined" && runLive && last.role && runLive.role===String(last.role)){
+      runLive.fbLive=fbFrom; runPaint(runLive);
+    }
+  }
   if(last && last.estimated_cost_usd!=null){
     const nf = "en-US";
     const u=last.usage||{};
@@ -792,6 +815,7 @@ async function boot(){
   // A refused or failed status call is announced by api(); the projects still load.
   try{
     const st = await api("/api/status");
+    if(typeof mbStatusProfile!=="undefined") mbStatusProfile=String(st.operating_profile||"");
     renderModel(st.provider, st.model);
     renderSafety(st.safety_mode);
     renderLlmBanner(st);
@@ -830,6 +854,8 @@ function renderModel(provider, model){
   $("#model").innerHTML = `<span class="pill">${esc(provider)}</span>${esc(m)}`;
   usageConfigured = {provider:String(provider||""), model:m};
   renderCostBadge();
+  // "inherit" ends at the install's model: the chip names it when nothing binds the lead.
+  if(typeof renderModelChip==="function") renderModelChip();
 }
 /* Every way a turn can end goes through here: "done", "error", "stopped", a refused POST, and a
    stream that reconnects to a server with no turn running (a restart mid-turn left the bar on
@@ -1159,6 +1185,7 @@ function runCreate(o){
       `<span class="run-chev">${icon("chevron-right")}</span>`+
       `<span class="run-role">${esc(label.name)}</span>`+
       (label.given ? `<span class="run-given">“${esc(label.given)}”</span>` : "")+
+      `<span class="egress-badge run-class" hidden></span><span class="run-fb" hidden></span>`+
       `<span class="run-meta"></span><span class="run-found" hidden></span></button>`+
     `<p class="run-usage" hidden></p>`+
     `<div class="run-brief" hidden><div class="run-label">Task from the lead`+
@@ -1172,7 +1199,7 @@ function runCreate(o){
   const run={el, role:String(o.role ?? ""), name:label.name, call:o.call ? String(o.call) : "",
     status:o.status||"running", resume:!!o.resume, tools:o.restored ? null : 0, found:0,
     foundOwn:true, duration:null, budget:false, summary:null, endText:"", waiting:false, usage:null,
-    lastCard:null, brief:""};
+    fbLive:"", lastCard:null, brief:""};
   el.__run=run;
   el.querySelector(".run-head").addEventListener("click", ()=>runSetOpen(run, el.querySelector(".run-body").hidden));
   el.querySelector(".run-more").addEventListener("click", ()=>{
@@ -1237,6 +1264,15 @@ function runPaint(run){
   const usage=el.querySelector(".run-usage");
   usage.hidden=!run.usage;
   usage.textContent=run.usage ? runUsageText(run.usage) : "";
+  // Where the role's model ran (local, lab, cloud) and whether its fallback answered (batch 24).
+  const bind=runBinding(run.usage, typeof mbRoleBinding==="function" ? mbRoleBinding(run.role) : null, run.fbLive);
+  const cls=el.querySelector(".run-class");
+  cls.hidden=!bind.cls; cls.textContent=bind.cls; cls.dataset.class=bind.cls;
+  cls.title=bind.cls ? `Egress class of the model this role ran on: ${bind.cls}` : "";
+  const fb=el.querySelector(".run-fb");
+  fb.hidden=!bind.fallback; fb.textContent=bind.fallback ? "fallback used" : "";
+  fb.title=bind.fallback ? (bind.from ? `${bind.from} failed; the role's fallback model answered.`
+    : "The role's model failed; its fallback model answered.") : "";
   const live=el.querySelector(".run-live");
   if(run.status!=="running"){ live.hidden=true; live.textContent=""; }
   const res=el.querySelector(".run-result");
@@ -1388,6 +1424,26 @@ function runUsageText(r){
   return [usageModelsText(r.models), `${n(calls)} model call${calls===1?"":"s"}`,
     `${n(r.input_tokens)} in / ${n(r.output_tokens)} out / ${n(r.cache_creation_input_tokens)} written / `+
     `${n(r.cache_read_input_tokens)} read cache tokens`, usageCostText(r)].join(" · ");
+}
+/* The egress class a role's model ran in and whether its fallback answered, from its report:
+   the report's own class first, then the server's binding for the role when it names a model
+   the report lists, then "cloud" when every call went to a cloud provider. A local model whose
+   host is not known gets no badge rather than a guess between local and lab. A usage row with
+   `fallback_from` (D4) marks the fallback, live (`live`) or in the report. */
+const RUN_CLASSES = {local:1, lab:1, cloud:1};
+function runBinding(r, binding, live){
+  r=r && typeof r==="object" ? r : {};
+  const models=Array.isArray(r.models) ? r.models.filter(m=>m && typeof m==="object") : [];
+  const last=models[models.length-1] || {};
+  let cls=[r.class, r.binding && r.binding.class, last.class].find(c=>typeof c==="string" && RUN_CLASSES[c]) || "";
+  if(!cls && binding && RUN_CLASSES[binding.class]
+     && models.some(m=>m.provider===binding.provider && m.model===binding.model)) cls=binding.class;
+  if(!cls && models.length && models.every(m=>m.provider==="anthropic" || m.provider==="openrouter")) cls="cloud";
+  const fb=[r.fallback_from, ...models.map(m=>m.fallback_from)].find(v=>v && (typeof v==="string" || typeof v==="object"));
+  let from=typeof fb==="string" ? fb : fb ? [fb.provider, fb.model].filter(Boolean).join(":") : "";
+  if(!fb && live) from=String(live);
+  from=String(from).replace(/[^A-Za-z0-9_.:\/@+-]/g, "").slice(0, 160);
+  return {cls, fallback:!!(fb || live), from};
 }
 /* The running role ended without its report: the turn was stopped, failed or ended. */
 function runClose(why){
@@ -6191,6 +6247,7 @@ function deselectProject(err){
     try{ r(); }catch(e){ /* a view that cannot render empty keeps its markup */ }
   }
   $("#activeProj").textContent="—"; $("#targetPath").value=""; targetName="";
+  if(typeof refreshModelChip==="function") refreshModelChip(null);
   const rp=$("#railProj"); if(rp) rp.value="";
   for(const id of ["#assessmentBody","#postureBody","#reportsBody"]){
     const box=$(id); if(box) box.innerHTML=err ? apiErrorHtml("No project is open.", err) : "";
@@ -6295,6 +6352,8 @@ async function openProject(id){
   importsData = p.static_imports||[]; importsShown=IMPORTS_PAGE; setCount("#icount",importsData.length);
   artifactsData = p.artifacts||[]; setCount("#acount",artifactsData.length||"");
   renderUsage(p.usage_summary || {});
+  // The project's egress profile and the lead's model, in the top bar (batch 24).
+  if(typeof refreshModelChip==="function") refreshModelChip(id);
   // The global search index is a snapshot of one project: drop it so a search never returns
   // findings belonging to the project the operator just left.
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
@@ -6624,6 +6683,694 @@ $("#dlTemplate").addEventListener("click",async()=>{
 });
 $("#closeReport").addEventListener("click",()=>$("#reportModal").hidden=true);
 $("#closeFinding").addEventListener("click",()=>$("#findingModal").hidden=true);
+
+/* ---------- team & models (batch 24, ADR 0009) ----------
+   Which model each role runs on, for the install (POST /api/settings with role_models and
+   role_fallbacks) and, when a project is open, for that project (PUT .../model_settings). The
+   server validates every save and decides each model's egress class from its endpoint: the
+   class shown before a save is marked provisional, and the server's 422 messages are listed
+   as they came. Only a fallback in the same family is offered (D4); the server is the judge.
+   Opened from Settings, from the model chip in the top bar and from the command palette. */
+const MB_PROVIDERS = ["inherit", "local", "anthropic", "openrouter"];
+const MB_FAMILY = {local:"local", anthropic:"cloud", openrouter:"cloud"};
+const MB_LABEL = {inherit:"inherit", none:"no fallback", local:"local", anthropic:"Anthropic", openrouter:"OpenRouter"};
+const MB_MODEL_MAX = 120;
+const MB_MODEL_RE = /^[A-Za-z0-9._:\/@+-]{1,120}$/;
+const MB_PROFILES = ["offline_deterministic", "local_only", "hybrid", "frontier"];
+const MB_PROFILE_SHORT = {offline_deterministic:"offline", local_only:"local", hybrid:"hybrid", frontier:"cloud"};
+const MB_PROFILE_TEXT = {
+  offline_deterministic:"no model is called",
+  local_only:"models on this machine or a declared lab host only",
+  hybrid:"cloud models get redacted context; decompiled code stays local",
+  frontier:"cloud models allowed, every request recorded"};
+const MB_CLASSES = {local:1, lab:1, cloud:1};
+const MB_OVERRIDE_FIELDS = ["operating_profile", "role_models", "role_fallbacks"];
+const MB_CODE_WARNING = "reads code and runs on a cloud model: under hybrid it will not see decompiler or disassembly output.";
+let _mb = null;
+/* The top-bar chip: the open project's model settings (null: none open, or not served). */
+let mbChipState = {pid:null, ms:null};
+let mbStatusProfile = "";
+let mbRoles = [];
+
+/* A reference ("inherit", "local:<model>", "anthropic:<model>", "openrouter:<model>") as
+   {provider, model}; null when it is none of these. */
+function mbParse(ref){
+  const s = String(ref ?? "").trim();
+  if(!s || s === "inherit") return {provider:"inherit", model:""};
+  const i = s.indexOf(":");
+  if(i < 1) return null;
+  const provider = s.slice(0, i), model = s.slice(i + 1);
+  if(!MB_FAMILY[provider] || !MB_MODEL_RE.test(model)) return null;
+  return {provider, model};
+}
+function mbRef(provider, model){
+  return MB_FAMILY[provider] ? `${provider}:${String(model ?? "").trim()}` : "inherit";
+}
+function mbFamily(provider){ return MB_FAMILY[provider] || ""; }
+/* The model field's own rule, as the server's grammar: 1-120 of letters, digits and . _ : / @ + -. */
+function mbModelError(provider, model){
+  if(!MB_FAMILY[provider]) return "";
+  const m = String(model ?? "").trim();
+  if(!m) return "Enter the model name.";
+  if(m.length > MB_MODEL_MAX) return `At most ${MB_MODEL_MAX} characters (${m.length} now).`;
+  if(!MB_MODEL_RE.test(m)) return "Letters, digits and . _ : / @ + - only, no spaces.";
+  return "";
+}
+/* The fallback providers offered for a primary of `family`: none, or the same family only (D4).
+   A stored fallback of the other family is kept in the list, so it is seen and can be changed. */
+function mbFallbackOptions(family, current){
+  const opts = family === "local" ? ["none", "local"]
+    : family === "cloud" ? ["none", "anthropic", "openrouter"] : ["none"];
+  if(current && current !== "none" && !opts.includes(current)) opts.push(current);
+  return opts;
+}
+function mbOwn(o, key){
+  return o && typeof o === "object" && Object.prototype.hasOwnProperty.call(o, key) ? o[key] : undefined;
+}
+/* One row's editor state from stored maps. A stored value that cannot be read shows as inherit
+   (or no fallback) and says so. */
+function mbRowFrom(models, fallbacks, key){
+  const rawM = mbOwn(models, key), rawF = mbOwn(fallbacks, key);
+  const p = rawM == null ? {provider:"inherit", model:""} : mbParse(rawM);
+  const f = rawF == null ? null : mbParse(rawF);
+  const row = {provider:p ? p.provider : "inherit", model:p ? p.model : "", fb:"none", fbModel:"", unread:[]};
+  if(!p) row.unread.push("model");
+  if(f && f.provider !== "inherit"){ row.fb = f.provider; row.fbModel = f.model; }
+  else if(rawF != null && !f) row.unread.push("fallback");
+  return row;
+}
+function mbCopyRow(r){ return {provider:r.provider, model:r.model, fb:r.fb, fbModel:r.fbModel, unread:[]}; }
+/* The install's single model, which "inherit" ends at. */
+function mbSingle(settings){
+  const s = settings || {};
+  const provider = String(s.provider_resolved || "");
+  const model = provider === "local" ? s.local_model : provider === "anthropic" ? s.anthropic_model
+    : provider === "openrouter" ? s.openrouter_model : "";
+  return {provider, model:String(model || "")};
+}
+/* The model a row really uses: its own, else "*", else the install's single model. */
+function mbPrimary(rows, key, single){
+  const own = rows[key];
+  if(own && MB_FAMILY[own.provider]) return {provider:own.provider, model:String(own.model || "").trim(), via:key};
+  const d = rows["*"];
+  if(key !== "*" && d && MB_FAMILY[d.provider]) return {provider:d.provider, model:String(d.model || "").trim(), via:"*"};
+  const s = single || {};
+  return {provider:String(s.provider || ""), model:String(s.model || ""), via:"install"};
+}
+/* The class badge: the server's class when its binding names this model, else provisional
+   (cloud for a cloud provider, "local or lab" for a local one: the endpoint decides). */
+function mbClass(provider, model, binding){
+  if(!MB_FAMILY[provider]) return {cls:"", text:"no model", sure:true,
+    title:"No model: the install has no provider, or the profile calls none."};
+  const m = String(model || "").trim();
+  if(binding && binding.provider === provider && String(binding.model || "") === m && MB_CLASSES[binding.class])
+    return {cls:binding.class, text:binding.class, sure:true,
+      title:`${binding.class}: decided by the server from the endpoint.`};
+  return MB_FAMILY[provider] === "cloud"
+    ? {cls:"cloud", text:"cloud", sure:false, title:"Provisional: the server decides the class from the endpoint when you save."}
+    : {cls:"local", text:"local or lab", sure:false, title:"Provisional: local if the endpoint is this machine, lab if it is a declared lab host. The server decides when you save."};
+}
+function mbClassHtml(c){
+  return `<span class="egress-badge${c.sure ? "" : " unsure"}" data-class="${esc(c.cls)}" title="${esc(c.title)}">${esc(c.text)}</span>`;
+}
+/* The server's binding for a role (GET /api/roles), for the class badges. */
+function mbRoleBinding(name){
+  const r = (Array.isArray(mbRoles) ? mbRoles : []).find(x => x && x.name === String(name ?? ""));
+  return r && r.binding && typeof r.binding === "object" ? r.binding : null;
+}
+/* The server's class for a model, from any binding it resolved (the lead's and each role's in
+   model_settings, each role's in GET /api/roles, and their fallbacks). The class depends on the
+   provider's endpoint, not on the role, so any binding naming the same model answers for it. */
+function mbKnownClass(st, provider, model){
+  const m = String(model || "").trim();
+  const all = [st && st.lead, ...((st && st.projRoles) || []).map(r => r && r.binding),
+    ...((st && st.roles) || []).map(r => r && r.binding)].filter(b => b && typeof b === "object");
+  for(const b of [...all, ...all.map(x => x.fallback).filter(f => f && typeof f === "object")]){
+    if(b.provider === provider && String(b.model || "") === m && MB_CLASSES[b.class]) return b;
+  }
+  return null;
+}
+function mbHasOverride(project){
+  return !!(project && typeof project === "object" && MB_OVERRIDE_FIELDS.some(k => project[k] != null));
+}
+function mbProfileOf(o){
+  const v = o && typeof o === "object" ? (o.operating_profile ?? o.profile) : "";
+  return typeof v === "string" ? v : "";
+}
+/* A list of server messages as strings (a message, or {msg} / {message}). */
+function mbList(v){
+  return (Array.isArray(v) ? v : []).map(x => x && typeof x === "object" ? (x.msg || x.message || "") : x)
+    .map(x => String(x ?? "").trim()).filter(Boolean).slice(0, 50);
+}
+/* Fresh screen state from the three answers (any may be missing). */
+function mbFromLoaded(st, settings, roles, ms){
+  st.settings = settings || st.settings || {};
+  const named = (v) => (Array.isArray(v) ? v : []).filter(r => r && typeof r.name === "string");
+  st.ms = ms || null;
+  // model_settings resolves the lead and each role for this project (null without a resolver).
+  st.lead = ms && ms.lead && typeof ms.lead === "object" ? ms.lead : null;
+  st.projRoles = named(ms && ms.roles);
+  if(roles) st.roles = named(roles.roles);
+  if(!st.roles.length && st.projRoles.length) st.roles = st.projRoles;
+  mbRoles = st.projRoles.length ? st.projRoles : st.roles;
+  const inst = ms && ms.install && typeof ms.install === "object" ? ms.install : null;
+  const models = inst && inst.role_models ? inst.role_models : (st.settings.role_models || {});
+  const fallbacks = inst && inst.role_fallbacks ? inst.role_fallbacks : (st.settings.role_fallbacks || {});
+  st.installProfile = mbProfileOf(inst) || String(st.settings.operating_profile || mbStatusProfile || "");
+  st.single = mbSingle(st.settings);
+  const proj = ms && ms.project && typeof ms.project === "object" ? ms.project : null;
+  // Every key the screen shows: the lead, the default, each role, and any key already stored
+  // (a role that is gone keeps its row, so a save never drops a binding unseen).
+  const keys = ["lead", "*", ...st.roles.map(r => r.name)];
+  for(const o of [models, fallbacks, proj && proj.role_models, proj && proj.role_fallbacks]){
+    if(o && typeof o === "object") for(const k of Object.keys(o).sort()) if(!keys.includes(k) && k.length <= 64) keys.push(k);
+  }
+  st.keys = keys;
+  st.install.rows = {};
+  for(const k of keys) st.install.rows[k] = mbRowFrom(models, fallbacks, k);
+  const p = st.project;
+  p.override = mbHasOverride(proj);
+  p.profile = proj && typeof proj.operating_profile === "string" ? proj.operating_profile : "";
+  p.ownModels = !!(proj && proj.role_models != null);
+  p.ownFallbacks = !!(proj && proj.role_fallbacks != null);
+  p.rows = {};
+  for(const k of keys){
+    const own = mbRowFrom(proj && proj.role_models, proj && proj.role_fallbacks, k), base = st.install.rows[k];
+    const r = mbCopyRow(base);
+    if(p.ownModels){ r.provider = own.provider; r.model = own.model; }
+    if(p.ownFallbacks){ r.fb = own.fb; r.fbModel = own.fbModel; }
+    r.unread = own.unread.filter(u => u === "model" ? p.ownModels : p.ownFallbacks);
+    p.rows[k] = r;
+  }
+  st.server = {install:{errors:[], warnings:[]}, project:{errors:mbList(ms && ms.errors), warnings:mbList(ms && ms.warnings)}};
+  // With no project override, the project's messages are the install's.
+  if(ms && !p.override) st.server.install = {errors:mbList(ms.errors), warnings:mbList(ms.warnings)};
+  return st;
+}
+function mbFresh(pid, projectName, tab){
+  return {tab:tab === "project" && pid ? "project" : "install", pid:pid || null,
+    projectName:String(projectName || ""), settings:{}, roles:[], ms:null, lead:null, projRoles:[], keys:["lead", "*"],
+    installProfile:"", single:{provider:"", model:""},
+    install:{rows:{lead:mbRowFrom({}, {}, "lead"), "*":mbRowFrom({}, {}, "*")}, persist:false},
+    project:{override:false, profile:"", ownModels:false, ownFallbacks:false, rows:{}},
+    server:{install:{errors:[], warnings:[]}, project:{errors:[], warnings:[]}},
+    saveError:null, loadErrors:[], loading:true, busy:false, note:"", show:false, dropped:{}};
+}
+/* The rows the open tab shows, and whether each part can be edited there. */
+function mbView(st){
+  if(st.tab !== "project") return {rows:st.install.rows, editModels:true, editFallbacks:true, profile:st.installProfile};
+  const p = st.project, rows = {};
+  for(const k of st.keys){
+    const base = st.install.rows[k] || mbRowFrom({}, {}, k), own = p.rows[k] || mbCopyRow(base);
+    const useM = p.override && p.ownModels, useF = p.override && p.ownFallbacks;
+    rows[k] = {provider:useM ? own.provider : base.provider, model:useM ? own.model : base.model,
+      fb:useF ? own.fb : base.fb, fbModel:useF ? own.fbModel : base.fbModel,
+      unread:[...((useM ? own : base).unread || []).filter(u => u === "model"),
+        ...((useF ? own : base).unread || []).filter(u => u === "fallback")],
+      srcModel:useM ? "project" : "install", srcFallback:useF ? "project" : "install"};
+  }
+  return {rows, editModels:p.override && p.ownModels, editFallbacks:p.override && p.ownFallbacks,
+    profile:(p.override && p.profile) || st.installProfile};
+}
+/* Field errors of the editable parts: {key: {model, fallback}}. */
+function mbFieldErrors(st){
+  const v = mbView(st), out = {};
+  for(const k of st.keys){
+    const r = v.rows[k]; if(!r) continue;
+    const e = {};
+    if(v.editModels){ const m = mbModelError(r.provider, r.model); if(m) e.model = m; }
+    if(v.editFallbacks && r.fb !== "none"){ const f = mbModelError(r.fb, r.fbModel); if(f) e.fallback = f; }
+    if(Object.keys(e).length) out[k] = e;
+  }
+  return out;
+}
+function mbKeyName(k){ return k === "*" ? "* (default)" : k; }
+/* What the owner's rules say about the form as it stands, before the server is asked. Notes,
+   never a block: the server is the judge. */
+function mbChecks(st){
+  const v = mbView(st), profile = v.profile, out = [];
+  const fams = {local:[], cloud:[]}, cloudKeys = [];
+  for(const k of st.keys){
+    const r = v.rows[k]; if(!r) continue;
+    const p = mbPrimary(v.rows, k, st.single), fam = mbFamily(p.provider);
+    if(fam){ fams[fam].push(mbKeyName(k)); if(fam === "cloud") cloudKeys.push(mbKeyName(k)); }
+    const ff = r.fb !== "none" ? mbFamily(r.fb) : "";
+    if(ff){
+      if(!fams[ff].includes(mbKeyName(k) + " fallback")) fams[ff].push(mbKeyName(k) + " fallback");
+      if(ff === "cloud") cloudKeys.push(mbKeyName(k) + " fallback");
+      if(fam && ff !== fam) out.push(`The fallback of ${mbKeyName(k)} is ${ff} but its model is ${fam}: a fallback stays in the same family.`);
+    }
+  }
+  const some = (a) => a.length > 8 ? `${a.slice(0, 8).join(", ")} and ${a.length - 8} more` : a.join(", ");
+  if((profile === "local_only" || profile === "offline_deterministic") && cloudKeys.length)
+    out.push(`The ${profile} profile refuses a cloud model: ${some(cloudKeys)}.`);
+  else if(profile && profile !== "hybrid" && fams.local.length && fams.cloud.length)
+    out.push(`Outside hybrid a run is all local or all cloud. Local: ${some(fams.local)}. Cloud: ${some(fams.cloud)}.`);
+  return out;
+}
+/* The request bodies. Install: the whole maps, with inherit and "no fallback" left out ({} is
+   every role on inherit). Project: the body replaces the whole override, so it carries each
+   field the project sets and nothing else; with none set it is {"clear": true} (or nothing to
+   send when there was no override). */
+function mbMaps(rows, keys){
+  const role_models = {}, role_fallbacks = {};
+  for(const k of keys){
+    const r = rows[k]; if(!r) continue;
+    if(MB_FAMILY[r.provider]) role_models[k] = mbRef(r.provider, r.model);
+    if(MB_FAMILY[r.fb]) role_fallbacks[k] = mbRef(r.fb, r.fbModel);
+  }
+  return {role_models, role_fallbacks};
+}
+function mbInstallBody(st){
+  return {...mbMaps(st.install.rows, st.keys), persist:!!st.install.persist};
+}
+function mbProjectBody(st){
+  const p = st.project, had = st.ms && st.ms.project && typeof st.ms.project === "object" ? st.ms.project : null;
+  const hadAny = mbHasOverride(had);
+  if(!p.override) return hadAny ? {clear:true} : null;
+  const maps = mbMaps(p.rows, st.keys), body = {};
+  if(p.profile) body.operating_profile = p.profile;
+  if(p.ownModels) body.role_models = maps.role_models;
+  if(p.ownFallbacks) body.role_fallbacks = maps.role_fallbacks;
+  if(!Object.keys(body).length) return hadAny ? {clear:true} : null;
+  return body;
+}
+/* A refused save in words: a 422's messages one each, as the server wrote them. */
+function mbSaveError(e){
+  if(!(e instanceof ApiError)) return {head:"Not saved.", items:[String((e && e.message) || e || "unknown error")]};
+  if(e.status === 422 || e.status === 400)
+    return {head:"Not saved: the server refused it.", items:e.details && e.details.length ? e.details : [e.message || "the settings are not valid."]};
+  if(e.status === 403 && e.code !== "session_required")
+    return {head:"Not saved.", items:["Your role cannot change model settings (settings:write)."]};
+  return {head:"Not saved.", items:[apiErrorText(e)]};
+}
+function mbMsgsHtml(kind, head, items, id){
+  const list = mbList(items);
+  if(!list.length) return "";
+  return `<div class="mb-msgs mb-${kind}"${id ? ` id="${id}" tabindex="-1"` : ""}${kind === "err" ? ' role="alert"' : ""}>`+
+    `<strong class="mb-msgs-h">${esc(head)}</strong><ul>${list.map(m => `<li>${esc(m)}</li>`).join("")}</ul></div>`;
+}
+function mbProviderOptions(key, value){
+  const inheritText = key === "*" ? "inherit (install)" : "inherit (*)";
+  return MB_PROVIDERS.map(p => `<option value="${p}"${p === value ? " selected" : ""}>${esc(p === "inherit" ? inheritText : MB_LABEL[p])}</option>`).join("");
+}
+function mbFallbackOptionsHtml(family, value){
+  return mbFallbackOptions(family, value).map(p => {
+    const other = p !== "none" && mbFamily(p) !== family;
+    return `<option value="${esc(p)}"${p === value ? " selected" : ""}>${esc((MB_LABEL[p] || p) + (other ? " (other family: refused)" : ""))}</option>`;
+  }).join("");
+}
+function mbSrcHtml(src){
+  return `<span class="mb-src mb-src-${src === "project" ? "project" : "install"}">${src === "project" ? "project" : "install"}</span>`;
+}
+/* One table row: the key, whether it reads code, the model, its class, the fallback. */
+function mbRowHtml(st, v, k, i, errs){
+  const r = v.rows[k], role = st.roles.find(x => x.name === k);
+  const isProj = st.tab === "project", busy = st.busy || st.loading;
+  const prim = mbPrimary(v.rows, k, st.single), fam = mbFamily(prim.provider);
+  const c = mbClass(prim.provider, prim.model, mbKnownClass(st, prim.provider, prim.model));
+  const fc = r.fb !== "none" ? mbClass(r.fb, r.fbModel, mbKnownClass(st, r.fb, r.fbModel)) : null;
+  const e = errs[k] || {}, show = st.show;
+  const dM = !v.editModels || busy, dF = !v.editFallbacks || busy;
+  const inherits = !MB_FAMILY[r.provider];
+  const via = prim.via === "install" ? "install" : "*";
+  // An inheriting row shows the model it ends at; the class cell says where it comes from.
+  const placeholder = inherits ? (MB_FAMILY[prim.provider] ? (prim.model || "?") : "no model") : "model name";
+  const reads = !role ? `<span class="mb-na" title="${esc(k === "lead" || k === "*" ? "The lead and the default have no role file." : "This role is not installed.")}">—</span>`
+    : role.code_reading ? `<span class="mb-reads">reads code</span>` : `<span class="mb-na">no</span>`;
+  const codeWarn = v.profile === "hybrid" && role && role.code_reading && fam === "cloud"
+    ? `<p class="mb-row-warn"><span class="mb-flag">no code</span>${esc(`${mbKeyName(k)} ${MB_CODE_WARNING}`)}</p>` : "";
+  const unread = (r.unread || []).length
+    ? `<p class="mb-row-note">${esc(`The stored ${r.unread.join(" and ")} could not be read: shown as ${r.unread.includes("model") ? "inherit" : "no fallback"}.`)}</p>` : "";
+  const dropped = st.dropped[k] ? `<p class="mb-row-note">${esc(st.dropped[k])}</p>` : "";
+  const desc = role && role.description ? `<span class="mb-desc">${esc(String(role.description).slice(0, 160))}</span>` : "";
+  const name = k === "*" ? `<span class="mono">*</span> <span class="mb-desc">default for every role</span>`
+    : `<span class="mono">${esc(k)}</span>${!role && k !== "lead" ? ` <span class="mb-desc">not installed</span>` : ""}${desc}`;
+  return `<tr data-mb-row="${i}"><th scope="row" class="mb-key">${name}</th>`+
+    `<td class="mb-reads-cell">${reads}</td>`+
+    `<td class="mb-cell">${isProj ? mbSrcHtml(r.srcModel) : ""}<div class="mb-ed">`+
+      `<label class="sr-only" for="mbP${i}">Provider for ${esc(mbKeyName(k))}</label>`+
+      `<select id="mbP${i}" class="field-in mb-prov" data-mb="p" data-i="${i}"${dM ? " disabled" : ""}>${mbProviderOptions(k, r.provider)}</select>`+
+      `<label class="sr-only" for="mbM${i}">Model for ${esc(mbKeyName(k))}</label>`+
+      `<input id="mbM${i}" class="field-in mono mb-model" data-mb="m" data-i="${i}" type="text" maxlength="${MB_MODEL_MAX}" spellcheck="false" autocomplete="off" value="${esc(inherits ? "" : r.model)}" placeholder="${esc(placeholder)}"${dM || inherits ? " disabled" : ""}${show && e.model ? ' aria-invalid="true"' : ""} aria-describedby="mbME${i}"></div>`+
+      `<p id="mbME${i}" class="af-err mb-err">${show && e.model ? esc(e.model) : ""}</p>${codeWarn}${unread}</td>`+
+    `<td class="mb-class-cell" id="mbCls${i}">${mbClassHtml(c)}${inherits && MB_FAMILY[prim.provider] ? `<span class="mb-via">via ${esc(via)}</span>` : ""}</td>`+
+    `<td class="mb-cell">${isProj ? mbSrcHtml(r.srcFallback) : ""}<div class="mb-ed">`+
+      `<label class="sr-only" for="mbFP${i}">Fallback provider for ${esc(mbKeyName(k))}</label>`+
+      `<select id="mbFP${i}" class="field-in mb-prov" data-mb="fp" data-i="${i}"${dF ? " disabled" : ""}>${mbFallbackOptionsHtml(fam, r.fb)}</select>`+
+      `<label class="sr-only" for="mbFM${i}">Fallback model for ${esc(mbKeyName(k))}</label>`+
+      `<input id="mbFM${i}" class="field-in mono mb-model" data-mb="fm" data-i="${i}" type="text" maxlength="${MB_MODEL_MAX}" spellcheck="false" autocomplete="off" value="${esc(r.fb === "none" ? "" : r.fbModel)}" placeholder="${esc(r.fb === "none" ? "none" : "model name")}"${dF || r.fb === "none" ? " disabled" : ""}${show && e.fallback ? ' aria-invalid="true"' : ""} aria-describedby="mbFME${i}"></div>`+
+      `<p id="mbFME${i}" class="af-err mb-err">${show && e.fallback ? esc(e.fallback) : ""}</p>`+
+      `<div class="mb-fc" id="mbFCls${i}">${fc ? mbClassHtml(fc) : ""}</div>${dropped}</td></tr>`;
+}
+/* The scope line: the install's profile (read here, set in the settings file), or the project's
+   override, profile and which fields come from where. */
+function mbScopeHtml(st){
+  const ip = st.installProfile, busy = st.busy || st.loading;
+  const single = st.single && MB_FAMILY[st.single.provider] ? usageWho(st.single.provider, st.single.model) : "no model (provider none)";
+  const prof = (x) => `<span class="mb-prof" data-profile="${esc(x)}">${esc(MB_PROFILE_SHORT[x] || x || "?")}</span>`;
+  const inherit = `<p class="mb-line"><span class="mb-line-k">Inherit ends at</span><span class="mono">${esc(single)}</span>`+
+    `<span class="faint-note">the install's model, chosen in Settings</span></p>`;
+  if(st.tab !== "project"){
+    return `<p class="mb-line"><span class="mb-line-k">Egress profile</span>${prof(ip)}`+
+      `<span>${esc(ip ? `${ip}: ${MB_PROFILE_TEXT[ip] || "unknown profile"}` : "not reported")}</span>`+
+      `<span class="faint-note">set in the settings file; a project can override it</span></p>` + inherit;
+  }
+  const p = st.project, dis = !p.override || busy ? " disabled" : "";
+  const src = st.ms && st.ms.effective && st.ms.effective.source && typeof st.ms.effective.source === "object" ? st.ms.effective.source : null;
+  const srcWord = (k) => src && src[k] === "project" ? "project" : "install";
+  const inForce = src ? `<p class="mb-line"><span class="mb-line-k">In force now</span>`+
+    `<span>profile ${mbSrcHtml(srcWord("profile"))}</span><span>role models ${mbSrcHtml(srcWord("role_models"))}</span>`+
+    `<span>fallbacks ${mbSrcHtml(srcWord("role_fallbacks"))}</span><span class="faint-note">as the server holds it</span></p>` : "";
+  const seg = (name, own) => `<div class="seg mb-seg" role="radiogroup" aria-labelledby="${name}L">`+
+    `<label><input type="radio" name="${name}" value="install"${own ? "" : " checked"}${dis}><span>The install's</span></label>`+
+    `<label><input type="radio" name="${name}" value="project"${own ? " checked" : ""}${dis}><span>This project's</span></label></div>`;
+  return `<div class="mb-override"><label class="check"><input type="checkbox" id="mbOverride"${p.override ? " checked" : ""}${busy ? " disabled" : ""}> Override the install for this project</label>`+
+    `<button id="mbClear" class="btn-sm" type="button"${mbHasOverride(st.ms && st.ms.project) && !busy ? "" : " disabled"}>Clear override</button></div>`+
+    `<div class="mb-fields"><div class="mb-f"><label class="mb-f-l" for="mbProfile">Egress profile</label><select id="mbProfile" class="field-in mb-prof-sel"${dis}>`+
+      `<option value=""${p.profile ? "" : " selected"}>${esc(`The install's: ${ip || "not reported"}`)}</option>`+
+      MB_PROFILES.map(x => `<option value="${x}"${p.profile === x ? " selected" : ""}>${esc(`${x}: ${MB_PROFILE_TEXT[x]}`)}</option>`).join("")+
+      `</select></div>`+
+    `<div class="mb-f"><span class="mb-f-l" id="mbOwnModelsL">Role models</span>${seg("mbOwnModels", p.ownModels)}</div>`+
+    `<div class="mb-f"><span class="mb-f-l" id="mbOwnFallbacksL">Fallbacks</span>${seg("mbOwnFallbacks", p.ownFallbacks)}</div></div>`+
+    inForce + inherit;
+}
+const MB_RULES = `<ul class="mb-rules" aria-label="Rules for model bindings">`+
+  `<li>A run is <strong>all local or all cloud</strong>. Only the hybrid profile mixes them, and there a role that reads code on a cloud model does not see decompiler or disassembly output.</li>`+
+  `<li>In cloud, <strong>each role may use a different model</strong>. Locally, use one model: on a 16 GB machine each switch between two local models reloads one.</li>`+
+  `<li>A <strong>fallback stays in the same family</strong>: local to local or a declared lab host, cloud to cloud. It is tried once when the role's model fails, and the report names the model that answered.</li>`+
+  `<li>The server checks every save and decides each class from the endpoint, not the provider's name. Roles cannot choose their own model.</li></ul>`;
+function mbBodyHtml(st){
+  const isProj = st.tab === "project";
+  const tabs = `<div class="f-tabs mb-tabs" role="tablist" aria-label="Where the model settings apply">`+
+    `<button id="mbTabInstall" class="f-tab" type="button" role="tab" aria-selected="${!isProj}" aria-controls="mbPanel"${isProj ? ' tabindex="-1"' : ""}>Install</button>`+
+    `<button id="mbTabProject" class="f-tab" type="button" role="tab" aria-selected="${isProj}" aria-controls="mbPanel"${isProj ? "" : ' tabindex="-1"'}${st.pid ? "" : " disabled"}>`+
+      `Project${st.pid ? ` <span class="mb-tab-proj">${esc(st.projectName || st.pid)}</span>` : " (none open)"}</button></div>`;
+  if(st.loading) return tabs + `<div id="mbPanel" role="tabpanel" aria-labelledby="${isProj ? "mbTabProject" : "mbTabInstall"}"><p class="faint-note" aria-busy="true">Loading the model settings…</p></div>`;
+  const v = mbView(st), errs = mbFieldErrors(st);
+  const srv = isProj ? st.server.project : st.server.install;
+  const save = st.saveError && st.saveError.tab === st.tab ? st.saveError : null;
+  const loadErr = st.loadErrors.map(x => apiErrorHtml(x.what, x.err)).join("");
+  const rows = st.keys.map((k, i) => mbRowHtml(st, v, k, i, errs)).join("");
+  return tabs + `<div id="mbPanel" role="tabpanel" aria-labelledby="${isProj ? "mbTabProject" : "mbTabInstall"}">`+
+    MB_RULES + loadErr + mbScopeHtml(st)+
+    (save ? mbMsgsHtml("err", save.head, save.items, "mbSaveErr") : "")+
+    mbMsgsHtml("err", "The server reports these errors", srv.errors)+
+    mbMsgsHtml("warn", "The server warns", srv.warnings)+
+    `<div id="mbChecks">${mbMsgsHtml("check", "Before you save", mbChecks(st))}</div>`+
+    `<div class="tbl-wrap mb-wrap"><table class="data-tbl mb-tbl"><caption class="sr-only">Model per role${isProj ? " for this project" : " for the install"}</caption>`+
+    `<thead><tr><th scope="col" class="mb-col-key">Role</th><th scope="col" class="mb-col-min">Reads code</th><th scope="col">Model</th><th scope="col" class="mb-col-min">Class</th><th scope="col">Fallback</th></tr></thead>`+
+    `<tbody>${rows}</tbody></table></div></div>`;
+}
+function mbFootHtml(st){
+  const isProj = st.tab === "project", busy = st.busy || st.loading;
+  return (isProj ? "" : `<label class="check"><input type="checkbox" id="mbPersist"${st.install.persist ? " checked" : ""}${busy ? " disabled" : ""}> Also save in the settings file</label>`)+
+    `<span id="mbNote" class="set-msg" role="status">${esc(st.note)}</span>`+
+    `<button id="mbCancel" class="set-cancel" type="button">Close</button>`+
+    `<button id="mbSave" class="set-save" type="button"${busy ? " disabled" : ""}>${icon("check")}${esc(st.busy ? "Saving…" : isProj ? "Save for this project" : "Save for the install")}</button>`;
+}
+/* Repaint the screen and put the focus back on the control that had it. */
+function mbRender(focusId){
+  const st = _mb, body = $("#mbBody"), foot = $("#mbFoot");
+  if(!st || !body) return;
+  const active = focusId || (document.activeElement && document.activeElement.id) || "";
+  body.innerHTML = mbBodyHtml(st);
+  if(foot) foot.innerHTML = mbFootHtml(st);
+  const back = active ? document.getElementById(active) : null;
+  if(back && !back.disabled) back.focus();
+}
+/* After typing in a model field: its error, the class badges and the checks, in place. */
+function mbPaintRow(i){
+  const st = _mb; if(!st) return;
+  const k = st.keys[i], v = mbView(st), r = v.rows[k]; if(!r) return;
+  const errs = mbFieldErrors(st)[k] || {};
+  const set = (id, html) => { const el = document.getElementById(id); if(el) el.innerHTML = html; };
+  for(const [field, id, err] of [["mbM", "mbME", errs.model], ["mbFM", "mbFME", errs.fallback]]){
+    const el = document.getElementById(field + i), msg = document.getElementById(id + i);
+    if(el){ if(st.show && err) el.setAttribute("aria-invalid", "true"); else el.removeAttribute("aria-invalid"); }
+    if(msg) msg.textContent = st.show && err ? err : "";
+  }
+  const prim = mbPrimary(v.rows, k, st.single);
+  set("mbCls" + i, mbClassHtml(mbClass(prim.provider, prim.model, mbKnownClass(st, prim.provider, prim.model))));
+  set("mbFCls" + i, r.fb !== "none" ? mbClassHtml(mbClass(r.fb, r.fbModel, mbKnownClass(st, r.fb, r.fbModel))) : "");
+  set("mbChecks", mbMsgsHtml("check", "Before you save", mbChecks(st)));
+}
+/* The rows the open tab edits (the project's own copy, or the install's). */
+function mbEditRows(st){ return st.tab === "project" ? st.project.rows : st.install.rows; }
+/* A change of provider: a fallback of the other family is dropped, and the row says so. */
+function mbSetProvider(st, i, provider){
+  const k = st.keys[i], rows = mbEditRows(st), r = rows[k]; if(!r || !MB_PROVIDERS.includes(provider)) return;
+  r.provider = provider; r.unread = (r.unread || []).filter(u => u !== "model");
+  // The family of every row that inherits may change with "*": check each fallback.
+  const v = mbView(st);
+  for(const key of st.keys){
+    const row = mbEditRows(st)[key], vr = v.rows[key]; if(!row || !vr) continue;
+    if(st.tab === "project" && !(st.project.override && st.project.ownFallbacks)) continue;
+    const fam = mbFamily(mbPrimary(v.rows, key, st.single).provider);
+    if(row.fb !== "none" && !mbFallbackOptions(fam).includes(row.fb)){
+      st.dropped[key] = `Fallback ${mbRef(row.fb, row.fbModel)} removed: it was ${mbFamily(row.fb)} and the model is now ${fam || "none"}.`;
+      row.fb = "none"; row.fbModel = "";
+    }
+  }
+}
+async function mbLoad(st){
+  st.loading = true; st.loadErrors = [];
+  const pid = st.pid;
+  const [settings, roles, ms] = await Promise.allSettled([
+    api("/api/settings"), api("/api/roles"),
+    pid ? api(`/api/projects/${encodeURIComponent(pid)}/model_settings`) : Promise.resolve(null)]);
+  if(_mb !== st) return;
+  if(settings.status === "rejected") st.loadErrors.push({what:"The install's settings could not be read.", err:settings.reason});
+  if(roles.status === "rejected") st.loadErrors.push({what:"The roles could not be read.", err:roles.reason});
+  if(ms.status === "rejected") st.loadErrors.push({what:"The project's model settings could not be read.", err:ms.reason});
+  mbFromLoaded(st, settings.value, roles.value, ms.value);
+  st.loading = false;
+  if(pid && ms.status === "fulfilled" && pid === mbChipState.pid){ mbChipState.ms = ms.value; renderModelChip(); }
+}
+async function openTeamModels(tab){
+  const modal = $("#teamModelsModal"); if(!modal) return;
+  modal.__opener = document.activeElement;
+  _mb = mbFresh(sessionId, ($("#activeProj") && $("#activeProj").textContent) || "", tab);
+  modal.hidden = false;
+  document.body.style.overflow = "hidden";
+  mbRender(_mb.tab === "project" ? "mbTabProject" : "mbTabInstall");
+  const st = _mb;
+  await mbLoad(st);
+  if(_mb !== st) return;
+  mbRender(st.tab === "project" ? "mbTabProject" : "mbTabInstall");
+}
+async function mbSave(){
+  const st = _mb; if(!st || st.busy || st.loading) return;
+  const tab = st.tab;
+  st.show = true; st.note = ""; st.saveError = null;
+  const errs = mbFieldErrors(st);
+  if(Object.keys(errs).length){
+    mbRender();
+    const k = st.keys.find(x => errs[x]), i = st.keys.indexOf(k);
+    const first = document.getElementById((errs[k].model ? "mbM" : "mbFM") + i); if(first) first.focus();
+    st.note = "";
+    return;
+  }
+  let path, init, body;
+  if(tab === "project"){
+    if(!st.pid || st.pid !== sessionId){ st.saveError = {tab, head:"Not saved.", items:["The open project changed. Close this screen and open it again."]}; mbRender("mbSaveErr"); return; }
+    body = mbProjectBody(st);
+    if(!body){ st.note = "Nothing to save: this project has no override."; mbRender(); return; }
+    path = `/api/projects/${encodeURIComponent(st.pid)}/model_settings`; init = {method:"PUT", json:body};
+  }else{
+    body = mbInstallBody(st);
+    path = "/api/settings"; init = {json:body};
+  }
+  st.busy = true; mbRender("mbSave");
+  let r;
+  try{ r = await api(path, init); }
+  catch(e){
+    if(_mb !== st) return;
+    st.busy = false; st.saveError = {tab, ...mbSaveError(e)};
+    mbRender("mbSaveErr");
+    return;
+  }
+  if(_mb !== st) return;
+  await mbAfterSave(st, tab, r, body);
+}
+async function mbAfterSave(st, tab, r, body){
+  st.show = false; st.dropped = {};
+  const postWarnings = tab === "install" ? mbList(r && (r.role_models_warnings || r.warnings)) : [];
+  await mbLoad(st);
+  if(_mb !== st) return;
+  if(tab === "project" && r && r.effective){
+    // The answer is the new state: its warnings and errors are the ones to show.
+    st.server.project = {errors:mbList(r.errors), warnings:mbList(r.warnings)};
+  }
+  if(postWarnings.length) st.server.install.warnings = [...new Set([...postWarnings, ...st.server.install.warnings])];
+  st.busy = false;
+  st.note = tab === "project" ? (body && body.clear ? "Override cleared: this project follows the install." : "Saved for this project.")
+    : body && body.persist ? "Saved for the install and in the settings file." : "Applied to the install until restart.";
+  refreshModelChip(sessionId);
+  mbRender("mbSave");
+}
+async function mbClearOverride(){
+  const st = _mb; if(!st || st.busy || !st.pid) return;
+  if(!confirm("Clear this project's override? The project then follows the install's model settings and profile.")) return;
+  if(st.pid !== sessionId){ st.saveError = {tab:"project", head:"Not saved.", items:["The open project changed. Close this screen and open it again."]}; mbRender("mbSaveErr"); return; }
+  st.busy = true; st.saveError = null; st.note = ""; mbRender();
+  const body = {clear:true};
+  let r;
+  try{ r = await api(`/api/projects/${encodeURIComponent(st.pid)}/model_settings`, {method:"PUT", json:body}); }
+  catch(e){
+    if(_mb !== st) return;
+    st.busy = false; st.saveError = {tab:"project", ...mbSaveError(e)}; mbRender("mbSaveErr");
+    return;
+  }
+  if(_mb !== st) return;
+  await mbAfterSave(st, "project", r, body);
+}
+function mbShowTab(tab, focus){
+  const st = _mb; if(!st) return;
+  if(tab === "project" && !st.pid) return;
+  st.tab = tab === "project" ? "project" : "install";
+  st.show = false; st.note = ""; st.dropped = {};
+  mbRender(focus ? (st.tab === "project" ? "mbTabProject" : "mbTabInstall") : undefined);
+}
+/* The top-bar chip: "<profile> · <lead's model>", and "project" when the project overrides. */
+function mbChipParts(ms, configured, statusProfile){
+  const eff = ms && ms.effective && typeof ms.effective === "object" ? ms.effective : {};
+  const profile = mbProfileOf(eff) || String(statusProfile || "");
+  const short = MB_PROFILE_SHORT[profile] || (profile ? "unknown" : "");
+  const models = eff.role_models && typeof eff.role_models === "object" ? eff.role_models : {};
+  const c = configured || {};
+  let who, via;
+  const res = ms && ms.lead && typeof ms.lead === "object" && typeof ms.lead.provider === "string" ? ms.lead : null;
+  if(res){   // the server resolved the lead for this project
+    who = {provider:res.provider, model:String(res.model || "")};
+    via = res.source === "role" ? "lead" : res.source === "default" ? "*" : "install";
+  }else{
+    let lead = mbParse(models.lead); via = "lead";
+    if(!lead || !MB_FAMILY[lead.provider]){ lead = mbParse(models["*"]); via = "*"; }
+    who = lead && MB_FAMILY[lead.provider] ? lead : {provider:String(c.provider || ""), model:String(c.model || "")};
+    if(!(lead && MB_FAMILY[lead.provider])) via = "install";
+  }
+  const none = profile === "offline_deterministic" || !who.provider || who.provider === "none";
+  const model = none ? "no model" : usageName(who.model) || usageWho(who.provider, "");
+  const override = mbHasOverride(ms && ms.project);
+  if(!short && !who.provider) return {hidden:true, text:"", title:"", label:"", short:"", model:"", override:false, profile:""};
+  const text = [short, model].filter(Boolean).join(" · ") + (override ? " · project" : "");
+  const viaText = via === "lead" ? "bound to the lead" : via === "*" ? "from the default (*)" : "the install's model";
+  const title = [
+    `Egress profile: ${profile || "not reported"}${MB_PROFILE_TEXT[profile] ? ` (${MB_PROFILE_TEXT[profile]})` : ""}`,
+    `Lead: ${none ? "no model" : usageWho(who.provider, who.model)}, ${viaText}`,
+    override ? "This project overrides the install's model settings." : "",
+    "Open Team & models"].filter(Boolean).join("\n");
+  const label = `Team and models. Profile ${profile || "not reported"}; lead ${none ? "no model" : usageWho(who.provider, who.model)}`+
+    (override ? "; project override active" : "");
+  return {hidden:false, text, title, label, short, model, override, profile};
+}
+function renderModelChip(){
+  const chip = $("#modelChip"); if(!chip) return;
+  const ms = mbChipState.pid && mbChipState.pid === sessionId ? mbChipState.ms : null;
+  const c = mbChipParts(ms, usageConfigured, mbStatusProfile);
+  chip.hidden = c.hidden;
+  if(c.hidden){ renderCostBadge(); return; }
+  chip.innerHTML = `<span class="mb-chip-prof" data-profile="${esc(c.profile)}">${esc(c.short)}</span>`+
+    `<span class="mb-chip-model">${esc(c.model)}</span>`+(c.override ? `<span class="mb-chip-ovr">project</span>` : "");
+  chip.title = c.title;
+  chip.setAttribute("aria-label", c.label);
+  renderCostBadge();
+}
+async function refreshModelChip(pid){
+  const seq = refreshModelChip.seq = (refreshModelChip.seq || 0) + 1;
+  mbChipState = {pid:pid || null, ms:pid && mbChipState.pid === pid ? mbChipState.ms : null};
+  renderModelChip();
+  if(!pid) return;
+  // Not served (a server from before batch 24) or refused: the chip falls back to the install.
+  let ms = null;
+  try{ ms = await api(`/api/projects/${encodeURIComponent(pid)}/model_settings`); }catch(e){ ms = null; }
+  if(seq !== refreshModelChip.seq) return;
+  mbChipState = {pid, ms};
+  // Each role resolved for this project: the class badges of the run blocks.
+  const named = (v) => (Array.isArray(v) ? v : []).filter(r => r && typeof r.name === "string");
+  if(ms && named(ms.roles).length) mbRoles = named(ms.roles);
+  else{
+    try{ const r = await api("/api/roles"); if(seq === refreshModelChip.seq) mbRoles = named(r && r.roles); }catch(e){ /* announced */ }
+    if(seq !== refreshModelChip.seq) return;
+  }
+  renderModelChip();
+  if(typeof runRepaintAll === "function") runRepaintAll();
+}
+/* Team & models wiring: the chip, the Settings button, the screen's tabs, fields and buttons. */
+{
+  const chip = $("#modelChip");
+  if(chip) chip.addEventListener("click", () => openTeamModels(sessionId ? "project" : "install"));
+  const open = $("#openTeamModels");
+  if(open) open.addEventListener("click", () => openTeamModels("install"));
+  const modal = $("#teamModelsModal"), body = $("#mbBody"), foot = $("#mbFoot");
+  const close = $("#closeTeamModels");
+  if(close && modal) close.addEventListener("click", () => closeModal(modal));
+  if(body){
+    body.addEventListener("click", (e) => {
+      const t = e.target.closest("button"); if(!t || t.disabled) return;
+      if(t.id === "mbTabInstall") mbShowTab("install");
+      else if(t.id === "mbTabProject") mbShowTab("project");
+      else if(t.id === "mbClear") mbClearOverride();
+    });
+    body.addEventListener("keydown", (e) => {
+      const t = e.target; if(!t || t.getAttribute("role") !== "tab") return;
+      if(!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+      e.preventDefault();
+      const next = e.key === "Home" ? "install" : e.key === "End" ? "project" : (t.id === "mbTabInstall" ? "project" : "install");
+      mbShowTab(next === "project" && !(_mb && _mb.pid) ? "install" : next, true);
+    });
+    body.addEventListener("input", (e) => {
+      const st = _mb, t = e.target; if(!st || !t || !t.dataset) return;
+      const i = Number(t.dataset.i), k = st.keys[i], r = k != null ? mbEditRows(st)[k] : null;
+      if(!r) return;
+      if(t.dataset.mb === "m"){ r.model = t.value; mbPaintRow(i); }
+      else if(t.dataset.mb === "fm"){ r.fbModel = t.value; mbPaintRow(i); }
+    });
+    body.addEventListener("change", (e) => {
+      const st = _mb, t = e.target; if(!st || !t) return;
+      const p = st.project;
+      if(t.id === "mbOverride"){
+        p.override = t.checked;
+        // Turned on: the project starts from the install's values, its own models and fallbacks.
+        if(p.override && !p.ownModels && !p.ownFallbacks && !p.profile){
+          p.ownModels = true; p.ownFallbacks = true;
+          for(const k of st.keys) p.rows[k] = mbCopyRow(st.install.rows[k] || mbRowFrom({}, {}, k));
+        }
+        mbRender(); return;
+      }
+      if(t.id === "mbProfile"){ p.profile = MB_PROFILES.includes(t.value) ? t.value : ""; mbRender(); return; }
+      if(t.id === "mbPersist"){ st.install.persist = t.checked; return; }
+      if(t.name === "mbOwnModels" || t.name === "mbOwnFallbacks"){
+        const own = t.value === "project", models = t.name === "mbOwnModels";
+        if(own){   // start from what is in force now: the install's
+          for(const k of st.keys){
+            const base = st.install.rows[k] || mbRowFrom({}, {}, k), r = p.rows[k] || (p.rows[k] = mbCopyRow(base));
+            if(models && !p.ownModels){ r.provider = base.provider; r.model = base.model; }
+            if(!models && !p.ownFallbacks){ r.fb = base.fb; r.fbModel = base.fbModel; }
+          }
+        }
+        if(models) p.ownModels = own; else p.ownFallbacks = own;
+        mbRender(t.id || undefined); return;
+      }
+      const i = Number(t.dataset && t.dataset.i), k = st.keys[i], r = k != null ? mbEditRows(st)[k] : null;
+      if(!r) return;
+      if(t.dataset.mb === "p"){ mbSetProvider(st, i, t.value); mbRender(t.id); }
+      else if(t.dataset.mb === "fp"){
+        r.fb = t.value; r.unread = (r.unread || []).filter(u => u !== "fallback"); delete st.dropped[k];
+        mbRender(t.id);
+      }
+    });
+  }
+  if(foot){
+    foot.addEventListener("click", (e) => {
+      const t = e.target.closest("button"); if(!t || t.disabled) return;
+      if(t.id === "mbSave") mbSave();
+      else if(t.id === "mbCancel" && modal) closeModal(modal);
+    });
+    foot.addEventListener("change", (e) => { if(e.target.id === "mbPersist" && _mb) _mb.install.persist = e.target.checked; });
+  }
+}
 
 /* ---------- settings ---------- */
 /* "Local model hosts": lab machines that count as local for the local model. Built here, next to

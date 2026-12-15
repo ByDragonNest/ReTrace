@@ -94,6 +94,14 @@
   /* ── provenance: the edge of text ReTrace did not write ─────────────── */
   --foreign-line:var(--line-strong);
 
+  /* ── egress class: where a model call goes (batch 24). Aliases of tested
+     status pairs, so they hold AA in both themes: local stays on this
+     machine (ok), lab goes to a host the analyst declared (low), cloud
+     leaves for a provider (gate: worth noticing, not an error). ─────────── */
+  --egress-local:var(--ok);      --egress-local-soft:var(--ok-soft);
+  --egress-lab:var(--sev-low);   --egress-lab-soft:var(--low-soft);
+  --egress-cloud:var(--gate);    --egress-cloud-soft:var(--gate-soft);
+
   /* ── chrome metrics ───────────────────────────────────────────────── */
   --rail-w:244px; --topbar-h:58px; --card-pad:clamp(16px,2.2vw,22px);
 }
@@ -492,7 +500,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 .tool-badge,.art-type-badge,.pb-dyn,.pb-custom,.ap-class,.ap-risk,
 .s2s-state,.cf-verdict-status,.tm-d-type-badge,.tm-node-badge,.imp-cls,
 .str-ai-badge,.ev-src,.ev-trunc,.tl-ok,.tl-err,.safety-badge,.cost-badge,
-.mitig-tag,.nav-badge{
+.mitig-tag,.nav-badge,.egress-badge,.run-fb,.mb-src,.mb-flag,.mb-reads{
   display:inline-flex;align-items:center;gap:5px;
   font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;
   letter-spacing:.03em;line-height:1;
@@ -768,7 +776,8 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
   background:var(--bg);border-bottom:1px solid var(--line)}
 .topbar-left{display:flex;align-items:center;gap:var(--sp-3);min-width:0}
 .topbar-titles{display:flex;flex-direction:column;min-width:0;gap:0}
-.topbar-titles .eyebrow{color:var(--faint);letter-spacing:.13em;line-height:1.5}
+.topbar-titles .eyebrow{color:var(--faint);letter-spacing:.13em;line-height:1.5;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #activeProj{font-size:var(--fs-h2);font-weight:650;letter-spacing:-.012em;color:var(--text);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:38vw;line-height:1.3}
 .topbar-actions{display:flex;gap:var(--sp-2);align-items:center}
@@ -2852,3 +2861,116 @@ textarea.af-text{height:auto;min-height:64px;padding:var(--sp-2) var(--sp-3);lin
 .af-chip.af-chip-cited{border-color:var(--line-strong);background:var(--surface-2)}
 .af-chip-cited .mono{color:var(--text)}
 .af-chip-k{font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);padding:0 var(--sp-2) 0 0}
+
+/* ══════════════════════════════════════════════════════════════════════
+   Team & models (batch 24). A dense table, one row per lead, default and
+   role: mono for references, a class badge per model, the server's words
+   in a box of their tone. Provisional classes (not yet decided by the
+   server) carry a dashed edge; a decided one is solid.
+   ══════════════════════════════════════════════════════════════════════ */
+.egress-badge{white-space:nowrap}
+.egress-badge[data-class="local"]{background:var(--egress-local-soft);color:var(--egress-local)}
+.egress-badge[data-class="lab"]{background:var(--egress-lab-soft);color:var(--egress-lab)}
+.egress-badge[data-class="cloud"]{background:var(--egress-cloud-soft);color:var(--egress-cloud)}
+.egress-badge.unsure{outline:1px dashed currentColor;outline-offset:-1px}
+.run-fb{background:var(--gate-soft);color:var(--gate);white-space:nowrap}
+.run-head .egress-badge,.run-head .run-fb{flex:none}
+
+/* the chip in the top bar: profile segment in its egress tone, then the lead's model in mono */
+.mb-chip{height:30px;display:inline-flex;align-items:center;gap:var(--sp-2);min-width:0;max-width:24vw;
+  padding:0 var(--sp-2) 0 3px;border:1px solid var(--line);border-radius:var(--r-md);
+  background:var(--surface-2);color:var(--text);font-family:var(--mono);font-size:var(--fs-mono-sm);
+  cursor:pointer;transition:border-color var(--dur-fast) var(--ease)}
+.mb-chip:hover{border-color:var(--line-strong)}
+.mb-chip-prof{flex:none;font-size:var(--fs-badge);font-weight:600;line-height:1;padding:4px 6px;
+  border-radius:var(--r-xs);background:var(--surface-3);color:var(--muted)}
+.mb-chip-prof[data-profile="local_only"],.mb-chip-prof[data-profile="offline_deterministic"]{
+  background:var(--egress-local-soft);color:var(--egress-local)}
+.mb-chip-prof[data-profile="hybrid"],.mb-chip-prof[data-profile="frontier"]{
+  background:var(--egress-cloud-soft);color:var(--egress-cloud)}
+.mb-chip-model{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mb-chip-ovr{flex:none;font-family:var(--sans);font-size:var(--fs-badge);font-weight:600;line-height:1;
+  padding:3px 5px;border:1px solid var(--line-strong);border-radius:var(--r-xs);color:var(--text)}
+@media (max-width:860px){.mb-chip-model{display:none}}
+
+/* the screen */
+.modal-card.mb-card{max-width:1180px}
+.mb-body{display:flex;flex-direction:column;gap:var(--sp-4)}
+.mb-tabs{margin:0}
+.mb-tab-proj{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--muted);
+  max-width:28ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.f-tab:disabled{opacity:.55;cursor:not-allowed}
+#mbPanel{display:flex;flex-direction:column;gap:var(--sp-4)}
+.mb-rules{margin:0;padding:var(--sp-1) var(--sp-3) var(--sp-1) var(--sp-6);list-style:disc;
+  border-left:2px solid var(--line-strong);font-size:var(--fs-label);color:var(--muted);
+  line-height:var(--lh-snug);max-width:none}
+.mb-rules li{margin:3px 0}
+.mb-rules strong{color:var(--text);font-weight:600}
+.mb-line{margin:0;display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-2);
+  font-size:var(--fs-sm);color:var(--text)}
+.mb-line-k{min-width:13ch;font-size:var(--fs-label);font-weight:600;color:var(--muted)}
+.mb-prof{font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;line-height:1;padding:4px 6px;
+  border-radius:var(--r-xs);background:var(--surface-3);color:var(--muted)}
+.mb-prof[data-profile="local_only"],.mb-prof[data-profile="offline_deterministic"]{
+  background:var(--egress-local-soft);color:var(--egress-local)}
+.mb-prof[data-profile="hybrid"],.mb-prof[data-profile="frontier"]{
+  background:var(--egress-cloud-soft);color:var(--egress-cloud)}
+.mb-override{display:flex;align-items:center;gap:var(--sp-4);flex-wrap:wrap}
+.mb-override .btn-sm{margin-left:auto}
+.mb-fields{display:flex;flex-wrap:wrap;gap:var(--sp-3) var(--sp-5);align-items:flex-end}
+.mb-f{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.mb-f-l{font-size:var(--fs-label);font-weight:600;color:var(--muted)}
+.mb-prof-sel{width:auto;min-width:240px;max-width:100%;height:30px}
+.mb-seg{display:inline-flex;width:auto}
+.mb-seg label{flex:none;min-width:0;padding:6px var(--sp-3);white-space:nowrap;font-size:var(--fs-label)}
+.mb-src{padding:2px 5px;font-size:var(--fs-micro)}
+.mb-src-project{background:transparent;color:var(--text);box-shadow:inset 0 0 0 1px var(--line-strong)}
+.mb-cell > .mb-src{margin-bottom:var(--sp-1)}
+
+/* the server's words and ReTrace's own checks */
+.mb-msgs{margin:0;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-md);font-size:var(--fs-sm);
+  color:var(--text);border:1px solid var(--line);background:var(--surface-2)}
+.mb-msgs:focus{outline:none}
+.mb-msgs ul{margin:var(--sp-1) 0 0;padding-left:var(--sp-5);list-style:disc}
+.mb-msgs li{margin:2px 0;overflow-wrap:anywhere}
+.mb-msgs-h{font-size:var(--fs-label);font-weight:650}
+.mb-msgs.mb-err{background:var(--deny-soft);border-color:var(--deny-line)}
+.mb-msgs.mb-err .mb-msgs-h{color:var(--deny)}
+.mb-msgs.mb-warn{background:var(--gate-soft);border-color:var(--gate-line)}
+.mb-msgs.mb-warn .mb-msgs-h{color:var(--gate)}
+.mb-msgs.mb-check .mb-msgs-h{color:var(--muted)}
+
+/* the table */
+.mb-wrap{max-height:none}
+.mb-tbl th,.mb-tbl td{padding:var(--sp-2) var(--sp-3)}
+.mb-tbl td{vertical-align:top}
+.mb-tbl tbody tr:hover{background:transparent}
+.mb-tbl tbody th.mb-key{position:static;text-transform:none;letter-spacing:0;white-space:normal;
+  background:none;font-size:var(--fs-sm);font-weight:600;color:var(--text);
+  padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--line-soft);vertical-align:top;
+  min-width:16ch;max-width:30ch}
+.mb-key .mono{font-size:var(--fs-mono);font-weight:600}
+.mb-desc{display:block;margin-top:2px;font-family:var(--sans);font-weight:400;font-size:var(--fs-label);
+  color:var(--muted);line-height:var(--lh-snug)}
+.mb-tbl .mb-col-min{width:1%}
+.mb-tbl .mb-col-key{width:16%}
+.mb-reads-cell{white-space:nowrap}
+.mb-reads{background:var(--surface-3);color:var(--text)}
+.mb-na{color:var(--faint);font-size:var(--fs-label)}
+.mb-cell{min-width:290px}
+.mb-ed{display:grid;grid-template-columns:minmax(112px,128px) minmax(170px,1fr);gap:var(--sp-1)}
+.mb-ed .field-in{height:30px;font-size:var(--fs-label)}
+.mb-ed .field-in.mono{font-size:var(--fs-mono-sm)}
+.mb-ed .field-in:disabled{opacity:.7;cursor:not-allowed}
+.mb-ed [aria-invalid="true"]{border-color:var(--deny)}
+.mb-err:empty{display:none}
+.mb-err{margin-top:var(--sp-1)}
+.mb-class-cell{white-space:nowrap}
+.mb-via{display:block;margin-top:var(--sp-1);font-size:var(--fs-caption);color:var(--faint)}
+.mb-fc:empty{display:none}
+.mb-fc{margin-top:var(--sp-1)}
+.mb-row-warn,.mb-row-note{margin:var(--sp-1) 0 0;font-size:var(--fs-label);color:var(--text);
+  line-height:var(--lh-snug);max-width:52ch}
+.mb-row-note{color:var(--muted)}
+.mb-flag{background:var(--gate-soft);color:var(--gate);margin-right:var(--sp-1)}
+@media (max-width:900px){.mb-ed{grid-template-columns:minmax(0,1fr)}.mb-cell{min-width:200px}}
