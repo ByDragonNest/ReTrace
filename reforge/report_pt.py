@@ -3046,11 +3046,55 @@ def ledger_module():
         raise
 
 
+#: The ledger's outcomes that settle an entry without a runtime check. Set by the AI model on a
+#: HIGH or CRITICAL entry, they are listed apart (`model_settled`): no analyst and no runtime
+#: record stands behind them.
+LEDGER_SETTLING = ("refuted", "not_applicable", "blocked")
+LEDGER_SETTLE_BANDS = ("CRITICAL", "HIGH")
+#: Said of a runtime block whose wording is not one of the ledger's fixed sentences.
+LEDGER_BLOCK_UNWORDED = "a runtime block is recorded for this project"
+#: The heading over the entries the AI model alone settled, and what it means.
+LEDGER_MODEL_SETTLED_HEAD = "Settled by the AI model only"
+LEDGER_MODEL_SETTLED_INTRO = (
+    "HIGH or CRITICAL entries whose outcome the AI model set to refuted, not applicable or "
+    "blocked. No analyst recorded these outcomes and no runtime record stands behind them; the "
+    "reasons are the AI model's. An analyst should check each before the report is relied on.")
+
+
+def _ledger_band(e: dict[str, Any]) -> str:
+    return str(e.get("severity") or "").strip().upper()
+
+
+def model_settled(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """HIGH or CRITICAL entries whose outcome the AI model set to refuted, not applicable or
+    blocked (`decided_by` "llm"): settled by the model only."""
+    return [e for e in entries if str(e.get("decided_by") or "") == "llm"
+            and str(e.get("outcome") or "") in LEDGER_SETTLING
+            and _ledger_band(e) in LEDGER_SETTLE_BANDS]
+
+
+def ledger_block(mod: Any, summary: Any, queue: list[dict[str, Any]]) -> str:
+    """The project's runtime block (`engine.ledger.runtime_block`, carried by the summary and by
+    every queue item as `blocked`), only when it is one of the ledger's fixed sentences
+    (`BLOCK_*`): no other text is printed as ReTrace's reason. "" when nothing blocks."""
+    raw = summary.get("blocked") if isinstance(summary, dict) else ""
+    if not raw:
+        raw = next((str(e.get("blocked")) for e in queue if e.get("blocked")), "")
+    if not isinstance(raw, str) or not raw:
+        return ""
+    fixed = {v for k, v in vars(mod).items() if k.startswith("BLOCK_") and isinstance(v, str)}
+    return raw if raw in fixed else LEDGER_BLOCK_UNWORDED
+
+
 def ledger_data(session) -> dict[str, Any] | None:
     """The call-site ledger of `session` as the report reads it: `{"entries", "runtime_queue",
-    "summary"}` (contract §1; dict entries only), `{"error": True}` when it could not be read,
-    or None when this build has no ledger. Read from the session's own findings (the caller
-    reads it before any view is swapped in)."""
+    "summary", "ledger_summary", "block", "omitted", "model_settled"}` (contract §1; dict entries
+    only), `{"error": True}` when it could not be read, or None when this build has no ledger.
+    Read from the session's own findings (the caller reads it before any view is swapped in).
+
+    `block` is the project's runtime block in the ledger's fixed words ("" when none),
+    `omitted` the entries beyond the ledger's listing cap (counted by the ledger, never listed),
+    `model_settled` the HIGH or CRITICAL entries the AI model alone settled."""
     import logging
     try:
         mod = ledger_module()
@@ -3059,47 +3103,62 @@ def ledger_data(session) -> dict[str, Any] | None:
         entries = [dict(e) for e in mod.entries(session) or [] if isinstance(e, dict)]
         queue = [dict(e) for e in mod.runtime_queue(session) or [] if isinstance(e, dict)]
         summary = mod.summary(session)
+        block = ledger_block(mod, summary, queue)
     except Exception:  # noqa: BLE001 - said in the report, never taken as "nothing open"
         logging.getLogger(__name__).exception("report: the call-site ledger could not be read")
         return {"error": True}
     # Counted from the entries listed, so the counts always add up to what is listed; the
-    # ledger's own summary is kept beside them.
+    # ledger's own summary is kept beside them, and the entries it did not list are counted.
     by_outcome = Counter(str(e.get("outcome") or "") for e in entries)
+    omitted = summary.get("omitted") if isinstance(summary, dict) else 0
+    omitted = omitted if isinstance(omitted, int) and omitted > 0 else 0
     return {"entries": entries, "runtime_queue": queue,
             "summary": {"total": len(entries),
                         "by_outcome": {o: by_outcome.get(o, 0) for o in LEDGER_OUTCOMES},
-                        "runtime_queue": len(queue)},
-            "ledger_summary": summary if isinstance(summary, dict) else None}
+                        "runtime_queue": len(queue), "omitted": omitted},
+            "ledger_summary": summary if isinstance(summary, dict) else None,
+            "block": block, "omitted": omitted, "model_settled": model_settled(entries)}
 
 
-def _ledger_where(e: dict[str, Any]) -> str:
-    """Where an entry is: the API at the call site's address in its function (code spans)."""
+def _ledger_where(e: dict[str, Any], fp_key: Any = None) -> str:
+    """Where an entry is: the API at the call site's address in its function (code spans). Each
+    part is masked first: a function name is read from a finding's location, which is the
+    target's or a writer's text and can hold a secret."""
+    def part(key: str) -> str:
+        return _code(redact_text(str(e.get(key) or ""), fp_key)) if e.get(key) else ""
+
+    api, address, function = part("api"), part("address"), part("function")
     parts = []
-    if e.get("api"):
-        parts.append(_code(e.get("api")))
-    if e.get("address"):
-        parts.append(("at " if parts else "") + _code(e.get("address")))
-    if e.get("function"):
-        parts.append(("in " if parts else "") + _code(e.get("function")))
+    if api:
+        parts.append(api)
+    if address:
+        parts.append(("at " if parts else "") + address)
+    if function:
+        parts.append(("in " if parts else "") + function)
     return " ".join(p for p in parts if p.strip()) or "—"
 
 
 def ledger_reason(e: dict[str, Any], fp_key: Any = None) -> str:
     """An entry's reason on one line, labelled with its writer: the AI model's through the
     claim filter, the analyst's as written, the engine's fixed wording (or anything else)
-    neutralised. Secret-looking values are masked first."""
+    neutralised and labelled as ReTrace's. Secret-looking values are masked first."""
     raw = redact_text(str(e.get("reason") or ""), fp_key)
     by = str(e.get("decided_by") or "")
     if not raw.strip():
         return "no reason recorded"
     if by == "llm":
-        text = _model_text(raw, e.get("evidence_refs"), clip=300)
+        # A citation stands only when it is one of the entry's own evidence ids. With none, the
+        # filter would take every cited id as known (`claims.classify_claim`), so a placeholder
+        # that no id matches stands in.
+        known = [str(r) for r in e.get("evidence_refs") or []] or ["E-none"]
+        text = _model_text(raw, known, clip=300)
         return f"{text} (written by the AI model)" if text else \
             "removed by the unsupported-claim filter (written by the AI model)"
     if by == "analyst":
         return f"{_trusted_line(_clip(_one_line(raw), 300))} (the analyst's)"
-    return _neutral(neutralise_labels(_clip(_one_line(_strip_controls(raw)), 300),
+    text = _neutral(neutralise_labels(_clip(_one_line(_strip_controls(raw)), 300),
                                       QUOTED_WORDS))
+    return f"{text} (ReTrace's wording)"
 
 
 def _ledger_rows(entries: list[dict[str, Any]], fp_key: Any) -> list[str]:
@@ -3111,7 +3170,7 @@ def _ledger_rows(entries: list[dict[str, Any]], fp_key: Any) -> list[str]:
         rows.append(_row(
             _id_text(e.get("id"), 20) or "?",
             "lead" if e.get("kind") == "lead" else "call site",
-            _ledger_where(e),
+            _ledger_where(e, fp_key),
             _id_text(e.get("finding_id"), 60) or "—",
             _SEV_LABEL[sev] if sev else "—",
             LEDGER_OUTCOME_LABEL.get(str(e.get("outcome") or ""), "unknown outcome"),
@@ -3141,13 +3200,29 @@ def _ledger_section(data: dict[str, Any] | None, fp_key: Any = None) -> list[str
     L += ["| Outcome | Entries |", "| --- | --- |"]
     L += [_row(LEDGER_OUTCOME_LABEL[o], int(by.get(o) or 0)) for o in LEDGER_OUTCOMES]
     L += [f"| **{T['total']}** | **{len(entries)}** |", ""]
+    omitted = int(data.get("omitted") or 0)
+    if omitted:
+        L += [f"The ledger holds {omitted} more "
+              f"{'entry' if omitted == 1 else 'entries'} than it lists; "
+              f"{'it is' if omitted == 1 else 'they are'} not counted above or listed below. "
+              "This is a limit of the report, not a clean result.", ""]
     queue = data.get("runtime_queue") or []
     L += [f"#### Runtime queue ({len(queue)})", ""]
+    block = str(data.get("block") or "")
+    if block:
+        L += [f"**Runtime block for this project (ReTrace's wording):** {_neutral(block)}. No "
+              "runtime check can run while it holds, so the entries below stay unsettled.", ""]
     if queue:
         L += ["Entries that only a runtime check can settle: until one runs, they are neither "
               "confirmed nor refuted.", ""] + _ledger_rows(queue, fp_key) + [""]
     else:
         L += ["No entry waits for a runtime check.", ""]
+    settled = data.get("model_settled") or []
+    L += [f"#### {LEDGER_MODEL_SETTLED_HEAD} ({len(settled)})", ""]
+    if settled:
+        L += [LEDGER_MODEL_SETTLED_INTRO, ""] + _ledger_rows(settled, fp_key) + [""]
+    else:
+        L += ["No HIGH or CRITICAL entry was settled by the AI model alone.", ""]
     blocked = [e for e in entries if e.get("outcome") == "blocked"]
     L += [f"#### Blocked ({len(blocked)})", ""]
     if blocked:

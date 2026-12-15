@@ -546,9 +546,12 @@ def snapshot(session) -> dict[str, Any]:
         # What blocks delivery, counted as the Reports view counts it (`readiness.summary`).
         "readiness": _readiness.summary(ready),
         # The call-site outcomes (Appendix D of the report), as counts: None when this build
-        # has no ledger, {"error": true} when it could not be read.
+        # has no ledger, {"error": true} when it could not be read. `block` is the project's
+        # runtime block in the ledger's fixed words, `model_settled` the HIGH or CRITICAL
+        # entries the AI model alone settled.
         "call_sites": (None if ledger is None else {"error": True} if ledger.get("error")
-                       else dict(ledger["summary"])),
+                       else {**ledger["summary"], "block": ledger.get("block") or "",
+                             "model_settled": len(ledger.get("model_settled") or [])}),
         "next_actions": next_actions(session, buckets, surface, cov,
                                      not_assessed=bool(rv.get("not_assessed"))),
         # What the assessment examined (`report_pt.examination`): the report's "What was

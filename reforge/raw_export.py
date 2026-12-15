@@ -583,7 +583,7 @@ def _ledger_md(data: dict[str, Any] | None, key: Any) -> list[str]:
         sev = rp._band(e.get("severity")) if e.get("severity") else ""
         rows.append([rp._id_text(e.get("id"), 20) or "?",
                      "lead" if e.get("kind") == "lead" else "call site",
-                     rp._ledger_where(e), rp._id_text(e.get("finding_id"), 60) or "—",
+                     rp._ledger_where(e, key), rp._id_text(e.get("finding_id"), 60) or "—",
                      sev or "—", rp.LEDGER_OUTCOME_LABEL.get(str(e.get("outcome") or ""),
                                                             "unknown outcome"),
                      rp.LEDGER_DECIDER_LABEL.get(str(e.get("decided_by") or ""), "—"),
@@ -593,6 +593,15 @@ def _ledger_md(data: dict[str, Any] | None, key: Any) -> list[str]:
                      "updated", "reason", "evidence"], rows))
     queue = [rp._id_text(e.get("id"), 20) for e in data.get("runtime_queue") or []]
     L.append(_kv(f"Runtime queue ({len(queue)})", ", ".join(q for q in queue if q) or "empty"))
+    if data.get("block"):
+        L.append(_kv("Runtime block for this project (ReTrace's wording)",
+                     rp._neutral(str(data["block"]))))
+    settled = [rp._id_text(e.get("id"), 20) for e in data.get("model_settled") or []]
+    L.append(_kv(f"{rp.LEDGER_MODEL_SETTLED_HEAD} ({len(settled)})",
+                 ", ".join(q for q in settled if q) or "none"))
+    if data.get("omitted"):
+        L.append(_kv("Not listed", f"{int(data['omitted'])} more entries beyond the ledger's "
+                     "listing cap; not counted above"))
     return L + ["\n"]
 
 
@@ -606,8 +615,12 @@ def _ledger_json(data: dict[str, Any] | None, key: Any) -> dict[str, Any] | None
         return {"error": rp.LEDGER_UNREADABLE}
     entries = []
     for e in data.get("entries") or []:
-        out = {k: e.get(k) for k in ("id", "kind", "api", "address", "function", "finding_id",
-                                      "severity", "outcome", "decided_by", "updated_at")}
+        out = {k: e.get(k) for k in ("id", "kind", "finding_id", "severity", "outcome",
+                                      "decided_by", "updated_at")}
+        # Where the entry is, masked: a function name is read from a finding's location, which
+        # is the target's or a writer's text and can hold a secret.
+        for k in ("api", "address", "function"):
+            out[k] = rp.redact_text(e[k], key) if isinstance(e.get(k), str) else e.get(k)
         out["evidence_refs"] = [str(r) for r in _list(e.get("evidence_refs"))]
         out["reason"] = rp.redact_text(str(e.get("reason") or ""), key)
         out["reason_written_by"] = {"llm": "the AI model (not verified)",
@@ -617,7 +630,10 @@ def _ledger_json(data: dict[str, Any] | None, key: Any) -> dict[str, Any] | None
         entries.append(out)
     return {"entries": entries,
             "runtime_queue": [str(e.get("id") or "") for e in data.get("runtime_queue") or []],
-            "summary": data.get("summary")}
+            "summary": data.get("summary"),
+            "block": str(data.get("block") or ""),
+            "omitted": int(data.get("omitted") or 0),
+            "model_settled": [str(e.get("id") or "") for e in data.get("model_settled") or []]}
 
 
 # ------------------------------------------------------------------ evidence (Markdown)
@@ -1346,7 +1362,11 @@ def build_bundle(session) -> dict[str, Any]:
                   "outcome (open, needs_runtime, confirmed, refuted, blocked, not_applicable), "
                   "who decided it (decided_by: engine, llm or analyst) and the reason as its "
                   "writer stored it (reason_written_by; the AI model's is not verified), the "
-                  "runtime queue's ids and the counts. runtime_quotes_verified on a finding are "
+                  "runtime queue's ids and the counts, block (the project's runtime block in "
+                  "ReTrace's wording, empty when none), omitted (entries beyond the listing "
+                  "cap, not listed) and model_settled (the ids of HIGH or CRITICAL entries the "
+                  "AI model alone set to refuted, not_applicable or blocked). "
+                  "runtime_quotes_verified on a finding are "
                   "verbatim quotes of the cited host runtime records, each checked by ReTrace "
                   "against the record's stored output when the finding was recorded; the words "
                   "are the tool's output. origin_label reads 'analyst (written by the analyst)' "
