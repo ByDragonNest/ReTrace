@@ -224,6 +224,8 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/playbooks/for-module/{module}"): (METADATA, True),
     ("GET", "/api/report/template"): (METADATA, True),
     ("GET", "/api/roles"): (METADATA, True),
+    # The install's and the project's model settings: profiles, role names, model references.
+    ("GET", "/api/projects/{pid}/model_settings"): (METADATA, True),
     ("GET", "/api/servers"): (METADATA, True),
     ("GET", "/api/tools"): (METADATA, True),
     ("POST", "/api/session/logout"): (METADATA, True),

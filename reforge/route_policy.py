@@ -186,6 +186,13 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
     # --- administration -------------------------------------------------------------------------
     ("GET", "/api/settings"): Permission.SETTINGS_READ.value,
     ("POST", "/api/settings"): Permission.SETTINGS_WRITE.value,
+    # A project's override of the install's model settings (batch 24, ADR 0009 D3): its
+    # operating profile and the model per role. Reading it is reading the project (the UI's model
+    # chip shows it to every reader). Writing it decides what may leave the machine for that
+    # project, as the install's settings do: `settings:write`, administrator-only and
+    # session-only, whether it narrows or widens (a widening is audited as a relaxation).
+    ("GET", "/api/projects/{pid}/model_settings"): Permission.PROJECT_READ.value,
+    ("PUT", "/api/projects/{pid}/model_settings"): Permission.SETTINGS_WRITE.value,
     ("POST", "/api/servers/{name}"): Permission.SERVER_MANAGE.value,
     ("GET", "/api/audit"): Permission.AUDIT_READ.value,
     # Readable by anyone who can read projects, not only an administrator: an analyst must be able
