@@ -3215,6 +3215,24 @@ def scope_output(session: Any, text: str) -> str:
     return "\n".join(kept)
 
 
+def operator_note_line(note: str) -> str:
+    """ReTrace's line carrying the operator's note with an approval decision (ARTEX "deny with
+    a note"), "" when there is none. Outside any untrusted frame: the note is the operator's
+    instruction, typed in the approval card, and reaches this line only from that answer
+    (`Session.request_approval`'s `decision`), never from the call's arguments or its output."""
+    note = " ".join(str(note or "").split())
+    return f"\nOperator's note with this decision (from the operator, not from the target): {note}" \
+        if note else ""
+
+
+def _log_operator_note(session: Session, note: str) -> None:
+    """Keep the operator's note on the call's investigation log entry (the raw export lists
+    approvals with their notes). Called right after `log_tool`, with nothing awaited between."""
+    log = getattr(session, "investigation_log", None)
+    if note and log and isinstance(log[-1], dict):
+        log[-1]["operator_note"] = note
+
+
 async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistry,
                           qualified: str, args: dict[str, Any], *,
                           display_args: dict[str, Any] | None = None,
@@ -3309,6 +3327,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                            gated=requires, risk=rclass)
 
     approved = None
+    op_note = ""                            # the operator's note with the decision, if any
     identity: dict[str, Any] = {}           # the approval card's run-file block, when one was shown
     runs = execution.runs_target(rclass)
     if requires and int(getattr(session, "_approval_denials", 0) or 0) >= APPROVAL_DENIAL_LIMIT:
@@ -3364,12 +3383,16 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                                text=CARD_REDACTION_REFUSAL)
             return _refused(CARD_REDACTION_REFUSAL, card_redaction=True)
         minutes = approval_timeout_minutes()
+        # The operator's note comes back here, and only here: from their answer to this card.
+        decision: dict[str, Any] = {}
         approved = await session.request_approval(
             qualified, shown, reason, risk_class=rclass, card_args=card_args,
             consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
             target_name=card_name,
             target_identity=identity or None, payload_keys=payload_keys,
-            provenance=approval_provenance(session), timeout=minutes * 60)
+            provenance=approval_provenance(session), timeout=minutes * 60,
+            decision=decision)
+        op_note = str(decision.get("note") or "")
         if approved is None:
             # Nobody answered in time: NOT RUN, whatever the mode or the risk (W25-4, R2-22a).
             session._approval_unanswered = True
@@ -3393,9 +3416,10 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             if runs:
                 session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
             session._approval_denials = int(getattr(session, "_approval_denials", 0) or 0) + 1
-            text = "DENIED by operator. Action was not executed."
+            text = "DENIED by operator. Action was not executed." + operator_note_line(op_note)
             session.log_tool(qualified, args, text, True, False,
                              redacted_args=shown_red if display_args is None else None)
+            _log_operator_note(session, op_note)
             await session.emit("tool_result", tool=qualified, text=text, denied=True)
             return _refused(text, denied=True)
         # The wait may have been long. What was approved is checked again now (L1): the paths
@@ -3458,6 +3482,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms,
                      truncated=bool(res.get("truncated")),
                      redacted_args=shown_red if display_args is None else None)
+    _log_operator_note(session, op_note)
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
@@ -3497,6 +3522,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         # the full output is stored, and this is where reading on starts. The stored text is
         # redacted as the frame's was, so the offset is the same in both.
         content += llm_context.cut_line(eid, cut["at"], cut["total"])
+    content += operator_note_line(op_note)
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
             "raw": res, "content": content, "cut": bool(cut and eid)}
 

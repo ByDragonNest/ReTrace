@@ -41,7 +41,7 @@ from .identity import SESSION_ONLY as _SESSION_ONLY
 from .identity import Permission
 from .knowledge import get_kb, peek_kb
 from .mcp_host import MCPHost
-from .session import SessionStore
+from .session import APPROVAL_NOTE_MAX, SessionStore
 from .tool_registry import ToolRegistry
 from .workspace import UnsafePathError
 
@@ -2341,6 +2341,10 @@ class ApproveIn(BaseModel):
     approval_id: str
     # Exactly the two answers a card offers; anything else is a 422, never read as a denial.
     decision: Literal["approve", "deny"]
+    # The operator's optional plain-text note with the decision ("wrong address, use 0x...",
+    # "launch the target first"). The model is given it with the decision as the operator's
+    # words (`Session.resolve_approval`, `agent._gated_mcp_call`). Longer is a 422.
+    note: str = Field("", max_length=APPROVAL_NOTE_MAX)
 
 
 class LocalAssistIn(BaseModel):
@@ -4097,15 +4101,22 @@ async def approve(body: ApproveIn, request: Request):
     # neither resolve one nor learn the project exists, and a refused call is not audited as a
     # grant.
     actor, sessions = require_body_project(request, body)
+    import hashlib
+
     session = sessions["session_id"]
-    ok = session.resolve_approval(body.approval_id, body.decision == "approve")
+    note = body.note or ""
+    ok = session.resolve_approval(body.approval_id, body.decision == "approve", note=note)
     # What happened, not what was clicked: a click on a card that expired, was withdrawn or
     # answered already decided nothing, and is recorded as such (W25-4 L6).
     action = ("approval." + ("grant" if body.decision == "approve" else "deny")) if ok \
         else "approval.late"
+    # The note's text stays with the project (its investigation log); the audit trail outlives
+    # the project, so it gets the note's length and hash only, as for a review's reason.
+    noted = ({"note_chars": len(note),
+              "note_sha256": hashlib.sha256(note.encode("utf-8")).hexdigest()} if note else {})
     audit.record(action, principal=actor, project_id=body.session_id,
                  approval_id=body.approval_id, decision=body.decision,
-                 outcome="applied" if ok else "no open approval")
+                 outcome="applied" if ok else "no open approval", **noted)
     if ok:
         # Every tab showing the card (in the chat or in the decision drawer) closes it (W3-5).
         await session.emit("approval_resolved", approval_id=body.approval_id,

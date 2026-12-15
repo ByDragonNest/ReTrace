@@ -131,8 +131,11 @@ def _sev(f) -> int:
 
 def _one_line(text: Any) -> str:
     """All whitespace, newlines included, collapsed: the text cannot open a heading, a section
-    or a table row of its own."""
-    return " ".join(str(text or "").split())
+    or a table row of its own. None is ""; a number prints as itself, 0 included (a zero total
+    printed blank in the hand-off's usage section). Anything else that is empty or False is ""."""
+    if text is False or (not text and not isinstance(text, (int, float))):
+        return ""
+    return " ".join(str(text).split())
 
 
 def _strip_controls(text: str) -> str:
@@ -2432,7 +2435,13 @@ def _dispute_line(f: dict[str, Any]) -> str:
     known = list(f.get("evidence_refs") or []) + list(d.get("evidence_refs") or [])
     raw = str(d.get("reason") or "")
     if not raw or raw == "no reason given":
-        reason = "none given."
+        # add_finding offers the model no separate reason field, so a model that disputes a
+        # finding it does not own writes its reasoning in its prose, which admission keeps
+        # beside the finding as the model's note (`model_enrichment`), never in the dispute.
+        # Pointed to, not copied: the note is printed, labelled, with the finding.
+        reason = ("none given as a separate reason; the text the AI model wrote with its "
+                  "changes to this finding is its Model note." if _model_note(f)
+                  else "none given.")
     else:
         reason = _model_text(raw, known) or "removed by the unsupported-claim filter."
     cited = _ids(d.get("evidence_refs")) or "none"
@@ -3036,7 +3045,8 @@ SERVER_PURPOSE = {
 PLURAL_PURPOSE = frozenset(k for k, v in SERVER_PURPOSE.items() if v.endswith("checks"))
 #: A server state in words (`team.server_report`).
 _STATE_WORDS = {"offline": "offline", "degraded": "degraded",
-                "disabled": "disabled", "not_configured": "not configured"}
+                "disabled": "disabled", "not_configured": "not configured",
+                "no_debuggee": "connected with no debuggee loaded"}
 
 
 def _role_label(role: Any) -> str:
@@ -3079,7 +3089,18 @@ _REFUSED_OUTCOME = {"approval_timeout": "unanswered", "denial_limit": "after_den
 #: Server states that limit a single-agent run: the server is enabled but did not answer as it
 #: should ("unknown": a record without a state). A disabled server (by the operator, or not
 #: started on this platform) is a choice of the deployment, listed apart for the analyst.
-SINGLE_RUN_LIMIT_STATES = frozenset({"offline", "degraded", "unknown"})
+SINGLE_RUN_LIMIT_STATES = frozenset({"offline", "degraded", "unknown", "no_debuggee"})
+#: What the debugger's own state check (`x64dbg_state`, servers/x64dbg.py) answers in `state`
+#: when there is no live debuggee: none loaded, or the one loaded has exited. A run in which it
+#: answered one of these had a connected debugger with nothing to debug, for part of the run or
+#: all of it: the plugin's ping alone read as connected (16 runs, x64dbg degraded in 1).
+NO_DEBUGGEE_STATES = frozenset({"no_debuggee", "terminated", "terminated_confirmed"})
+#: The state check's own leading field (`dbg_state` reads it the same way): never text elsewhere
+#: in the answer, which can quote what the target wrote.
+_DEBUGGEE_STATE = _re.compile(r'\A\s*\{\s*"state"\s*:\s*"([A-Za-z_]{1,40})"')
+#: The reason a no-debuggee run is counted with: a fixed phrase of ReTrace's.
+NO_DEBUGGEE_REASON = ("the debugger's state check reported no debuggee loaded, or the debuggee "
+                      "terminated")
 #: A host reason, or a part of one, that is advice to the operator (where to click, a setting,
 #: a platform default), not a fact about the assessment: never printed in a client deliverable.
 _ADVICE_RX = _re.compile(r"servers? panel|platform|\benable\b|enabled\b|mcp\.servers|"
@@ -3211,18 +3232,61 @@ def _gated_not_run(log: list[Any], pid: str = "") -> list[dict[str, Any]]:
     return [rows[t] for t in sorted(rows, key=lambda t: (not rows[t]["runs_target"], t))]
 
 
+def _debuggee_marks(log: Any, records: list[dict[str, Any]], role: str | None) -> list[set]:
+    """Per record (single-agent run records, or one role's reports, oldest first), the servers
+    whose debugger state check (`x64dbg_state`) answered a `NO_DEBUGGEE_STATES` state during
+    it, read from ReTrace's own investigation log. A single-agent run spans from its start to
+    the next run's start, and owns the calls logged without a role; a role's delegation spans
+    from its previous report to its own, and owns the calls logged under its name."""
+    from .tool_registry import DEBUGGER_STATE_TOOL
+    hits: list[tuple[float, str]] = []
+    for e in log or []:
+        if not isinstance(e, dict) or e.get("is_error") or e.get("refused"):
+            continue
+        server, _sep, name = str(e.get("tool") or "").partition("__")
+        if name != DEBUGGER_STATE_TOOL or (str(e.get("role") or "") or None) != role:
+            continue
+        ts = e.get("ts")
+        m = _DEBUGGEE_STATE.match(str(e.get("result_preview") or ""))
+        if m and m.group(1) in NO_DEBUGGEE_STATES and isinstance(ts, (int, float)):
+            hits.append((float(ts), server))
+    marks: list[set] = [set() for _ in records]
+    if not hits:
+        return marks
+    times = [r.get("ts") if isinstance(r.get("ts"), (int, float)) else None for r in records]
+    for ts, server in hits:
+        for i, t in enumerate(times):
+            if t is None:
+                continue
+            if role is None:              # a run starts at its record's time
+                later = [x for x in times[i + 1:] if x is not None]
+                if t <= ts and (not later or ts < later[0]):
+                    marks[i].add(server)
+                    break
+            else:                         # a delegation ends at its report's time
+                earlier = [x for x in times[:i] if x is not None]
+                if ts <= t and (not earlier or ts > earlier[-1]):
+                    marks[i].add(server)
+                    break
+    return marks
+
+
 def _server_rows(records: list[dict[str, Any]], owner: dict[str, Any], count_key: str,
-                 out: dict[str, dict[str, Any]], limits: frozenset | None = None) -> int:
+                 out: dict[str, dict[str, Any]], limits: frozenset | None = None,
+                 marks: list[set] | None = None) -> int:
     """Fold the `servers` rows of `records` (role reports or single-agent run records) into
     `out`, per server: runs, runs not connected (in a state of `limits`, or any state but
     connected when `limits` is None), those states and the host's fixed reasons, and the other
-    states apart (`other_states`). Returns the number of records with no server rows."""
+    states apart (`other_states`). `marks` (`_debuggee_marks`, one set per record): a server
+    the record shows connected whose debugger reported no debuggee during it counts as
+    `no_debuggee`. Returns the number of records with no server rows."""
     missing = 0
-    for rec in records:
+    for i, rec in enumerate(records):
         rows = rec.get("servers")
         if not isinstance(rows, list):
             missing += 1
             continue
+        marked = marks[i] if marks is not None and i < len(marks) else set()
         for row in rows:
             if not isinstance(row, dict) or not row.get("server"):
                 continue
@@ -3232,6 +3296,9 @@ def _server_rows(records: list[dict[str, Any]], owner: dict[str, Any], count_key
                                         "other_states": {}})
             e[count_key] += 1
             state = str(row.get("state") or "unknown")
+            if state == "connected" and server in marked:
+                state = "no_debuggee"
+                row = {**row, "reason": NO_DEBUGGEE_REASON}
             if state == "connected":
                 continue
             if limits is not None and state not in limits:
@@ -3282,8 +3349,10 @@ def analysis_coverage(session) -> dict[str, Any]:
     with the state of every catalogued server when it started):
     - `single_runs`: the runs on record; `single_runs_trimmed`: as many as a project keeps;
     - `single_servers_not_connected`: per server, the runs in which it was enabled but not
-      connected (`SINGLE_RUN_LIMIT_STATES`: offline, degraded), with the states and the host's
-      fixed reasons, and the runs recorded: the limits;
+      connected (`SINGLE_RUN_LIMIT_STATES`: offline, degraded), or connected while its debugger
+      state check answered that no debuggee was loaded or it had terminated (`no_debuggee`,
+      `_debuggee_marks`; also counted per delegation for a team role), with the states and the
+      host's fixed reasons, and the runs recorded: the limits;
     - `single_servers_disabled`: per server, the runs in which it was disabled or not
       configured (an operator's or the platform's choice): informational, not a limit, with no
       reason (the host's reason for it is advice to the operator);
@@ -3316,7 +3385,9 @@ def analysis_coverage(session) -> dict[str, Any]:
                            "single_servers_not_connected": [], "single_servers_disabled": [],
                            "single_runs_unrecorded": False, "approvals_not_run": []}
     single: dict[str, dict[str, Any]] = {}
-    _server_rows(runs, {}, "runs", single, limits=SINGLE_RUN_LIMIT_STATES)
+    log = getattr(session, "investigation_log", None)
+    _server_rows(runs, {}, "runs", single, limits=SINGLE_RUN_LIMIT_STATES,
+                 marks=_debuggee_marks(log, runs, None))
     out["single_servers_not_connected"] = [
         {k: v for k, v in single[s].items() if k != "other_states"}
         for s in sorted(single) if single[s]["not_connected"]]
@@ -3354,7 +3425,7 @@ def analysis_coverage(session) -> dict[str, Any]:
                                  "paused": bool(reps[-1].get("paused"))})
         seen: dict[str, dict[str, Any]] = {}
         out["delegations_without_server_record"] += _server_rows(
-            reps, {"role": name}, "delegations", seen)
+            reps, {"role": name}, "delegations", seen, marks=_debuggee_marks(log, reps, name))
         out["servers_not_connected"] += [
             {k: v for k, v in seen[s].items() if k != "other_states"}
             for s in sorted(seen) if seen[s]["not_connected"]]
@@ -3544,7 +3615,10 @@ def _coverage_lines(cov: dict[str, Any], handoff: bool = False) -> list[str]:
                  "report, when none of the role's servers is connected; such a role is listed "
                  "as not performed. A single-agent run records the state of every catalogued "
                  "server when it starts; only an enabled server that is offline or degraded "
-                 "is a limit. A check that needed the operator's approval and did not run "
+                 "is a limit. A debugger that answered its own state check with no debuggee "
+                 "loaded, or with the debuggee terminated, during a run or a delegation counts "
+                 "as not fully available for it (from ReTrace's own investigation log), even "
+                 "when its plugin answered. A check that needed the operator's approval and did not run "
                  "(denied, unanswered, not asked again after denials, changed after approval, "
                  "or refused in a static project) is counted from ReTrace's own investigation "
                  "log.")

@@ -1317,7 +1317,10 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .ap-args[open] summary .ic{transform:rotate(90deg)}
 .ap-args summary .ic{transition:transform var(--dur-fast) var(--ease)}
 .ap-args pre{margin-top:var(--sp-2);max-height:240px}
-.ap-actions{display:flex;gap:var(--sp-3);justify-content:flex-end;flex-wrap:wrap}
+.ap-actions{display:flex;gap:var(--sp-3);justify-content:flex-end;flex-wrap:wrap;align-items:flex-end}
+/* The operator's optional note to the AI model, sent with Approve or Deny. */
+.ap-note{flex:1 1 260px;display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.ap-note-label{font-size:var(--fs-label);color:var(--muted)}
 .ap-resolved{font-size:var(--fs-sm);font-weight:600;padding:var(--sp-2) var(--sp-3);
   border-radius:var(--r-md);text-align:right;display:flex;align-items:center;
   gap:var(--sp-2);justify-content:flex-end}

@@ -132,6 +132,35 @@ def function_key(name: str, callsite: str = "", entry: Any = None) -> str:
     return function_entry(name, entry) or str(name or "") or str(callsite)
 
 
+#: How many call sites `edge_location` prints before "and N more".
+EDGE_SITES_SHOWN = 5
+
+
+def edge_location(attrs: Any) -> str:
+    """Where a relationship happens, as text: the call sites the xref job located on a
+    `FUNCTION_CALLS_IMPORT` edge (`callsites`, the host's reading of Ghidra's xrefs), else the
+    call sites the AI model named for it (`claimed_callsites`, from `record_chain`) or for a
+    dataflow chain (`callsite`), labelled as the model's. "" when none is recorded. The edge's
+    function end is the function's node, keyed by its entry: never read it as the call site."""
+    if not isinstance(attrs, dict):
+        return ""
+
+    def sites(values: Any) -> list[str]:
+        vals = values if isinstance(values, list) else [values]
+        return [str(v) for v in vals if isinstance(v, (str, int)) and str(v).strip()]
+
+    located = sites(attrs.get("callsites"))
+    if located:
+        more = len(located) - EDGE_SITES_SHOWN
+        return ", ".join(located[:EDGE_SITES_SHOWN]) + (f" and {more} more" if more > 0 else "")
+    claimed = sites(attrs.get("claimed_callsites")) or sites(attrs.get("callsite"))
+    if claimed:
+        more = len(claimed) - EDGE_SITES_SHOWN
+        return (", ".join(claimed[:EDGE_SITES_SHOWN]) + (f" and {more} more" if more > 0 else "")
+                + " (named by the AI model)")
+    return ""
+
+
 class _NoCloseProxy:
     """Wrap a shared connection (an in-memory DB) so that `closing()` does not close it.
     Delegates everything to the underlying connection; `close()` is a no-op."""
@@ -387,9 +416,33 @@ class EvidenceGraph:
         self.link_source_to_sink(src, snk, attrs)
         out = {"source": src, "sink": snk}
         if chain.get("function") and binary_id:
-            fn = self.add_function(binary_id, chain.get("callsite") or chain["function"],
-                                   chain["function"])
-            self.add_edge(fn, snk, "FUNCTION_CALLS_IMPORT")
+            # The function is keyed as the xref job keys it (`function_key`: its entry address
+            # when known, else its name), never by the call site: a node keyed by the call site
+            # read as a function starting there, and the same function became two nodes. The
+            # call site the model named goes on the call edge as ITS claim
+            # (`claimed_callsites`), apart from the call sites the xref job located
+            # (`callsites`, which `llm_context.located_callsites` reads as the host's).
+            fname = str(chain["function"])
+            callsite = str(chain.get("callsite") or "").strip()
+            with closing(self._conn()) as c:
+                fn = self._upsert_in(c, "function", function_key(fname, callsite), fname)
+                c.execute("INSERT OR IGNORE INTO edge(src,dst,type,attrs,created) "
+                          "VALUES(?,?,?,?,?)", (binary_id, fn, "BINARY_HAS_FUNCTION", "{}",
+                                                _now()))
+                row = c.execute("SELECT attrs FROM edge WHERE src=? AND dst=? AND type=?",
+                                (fn, snk, "FUNCTION_CALLS_IMPORT")).fetchone()
+                eattrs = json.loads(row["attrs"] or "{}") if row else {}
+                if callsite:
+                    have = list(eattrs.get("claimed_callsites") or [])
+                    if callsite not in have:
+                        eattrs["claimed_callsites"] = have + [callsite]
+                if row:
+                    c.execute("UPDATE edge SET attrs=? WHERE src=? AND dst=? AND type=?",
+                              (json.dumps(eattrs), fn, snk, "FUNCTION_CALLS_IMPORT"))
+                else:
+                    c.execute("INSERT INTO edge(src,dst,type,attrs,created) VALUES(?,?,?,?,?)",
+                              (fn, snk, "FUNCTION_CALLS_IMPORT", json.dumps(eattrs), _now()))
+                c.commit()
             out["function"] = fn
         return out
 
@@ -593,22 +646,7 @@ class EvidenceGraph:
                                         "summary": ev.get("summary"),
                                         "tool": ev.get("tool_name")})
 
-        for f in (getattr(session, "findings", []) or []):
-            fid = f.get("id") or f.get("title", "F-?")
-            self.add_finding(fid, {
-                "title": f.get("title"), "severity": f.get("severity"),
-                "status": f.get("status"), "vuln_type": f.get("vuln_type"),
-                "location": f.get("location"), "confidence": f.get("confidence"),
-            })
-            fnode = nid("finding", fid)
-            loc = (f.get("location") or "").strip()
-            if loc and binary_id:
-                func = self.add_function(binary_id, loc, "")
-                self.link_finding_to_function(fnode, func)
-            for ref in (f.get("evidence_refs") or []):
-                if str(ref).startswith("E-"):
-                    self.link_evidence_to_finding(nid("evidence", str(ref)), fnode,
-                                                  validating=("dynamic" in (f.get("status") or "").lower()))
+        self._sync_findings(binary_id, getattr(session, "findings", []) or [])
 
         # v5.8: project uploaded artifacts as graph nodes (artifact view).
         for a in (getattr(session, "artifacts", []) or []):
@@ -618,6 +656,79 @@ class EvidenceGraph:
                                         "size": a.get("size"), "sha256": a.get("sha256"),
                                         "source": a.get("source", "user_upload")})
         return self.stats()
+
+    #: The edges `_sync_findings` writes for a finding, rebuilt from the record on every sync.
+    _FINDING_EDGES = ("EVIDENCE_SUPPORTS_FINDING", "FINDING_VALIDATED_BY_EVIDENCE",
+                      "FINDING_AFFECTS_FUNCTION")
+
+    def _sync_findings(self, binary_id: str, findings: list[Any]) -> None:
+        """Finding nodes rebuilt from the project's current findings, in one transaction: a node
+        whose finding is no longer on record (merged, deleted, or re-keyed because its title,
+        location or CWE changed its id) is removed with its edges; a current node gets exactly
+        the finding's present title and fields (no attribute or title of an earlier version
+        left behind), and its evidence and function edges are written again from the record.
+        A function node created only for a finding's location (`from_finding_location`) that
+        no finding points at any more, and that nothing else links, is removed too. The graph
+        used to keep every finding node it had ever seen (18 nodes for 16 findings, with
+        stale titles)."""
+        wanted: dict[str, dict[str, Any]] = {}
+        for f in findings:
+            if not isinstance(f, dict):
+                continue
+            fid = str(f.get("id") or f.get("title") or "F-?")
+            wanted[nid("finding", fid)] = f
+        now = _now()
+        with closing(self._conn()) as c:
+            have = [r["id"] for r in c.execute("SELECT id FROM node WHERE type='finding'")]
+            for node_id in have:
+                if node_id not in wanted:
+                    c.execute("DELETE FROM edge WHERE src=? OR dst=?", (node_id, node_id))
+                    c.execute("DELETE FROM node WHERE id=?", (node_id,))
+            for fnode, f in wanted.items():
+                fid = fnode.split(":", 1)[1]
+                attrs = {k: f.get(k) for k in ("title", "severity", "status", "vuln_type",
+                                               "location", "confidence")
+                         if f.get(k) not in (None, "")}
+                label = str(f.get("title") or fid)
+                if c.execute("SELECT 1 FROM node WHERE id=?", (fnode,)).fetchone():
+                    c.execute("UPDATE node SET label=?, attrs=?, updated=? WHERE id=?",
+                              (label, json.dumps(attrs), now, fnode))
+                else:
+                    c.execute("INSERT INTO node(id,type,label,attrs,created,updated) "
+                              "VALUES(?,?,?,?,?,?)",
+                              (fnode, "finding", label, json.dumps(attrs), now, now))
+                for etype in self._FINDING_EDGES:
+                    c.execute("DELETE FROM edge WHERE type=? AND (src=? OR dst=?)",
+                              (etype, fnode, fnode))
+                loc = str(f.get("location") or "").strip()
+                if loc and binary_id:
+                    func = self._upsert_in(c, "function", loc, "", {},
+                                           new_attrs={"from_finding_location": True})
+                    for src, dst, etype in ((binary_id, func, "BINARY_HAS_FUNCTION"),
+                                            (fnode, func, "FINDING_AFFECTS_FUNCTION")):
+                        c.execute("INSERT OR IGNORE INTO edge(src,dst,type,attrs,created) "
+                                  "VALUES(?,?,?,?,?)", (src, dst, etype, "{}", now))
+                validating = "dynamic" in str(f.get("status") or "").lower()
+                for ref in f.get("evidence_refs") or []:
+                    if not str(ref).startswith("E-"):
+                        continue
+                    enode = nid("evidence", str(ref))
+                    c.execute("INSERT OR IGNORE INTO edge(src,dst,type,attrs,created) "
+                              "VALUES(?,?,?,?,?)",
+                              (enode, fnode, "EVIDENCE_SUPPORTS_FINDING", "{}", now))
+                    if validating:
+                        c.execute("INSERT OR IGNORE INTO edge(src,dst,type,attrs,created) "
+                                  "VALUES(?,?,?,?,?)",
+                                  (fnode, enode, "FINDING_VALIDATED_BY_EVIDENCE", "{}", now))
+            for r in c.execute("SELECT id, attrs FROM node WHERE type='function'").fetchall():
+                if not json.loads(r["attrs"] or "{}").get("from_finding_location"):
+                    continue
+                other = c.execute("SELECT 1 FROM edge WHERE (dst=? AND type!='BINARY_HAS_FUNCTION')"
+                                  " OR src=? LIMIT 1", (r["id"], r["id"])).fetchone()
+                if not other:
+                    c.execute("DELETE FROM edge WHERE dst=?", (r["id"],))
+                    c.execute("DELETE FROM node WHERE id=?", (r["id"],))
+            c.commit()
 
     # ---- v5.8: project a compact Procmon summary (anti-noise) ----------------
     def project_procmon_summary(self, artifact_id: str, summary: dict[str, Any], *,
