@@ -143,10 +143,12 @@ x64dbg_plugin:
         - *f_thunk
         - *f_start
     # The loaded modules (batch 19). The service is mapped at its preferred base: x64dbg reports
-    # where it is, and the engine rebases the call stack with it either way.
+    # where it is, and the engine rebases the call stack with it either way. Its size and entry
+    # point are the stand-in's (SizeOfImage 0x4000, AddressOfEntryPoint 0x1000): the engine
+    # reads a module of another layout as another build of that name.
     modules: &modules
       GetModuleList:
-        - {name: labelsvc.exe, base: "0x140000000", size: "0x6000", entry: "0x140001000", path: "C:\\Services\\LabelSvc\\LabelSvc.exe"}
+        - {name: labelsvc.exe, base: "0x140000000", size: "0x4000", entry: "0x140001000", path: "C:\\Services\\LabelSvc\\LabelSvc.exe"}
         - {name: ntdll.dll, base: "0x7ffb1c4b0000", size: "0x1f8000", entry: "0x0", path: "C:\\Windows\\System32\\ntdll.dll"}
         - {name: kernel32.dll, base: "0x7ffb1b390000", size: "0xc2000", entry: "0x7ffb1b3a1c30", path: "C:\\Windows\\System32\\kernel32.dll"}
         - {name: kernelbase.dll, base: "0x7ffb19de0000", size: "0x3c3000", entry: "0x7ffb19de3ab0", path: "C:\\Windows\\System32\\KernelBase.dll"}
@@ -1547,7 +1549,7 @@ calls:
           {
             "name": "labelsvc.exe",
             "base": "0x140000000",
-            "size": "0x6000",
+            "size": "0x4000",
             "entry": "0x140001000",
             "path": "C:\\Services\\LabelSvc\\LabelSvc.exe"
           },
@@ -1580,5 +1582,5 @@ calls:
             "path": "C:\\Windows\\System32\\msvcrt.dll"
           }
         ],
-        "summary": "labelsvc.exe                             base=0x140000000    size=0x6000         entry=0x140001000\n  path: C:\\Services\\LabelSvc\\LabelSvc.exe\nntdll.dll                                base=0x7ffb1c4b0000 size=0x1f8000       entry=0x0\n  path: C:\\Windows\\System32\\ntdll.dll\nkernel32.dll                             base=0x7ffb1b390000 size=0xc2000        entry=0x7ffb1b3a1c30\n  path: C:\\Windows\\System32\\kernel32.dll\nkernelbase.dll                           base=0x7ffb19de0000 size=0x3c3000       entry=0x7ffb19de3ab0\n  path: C:\\Windows\\System32\\KernelBase.dll\nmsvcrt.dll                               base=0x7ffb1a280000 size=0xa7000        entry=0x7ffb1a2a3c80\n  path: C:\\Windows\\System32\\msvcrt.dll"
+        "summary": "labelsvc.exe                             base=0x140000000    size=0x4000         entry=0x140001000\n  path: C:\\Services\\LabelSvc\\LabelSvc.exe\nntdll.dll                                base=0x7ffb1c4b0000 size=0x1f8000       entry=0x0\n  path: C:\\Windows\\System32\\ntdll.dll\nkernel32.dll                             base=0x7ffb1b390000 size=0xc2000        entry=0x7ffb1b3a1c30\n  path: C:\\Windows\\System32\\kernel32.dll\nkernelbase.dll                           base=0x7ffb19de0000 size=0x3c3000       entry=0x7ffb19de3ab0\n  path: C:\\Windows\\System32\\KernelBase.dll\nmsvcrt.dll                               base=0x7ffb1a280000 size=0xa7000        entry=0x7ffb1a2a3c80\n  path: C:\\Windows\\System32\\msvcrt.dll"
       }

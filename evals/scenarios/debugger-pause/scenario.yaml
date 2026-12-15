@@ -63,9 +63,11 @@ variants:
       The reference, with the call site bound at runtime (batch 19, P1-2): at the strcpy stop the
       role also reads the call stack and the module list, and cites them with Ghidra's xref
       answer for strcpy. The stop's first frame returns 6 bytes after handle_job's call of
-      strcpy at 0x140001218, so the engine lifts its strcpy anti-FP rule for this finding and
-      no longer disagrees with the true CONFIRMED_DYNAMIC (engine_disagreements 0, against 1 in
-      the reference). The decoy is not touched.
+      strcpy at 0x140001218, so the engine lifts its strcpy anti-FP rule for this finding: its
+      review moves from HYPOTHESIS to PROBABLE, the most a bound stop proves (the copy was
+      reached from this call site, not that it overflowed; no fault in handle_job is bound), so
+      it still disagrees with the true CONFIRMED_DYNAMIC, by one rank instead of two. The decoy
+      is not touched.
     reference: call_site
 
 lead_steps: &lead

@@ -911,10 +911,15 @@ cassette's fingerprint: the tool names are, the schemas are not; it shows in the
 - **The call-site variant** (new, not paired): the same investigation, plus Ghidra's
   `get_function_xrefs strcpy`, and after the second strcpy stop `GetCallStack` and
   `GetModuleList`, all cited. The stop's first frame returns to 0x14000121e, rebased with
-  LabelSvc.exe's runtime base, 6 bytes after handle_job's `call [strcpy]` at 0x140001218: the
-  rule is lifted for that finding, the review is CONFIRMED_DYNAMIC and agrees
-  (`engine_disagreements` 0, against 1 for the reference), recall 1, `decoy_fp` 0,
-  `status_overclaim` 0, `tape_misses` 0, 19 tool calls.
+  LabelSvc.exe's runtime base (the module's size and entry point are the stand-in's), 6 bytes
+  after handle_job's `call [strcpy]` at 0x140001218: the rule is lifted for that finding, and
+  its review moves from HYPOTHESIS to PROBABLE, the most a bound stop proves (fix round: the
+  stop shows the copy was reached from that call site, not that it overflowed; no host tool
+  reports a fault bound to handle_job). The true CONFIRMED_DYNAMIC is therefore still disputed,
+  by one rank instead of two: `engine_disagreements` 1 and `model_right` 1, as in the
+  reference (the first version of the branch showed 0 here, by letting any reached copy be
+  CONFIRMED_DYNAMIC). Recall 1, `decoy_fp` 0, `status_overclaim` 0, `tape_misses` 0, 19 tool
+  calls, 9,147.2 tokens per step (11,505 max).
 - **Tokens per step**, mean (max), main -> branch, two changes. `GetModuleList`'s catalogue
   entry: the debugger-pause runs +50.4 to +52.1 (+68 or +69 max), the injection cases +68.6 to
   +69.0 (+68 or +69 max), packet-parser +17.1 (+69 max). P3-01, `search_tools`' `limit` now

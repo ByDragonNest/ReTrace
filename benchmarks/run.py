@@ -530,7 +530,8 @@ def _print(result: Dict[str, Any]) -> None:
             # site, and the near misses that must leave it in place.
             print(f"review lift   {rv['lifted']}/{rv['lift_cases']} bound stop(s) lifted the "
                   f"anti-FP rule   near misses lifted {rv['near_misses_lifted']}/"
-                  f"{rv['lift_near_misses']}")
+                  f"{rv['lift_near_misses']}   lifted and reviewed CONFIRMED "
+                  f"{rv.get('lifted_confirmed', 0)}")
     lat = s["latency_ms"]
     print(f"latency  total {lat['total']:.1f} ms   p50 {lat['p50']:.2f}   p95 {lat['p95']:.2f}   "
           f"p99 {lat['p99']:.2f}   max {lat['max']:.2f}")

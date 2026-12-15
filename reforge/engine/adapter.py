@@ -23,9 +23,10 @@ records, never by what the finding says about itself:
   does not reach CONFIRMED_STATIC on an untrusted author's own words (deriving source->sink from
   evidence records is not done yet: W2-9 added the grounded review of the facts, not that);
 * nothing promotes on `evidence_source`, a declared status, or a bundle the candidate supplied;
-* the strcpy/memcpy anti-FP rule is lifted only for a cited host x64dbg stop bound to the
-  claimed call site (`grounding.bind_runtime_callsite`, batch 19): that removes the rule's cap,
-  it does not raise the ceiling past what the cited records prove.
+* the strcpy/memcpy anti-FP rule is lifted only when every copy word it fired on has a cited
+  host x64dbg stop bound to the claimed call site (`grounding.bind_runtime_callsite`, batch 19);
+  a lifted finding is PROBABLE at most (`LIFT_CEILING`): the stop proves the copy was reached
+  from that call site, not that it overflowed.
 
 `provenance=None` means a trusted deterministic origin, whose inference is unchanged.
 """
@@ -239,21 +240,49 @@ def _antifp_lift(g: Dict[str, Any], provenance: Optional[Mapping[str, Any]],
     (`grounding.bind_runtime_callsite`). Returns {} when there is nothing to say, else
     {"rule", "lifted", "detail", "reason"}: `detail` says what bound it or why it was not bound
     (fixed wording, numbers ReTrace formatted, `E-` ids, target names quoted), `reason` the
-    fixed-wording line added to the review's reasons. The lift removes the rule's cap only: the
-    ceiling is still what the cited records prove (CONFIRMED_DYNAMIC needs the host runtime
-    record `bound` already required), so nothing is raised past ADR 0007."""
+    fixed-wording line added to the review's reasons.
+
+    EVERY word the rule fired on (strcpy, strcat, memcpy, sprintf in the finding's text) needs
+    its own bound stop: a stop on memcpy says nothing about the strcpy the same finding also
+    names (batch 19 fix round). And a binding proves the call site and that it was reached, not
+    that the copy overflowed: `review` caps a lifted finding at PROBABLE (LIFT_CEILING)."""
     if provenance is None or grounding is None or not provenance.get("host_runtime"):
         return {}
     words = antifp.would_fire(g, antifp.LIFTABLE)
     if not words:
         return {}
-    binding, why_not = _grounding.bind_runtime_callsite(
-        g, known or {}, grounding, words, provenance.get("host_runtime_refs") or ())
-    if binding is None:
-        return ({"rule": antifp.LIFTABLE, "lifted": False, "detail": why_not, "reason": ""}
-                if why_not else {})
-    return {"rule": antifp.LIFTABLE, "lifted": True, "detail": binding.detail(),
-            "reason": binding.reason()}
+    refs = provenance.get("host_runtime_refs") or ()
+    bound: List[Any] = []
+    whys: List[str] = []
+    missing: List[str] = []
+    for word in sorted(words):
+        binding, why_not = _grounding.bind_runtime_callsite(g, known or {}, grounding, {word},
+                                                            refs)
+        if binding is not None:
+            bound.append(binding)
+        elif why_not:
+            whys.append(why_not)
+        else:
+            missing.append(word)
+    if not bound and not whys:
+        return {}                     # no cited host stop on any of the words: nothing to say
+    if whys or missing:
+        detail = whys[0] if whys else (
+            f"not bound: the finding also names {', '.join(missing)}, and no cited host stop "
+            f"on {'it' if len(missing) == 1 else 'them'} is bound to its call site (a stop on "
+            f"{', '.join(b.sink for b in bound)} binds only that copy)")
+        return {"rule": antifp.LIFTABLE, "lifted": False, "detail": detail, "reason": ""}
+    return {"rule": antifp.LIFTABLE, "lifted": True,
+            "detail": "; ".join(b.detail() for b in bound),
+            "reason": "; ".join(b.reason() for b in bound)}
+
+
+#: The highest status a lifted finding reaches on the lift alone (batch 19 fix round): a stop
+#: bound to the call site proves the call site and that it was reached with these arguments,
+#: not that the copy overflowed (a memcpy of 16 bytes into a 64-byte buffer binds just as well).
+LIFT_CEILING = st.PROBABLE
+LIFT_CAPPED = ("anti-FP lift: at most PROBABLE; the bound stop shows the copy was reached from "
+               "this call site, not that it overflowed (no bound fault in the claimed function)")
 
 
 def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
@@ -330,6 +359,12 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     st.apply(g, declared)
     if lift.get("lifted"):
         why.append(lift["reason"])
+        if st.rank(g.get("status_ceiling")) > st.rank(LIFT_CEILING):
+            g["status_ceiling"] = LIFT_CEILING
+        if g["status"] != st.REJECTED and st.rank(g["status"]) > st.rank(LIFT_CEILING):
+            g["status"] = LIFT_CEILING
+            g["status_capped"] = True
+            why.append(LIFT_CAPPED)
     if why:
         g["status_reasons"] = list(g.get("status_reasons") or []) + why
     llm_authority = g.get("status_authority") == "llm"

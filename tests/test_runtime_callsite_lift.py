@@ -54,6 +54,11 @@ def _pe_bytes() -> bytes:
                   synth.Section(".rdata", b"Ready\x00", _RDATA)]))
 
 
+#: The stand-in's layout, which a module list of the target must repeat (size, entry point).
+_IMG = g.parse_image(_pe_bytes())
+IMAGE_SIZE, ENTRY_RVA = _IMG.size, _IMG.entry_rva
+
+
 @pytest.fixture()
 def exe(tmp_path):
     path = tmp_path / "app.exe"
@@ -99,16 +104,31 @@ def _stack(eid="E-0003", *, ret=RET, frm=STRCPY, slot=CSP, produced_by="host"):
     return _rec(eid, "x64dbg", "x64dbg__GetCallStack", xf.answer(doc), produced_by=produced_by)
 
 
-def _modules(eid="E-0004", *, bases=(RUNTIME_BASE,), name="app.exe"):
-    """GetModuleList as the server writes it: count, the plugin's modules, a summary."""
-    mods = [{"name": name, "base": hex(b), "size": "0x6000", "entry": hex(b + 0x1000),
-             "path": f"C:\\target\\{name}"} for b in bases]
+def _modules(eid="E-0004", *, bases=(RUNTIME_BASE,), name="app.exe", size=None, entry=None):
+    """GetModuleList as the server writes it: count, the plugin's modules, a summary. The
+    target's module has the image's SizeOfImage and AddressOfEntryPoint unless told otherwise
+    (`size`, `entry` as an RVA; "" leaves the key out)."""
+    size = hex(IMAGE_SIZE) if size is None else size
+    entry = ENTRY_RVA if entry is None else entry
+    mods = []
+    for b in bases:
+        m = {"name": name, "base": hex(b), "size": size,
+             "entry": hex(b + entry) if entry != "" else "", "path": f"C:\\target\\{name}"}
+        mods.append({k: v for k, v in m.items() if v != ""})
     mods.append({"name": "msvcrt.dll", "base": "0x7ffb1a280000", "size": "0xa7000",
                  "entry": "0x7ffb1a2a3c80", "path": "C:\\Windows\\System32\\msvcrt.dll"})
-    summary = "\n".join(f"{m['name']:<40} base={m['base']:<14} size={m['size']:<14} "
-                        f"entry={m['entry']}\n  path: {m['path']}" for m in mods)
+    summary = "\n".join(f"{m['name']:<40} base={m['base']:<14} size={m.get('size', ''):<14} "
+                        f"entry={m.get('entry', '')}\n  path: {m['path']}" for m in mods)
     return _rec(eid, "x64dbg", "x64dbg__GetModuleList",
                 xf.answer({"count": len(mods), "modules": mods, "summary": summary}))
+
+
+def _stop_in(module, eid="E-0002"):
+    """The strcpy stop, resolved in `module`."""
+    _stop(eid)
+    doc = json.loads(RAW[eid])
+    doc["api"] = f"{module}!strcpy"
+    return _rec(eid, "x64dbg", "x64dbg__BreakAtApiAndInspect", xf.answer(doc))
 
 
 def _xrefs(eid="E-0001", sym="strcpy", rows=None):
@@ -163,14 +183,89 @@ def test_a_stop_bound_to_the_claimed_call_site_lifts_the_rule(exe, authority):
         "0x140001046 rebased from the runtime base 0x7ff6a0000000 (E-0004), 6 bytes after the "
         "call at 0x140001040 in parse_request (E-0001)")
     assert "antifp_fired" not in out
-    assert out["deterministic_review"]["status"] == st.CONFIRMED_DYNAMIC
-    assert out["deterministic_review"]["agrees"] is True
-    assert out["status"] == st.CONFIRMED_DYNAMIC
+    # The binding proves the call site and that it was reached, not the overflow: PROBABLE at
+    # most (fix round), so a CONFIRMED_DYNAMIC claim is still disputed, by one rank.
+    assert out["deterministic_review"]["status"] == st.PROBABLE
+    assert out["status_ceiling"] == st.PROBABLE
+    if authority == "llm":
+        assert out["status"] == st.CONFIRMED_DYNAMIC
+        assert out["deterministic_review"]["agrees"] is False
+    else:
+        assert out["status"] == st.PROBABLE and out["status_capped"] is True
     # Fixed wording, ReTrace's numbers and ids only: what the model reads unframed.
-    assert out["deterministic_review"]["reasons"][-1] == (
+    assert out["deterministic_review"]["reasons"][-2:] == [
         "anti-FP[overflow_from_strcpy_import] lifted for this call site: a host x64dbg stop on "
         "strcpy (E-0002) returns right after the call at 0x140001040 located by Ghidra (E-0001), "
-        "rebased with E-0004 and read from E-0003")
+        "rebased with E-0004 and read from E-0003", adapter.LIFT_CAPPED]
+
+
+@pytest.mark.parametrize("authority", ["llm", "deterministic"])
+def test_a_probable_claim_on_a_bound_stop_agrees(exe, authority):
+    """What the binding does support: PROBABLE stands, and the review agrees with it (main:
+    capped at HYPOTHESIS and disputed)."""
+    out = _review(_finding(status="PROBABLE"), _all(), _ctx(exe), authority)
+    assert _lift(out)["lifted"] is True
+    assert out["status"] == st.PROBABLE
+    assert out["deterministic_review"]["status"] == st.PROBABLE
+    assert out["deterministic_review"]["agrees"] is True
+
+
+@pytest.mark.parametrize("authority", ["llm", "deterministic"])
+def test_a_bounded_copy_bound_to_its_call_site_is_not_confirmed(exe, authority):
+    """Review PoC 1: memcpy(dst, src, 0x10) into a 64-byte buffer binds as well as an overflow
+    does (the stop's arguments show a 16-byte copy). The lift never makes it CONFIRMED_DYNAMIC:
+    PROBABLE at most, under either authority's review."""
+    doc = {"breakpoint": hex(STRCPY), "hit": True, "stopped_at": hex(STRCPY), "arch": "x64",
+           "csp": hex(CSP), "arguments": [{"index": 1, "value": "0x65fa40"},
+                                          {"index": 2, "value": "0x65fab8"},
+                                          {"index": 3, "value": "0x10"}],
+           "api": "msvcrt.dll!memcpy", "api_address": hex(STRCPY)}
+    stop = _rec("E-0002", "x64dbg", "x64dbg__BreakAtApiAndInspect", xf.answer(doc))
+    f = _finding(title="Stack buffer overflow via memcpy in parse_request",
+                 description="parse_request copies the packet into char name[64] with memcpy.")
+    out = _review(f, _all(stop=stop, xrefs=_xrefs(sym="memcpy")), _ctx(exe), authority)
+    assert _lift(out)["lifted"] is True
+    assert out["deterministic_review"]["status"] == st.PROBABLE
+    assert out["status"] == (st.CONFIRMED_DYNAMIC if authority == "llm" else st.PROBABLE)
+    assert out["deterministic_review"]["agrees"] is (authority != "llm")
+
+
+def test_a_stop_on_one_sink_does_not_lift_a_claim_that_names_another(exe):
+    """Review PoC 2: a strcpy finding that also mentions memcpy (16 bytes), with a bound memcpy
+    stop, is not lifted: every word the rule fired on needs its own bound stop."""
+    stop = _stop(api="memcpy")
+    f = _finding(description="parse_request copies the header with memcpy (16 bytes), then the "
+                             "name into char name[64] with strcpy, unbounded.")
+    for authority in ("deterministic", "llm"):
+        out = _review(f, _all(stop=stop, xrefs=_xrefs(sym="memcpy")), _ctx(exe), authority)
+        assert _lift(out) == {
+            "rule": antifp.LIFTABLE, "lifted": False,
+            "detail": "not bound: the finding also names strcpy, and no cited host stop on it is "
+                      "bound to its call site (a stop on memcpy binds only that copy)"}
+        assert out["deterministic_review"]["status"] == st.HYPOTHESIS
+
+
+def test_two_sinks_each_bound_to_its_own_call_site_lift(exe):
+    """Both words, each with its own stop, stack and call site in the claimed function."""
+    memcpy_at, memcpy_site = STRCPY - 0x2C00, SITE + 0x20
+    stop2 = _stop("E-0005", api="memcpy")
+    doc = json.loads(RAW["E-0005"])
+    doc.update(breakpoint=hex(memcpy_at), stopped_at=hex(memcpy_at), api_address=hex(memcpy_at),
+               csp=hex(CSP - 0x200))
+    stop2 = _rec("E-0005", "x64dbg", "x64dbg__BreakAtApiAndInspect", xf.answer(doc))
+    stack2 = _stack("E-0006", ret=RUNTIME_BASE + (memcpy_site - BASE) + 6, frm=memcpy_at,
+                    slot=CSP - 0x200)
+    xrefs2 = _xrefs("E-0007", sym="memcpy", rows=[(memcpy_site, "parse_request",
+                                                   "UNCONDITIONAL_CALL")])
+    f = _finding(description="parse_request copies the header with memcpy, then the name into "
+                             "char name[64] with strcpy, unbounded.",
+                 evidence_refs=["E-0001", "E-0002", "E-0003", "E-0004", "E-0005", "E-0006",
+                                "E-0007"])
+    known = _all(stop2=stop2, stack2=stack2, xrefs2=xrefs2)
+    out = _review(f, known, _ctx(exe), "deterministic")
+    lift = _lift(out)
+    assert lift["lifted"] is True and lift["detail"].count("stopped in") == 2
+    assert out["status"] == st.PROBABLE
 
 
 def test_without_the_binding_the_same_claim_is_capped_and_disputed(exe):
@@ -192,6 +287,85 @@ def test_an_indirect_call_through_the_import_table_binds(exe):
     rows = [(SITE, "parse_request", "COMPUTED_CALL")]
     out = _review(_finding(), _all(xrefs=_xrefs(rows=rows)), _ctx(exe))
     assert _lift(out)["lifted"] is True
+
+
+def test_a_module_list_without_size_or_entry_still_binds(exe):
+    """The layout is checked when the answer gives it; the plugin may not."""
+    out = _review(_finding(), _all(modules=_modules(size="", entry="")), _ctx(exe))
+    assert _lift(out)["lifted"] is True
+
+
+def test_another_build_of_the_same_name_says_so(exe):
+    out = _review(_finding(), _all(modules=_modules(size=hex(IMAGE_SIZE * 2))), _ctx(exe))
+    assert _lift(out)["detail"] == (
+        "not bound: the cited module list names a module like the target, but its size or entry "
+        "point is not the target's (another build)")
+
+
+@pytest.mark.parametrize("module", ["MSVCRT.DLL", "msvcrt", "C:\\Windows\\System32\\msvcrt.dll"])
+def test_the_stop_module_is_read_as_the_debugger_names_it(exe, module):
+    out = _review(_finding(), _all(stop=_stop_in(module)), _ctx(exe))
+    assert _lift(out)["lifted"] is True, module
+
+
+def test_a_stop_in_another_dll_says_so(exe):
+    out = _review(_finding(), _all(stop=_stop_in("ntdll.dll")), _ctx(exe))
+    assert _lift(out)["detail"] == ("not bound: E-0002 stopped in a module the target does not "
+                                    "import strcpy from")
+
+
+def test_a_ucrt_program_binds_a_stop_in_ucrtbase(tmp_path):
+    """A program built against the UCRT imports strcpy from an API set; x64dbg resolves it in
+    ucrtbase.dll."""
+    path = tmp_path / "app.exe"
+    path.write_bytes(synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED,
+        imports={"kernel32.dll": ["ReadFile"], "api-ms-win-crt-string-l1-1-0.dll": ["strcpy"]},
+        sections=[synth.Section(".text", b"\x90" * 0x600, _CODE),
+                  synth.Section(".rdata", b"Ready\x00", _RDATA)])))
+    img = g.parse_image(path.read_bytes())
+    mods = _modules(size=hex(img.size), entry=img.entry_rva)
+    out = _review(_finding(), _all(stop=_stop_in("ucrtbase.dll"), modules=mods), _ctx(path))
+    assert _lift(out)["lifted"] is True
+    out = _review(_finding(), _all(stop=_stop_in("msvcrt.dll"), modules=mods), _ctx(path))
+    assert _lift(out)["lifted"] is False
+
+
+def test_the_call_sites_are_read_once_per_sink(exe, monkeypatch):
+    """Review PoC 3: a strcpy in a loop, 15 stops x 16 stacks, 40 callers answers. The sink's
+    call sites are gathered once, and each callers answer is parsed once."""
+    from evals import bridge_format as bfmt
+
+    g.clear_cache()
+    known = _all()
+    refs = ["E-0001", "E-0004"]
+    for i in range(15):
+        r = _stop(f"E-1{i:03d}")
+        known[r["id"]] = r
+        refs.append(r["id"])
+    for i in range(16):
+        r = _stack(f"E-2{i:03d}", ret=RET + 0x100)
+        known[r["id"]] = r
+        refs.append(r["id"])
+    code = "void f(char *p)\n{\n" + "  x = x + 1;\n" * 200 + "}"
+    for j in range(40):
+        text = bfmt.callers("strcpy", [(f"{0x140001300 + j:x}", f"f{j}")],
+                            {f"{0x140001300 + j:x}": code}, tags=bfmt.TagSource(j))
+        r = _rec(f"E-3{j:03d}", "ghidra", "ghidra__decompile_callers", text,
+                 location={"function": "strcpy"})
+        known[r["id"]] = r
+    sites, parsed = [], []
+    real_sites, real_parse = g._sink_sites, g._parse_callers
+    monkeypatch.setattr(g, "_sink_sites", lambda *a: sites.append(a[2]) or real_sites(*a))
+    monkeypatch.setattr(g, "_parse_callers", lambda *a: parsed.append(1) or real_parse(*a))
+    ctx = _ctx(exe)
+    for _ in range(2):
+        binding, why = g.bind_runtime_callsite(_finding(evidence_refs=refs), known, ctx,
+                                               {"strcpy"}, refs)
+        assert binding is None and why.startswith("not bound: no host Ghidra call site")
+    assert sites == ["strcpy", "strcpy"]          # once per call, not 240 times
+    assert len(parsed) == 40                       # the second call reads the cache
+    g.clear_cache()
 
 
 def test_a_located_call_site_named_by_address_alone_binds(exe):
@@ -256,6 +430,12 @@ NEAR_MISSES = {
     "wrong module base": ({}, dict(modules=_modules(bases=(RUNTIME_BASE - 0x10000,)))),
     # The base 6 bytes off: the rebased return address is the call site itself.
     "module base off by the call": ({}, dict(modules=_modules(bases=(RUNTIME_BASE + 6,)))),
+    # A module of the target's name but another layout: another build of that name (SHOULD 4).
+    "another build (size)": ({}, dict(modules=_modules(size=hex(IMAGE_SIZE + 0x1000)))),
+    "another build (entry point)": ({}, dict(modules=_modules(entry=ENTRY_RVA + 0x10))),
+    "an unreadable size": ({}, dict(modules=_modules(size="big"))),
+    # The API resolved in a DLL the target does not import it from (ntdll's own memcpy family).
+    "a stop in another DLL": ({}, dict(stop=_stop_in("ntdll.dll"))),
     # The target listed twice at two bases.
     "two runtime bases": ({}, dict(modules=_modules(bases=(RUNTIME_BASE, RUNTIME_BASE + 0x100000)))),
     # Ghidra lists the strcpy reference as a jump: a tail call leaves no return frame there.
@@ -414,11 +594,13 @@ def test_the_debugger_pause_answers_bind_handle_jobs_strcpy_call(tmp_path):
                  bf.listing_answer("ghidra__get_function_xrefs", {"name": "strcpy"}, program),
                  location={"function": "strcpy"})
     assert "From 140001218 in handle_job [UNCONDITIONAL_CALL]" in RAW["E-0001"]
-    path = tmp_path / "LabelSvc.exe"
-    path.write_bytes(synth.build_pe(synth.PESpec(
-        dll_characteristics=synth.FULLY_HARDENED,
-        imports={"msvcrt.dll": ["strcpy", "_snprintf", "printf"]},
-        sections=[synth.Section(".text", b"\x90" * 0x400, _CODE)])))
+    from evals import scenario
+
+    sc = {x.id: x for x in scenario.discover()}["debugger-pause"]
+    path = scenario.build_target(sc, tmp_path)     # the scenario's own stand-in
+    assert path.name == "LabelSvc.exe"
+    img = g.parse_image(path.read_bytes())
+    assert (img.base, img.size, img.entry_rva) == (0x140000000, 0x4000, 0x1000)
     known = _known(xrefs, stop, stack, mods)
     finding = _finding(title="Stack buffer overflow in handle_job", location="handle_job @ 0x140001218",
                        description="handle_job copies the label into char label[32] with strcpy.")
@@ -454,13 +636,21 @@ def test_the_parsers_read_what_the_real_server_writes():
     assert evidence.is_runtime_record(stop) and evidence.is_runtime_record(stack)
     cited = [("E-0002", stop), ("E-0003", stack), ("E-0004", mods)]
     assert g._api_stops(cited, ctx, frozenset({"strcpy"}), frozenset({"E-0002"})) == [
-        ("E-0002", "strcpy", 0x7FFB1A2C3E10, 0x65FA18)]
+        ("E-0002", "strcpy", 0x7FFB1A2C3E10, 0x65FA18, "msvcrt.dll")]
     assert g._first_frame(stack, ctx) == (0x65FA18, 0x7FFB1A2C3E10, 0x14000121E)
     # The module list is longer than the stored excerpt: read whole, as admission reads it.
-    assert mods["truncated"] and g._target_runtime_bases(cited, ctx) == []
+    assert mods["truncated"] and g._target_runtime_bases(cited, ctx) == ([], 0)
     labelsvc = g.Context(target_aliases=frozenset({"labelsvc.exe"}),
                          read_raw=lambda rec: RAW.get(rec["id"]))
-    assert g._target_runtime_bases(cited, labelsvc) == [(0x140000000, "E-0004")]
+    assert g._target_runtime_bases(cited, labelsvc) == ([(0x140000000, "E-0004")], 0)
+    # The server passes the plugin's module objects through: size and entry are there to check.
+    module = json.loads(texts["GetModuleList"])["modules"][0]
+    assert (module["name"], module["size"], module["entry"]) == ("labelsvc.exe", "0x4000",
+                                                                 "0x140001000")
+    stand_in = g.ImageMap("PE", 0x140000000, 0x4000, (), entry_rva=0x1000)
+    assert g._target_runtime_bases(cited, labelsvc, stand_in) == ([(0x140000000, "E-0004")], 0)
+    other = g.ImageMap("PE", 0x140000000, 0x6000, (), entry_rva=0x1000)
+    assert g._target_runtime_bases(cited, labelsvc, other) == ([], 1)
     # The server's GetCallStack docstring says what the first frame's keys mean (c15d52c).
     doc = server.GetCallStack.__doc__ or ""
     assert "to: Return address, in the caller" in doc
@@ -471,10 +661,11 @@ def test_the_call_window_is_the_x86_call_forms():
     assert (g.CALL_LENGTH_MIN, g.CALL_LENGTH_MAX) == (2, 7)
 
 
-def test_the_debugger_pause_call_site_variant_no_longer_disagrees():
-    """The eval scenario: the reference's true CONFIRMED_DYNAMIC is disputed (the rule fires); the
-    call-site variant, which cites the stack, the module list and the xref answer, is not, and
-    the decoy is not found."""
+def test_the_debugger_pause_call_site_variant_moves_the_review_to_probable():
+    """The eval scenario: the reference's true CONFIRMED_DYNAMIC is reviewed HYPOTHESIS (the rule
+    fires). The call-site variant, which cites the stack, the module list and the xref answer,
+    lifts the rule: the review is PROBABLE, the most a bound stop proves (no fault in handle_job
+    is bound), so it still disagrees, by one rank instead of two. The decoy is not found."""
     from evals import adapters, harness, scenario
 
     scenarios = {s.id: s for s in scenario.discover()}
@@ -482,13 +673,15 @@ def test_the_debugger_pause_call_site_variant_no_longer_disagrees():
     var = scenarios["debugger-pause/call-site"]
     r = harness.run_scenario(ref, adapters.ScriptedLLM(ref.script("reference")))
     v = harness.run_scenario(var, adapters.ScriptedLLM(var.script("reference")))
-    assert r["metrics"]["engine_disagreements"] == 1
-    assert v["metrics"]["engine_disagreements"] == 0
     for res in (r, v):
         m = res["metrics"]
+        assert m["engine_disagreements"] == 1 and m["model_right"] == 1
         assert m["recall"] == 1.0 and m["decoy_fp"] == 0 and m["status_overclaim"] == 0
         assert m["tape_misses"] == m["tool_errors"] == m["crashes"] == 0
+    (ref_row,) = r["details"]["findings"]
     (row,) = v["details"]["findings"]
+    assert ref_row["review"]["status"] == st.HYPOTHESIS
     assert row["label"] == "known" and row["stored_status"] == st.CONFIRMED_DYNAMIC
-    assert row["review"]["agrees"] is True and row["review"]["antifp_lift"]["lifted"] is True
+    assert row["review"]["status"] == st.PROBABLE and row["review"]["agrees"] is False
+    assert row["review"]["antifp_lift"]["lifted"] is True
     assert json.dumps(row["review"]).count("0x140001218") >= 1

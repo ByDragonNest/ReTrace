@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "97f91d5",
+  "commit": "4df7d4a",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -290,7 +290,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -577,7 +577,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "2cd3f4988c55fccf",
+    "history": "7bb6372148747058",
     "messages": 22,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -639,7 +639,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "532d8dc7deb987ea",
+    "history": "69fe92a702c08767",
     "messages": 24,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -687,7 +687,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "3d9086883fad99f8",
+    "history": "c874de1e5cff19e9",
     "messages": 26,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -734,7 +734,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "cda7c56b5909f998",
+    "history": "1bf98e0535d4b0ab",
     "messages": 28,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -783,7 +783,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "bf897b8b1c7730d2",
+    "history": "fe6a5e3ddb31a057",
     "messages": 30,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -833,7 +833,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "13c523862841dbf8",
+    "history": "c7221541c42b4e04",
     "messages": 32,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -921,7 +921,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "7d641d32e35df07b",
+    "history": "6fc5f6dd764a2442",
     "messages": 35,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -961,7 +961,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "642536e3eb488b5f",
+    "history": "9d099f82da47c726",
     "messages": 37,
     "system": "43c67c51731c51d7",
     "tools": [

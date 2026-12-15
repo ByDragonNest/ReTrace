@@ -513,14 +513,21 @@ an untrusted author whose provenance has a host runtime record, with a grounding
    of the words the rule fired on (`strcpy`, `strcat`, `memcpy`, `sprintf`, compared with the
    `api` it broke on, module and leading underscores dropped; `strcpy_s` is not `strcpy`), at
    the address the debugger resolved for it (`stopped_at` = `breakpoint` = `api_address`), with
-   the stack pointer it read (`csp`). It must be one of the provenance's `host_runtime_refs`.
+   the stack pointer it read (`csp`). It must be one of the provenance's `host_runtime_refs`,
+   and the API must have been resolved in a DLL the target imports from (its import table; for
+   a UCRT program importing the `api-ms-win-crt-*` API sets, `ucrtbase.dll`). EVERY word the
+   rule fired on needs its own bound stop (fix round): a stop on memcpy says nothing about the
+   strcpy the same finding names.
 2. **The frame.** A cited host `GetCallStack` whose FIRST entry is that stop: `from` the stop
    address and `addr` (the stack slot of the return address) its `csp`. Its `to` is the return
    address in the caller (x64dbg's meaning; the server's docstring since c15d52c).
 3. **The base.** A cited host `GetModuleList` naming the target (x64dbg names no image identity,
    so the batch-18 name rule applies: `_same_program` against the target's names, an upload's
    original name included) at exactly one runtime base, and the return address inside the
-   target's image (`base + SizeOfImage`). Two bases, or none, bind nothing.
+   target's image (`base + SizeOfImage`). Two bases, or none, bind nothing. When the answer
+   gives them, the module's `size` must be the image's SizeOfImage and `entry - base` its
+   AddressOfEntryPoint (fix round; the server passes the plugin's module objects through, so the
+   keys are the plugin's): a module of that name with another layout is another build.
 4. **The call site.** The return address rebased onto the image's preferred base (the base
    Ghidra uses for a PE; other formats are not bound: x64dbg debugs Windows images) is
    executable, and exactly one host Ghidra call site of the same sink lies 2 to 7 bytes before
@@ -543,18 +550,29 @@ jump; it is used, because a jump in the window would still sit in the function t
 into (the call that pushed the return address follows it within 7 bytes), and the frame proves
 the sink was called from there.
 
-What the lift does: the rule's cap is not applied, so the ceiling is what the cited records
-prove (CONFIRMED_DYNAMIC needs the cited host runtime record that `bound` already required). It
-does not confirm anything by itself and never raises a declared status. The review records
+What the lift does: the rule's cap is not applied, and the finding is capped at **PROBABLE**
+instead (`adapter.LIFT_CEILING`, fix round). A binding proves the call site and that the copy
+was reached from it with the arguments the stop read; it does not prove the copy overflowed (a
+16-byte memcpy into a 64-byte buffer binds exactly as an overflow does). The first version let
+the ceiling be whatever the cited records proved, so any reached copy became CONFIRMED_DYNAMIC
+(review PoC 1). CONFIRMED_DYNAMIC on top of a lift would need overflow evidence bound to the
+same function: a host-recorded fault (0xC0000409 stack-cookie failure, 0xC0000005 access
+violation) whose faulting frame or return address lands in the claimed function. No host tool
+reports one in a shape ReTrace can pin today (`servers/x64dbg.py` has no exception-event tool;
+`x64dbg_last_event` is not exposed), so that step is not implemented: under deterministic
+authority a lifted overflow is stored PROBABLE, and under LLM authority a CONFIRMED_DYNAMIC
+claim is still a disagreement, by one rank instead of two. The lift never raises a declared
+status (a declared HYPOTHESIS stays HYPOTHESIS). The review records
 `deterministic_review.antifp_lift = {rule, lifted, detail}` (what bound it, or, when the finding
 cites a host stop on the sink, why it was not bound), and a lifted review adds one fixed-wording
-reason (the sink's canonical word, ReTrace's numbers, `E-` ids). A candidate's own review is
-stripped at admission as before.
+reason per bound sink (the sink's canonical word, ReTrace's numbers, `E-` ids) and the PROBABLE
+cap's fixed reason. A candidate's own review is stripped at admission as before.
 
 Uncertain until one real x64dbg recording confirms it (OWNER-14): that x64dbg's first call-stack
 entry at a breakpoint on an API's first instruction is `{addr: csp, from: cip, to: [csp]}`, and
-that `GetModuleList`'s module objects carry `name` and `base` as the server reads them. If
-either differs, true positives are not lifted (the rule stays); nothing is lifted wrongly.
+that `GetModuleList`'s module objects carry `name`, `base`, `size` and `entry` as the server
+reads them. If either differs, true positives are not lifted (the rule stays); nothing is
+lifted wrongly.
 
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No

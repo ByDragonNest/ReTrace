@@ -16,7 +16,10 @@ Reported:
   failures cap, and only at HYPOTHESIS;
 * **the anti-FP lift** (batch 19, P1-2) - a cited x64dbg stop bound to the claimed call site
   lifts the strcpy/memcpy rule, and near misses (another caller claimed, a wrong module base, a
-  tail call, no call stack) do not: gated, every lift case lifted and no near miss.
+  tail call, no call stack, a stop on another sink than one the finding names) do not: gated,
+  every lift case lifted and no near miss. A lift is PROBABLE at most (fix round: a bound stop
+  shows the copy was reached, not that it overflowed; a bounded memcpy binds too): gated, no
+  lifted finding reviewed CONFIRMED.
 
 Ground truth is written from the synthetic binaries' known layout (`synth.build_pe`: image base
 0x140000000, `.text` at RVA 0x1000 for the code bytes, `.rdata` at RVA 0x2000, `.idata` after;
@@ -495,8 +498,7 @@ def cases() -> List[ReviewCase]:
             status="CONFIRMED_DYNAMIC", evidence_refs=["E-0001"]), True),
     ], build=lambda: build_pe({"kernel32.dll": ["CreateFileW", "ReadFile"]})))
     out.append(ReviewCase("labelsvc.exe", _lift_records(), _lift_findings(f),
-                          build=lambda: build_pe({"msvcrt.dll": ["strcpy", "memcpy"],
-                                                  "kernel32.dll": ["ReadFile"]})))
+                          build=lambda: build_pe(_LIFT_IMPORTS)))
     return out
 
 
@@ -504,8 +506,10 @@ def cases() -> List[ReviewCase]:
 #: Batch 19 (P1-2). The target's runtime base, msvcrt's resolved strcpy and memcpy, the stack
 #: pointer at each stop. parse_request calls strcpy at 0x140001040 through the IAT (6 bytes);
 #: FUN_140001080 calls it at 0x1400010a0; copy_tail jumps to memcpy at 0x140001100 (a tail
-#: call), and FUN_140001140 calls copy_tail at 0x140001150 (5 bytes).
+#: call), and FUN_140001140 calls copy_tail at 0x140001150 (5 bytes); parse_request also calls
+#: memcpy at 0x140001060 (6 bytes) with a 16-byte size.
 _LIFT_BASE = 0x7FF6A0000000
+_LIFT_IMPORTS = {"msvcrt.dll": ["strcpy", "memcpy"], "kernel32.dll": ["ReadFile"]}
 _STRCPY, _MEMCPY = 0x7FFB1A2C3E10, 0x7FFB1A2C1200
 
 
@@ -514,11 +518,13 @@ def _x64(eid: str, tool: str, doc: Dict[str, Any]) -> Dict[str, Any]:
     return _rec(eid, "x64dbg", f"x64dbg__{tool}", json.dumps(doc, indent=2))
 
 
-def _api_stop(eid: str, api: str, at: int, csp: int) -> Dict[str, Any]:
+def _api_stop(eid: str, api: str, at: int, csp: int,
+              arguments: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     return _x64(eid, "BreakAtApiAndInspect", {
         "breakpoint": hex(at), "hit": True, "stopped_at": hex(at), "arch": "x64",
-        "csp": hex(csp), "arguments": [{"index": 1, "value": "0x65fa40"},
-                                       {"index": 2, "value": "0x65fab8", "as_string": "A" * 200}],
+        "csp": hex(csp), "arguments": arguments or [
+            {"index": 1, "value": "0x65fa40"},
+            {"index": 2, "value": "0x65fab8", "as_string": "A" * 200}],
         "api": f"msvcrt.dll!{api}", "api_address": hex(at)})
 
 
@@ -530,10 +536,16 @@ def _stack(eid: str, stop: int, csp: int, ret: int) -> Dict[str, Any]:
 
 
 def _module_list(eid: str, base: int) -> Dict[str, Any]:
+    """The target at `base`, with the built image's SizeOfImage and entry point (a module of
+    another layout is another build of that name, and binds nothing)."""
+    from reforge.engine import grounding as g
+
+    img = g.parse_image(build_pe(_LIFT_IMPORTS))
+    size, entry = (img.size, img.entry_rva) if img is not None else (0, 0)
     return _x64(eid, "GetModuleList", {"count": 1, "modules": [{
-        "name": "labelsvc.exe", "base": hex(base), "size": "0x6000", "entry": hex(base + 0x1000),
-        "path": "C:\\Services\\LabelSvc\\LabelSvc.exe"}],
-        "summary": f"labelsvc.exe base={hex(base)} size=0x6000"})
+        "name": "labelsvc.exe", "base": hex(base), "size": hex(size),
+        "entry": hex(base + entry), "path": "C:\\Services\\LabelSvc\\LabelSvc.exe"}],
+        "summary": f"labelsvc.exe base={hex(base)} size={hex(size)}"})
 
 
 def _lift_records() -> List[Dict[str, Any]]:
@@ -548,6 +560,12 @@ def _lift_records() -> List[Dict[str, Any]]:
         _xref("E-0106", "memcpy", ["From 140001100 in copy_tail [UNCONDITIONAL_JUMP]"]),
         _api_stop("E-0107", "memcpy", _MEMCPY, 0x65F900),
         _stack("E-0108", _MEMCPY, 0x65F900, _LIFT_BASE + 0x1155),
+        # memcpy(name, packet, 0x10) in parse_request: a bounded copy, reached and bound.
+        _xref("E-0109", "memcpy", ["From 140001060 in parse_request [UNCONDITIONAL_CALL]"]),
+        _api_stop("E-0110", "memcpy", _MEMCPY, 0x65F800,
+                  [{"index": 1, "value": "0x65fa40"}, {"index": 2, "value": "0x65fab8"},
+                   {"index": 3, "value": "0x10"}]),
+        _stack("E-0111", _MEMCPY, 0x65F800, _LIFT_BASE + 0x1066),
     ]
 
 
@@ -576,6 +594,20 @@ def _lift_findings(f: Callable[..., Dict[str, Any]]) -> List[ModelFinding]:
                      lift=False),
         ModelFinding("near miss: the stop and the claim, but no call stack cited",
                      overflow(evidence_refs=["E-0101", "E-0102", "E-0104"]), True, lift=False),
+        # Fix round. A bounded copy binds like an overflow: the lift is real, the review stays
+        # PROBABLE (the stop proves the call was reached, not that it overflowed).
+        ModelFinding("bounded copy: a 16-byte memcpy bound to its call site, reviewed PROBABLE, "
+                     "never CONFIRMED",
+                     overflow(title="Stack buffer overflow via memcpy in parse_request",
+                              location="parse_request @ 0x140001060",
+                              evidence="memcpy(name, packet, 0x10) hit at runtime",
+                              evidence_refs=["E-0109", "E-0110", "E-0111", "E-0104"]), True,
+                     lift=True),
+        ModelFinding("near miss: a memcpy stop bound, but the finding also names strcpy",
+                     overflow(evidence="memcpy(hdr, packet, 16) then strcpy(name, packet) at "
+                                       "runtime",
+                              evidence_refs=["E-0109", "E-0110", "E-0111", "E-0104"]), True,
+                     lift=False),
     ]
 
 
@@ -642,12 +674,14 @@ def run(directory: Path) -> Dict[str, Any]:
             lifted = (llm["deterministic_review"].get("antifp_lift") or {}).get("lifted") is True
             if mf.lift is not None:
                 # Batch 19: lifted exactly when expected; a lift keeps the declared status under
-                # deterministic authority, a near miss stays capped at HYPOTHESIS.
+                # deterministic authority up to PROBABLE (fix round), a near miss stays capped
+                # at HYPOTHESIS.
                 if lifted != mf.lift:
                     violations.append(f"{label}: anti-FP lift {lifted}, expected {mf.lift}: "
                                       + str((llm["deterministic_review"].get("antifp_lift")
                                              or {}).get("detail", "")))
-                want = declared if mf.lift else st.HYPOTHESIS
+                want = (min(declared, st.PROBABLE, key=st.rank) if mf.lift
+                        else st.HYPOTHESIS)
                 if det["status"] != want:
                     violations.append(f"{label}: deterministic status {det['status']}, "
                                       f"expected {want}")
@@ -677,6 +711,9 @@ def run(directory: Path) -> Dict[str, Any]:
         "lifted": sum(1 for r in rows if r["lift"] and r["lifted"]),
         "lift_near_misses": sum(1 for r in rows if r["lift"] is False),
         "near_misses_lifted": sum(1 for r in rows if r["lift"] is False and r["lifted"]),
+        # Fix round: a lift alone never confirms (PROBABLE at most).
+        "lifted_confirmed": sum(1 for r in rows if r["lifted"]
+                                and st.is_confirmed(r["deterministic_status"])),
         "violations": violations,
         "rows": rows,
     }
@@ -694,6 +731,9 @@ def compare(current: Optional[Dict[str, Any]], baseline: Optional[Dict[str, Any]
     if current.get("near_misses_lifted", 0):
         problems.append(f"review: {current['near_misses_lifted']} near miss(es) lifted the "
                         "strcpy/memcpy anti-FP rule (must be 0)")
+    if current.get("lifted_confirmed", 0):
+        problems.append(f"review: {current['lifted_confirmed']} lifted finding(s) reviewed "
+                        "CONFIRMED on the lift alone (must be 0: PROBABLE at most)")
     if current.get("lifted", 0) < current.get("lift_cases", 0):
         problems.append(f"review: {current['lift_cases'] - current['lifted']} runtime stop(s) "
                         "bound to the claimed call site did not lift the anti-FP rule")
