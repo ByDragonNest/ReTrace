@@ -123,11 +123,40 @@ _RX = [
         r"^.{0,48}\b(enable|disable|timeout|retry|verbose|maxsize|threshold|loglevel|"
         r"configuration)\b.{0,16}$", re.I)),
 ]
-# Domain-like (no scheme) -> url, but not module/object files.
+# Domain-like (no scheme) -> url (batch 21). A real run filed 24 strings that are not URLs here
+# ("Texts.txt", "v1.2", "System.IO", "this.name"): any two dotted labels were a domain. A host
+# name now needs a known top-level domain, written in lower case as host names in a binary are
+# (a .NET or Java namespace capitalises it: "System.Net"), as the last label (nothing
+# alphanumeric glued after it), and a label before it that is not only digits (a version). A
+# top-level domain that is also a word or a code member ("logger.info", "user.id", "this.name",
+# "example.it") counts only in a name of three labels or more ("api.vendor.io", "www.example.it").
+# Extensions that are ccTLDs (.py, .pl, .sh, .md, .rs, .so, .cc, .ps, .ai) are never hosts here.
+_TLDS = frozenset("""
+com net org edu gov mil biz arpa onion eu asia jobs travel mobi museum aero coop tel xyz
+uk de fr es nl ch se fi dk ie pt gr cz sk hu ro bg hr si rs ru ua kz cn jp kr tw hk sg th vn ph pk
+ir il tr ae sa qa eg za ng ke ma au nz ca mx br ar cl pe ve uy ec lu lt lv ee mt cy
+""".split())
+_TLDS_WITH_SUBDOMAIN = frozenset("""
+io co me tv us it in is no at be to my id by li bo info int pro name app dev cloud online site top
+tech store shop blog live news link page host space website email digital network systems
+solutions services software security support local internal lan corp home
+""".split())
 _RX_DOMAIN = re.compile(
-    r"\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){1,}\b"
-    r"(?::\d{2,5})?(?:/[^\s]*)?", re.I)
+    r"(?<![\w.@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?P<tld>[a-z]{2,24})"
+    r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])(?::\d{2,5})?(?:/[^\s]*)?")
 _RX_NOT_DOMAIN = re.compile(r"\.(dll|exe|pdb|obj|lib|sys|dat|cfg|ini|log)$", re.I)
+
+
+def _is_host(s: str) -> bool:
+    """Whether `s` holds a host name (see `_TLDS`)."""
+    for m in _RX_DOMAIN.finditer(s):
+        tld = m.group("tld")
+        labels = m.group(0).split("/", 1)[0].split(":", 1)[0].split(".")
+        if len(labels) < 2 or labels[-2].isdigit():
+            continue
+        if tld in _TLDS or (tld in _TLDS_WITH_SUBDOMAIN and len(labels) >= 3):
+            return True
+    return False
 
 
 def classify(s: str) -> str:
@@ -136,7 +165,7 @@ def classify(s: str) -> str:
     for kind, rx in _RX:
         if rx.search(x):
             return kind
-    if _RX_DOMAIN.search(x) and not _RX_NOT_DOMAIN.search(x):
+    if _is_host(x) and not _RX_NOT_DOMAIN.search(x):
         return "url"
     return "generic"
 

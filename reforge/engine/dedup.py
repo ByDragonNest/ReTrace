@@ -3,7 +3,7 @@
 A finding_id is derived deterministically from:
 
     binary SHA-256 + normalized root cause + normalized component
-                   + normalized location + normalized CWE
+                   + normalized location + normalized CWE family (`cwe_family`)
 
 Findings that hash to the same id are the SAME finding: they are merged, keeping the union of
 their evidence_refs and the strongest status/severity. Child items of an aggregated finding do
@@ -97,12 +97,40 @@ def _location(f: dict[str, Any]) -> str:
     return _norm_text(loc) or "unknown"
 
 
+#: CWE families a writer moves between for ONE defect (batch 21): a model that calls the same
+#: copy CWE-121 in one version and CWE-787 in the next updated nothing and forked the finding,
+#: because the CWE is part of the identity. Each family is keyed by one member, chosen so that a
+#: finding stored under that member keeps the id it had: the out-of-bounds write and its buffer
+#: overflow children (119, 120, 121, 122, 124, 787, 788, 805, 806) by 787; path traversal and its
+#: relative and absolute children (22 to 40) by 22; OS command and argument injection (77, 78,
+#: 88) by 78; untrusted search path and uncontrolled search path element (426, 427) by 427, the
+#: load-surface analyzer's own; hard-coded credentials and password (259, 798) by 798. Reads
+#: (125) and other classes stay apart: another CWE there is another defect.
+_CWE_FAMILY: dict[int, int] = {
+    **{n: 787 for n in (119, 120, 121, 122, 124, 787, 788, 805, 806)},
+    **{n: 22 for n in range(22, 41)},
+    **{n: 78 for n in (77, 78, 88)},
+    **{n: 427 for n in (426, 427)},
+    **{n: 798 for n in (259, 798)},
+}
+
+
+def cwe_family(cwe: Any) -> int | None:
+    """The family key of a CWE id (an int, "CWE-121", "121"), the id itself outside a family,
+    or None when no id can be read."""
+    m = re.search(r"(?:cwe-?)?(\d+)", str(cwe or ""), re.I)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return _CWE_FAMILY.get(n, n)
+
+
 def _cwe(f: dict[str, Any]) -> str:
     cwe = f.get("cwe")
     if isinstance(cwe, (list, tuple)):
         cwe = cwe[0] if cwe else ""
     m = re.search(r"cwe-?(\d+)", str(cwe or ""), re.I)
-    return f"cwe-{m.group(1)}" if m else ""
+    return f"cwe-{cwe_family(m.group(1))}" if m else ""
 
 
 def finding_id(f: dict[str, Any], binary_sha256: str = "") -> str:

@@ -38,6 +38,7 @@ from typing import Any
 
 from . import antifp, cvss, dedup, evidence_gate, schema
 from . import grounding as _grounding
+from . import rejection as _rejection
 from . import status as st
 
 # `@` used to count as a precise location on its own, so "parse_packet @ main" was a call site.
@@ -212,7 +213,13 @@ def bound(bundle: dict[str, Any], provenance: dict[str, Any] | None, location: s
 
 
 def is_rejection(f: Mapping[str, Any]) -> bool:
-    """Whether `f` is a rejected finding: its status, its declared status or its review's."""
+    """Whether `f` is a rejected finding: its status, its declared status or its review's.
+
+    A rejection the engine holds open (`rejection.FIELD`, batch 21) is not: its status is the
+    engine's HYPOTHESIS and the engine disagrees with the rejection, which every reader of
+    `disagrees` shows (the lead's project_status, findings_review, the report, readiness)."""
+    if isinstance(f.get(_rejection.FIELD), Mapping):
+        return False
     dr = f.get("deterministic_review")
     dr = dr if isinstance(dr, Mapping) else {}
     return any(v not in (None, "") and st.normalize(v) == st.REJECTED
@@ -291,7 +298,7 @@ LIFT_CAPPED = ("anti-FP lift: at most PROBABLE; the bound stop shows the copy wa
 def review(f: dict[str, Any], *, provenance: dict[str, Any] | None = None,
            known: Mapping[str, Mapping[str, Any]] | None = None,
            grounding: _grounding.Context | None = None,
-           grounding_caps: bool = True) -> dict[str, Any]:
+           grounding_caps: bool = True, hold_rejections: bool = False) -> dict[str, Any]:
     """Gate ONE finding: a copy carrying the engine's verdict. The only place a verdict is made.
 
     The copy's `status` is the engine-capped status; `deterministic_review` records it next to
@@ -326,8 +333,22 @@ def review(f: dict[str, Any], *, provenance: dict[str, Any] | None = None,
     Comparing the rejection with the evidence ceiling, as before, made every precisely located
     rejection a "disagreement" because of the location's syntax alone. Revisit this when
     ReTrace derives source->sink from evidence records: a derived chain would be such a signal.
+
+    Two such signals exist since batch 21 (`engine.rejection`), checked only with
+    `hold_rejections` (a model's rejection no analyst has decided: admission and the report view
+    pass it): the rejection says its import or sink is not called and a Ghidra record the host
+    produced in this project shows a call to it, or its own `missing_validation_steps` still ask
+    about its subject. Then the rejection is HELD, in both authority modes: the status is
+    HYPOTHESIS, `agrees` is False, the reason leads `reasons` and the status note, and the record
+    carries `rejection.FIELD`, so the rejection is not the final word until an analyst rejects or
+    accepts the finding. A stored held record (its status HYPOTHESIS, its declared status
+    REJECTED, the marker set) is reviewed again as the rejection it is.
     """
     g = dict(f)
+    stored_hold = isinstance(g.pop(_rejection.FIELD, None), Mapping)
+    if (hold_rejections and stored_hold
+            and st.normalize(g.get("declared_status")) == st.REJECTED):
+        g["status"] = st.REJECTED
     declared = st.normalize(g.get("status"))
     g["declared_status"] = declared
     checks: list[dict[str, Any]] | None = None
@@ -403,11 +424,32 @@ def review(f: dict[str, Any], *, provenance: dict[str, Any] | None = None,
             # transparency: note when the delivered status was capped below what was declared.
             g["status_capped_note"] = (f"declared {declared}, capped to {engine_status} "
                                        f"({'; '.join(g.get('status_reasons', []))})")
+    applied = not llm_authority
+    held = (_rejection.objection(g, known, context=grounding)
+            if hold_rejections and declared == st.REJECTED and not dedup.decision_of(g)
+            else None)
+    if held:
+        # The rejection is not the final word (batch 21): the engine holds it open, in both
+        # authority modes, until an analyst decides.
+        engine_status = _rejection.HELD
+        g["status"] = engine_status
+        g["status_capped"] = True
+        if st.rank(g.get("status_ceiling")) < st.rank(engine_status) \
+                or g.get("status_ceiling") == st.REJECTED:
+            g["status_ceiling"] = engine_status
+        g["status_reasons"] = [held["reason"]] + [
+            r for r in g.get("status_reasons") or [] if r != "explicitly rejected"]
+        g["status_capped_note"] = _rejection.note(held, engine_status)
+        g[_rejection.FIELD] = {k: held[k] for k in ("kind", "reason", "detail", "refs")}
+        agrees = False
+        applied = True
     g["deterministic_review"] = {
         "status": engine_status, "ceiling": g.get("status_ceiling"),
-        "agrees": agrees, "applied": not llm_authority,
+        "agrees": agrees, "applied": applied,
         "reasons": list(g.get("status_reasons") or []),
     }
+    if held:
+        g["deterministic_review"]["rejection_held"] = dict(g[_rejection.FIELD])
     if checks is not None:
         g["deterministic_review"]["grounding"] = checks
     if lift:
@@ -449,9 +491,10 @@ def normalize(findings: list[dict[str, Any]], binary_sha256: str = "", *,
               provenance: dict[str, Any] | None = None,
               known: Mapping[str, Mapping[str, Any]] | None = None,
               grounding: _grounding.Context | None = None,
-              grounding_caps: bool = True) -> list[dict[str, Any]]:
+              grounding_caps: bool = True,
+              hold_rejections: bool = False) -> list[dict[str, Any]]:
     """Return gated + risk-scored + deduplicated COPIES of `findings` for the report/agent view."""
     work = [review(f, provenance=provenance, known=known, grounding=grounding,
-                   grounding_caps=grounding_caps)
+                   grounding_caps=grounding_caps, hold_rejections=hold_rejections)
             for f in findings or []]
     return dedup.deduplicate(work, binary_sha256)

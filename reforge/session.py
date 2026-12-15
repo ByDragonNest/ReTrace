@@ -194,6 +194,20 @@ def _card_args(args: Any, session: Any, target_identity: dict[str, Any] | None,
         return _withheld(args)
 
 
+def _evidence_dedup_key(rec: dict[str, Any]) -> tuple:
+    """What makes two evidence records the same record: the output's hash, who produced it, the
+    tool and its source, and the call's location (the function and address the call asked
+    about, as the host recorded them). Without the location, two calls with different addresses
+    and identical output shared one id (batch 21)."""
+    loc = rec.get("location")
+    if isinstance(loc, dict) and loc:
+        where = json.dumps({str(k): str(v) for k, v in loc.items()}, sort_keys=True)
+    else:
+        where = ""
+    return (rec.get("hash"), rec.get("produced_by"), rec.get("tool_name"), rec.get("source"),
+            where)
+
+
 class Session:
     def __init__(self, sid: str | None = None, name: str | None = None):
         self.id = sid or uuid.uuid4().hex[:12]
@@ -593,9 +607,13 @@ class Session:
             # tool's name; the host's later call then got that record's id back, and with it a
             # runtime label it never earned (ADR 0007 §1, §3). A host call always gets a host
             # record of its own tool; a bridge record stays a bridge record.
-            same = (h, ev.get("produced_by"), ev.get("tool_name"), ev.get("source"))
+            # And only for the same call (batch 21): two debugger reads at different addresses
+            # can print the same bytes, and keyed on the output alone the second got the first's
+            # id, so a citation named the wrong address. The call's arguments the host records
+            # (`location`: the function and address asked about) are part of the key.
+            same = _evidence_dedup_key(ev)
             for e in self.evidence:
-                if (e.get("hash"), e.get("produced_by"), e.get("tool_name"), e.get("source")) == same:
+                if _evidence_dedup_key(e) == same:
                     return e["id"]
         self._ev_seq += 1
         eid = f"E-{self._ev_seq:04d}"

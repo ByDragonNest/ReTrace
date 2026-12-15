@@ -539,6 +539,35 @@ read as 3.0.1, and a banner with thousands of digits crashed the static pass).
 deliberately): 3.0 reached end of life on 2026-09-07 and 3.0.13 is below the fix of
 CVE-2025-15467, so it no longer stood for a patched build.
 
+## Batch 21: rejections, the Win32 copy family, ComSpec
+
+A real owner run on a 32-bit MSVC PE showed three engine defects this corpus did not measure.
+
+**Trace fixtures.** `procmon_comspec_environment.xml` is a benign target whose Process Start
+carries the environment every Windows process has (`ComSpec=C:\Windows\system32\cmd.exe`, the
+PowerShell module path) and which starts its own helper; `procmon_command_spawn.xml` is its pair,
+the same target starting `cmd.exe /c update.bat` (`procmon/command-spawn`, CWE-78, MEDIUM at
+most, not below LOW). Before the fix the ComSpec value read as a launch of cmd.exe on the benign
+twin (one false positive on a negative fixture), and the positive twin reported three evidence
+lines for one launch; `heuristics` now reads only a Process Create's image path and command line.
+
+**Review dimension.** `helperlaunch.exe` (CreateProcessA, CreateFileA, lstrcpyA, wsprintfA) adds:
+
+- *rejections* (gated): a model's REJECTED finding is held at HYPOTHESIS when the project's host
+  Ghidra records show a call its rejection says does not exist (a COMPUTED_CALL in an xref
+  answer, a CALL in a disassembly, a call in decompiled code; or, when the finding names no
+  sink, any sink of the class its CWE names), or when its own `missing_validation_steps` still
+  ask about its subject. Five held cases, five near misses that must stand (rejected on analysis
+  of the call, "never called" said of the caller, a data reference only, unrelated missing
+  steps, an analyst's decision). Gated: every contradicted rejection held, no near miss held,
+  and neither count may fall below the baseline;
+- *anti-FP coverage* (gated at zero mismatches): wsprintfA and lstrcpyA fire the overflow rule,
+  StringCbCopyA and lstrcpynA fire nothing, CreateFileA fires the file rule.
+
+Before batch 21 all five held cases stood as REJECTED and three of the five anti-FP cases
+mismatched (wsprintfA, lstrcpyA and CreateFileA fired nothing). Binary-corpus figures did not
+move.
+
 ## Adding a fixture
 
 1. Add it to `benchmarks/corpus.py` with an `expected` set derived from the specification and a
