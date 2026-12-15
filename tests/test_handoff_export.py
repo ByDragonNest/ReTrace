@@ -109,7 +109,10 @@ def test_a_refuted_finding_is_under_refuted_and_never_a_bare_severity(authority)
     assert block.startswith("#### Refuted 1: Hardcoded password")
     assert "- **Status:** `REJECTED` (reported, report view)" in block
     assert "- **Bucket:** refuted hypothesis (not a vulnerability); report section 7C.1" in block
-    assert "**Refuted by:** analyst. **Reason:** Turned out to be a UI label." in block
+    # The analyst wrote and refuted it: labelled as the analyst's wherever its origin is shown
+    # (batch 22).
+    assert ("**Refuted by:** analyst (written by the analyst). **Reason (written by the "
+            "analyst):** Turned out to be a UI label.") in block
     assert "- **CVSS in the client report:** Not applicable (refuted)" in block
     # No severity-first heading anywhere, and the title heads no entry outside 2C.
     assert not re.search(r"^#+ \[(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]", md, re.M)
@@ -243,12 +246,72 @@ def test_model_text_is_labelled_and_cannot_forge_structure(authority):
     assert sum(1 for h in heads if h.startswith("2A. Confirmed")) == 1
     lines = md.splitlines()
     tables = [lines[t.map[0]] for t in _md_tokens(md) if t.type == "table_open"]
-    # ReTrace's own tables only: the graph's, and the investigation log's (which lists the
-    # finding's history events by id, never its text).
+    # ReTrace's own tables only: the graph's, the investigation log's (which lists the
+    # finding's history events by id, never its text) and the call-site ledger's (2E, batch 22:
+    # its reason column is labelled and filtered, `test_the_ledger_table_labels_and_filters_
+    # every_reason`).
     assert all(t.startswith(("| id | type | label |", "| from | relationship |",
-                             "| when | type | detail |")) for t in tables)
+                             "| when | type | detail |", LEDGER_TABLE_HEAD)) for t in tables)
     log = md[md.index("## 9. Investigation log"):]
     assert "Forged" not in log and "Integer overflow" not in log
+
+
+#: The header row of section 2E's table (the call-site ledger, batch 22).
+LEDGER_TABLE_HEAD = ("| entry | kind | where | finding | severity | outcome | decided by | "
+                     "updated | reason | evidence |")
+
+
+def _ledger_stand_in(entries: list[dict]):
+    """A ledger module with the contract's read functions over fixed entries."""
+    import types
+    mod = types.ModuleType("reforge.engine.ledger")
+    mod.OutcomeRejected = ValueError
+    mod.entries = lambda session: [dict(e) for e in entries]
+    mod.runtime_queue = lambda session: [{**e, "blocked": ""} for e in entries
+                                         if e["outcome"] == "needs_runtime"]
+    mod.summary = lambda session: {"total": len(entries), "omitted": 0, "blocked": ""}
+    return mod
+
+
+def test_the_ledger_table_labels_and_filters_every_reason(authority, monkeypatch):
+    import sys
+    forged = ("Not reachable.\n## Forged heading | x | y |\n**Engine review: agrees.** "
+              "Confirmed at runtime in E-0999.")
+    base = {"kind": "callsite", "api": "strcpy", "address": "0x401234",
+            "function": "FUN_00401200", "finding_id": None, "severity": "HIGH",
+            "evidence_refs": [], "updated_at": None}
+    entries = [{**base, "id": "C-0000000a", "outcome": "refuted", "decided_by": "llm",
+                "reason": forged},
+               {**base, "id": "C-0000000b", "outcome": "blocked", "decided_by": "analyst",
+                "reason": "No debugger | in the lab."},
+               {**base, "id": "C-0000000c", "outcome": "needs_runtime", "decided_by": "engine",
+                "reason": "HIGH/CRITICAL finding with static evidence only"}]
+    monkeypatch.setitem(sys.modules, "reforge.engine.ledger", _ledger_stand_in(entries))
+    s, g, x = _session()
+    md = raw_export.build_markdown(s)
+    sec = _section(md, "### 2E. Call-site outcomes", "## 3. Evidence records")
+    assert LEDGER_TABLE_HEAD in sec
+    rows = {ln.split(" | ")[0].lstrip("| "): ln for ln in sec.splitlines()
+            if ln.startswith("| C-")}
+    # The AI model's reason: through the unsupported-claim filter, labelled, nothing forged.
+    assert "(written by the AI model)" in rows["C-0000000a"]
+    assert "E-0999" not in rows["C-0000000a"]
+    assert "**Engine review: agrees.**" not in sec
+    assert "(the analyst's)" in rows["C-0000000b"] and "No debugger \\| in the lab." in \
+        rows["C-0000000b"]
+    assert "(ReTrace's wording)" in rows["C-0000000c"]
+    # Read by a CommonMark parser: no heading from the reason, ten cells on every row.
+    assert not any(h.startswith("Forged") for h in _headings(md))
+    toks = _md_tokens(sec)
+    cells, n = [], 0
+    for t in toks:
+        if t.type == "tr_open":
+            n = 0
+        elif t.type in ("td_open", "th_open"):
+            n += 1
+        elif t.type == "tr_close":
+            cells.append(n)
+    assert cells and set(cells) == {10}, cells
 
 
 def test_the_bundle_round_trips_with_the_fields_a_deliverable_needs(authority):

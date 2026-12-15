@@ -134,8 +134,23 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
     # `analysis:run` holds `evidence:record`, so no analyst lost or gained anything.
     ("POST", "/api/projects/{pid}/evidence"): Permission.EVIDENCE_RECORD.value,
     ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.EVIDENCE_RECORD.value,
+    # One route, two writers (batch 22): the bridge's `{"finding": {...}}` (origin `llm`), and
+    # any other body a finding the analyst writes (origin `human`). The analyst's needs more
+    # than this gate, in the handler: never the harness, and never loopback trust alone (it
+    # signs as the analyst, like a review decision).
     ("POST", "/api/projects/{pid}/findings"): Permission.FINDING_WRITE.value,
     ("GET", "/api/projects/{pid}/findings"): Permission.PROJECT_READ.value,
+    # The analyst edits a finding (batch 22). Their own: through admission as their write. One
+    # the model or an analyzer wrote: only a status decision with a reason, which also needs
+    # `finding:review` in the handler, exactly as the review route. Harness and loopback trust
+    # alone are refused in the handler.
+    ("PATCH", "/api/projects/{pid}/findings/{fid}"): Permission.FINDING_WRITE.value,
+    # The call-site ledger (batch 22): every located dangerous-sink call site and open HIGH or
+    # CRITICAL lead with its outcome. Reading it is reading the project's findings; recording
+    # an outcome is the analyst's (`ledger.record(origin="human")`), never the harness's or
+    # loopback trust's alone (checked in the handler).
+    ("GET", "/api/projects/{pid}/ledger"): Permission.PROJECT_READ.value,
+    ("POST", "/api/projects/{pid}/ledger/{entry_id}"): Permission.FINDING_WRITE.value,
     # Deterministic fallback on demand (all leads, chosen leads, or one located call site), and
     # the team-mode role catalogue. Promoting records an analyzer's unjudged lead; it judges
     # nothing, so it stays `finding:write`.

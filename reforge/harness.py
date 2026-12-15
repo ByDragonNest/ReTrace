@@ -238,6 +238,13 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     # conclusions: findings and the engine's view of them
     ("GET", "/api/projects/{pid}/findings"): (FINDINGS, True),
     ("POST", "/api/projects/{pid}/findings"): (FINDINGS, True),
+    # Batch 22: the handlers refuse the harness (it never writes as the analyst); classed so a
+    # refusal is released like any answer of this class.
+    ("PATCH", "/api/projects/{pid}/findings/{fid}"): (FINDINGS, True),
+    ("POST", "/api/projects/{pid}/ledger/{entry_id}"): (FINDINGS, True),
+    # The call-site ledger: API names, addresses and functions of the located call sites, and
+    # the outcomes' reasons. Like the unvalidated sinks; the content rules still apply.
+    ("GET", "/api/projects/{pid}/ledger"): (FINDINGS, False),
     ("GET", "/api/projects/{pid}/assessment"): (FINDINGS, True),
     ("GET", "/api/projects/{pid}/validate-findings"): (FINDINGS, True),
     # Readiness (W3-4): titles, statuses and bands of the report entries plus ReTrace's fixed

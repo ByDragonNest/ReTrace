@@ -430,7 +430,7 @@ def _review(f: dict[str, Any]) -> dict[str, Any]:
             why = ("The deterministic engine disagrees"
                    + (f": it would allow at most {engine}" if lower else "")
                    + f" ({reasons}).")
-        owner = rp._origin_label(f.get("origin"))
+        owner = rp.author_label(f)
         authority = " (LLM-first)" if f.get("status_authority") == "llm" else ""
         resolution = (f"{why} The status {reported} is kept as declared by the {owner}"
                       f"{authority}; it needs an analyst's review.")
@@ -613,7 +613,7 @@ def _limits(f: dict[str, Any]) -> dict[str, Any]:
             if text:
                 shown.append(text)
         out[name] = shown
-    out["limits_written_by"] = rp._origin_label(f.get("origin"))
+    out["limits_written_by"] = rp.author_label(f)
     out["limits_note"] = ("assumptions, still_to_validate and coverage_gaps are the finding "
                           "writer's statements, not checked by ReTrace")
     return out
@@ -642,7 +642,7 @@ def _result(f: dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
         "status_authority": f.get("status_authority") or "deterministic",
         "status_capped_note": _data_text(f.get("status_capped_note"), TEXT_CHARS) or None,
         "origin": f.get("origin") or None,
-        "origin_label": rp._origin_label(f.get("origin")),
+        "origin_label": rp.author_label(f),
         "deterministic_review": review,
         "model_dispute": dispute,
         "analyst_decision": decision,
@@ -668,6 +668,14 @@ def _result(f: dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
         "related_finding_ids": [rp._id_text(r) for r in f.get("related") or []]
         if isinstance(f.get("related"), list) else [],
         "written_by_the_ai_model": rp._is_model(f),
+        "written_by_the_analyst": rp._is_analyst(f),
+        # Admission's verified quotes of the cited host runtime records (batch 22).
+        "runtime_quotes_verified": ({"label": rp.RUNTIME_QUOTES_LABEL,
+                                     "quotes": [{"evidence_id": q["evidence_id"],
+                                                 "text": _data_text(q["text"],
+                                                                    rp.RUNTIME_QUOTE_CHARS)}
+                                                for q in rp.runtime_quotes(f)]}
+                                    if rp.runtime_quotes(f) else None),
     }
     if sec is not None:
         props["security-severity"] = sec

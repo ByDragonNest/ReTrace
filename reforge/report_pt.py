@@ -82,6 +82,7 @@ _STR = {
     "s8": "8. Conclusions", "validation": "Technical validation",
     "s9": "9. Appendices", "appA": "Appendix A — Tool execution summary",
     "appB": "Appendix B — Collected evidence", "appC": "Appendix C — Limits and validation",
+    "appD": "Appendix D — Call-site outcomes",
     "tool_h": "Tool", "calls": "Calls", "errors": "Errors",
     "id": "ID", "source": "Source", "synth": "Summary",
     "end": "End of report", "no_detail": "No finding to detail.",
@@ -562,6 +563,81 @@ def _is_model(f: dict[str, Any]) -> bool:
     return str(f.get("origin") or "") == "llm"
 
 
+#: How every surface labels a finding the analyst wrote (batch 22): created by the analyst and
+#: still the analyst's (`_is_analyst`). One of ReTrace's label phrases (`_LABEL_RX`), so the
+#: same words inside a model's or an analyzer's text are quoted and marked, never read as this.
+ANALYST_WORDS = "written by the analyst"
+
+
+def author_label(f: dict[str, Any]) -> str:
+    """Who wrote the finding, wherever the report and the exports show its origin: "analyst
+    (written by the analyst)" for a finding the analyst created and still owns, else the
+    origin's label (`_origin_label`). A finding an analyst only decided keeps its author's label:
+    a decision is not authorship (W3-2)."""
+    if _is_analyst(f):
+        return f"analyst ({ANALYST_WORDS})"
+    return _origin_label(f.get("origin"))
+
+
+def _writer_suffix(f: dict[str, Any]) -> str:
+    """The label after a text heading: whose words follow."""
+    if _is_model(f):
+        return " (written by the AI model)"
+    if _is_analyst(f):
+        return f" ({ANALYST_WORDS})"
+    return ""
+
+
+#: Admission's field (batch 22, contract §2): quotes of the cited host runtime records that
+#: admission found verbatim in the record's stored output. Only admission writes it.
+RUNTIME_QUOTES_FIELD = "runtime_quotes_verified"
+#: How the report and the exports label those quotes. "Verbatim" is ReTrace's check of the text
+#: against the stored output; the words are the runtime tool's (target output), not ReTrace's.
+RUNTIME_QUOTES_LABEL = ("Verbatim quotes from the cited runtime records (ReTrace checked each "
+                        "one, when it was recorded, against the stored output of the record it "
+                        "cites; the words are the tool's output, not ReTrace's)")
+#: At most this many quotes per finding, of at most this many characters, are printed
+#: (admission keeps up to 5 of 300).
+RUNTIME_QUOTES_MAX = 5
+RUNTIME_QUOTE_CHARS = 300
+
+
+def runtime_quotes(f: dict[str, Any]) -> list[dict[str, str]]:
+    """The finding's verified runtime quotes as `{"evidence_id", "text"}`, well-formed ones only
+    (an id and a non-empty text), at most `RUNTIME_QUOTES_MAX`, each cut at
+    `RUNTIME_QUOTE_CHARS`. Nothing is added: a malformed entry is left out, never repaired."""
+    raw = f.get(RUNTIME_QUOTES_FIELD)
+    out: list[dict[str, str]] = []
+    for q in raw if isinstance(raw, list) else []:
+        if not isinstance(q, dict):
+            continue
+        eid, text = _id_text(q.get("evidence_id"), 40), q.get("text")
+        if not eid or not isinstance(text, str) or not text.strip():
+            continue
+        out.append({"evidence_id": eid, "text": text[:RUNTIME_QUOTE_CHARS]})
+        if len(out) >= RUNTIME_QUOTES_MAX:
+            break
+    return out
+
+
+def _quote_text(text: Any) -> str:
+    """A runtime quote as printed: target output on one line, made inert."""
+    flat = _one_line(_strip_controls(str(text or "")))
+    return _unquote(_neutral(neutralise_labels(flat, QUOTED_WORDS)))
+
+
+def _runtime_quotes_line(f: dict[str, Any]) -> str:
+    """The verified quotes on one labelled line, or "". Each quote is target output: one line,
+    ReTrace's label phrases quoted (`QUOTED_WORDS`), Markdown disarmed, in straight quotes it
+    cannot close (`_unquote`)."""
+    quotes = runtime_quotes(f)
+    if not quotes:
+        return ""
+    shown = "; ".join(
+        f"{q['evidence_id']}: \"{_quote_text(q['text'])}\"" for q in quotes)
+    return f"{RUNTIME_QUOTES_LABEL}: {shown}."
+
+
 #: A model's title made only of ReTrace's label words.
 TITLE_ONLY_LABELS = "(title removed: it consisted only of ReTrace's own label words)"
 
@@ -779,6 +855,12 @@ def redact_view(findings: list[dict[str, Any]], fp_key: Any = None) -> None:
         r = f.get("cvss_rationale")
         if isinstance(r, dict):
             f["cvss_rationale"] = {k: redact_text(v, fp_key) for k, v in r.items()}
+        q = f.get(RUNTIME_QUOTES_FIELD)
+        if isinstance(q, list):
+            # Quoted from records masked when stored; masked again, as every printed text is.
+            f[RUNTIME_QUOTES_FIELD] = [{**x, "text": redact_text(x["text"], fp_key)}
+                                       if isinstance(x, dict) and isinstance(x.get("text"), str)
+                                       else x for x in q]
         m = f.get("merged_verdicts")
         if isinstance(m, list):
             f["merged_verdicts"] = [{**x, "title": redact_text(x.get("title"), fp_key)}
@@ -2460,7 +2542,7 @@ def _provenance(f: dict[str, Any], rv: dict[str, Any], index: dict[str, Any]) ->
     L = [f"**{T['prov_h']}.**", ""]
     tool = _ident(f.get("produced_by_tool"), 60)
     ver = _ident(f.get("produced_by_tool_version"), 30)
-    by = f"{_origin_label(f.get('origin'))} (`{_ident(f.get('origin'), 30) or 'none'}`)"
+    by = f"{author_label(f)} (`{_ident(f.get('origin'), 30) or 'none'}`)"
     if tool:
         by += f", via `{tool + ('@' + ver if ver else '')}`"
     L.append(f"- Claimed by: {by}.")
@@ -2484,6 +2566,9 @@ def _provenance(f: dict[str, Any], rv: dict[str, Any], index: dict[str, Any]) ->
     refs = [str(r) for r in f.get("evidence_refs") or []]
     L.append("- Evidence: " + ("; ".join(_evidence_items(refs, index)) if refs
                                else "no evidence id is cited") + ".")
+    quotes = _runtime_quotes_line(f)
+    if quotes:
+        L.append("- " + quotes)
     if f.get("unresolved_evidence_refs"):
         L.append("- Cited ids not found in the evidence store (set aside at admission): "
                  + (_ids(f["unresolved_evidence_refs"]) or "unreadable ids") + ".")
@@ -2607,13 +2692,12 @@ def _limits(f: dict[str, Any]) -> list[str]:
                 rows.append(f"- {label}: {text}")
     if not rows:
         return []
-    who = " (written by the AI model)" if _is_model(f) else ""
-    return [f"**{T['limits_h']}{who}.**", ""] + rows + [""]
+    return [f"**{T['limits_h']}{_writer_suffix(f)}.**", ""] + rows + [""]
 
 
 def _texts(f: dict[str, Any]) -> list[str]:
     """Description, Model note, impact, limits, activity evidence, recommendation."""
-    who = " (written by the AI model)" if _is_model(f) else ""
+    who = _writer_suffix(f)
     L: list[str] = []
     text = _prose(f, "description")
     if text:
@@ -2696,14 +2780,14 @@ def _refutation(f: dict[str, Any]) -> list[str]:
             if text:
                 L += ["", f"**Original description (by {_origin_label(creator)}).** {text}"]
         return L + [""]
-    L = [f"**{T['refuted_by']}:** {_origin_label(owner)}."]
+    L = [f"**{T['refuted_by']}:** {author_label(f)}."]
     if applied:
         L[0] += (f" **{T['reason_l']} (the analyst's, applying the AI model's dispute):** "
                  f"{_trusted_line(applied[-1]['reason'])}")
         return L + [""]
     if creator == owner:
         reason = _prose_line(f, "description")
-        who = " (written by the AI model)" if _is_model(f) else ""
+        who = _writer_suffix(f)
         L[0] += f" **{T['reason_l']}{who}:** {reason or 'not recorded.'}"
         return L + [""]
     L[0] += f" **{T['reason_l']}:** not recorded."
@@ -2763,7 +2847,7 @@ def _detailed(session: Session, rv: dict[str, Any]) -> list[str]:
         rec = _prose_line(f, "recommendation", clip=160)
         L.append(f"- **{_title(f)}** — {_status_label(f)}; "
                  f"{_code(f.get('location')) or 'no location'}; claimed by "
-                 f"{_origin_label(f.get('origin'))}; evidence: {refs}."
+                 f"{author_label(f)}; evidence: {refs}."
                  f"{' Recommendation' + (' (written by the AI model)' if _is_model(f) else '') + ': ' + rec if rec else ''}")
     return L + [""]
 
@@ -2927,8 +3011,231 @@ def _cited_excerpts(evs: list[dict[str, Any]], rv: dict[str, Any]) -> list[str]:
     return L
 
 
+# ---------------------------------------------------------------- call-site outcomes (batch 22)
+#: The ledger's outcomes (`engine.ledger.OUTCOMES`, contract §1), in the order the report counts
+#: them, with the words it prints.
+LEDGER_OUTCOMES = ("open", "needs_runtime", "confirmed", "refuted", "blocked", "not_applicable")
+LEDGER_OUTCOME_LABEL = {
+    "open": "Open (no outcome recorded yet)",
+    "needs_runtime": "Needs a runtime check",
+    "confirmed": "Confirmed (a confirmed finding covers it)",
+    "refuted": "Refuted",
+    "blocked": "Blocked (could not be checked)",
+    "not_applicable": "Not applicable",
+}
+#: Who recorded an entry's outcome (`decided_by`), in the report's words.
+LEDGER_DECIDER_LABEL = {"engine": "ReTrace's engine", "llm": "AI model", "analyst": "analyst"}
+#: What the report and the exports say when the ledger cannot be read: a limit, never "nothing
+#: open".
+LEDGER_UNREADABLE = ("ReTrace could not read the call-site ledger for this project, so the "
+                     "outcome of each located call site and open lead is not stated here. This "
+                     "is a limit of the report, not a clean result.")
+
+
+def ledger_module():
+    """`reforge.engine.ledger` (batch 22), or None when this build has none. Imported by name
+    from `sys.modules` first, so a test's stand-in is the module read. Any other import failure
+    propagates: the caller says the ledger could not be read."""
+    import importlib
+    name = f"{__package__}.engine.ledger"
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name == name:
+            return None
+        raise
+
+
+#: The ledger's outcomes that settle an entry without a runtime check. Set by the AI model on a
+#: HIGH or CRITICAL entry, they are listed apart (`model_settled`): no analyst and no runtime
+#: record stands behind them.
+LEDGER_SETTLING = ("refuted", "not_applicable", "blocked")
+LEDGER_SETTLE_BANDS = ("CRITICAL", "HIGH")
+#: Said of a runtime block whose wording is not one of the ledger's fixed sentences.
+LEDGER_BLOCK_UNWORDED = "a runtime block is recorded for this project"
+#: The heading over the entries the AI model alone settled, and what it means.
+LEDGER_MODEL_SETTLED_HEAD = "Settled by the AI model only"
+LEDGER_MODEL_SETTLED_INTRO = (
+    "HIGH or CRITICAL entries whose outcome the AI model set to refuted, not applicable or "
+    "blocked. No analyst recorded these outcomes and no runtime record stands behind them; the "
+    "reasons are the AI model's. An analyst should check each before the report is relied on.")
+
+
+def _ledger_band(e: dict[str, Any]) -> str:
+    return str(e.get("severity") or "").strip().upper()
+
+
+def model_settled(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """HIGH or CRITICAL entries whose outcome the AI model set to refuted, not applicable or
+    blocked (`decided_by` "llm"): settled by the model only."""
+    return [e for e in entries if str(e.get("decided_by") or "") == "llm"
+            and str(e.get("outcome") or "") in LEDGER_SETTLING
+            and _ledger_band(e) in LEDGER_SETTLE_BANDS]
+
+
+def ledger_block(mod: Any, summary: Any, queue: list[dict[str, Any]]) -> str:
+    """The project's runtime block (`engine.ledger.runtime_block`, carried by the summary and by
+    every queue item as `blocked`), only when it is one of the ledger's fixed sentences
+    (`BLOCK_*`): no other text is printed as ReTrace's reason. "" when nothing blocks."""
+    raw = summary.get("blocked") if isinstance(summary, dict) else ""
+    if not raw:
+        raw = next((str(e.get("blocked")) for e in queue if e.get("blocked")), "")
+    if not isinstance(raw, str) or not raw:
+        return ""
+    fixed = {v for k, v in vars(mod).items() if k.startswith("BLOCK_") and isinstance(v, str)}
+    return raw if raw in fixed else LEDGER_BLOCK_UNWORDED
+
+
+def ledger_data(session) -> dict[str, Any] | None:
+    """The call-site ledger of `session` as the report reads it: `{"entries", "runtime_queue",
+    "summary", "ledger_summary", "block", "omitted", "model_settled"}` (contract §1; dict entries
+    only), `{"error": True}` when it could not be read, or None when this build has no ledger.
+    Read from the session's own findings (the caller reads it before any view is swapped in).
+
+    `block` is the project's runtime block in the ledger's fixed words ("" when none),
+    `omitted` the entries beyond the ledger's listing cap (counted by the ledger, never listed),
+    `model_settled` the HIGH or CRITICAL entries the AI model alone settled."""
+    import logging
+    try:
+        mod = ledger_module()
+        if mod is None:
+            return None
+        entries = [dict(e) for e in mod.entries(session) or [] if isinstance(e, dict)]
+        queue = [dict(e) for e in mod.runtime_queue(session) or [] if isinstance(e, dict)]
+        summary = mod.summary(session)
+        block = ledger_block(mod, summary, queue)
+    except Exception:  # noqa: BLE001 - said in the report, never taken as "nothing open"
+        logging.getLogger(__name__).exception("report: the call-site ledger could not be read")
+        return {"error": True}
+    # Counted from the entries listed, so the counts always add up to what is listed; the
+    # ledger's own summary is kept beside them, and the entries it did not list are counted.
+    by_outcome = Counter(str(e.get("outcome") or "") for e in entries)
+    omitted = summary.get("omitted") if isinstance(summary, dict) else 0
+    omitted = omitted if isinstance(omitted, int) and omitted > 0 else 0
+    return {"entries": entries, "runtime_queue": queue,
+            "summary": {"total": len(entries),
+                        "by_outcome": {o: by_outcome.get(o, 0) for o in LEDGER_OUTCOMES},
+                        "runtime_queue": len(queue), "omitted": omitted},
+            "ledger_summary": summary if isinstance(summary, dict) else None,
+            "block": block, "omitted": omitted, "model_settled": model_settled(entries)}
+
+
+def _ledger_where(e: dict[str, Any], fp_key: Any = None) -> str:
+    """Where an entry is: the API at the call site's address in its function (code spans). Each
+    part is masked first: a function name is read from a finding's location, which is the
+    target's or a writer's text and can hold a secret."""
+    def part(key: str) -> str:
+        return _code(redact_text(str(e.get(key) or ""), fp_key)) if e.get(key) else ""
+
+    api, address, function = part("api"), part("address"), part("function")
+    parts = []
+    if api:
+        parts.append(api)
+    if address:
+        parts.append(("at " if parts else "") + address)
+    if function:
+        parts.append(("in " if parts else "") + function)
+    return " ".join(p for p in parts if p.strip()) or "—"
+
+
+def ledger_reason(e: dict[str, Any], fp_key: Any = None) -> str:
+    """An entry's reason on one line, labelled with its writer: the AI model's through the
+    claim filter, the analyst's as written, the engine's fixed wording (or anything else)
+    neutralised and labelled as ReTrace's. Secret-looking values are masked first."""
+    raw = redact_text(str(e.get("reason") or ""), fp_key)
+    by = str(e.get("decided_by") or "")
+    if not raw.strip():
+        return "no reason recorded"
+    if by == "llm":
+        # A citation stands only when it is one of the entry's own evidence ids. With none, the
+        # filter would take every cited id as known (`claims.classify_claim`), so a placeholder
+        # that no id matches stands in.
+        known = [str(r) for r in e.get("evidence_refs") or []] or ["E-none"]
+        text = _model_text(raw, known, clip=300)
+        return f"{text} (written by the AI model)" if text else \
+            "removed by the unsupported-claim filter (written by the AI model)"
+    if by == "analyst":
+        return f"{_trusted_line(_clip(_one_line(raw), 300))} (the analyst's)"
+    text = _neutral(neutralise_labels(_clip(_one_line(_strip_controls(raw)), 300),
+                                      QUOTED_WORDS))
+    return f"{text} (ReTrace's wording)"
+
+
+def _ledger_rows(entries: list[dict[str, Any]], fp_key: Any) -> list[str]:
+    head = ["| Entry | Kind | Where | Finding | Severity | Outcome | Reason | Decided by | "
+            "Evidence |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    rows = []
+    for e in entries:
+        sev = _band(e.get("severity")) if e.get("severity") else ""
+        rows.append(_row(
+            _id_text(e.get("id"), 20) or "?",
+            "lead" if e.get("kind") == "lead" else "call site",
+            _ledger_where(e, fp_key),
+            _id_text(e.get("finding_id"), 60) or "—",
+            _SEV_LABEL[sev] if sev else "—",
+            LEDGER_OUTCOME_LABEL.get(str(e.get("outcome") or ""), "unknown outcome"),
+            ledger_reason(e, fp_key),
+            LEDGER_DECIDER_LABEL.get(str(e.get("decided_by") or ""), "—"),
+            _ids(e.get("evidence_refs")) or "none"))
+    return head + rows
+
+
+def _ledger_section(data: dict[str, Any] | None, fp_key: Any = None) -> list[str]:
+    """Appendix D, the call-site outcomes: counts by outcome, then the runtime queue and the
+    blocked entries with their reasons. [] when this build has no ledger."""
+    if data is None:
+        return []
+    L = [f"### {T['appD']}", ""]
+    if data.get("error"):
+        return L + [LEDGER_UNREADABLE, ""]
+    entries = data.get("entries") or []
+    summary = data.get("summary") or {}
+    L += ["Every dangerous-sink call site ReTrace located and every open HIGH or CRITICAL lead is "
+          "tracked to an outcome. \"Needs a runtime check\" means that static analysis could not "
+          "settle it; \"Blocked\" means that it could not be checked, for the reason stated. "
+          "Neither is a confirmation or a refutation.", ""]
+    if not entries:
+        return L + ["No call site or open lead was recorded in the call-site ledger.", ""]
+    by = summary.get("by_outcome") or {}
+    L += ["| Outcome | Entries |", "| --- | --- |"]
+    L += [_row(LEDGER_OUTCOME_LABEL[o], int(by.get(o) or 0)) for o in LEDGER_OUTCOMES]
+    L += [f"| **{T['total']}** | **{len(entries)}** |", ""]
+    omitted = int(data.get("omitted") or 0)
+    if omitted:
+        L += [f"The ledger holds {omitted} more "
+              f"{'entry' if omitted == 1 else 'entries'} than it lists; "
+              f"{'it is' if omitted == 1 else 'they are'} not counted above or listed below. "
+              "This is a limit of the report, not a clean result.", ""]
+    queue = data.get("runtime_queue") or []
+    L += [f"#### Runtime queue ({len(queue)})", ""]
+    block = str(data.get("block") or "")
+    if block:
+        L += [f"**Runtime block for this project (ReTrace's wording):** {_neutral(block)}. No "
+              "runtime check can run while it holds, so the entries below stay unsettled.", ""]
+    if queue:
+        L += ["Entries that only a runtime check can settle: until one runs, they are neither "
+              "confirmed nor refuted.", ""] + _ledger_rows(queue, fp_key) + [""]
+    else:
+        L += ["No entry waits for a runtime check.", ""]
+    settled = data.get("model_settled") or []
+    L += [f"#### {LEDGER_MODEL_SETTLED_HEAD} ({len(settled)})", ""]
+    if settled:
+        L += [LEDGER_MODEL_SETTLED_INTRO, ""] + _ledger_rows(settled, fp_key) + [""]
+    else:
+        L += ["No HIGH or CRITICAL entry was settled by the AI model alone.", ""]
+    blocked = [e for e in entries if e.get("outcome") == "blocked"]
+    L += [f"#### Blocked ({len(blocked)})", ""]
+    if blocked:
+        L += ["Entries that could not be checked, with the reason recorded: a limit of this "
+              "assessment.", ""] + _ledger_rows(blocked, fp_key) + [""]
+    else:
+        L += ["No entry is blocked.", ""]
+    return L
+
+
 def _appendices(session: Session, rv: dict[str, Any],
-                cov: dict[str, Any] | None = None) -> list[str]:
+                cov: dict[str, Any] | None = None,
+                ledger: dict[str, Any] | None = None) -> list[str]:
     none_tool = "No tool calls recorded."
     none_ev = "No evidence recorded."
     none_warn = "No validation warnings."
@@ -2978,6 +3285,9 @@ def _appendices(session: Session, rv: dict[str, Any],
               for w in warns]
     else:
         L.append(none_warn)
+    section = _ledger_section(ledger, project_fp_key(session))
+    if section:
+        L += [""] + section
     return L + [""]
 
 
@@ -3781,10 +4091,13 @@ def _deterministic(session: Session, enrichment: Any = None,
     # The analysis coverage, read once: the executive summary's scope sentence, Appendix C and
     # the readiness list's scope advice state the same limits.
     cov = analysis_coverage(session)
+    # The call-site ledger, read once and before the swap below (it reads the stored findings):
+    # Appendix D and the readiness list's runtime-queue blocker state the same entries.
+    ledger = ledger_data(session)
     if out is not None:
         # Before the swap below: readiness names the STORED finding behind each entry.
         from . import readiness as _readiness
-        out["readiness"] = _readiness.compute(session, rv, coverage=cov)
+        out["readiness"] = _readiness.compute(session, rv, coverage=cov, ledger=ledger)
     original = session.findings
     try:
         session.findings = rv["findings"]
@@ -3803,7 +4116,7 @@ def _deterministic(session: Session, enrichment: Any = None,
         L += _summary_table(rv)
         L += _detailed(session, rv)
         L += _conclusions(app, rv)
-        L += _appendices(session, rv, cov)
+        L += _appendices(session, rv, cov, ledger)
         L.append(f"*{T['end']} — ReTrace · {T['classif']}*")
         # A lone surrogate (a JSON "\\ud800" a writer sent) cannot be encoded as UTF-8: it would
         # fail the response and every export. Printed as U+FFFD.

@@ -14,7 +14,7 @@ from fastapi import FastAPI, File, HTTPException, Query, Request, Response, Uplo
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import (
     agent,
@@ -566,8 +566,12 @@ if config.CORS_ALLOW_ORIGINS:
 
 @app.exception_handler(APIError)
 async def _api_error_handler(_request: Request, exc: APIError):
-    return JSONResponse(_error_body(exc.code, exc.message, exc.status, **exc.context),
-                        status_code=exc.status)
+    body = _error_body(exc.code, exc.message, exc.status, **exc.context)
+    if getattr(exc, "top_detail", False):
+        # The batch 22 routes' contract: a 422 also carries the message as `{"detail": msg}`,
+        # beside the uniform envelope.
+        body["detail"] = exc.message
+    return JSONResponse(body, status_code=exc.status)
 
 
 @app.exception_handler(HTTPException)
@@ -3578,6 +3582,11 @@ async def load_project(pid: str, request: Request):
         # never seen a pending card, and a card carries the call's arguments (paths, client
         # data), the policy's reason and the lead model's brief.
         out["pending"] = s.pending_view()
+        # Who wrote each finding and whether this caller may edit it (batch 22), so the SPA
+        # does not guess; copies, the stored records are not touched. The harness's payload is
+        # as it was.
+        out["findings"] = [_finding_flags(f, actor, pid) if isinstance(f, dict) else f
+                           for f in out.get("findings") or []]
     return out
 
 
@@ -4585,6 +4594,861 @@ async def review_finding(pid: str, fid: str, body: ReviewIn, request: Request):
     return {"finding": record, "outcome": outcome}
 
 
+# ---------------------------------------------------------------- analyst findings (batch 22)
+#: Bounds of an analyst-written finding (contract §4). Tighter than admission's own caps
+#: (`intake._MAX_TITLE`, `_MAX_TEXT`): what a person types in the case file.
+ANALYST_TITLE_MAX = 200
+ANALYST_TEXT_MAX = 8000
+ANALYST_LOCATION_MAX = 300
+ANALYST_EVIDENCE_MAX = 20
+ANALYST_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+ANALYST_STATUSES = ("HYPOTHESIS", "CONFIRMED_STATIC", "CONFIRMED_DYNAMIC", "REJECTED")
+_ANALYST_TEXT_FIELDS = ("description", "impact", "recommendation")
+#: The fields a write names, in the order an audit entry lists them.
+_ANALYST_FIELDS = ("title", "severity", "cwe", "location", "description", "impact",
+                   "recommendation", "evidence_refs", "status")
+_EvidenceRef = Annotated[str, Field(min_length=3, max_length=_EVIDENCE_ID_MAX,
+                                    pattern=r"^E-[A-Za-z0-9_-]{1,36}$")]
+_Severity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+_AnalystStatus = Literal["HYPOTHESIS", "CONFIRMED_STATIC", "CONFIRMED_DYNAMIC", "REJECTED"]
+
+
+def _upper(value: Any) -> Any:
+    return value.strip().upper() if isinstance(value, str) else value
+
+
+def _title_line(value: Any) -> Any:
+    """A title as admission stores it (one line, no control characters); "" is refused."""
+    if not isinstance(value, str):
+        return value
+    from .engine.intake import _one_line
+    line = _one_line(value)
+    if not line:
+        raise ValueError("the title is empty")
+    return line
+
+
+class AnalystFindingIn(BaseModel):
+    """A finding the analyst writes (contract §4). Fields only the engine writes (origin,
+    status authority, the engine's review, verified runtime quotes, ids) are not fields of this
+    body: sent anyway, they are dropped before admission and named in `ignored_fields`."""
+    model_config = {"extra": "ignore"}
+
+    title: Annotated[str, Field(max_length=ANALYST_TITLE_MAX)]
+    severity: _Severity
+    cwe: str | None = Field(None, max_length=12, pattern=r"^[Cc][Ww][Ee]-[0-9]{1,5}$")
+    location: str | None = Field(None, max_length=ANALYST_LOCATION_MAX)
+    description: str | None = Field(None, max_length=ANALYST_TEXT_MAX)
+    impact: str | None = Field(None, max_length=ANALYST_TEXT_MAX)
+    recommendation: str | None = Field(None, max_length=ANALYST_TEXT_MAX)
+    evidence_refs: list[_EvidenceRef] = Field(default_factory=list,
+                                              max_length=ANALYST_EVIDENCE_MAX)
+    status: _AnalystStatus = "HYPOTHESIS"
+
+    @field_validator("severity", "status", mode="before")
+    @classmethod
+    def _bands_upper(cls, v: Any) -> Any:
+        return _upper(v)
+
+    @field_validator("cwe", mode="after")
+    @classmethod
+    def _cwe_upper(cls, v: Any) -> Any:
+        return v.upper() if isinstance(v, str) else v
+
+    @field_validator("title", mode="after")
+    @classmethod
+    def _one_title_line(cls, v: Any) -> Any:
+        return _title_line(v)
+
+
+def _engine_status(value: Any) -> Any:
+    """A status in any of the engine's spellings (`engine.status`: the canonical ones and the
+    legacy ones it maps, e.g. "confirmed", "probable"), as the canonical one; anything else is
+    refused, never read as HYPOTHESIS."""
+    if value is None or not isinstance(value, str):
+        return value
+    from .engine import status as _st
+    text = value.strip()
+    canonical = set(_st.ORDER) | {_st.REJECTED}
+    if text.upper() in canonical:
+        return text.upper()
+    if text.lower() in _st._LEGACY:
+        return _st.normalize(text)
+    raise ValueError("not a finding status")
+
+
+#: The decisions an edit records on a finding (`Session.review_finding`).
+_EditDecision = Literal["accept", "reject", "reopen"]
+
+
+class AnalystFindingPatch(AnalystFindingIn):
+    """An edit (contract §4): any field of `AnalystFindingIn`, each optional.
+
+    On the caller's own finding (`_own_finding`), the fields change through admission; its
+    status is one of the analyst's (`ANALYST_STATUSES`), and REJECTED, or reopening it, is a
+    decision with a reason. On any other finding only a decision is accepted, with `reason`
+    (as the review route's): `decision` (accept, reject, reopen), or a `status` in any of the
+    engine's spellings (the current one accepts, REJECTED rejects, the status before a
+    rejection reopens). `seen_updated_at`, when sent, is the finding's `updated_at` as the
+    analyst read it: the edit lands on that version or nowhere."""
+    title: Annotated[str, Field(max_length=ANALYST_TITLE_MAX)] | None = None
+    severity: _Severity | None = None
+    evidence_refs: list[_EvidenceRef] | None = Field(None, max_length=ANALYST_EVIDENCE_MAX)
+    status: str | None = Field(None, max_length=40)
+    decision: _EditDecision | None = None
+    reason: str | None = Field(None, max_length=REVIEW_REASON_MAX)
+    seen_updated_at: float | None = Field(None, allow_inf_nan=False)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _status_spelling(cls, v: Any) -> Any:
+        return _engine_status(v)
+
+    @field_validator("decision", mode="before")
+    @classmethod
+    def _decision_lower(cls, v: Any) -> Any:
+        return v.strip().lower() if isinstance(v, str) else v
+
+
+#: What a principal that cannot sign as the analyst is told (batch 22). An analyst's finding,
+#: edit or call-site outcome is recorded under the analyst's name and outranks the model (a
+#: model's later write on it is a dispute), like a review decision: loopback trust alone, which
+#: any local process has, cannot sign one (`identity.SESSION_ONLY`, owner decision Q1).
+ANALYST_SESSION_MESSAGE = (
+    "A finding, an edit or a call-site outcome written by the analyst is recorded under the "
+    "analyst's name, so it needs a signed-in browser tab or the access token; loopback trust, "
+    "or a session cookie without this tab's sign-in, is not enough. Open the one-time sign-in "
+    "link printed where ReTrace was started in this tab, or run `retrace login` for a new one, "
+    "then retry.")
+#: The external harness is a model client: it never writes as the analyst.
+HARNESS_NOT_ANALYST = (
+    "The external agent harness writes as the AI model, never as the analyst: post its finding "
+    "as {\"finding\": {...}} to this route, where it is recorded with the AI model's origin. "
+    "Findings, edits and call-site outcomes written as the analyst come from the analyst.")
+#: The wording of `intake.admit`'s EvidenceRequired, said of the analyst's claim.
+_CONFIRMED_NEEDS_EVIDENCE = (
+    "{status} needs at least one cited evidence id that resolves to a tool record ReTrace "
+    "holds (tool output, not model or analyst text); {gap}. Nothing was stored. Cite the "
+    "E-#### id shown on the tool result that proves it, or record the finding as HYPOTHESIS.")
+_ANALYST_TEXT_CONTEXT = b"retrace/analyst-text/v1\x00"
+
+
+def _unprocessable(code: str, message: str, **context) -> APIError:
+    """A 422 that also carries `{"detail": message}` (contract §4)."""
+    exc = APIError(code, message, status=422, **context)
+    exc.top_detail = True
+    return exc
+
+
+def _text_digest(project_id: str, field: str, text: str) -> dict[str, Any]:
+    """The audit's record of a text the analyst wrote: its length and HMAC-SHA256 under the
+    project's key, as an approval note's (`_approval_note_digest`); a plain SHA-256, named as
+    such, when the project has no key. The text itself stays on the finding."""
+    import hashlib
+    import hmac
+
+    from . import redact
+    data = field.encode() + b"\x00" + text.encode("utf-8")
+    try:
+        key = redact.project_key(project_id)
+    except Exception:  # noqa: BLE001 - the fallback below still records the text's shape
+        key = None
+    if key:
+        return {f"{field}_chars": len(text),
+                f"{field}_hmac_sha256": hmac.new(key, _ANALYST_TEXT_CONTEXT + data,
+                                                 hashlib.sha256).hexdigest()}
+    return {f"{field}_chars": len(text), f"{field}_sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _texts_audit(project_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name in ("title", "location") + _ANALYST_TEXT_FIELDS + ("reason",):
+        value = fields.get(name)
+        if isinstance(value, str) and value:
+            out.update(_text_digest(project_id, name, value))
+    return out
+
+
+async def _json_object(request: Request) -> dict[str, Any]:
+    """The request body as a JSON object, or 422 in the shape every invalid body gets."""
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001 - not JSON at all
+        raise RequestValidationError([{"loc": ("body",), "msg": "the body is not valid JSON",
+                                       "type": "json_invalid"}]) from None
+    if not isinstance(data, dict):
+        raise RequestValidationError([{"loc": ("body",), "msg": "the body must be an object",
+                                       "type": "dict_type"}])
+    return data
+
+
+def _validated(model, data: dict[str, Any]):
+    from pydantic import ValidationError
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise RequestValidationError(
+            [{**e, "loc": ("body", *e.get("loc", ()))} for e in exc.errors()]) from None
+
+
+def _ignored_fields(data: dict[str, Any], model) -> list[str]:
+    """Names of body fields the model does not take (each cut to 40 characters, at most 20)."""
+    return sorted(str(k)[:40] for k in data if k not in model.model_fields)[:20]
+
+
+def _audited_validate(model, data: dict[str, Any], refuse):
+    """`data` as `model`, or the 422 every invalid body gets, audited as a refusal first
+    (`refuse("invalid_body", ...)`, which records no value sent)."""
+    try:
+        return _validated(model, data)
+    except RequestValidationError:
+        refuse("invalid_body", "", 422)
+        raise
+
+
+async def _audited_body(request: Request, model, refuse):
+    """The request body as `model` (`_audited_validate`); a body that is not a JSON object is
+    refused and audited the same way."""
+    try:
+        data = await _json_object(request)
+    except RequestValidationError:
+        refuse("invalid_body", "", 422)
+        raise
+    return _audited_validate(model, data, refuse)
+
+
+def _analyst_signature(actor, refuse) -> None:
+    """Refuse a principal that cannot sign as the analyst (see `ANALYST_SESSION_MESSAGE`)."""
+    if _is_harness(actor):
+        raise refuse("forbidden", HARNESS_NOT_ANALYST, 403,
+                     permission=Permission.FINDING_WRITE.value)
+    if _needs_session(actor, Permission.FINDING_REVIEW):
+        raise refuse("session_required", ANALYST_SESSION_MESSAGE, 403,
+                     permission=Permission.FINDING_WRITE.value)
+
+
+def _evidence_problem(session, refs: list[str], status: str) -> tuple[str, str]:
+    """(code, message) when the cited ids cannot stand behind this write, else ("", "").
+
+    Every cited id must be one of this project's records (the analyst is told, not left with
+    an `unresolved_evidence_refs` note). A CONFIRMED_* status needs at least one of them to be
+    a tool record ReTrace holds (ADR 0007), in admission's words; whether the evidence allows
+    the confirmation is then the deterministic gate's call, and its cap is in the answer."""
+    from . import evidence as _ev
+    from .engine import intake as _intake
+    from .engine import status as _st
+    known = _ev.index(getattr(session, "evidence", None) or []) or {}
+    unknown = [r for r in refs if r not in known]
+    if unknown:
+        return ("evidence_not_found", "Evidence ids not found in this project: "
+                + ", ".join(unknown[:ANALYST_EVIDENCE_MAX]) + ". Nothing was stored. Cite the "
+                "E-#### id shown on a tool result of this project.")
+    if _st.is_confirmed(status) and not _intake.provenance(refs, known)["tool_evidence"]:
+        gap = _intake._evidence_gap(list(refs), [], known)
+        return "evidence_required", _CONFIRMED_NEEDS_EVIDENCE.format(status=status, gap=gap)
+    return "", ""
+
+
+def _status_outcome(previous: str, requested: str, record: dict[str, Any]) -> dict[str, Any]:
+    from .engine import status as _st
+    stored = _st.normalize(record.get("status"))
+    out = {"previous_status": previous or None, "requested_status": requested,
+           "status": stored, "capped": stored != requested}
+    if stored != requested:
+        dr = record.get("deterministic_review") if isinstance(
+            record.get("deterministic_review"), dict) else {}
+        out["capped_note"] = str(record.get("status_capped_note") or "")
+        out["reasons"] = [str(r) for r in (dr.get("reasons") or [])][:8]
+    return out
+
+
+def _save_or_restore(session, restore, actor, pid: str, action: str,
+                     detail: dict[str, Any]) -> None:
+    """Persist, or undo the change (`restore()`) and answer 409/503: a write that cannot be
+    saved must not stand in memory either."""
+    try:
+        session.persist()
+    except Exception as exc:  # noqa: BLE001 - whatever failed, the write must not stand
+        restore()
+        audit.record(action, principal=actor, project_id=pid, outcome="rolled_back",
+                     error=type(exc).__name__, **detail)
+        from . import db as _db
+        if isinstance(exc, _db.StaleWrite):
+            raise APIError("stale_write", "The project changed underneath this write; reload "
+                           "it and try again.", status=409) from None
+        raise APIError("write_not_saved", "The write could not be saved; nothing changed. Try "
+                       "again.", status=503) from None
+
+
+def _own_finding(record: dict[str, Any], actor) -> bool:
+    """Whether `record` is the caller's own finding: written by the analyst
+    (`report_pt._is_analyst`) and created under this caller's subject (the creator's entry of
+    `origin_history`, which admission never evicts, has tool `analyst:<subject>`). Another
+    analyst's finding is not: an edit there would put this caller's words under that analyst's
+    name. Not `produced_by_tool` alone: a review decision writes the reviewer there
+    (`intake.review_finding`), and would hand the finding's text to whoever decided on it."""
+    from . import report_pt as _rp
+    subject = str(getattr(actor, "subject", "") or "")
+    if not subject or not _rp._is_analyst(record):
+        return False
+    history = [h for h in record.get("origin_history") or [] if isinstance(h, dict)]
+    created_by = str(history[0].get("tool") or "") if history else \
+        str(record.get("produced_by_tool") or "")
+    return created_by == f"analyst:{subject}"
+
+
+def _can_sign(actor, pid: str) -> bool:
+    """Whether the caller may write as the analyst on this project (`_analyst_signature`)."""
+    can = getattr(actor, "can", None)
+    return (not _is_harness(actor) and not _needs_session(actor, Permission.FINDING_REVIEW)
+            and bool(callable(can) and can(Permission.FINDING_WRITE, pid)))
+
+
+def _finding_flags(record: dict[str, Any], actor, pid: str) -> dict[str, Any]:
+    """A copy of `record` with what the SPA must not guess (batch 22): `written_by_the_analyst`
+    (`report_pt._is_analyst`, the report's label) and `editable_by_you` (the caller's own
+    finding, and the caller can sign as the analyst). The stored record is not touched."""
+    from . import report_pt as _rp
+    return {**record, "written_by_the_analyst": _rp._is_analyst(record),
+            "editable_by_you": _own_finding(record, actor) and _can_sign(actor, pid)}
+
+
+async def create_finding(pid: str, request: Request):
+    """`POST /api/projects/{pid}/findings`: a body `{"finding": {...}, "agent"?}` is the
+    external-agent bridge's (`agent_bridge.post_finding`, origin `llm`, unchanged); any other
+    body is a finding the analyst writes (`AnalystFindingIn`, origin `human`, contract §4).
+    Both go through `intake.admit()`."""
+    data = await _json_object(request)
+    if "finding" in data:
+        body = _validated(_agent_bridge.FindingIn, data)
+        return await _agent_bridge.post_finding(pid, body, request)
+    return await _create_analyst_finding(pid, data, request)
+
+
+async def _create_analyst_finding(pid: str, data: dict[str, Any], request: Request):
+    """Record a finding written by the analyst (batch 22).
+
+    Through `intake.admit()` with origin `human` (`Session.admit_finding`), so the analyst owns
+    it: a model's later write on it is a dispute, an analyzer's re-derivation is held, and the
+    report labels it "written by the analyst". It signs as the analyst, so the external harness
+    and loopback trust alone are refused (`_analyst_signature`). It only creates: a finding
+    with the same title and location is answered 409, never updated. A cited id that is not
+    this project's, and a CONFIRMED_* status that cites no tool record, are 422 and nothing is
+    stored; a confirmation the deterministic gate caps is stored capped, and the answer says so.
+    Every write and every refusal is audited (the texts by length and keyed digest)."""
+    from .engine import grounding as _grounding
+    from .engine import intake as _intake
+
+    actor, session = require_project(request, pid, Permission.FINDING_WRITE)
+    subject = getattr(actor, "subject", "") or "unknown"
+    detail: dict[str, Any] = {"operation": "create"}
+
+    def refuse(code: str, message: str, status: int, **context):
+        audit.record("finding.analyst_write", principal=actor, project_id=pid,
+                     outcome="refused", reason=code, **detail)
+        if status == 422:
+            return _unprocessable(code, message, **context)
+        return APIError(code, message, status=status, **context)
+
+    _analyst_signature(actor, refuse)
+    body = _audited_validate(AnalystFindingIn, data, refuse)
+    ignored = _ignored_fields(data, AnalystFindingIn)
+    candidate = {k: v for k, v in body.model_dump().items() if v not in (None, "", [])}
+    candidate.setdefault("evidence_refs", [])
+    refs = list(dict.fromkeys(candidate["evidence_refs"]))
+    candidate["evidence_refs"] = refs
+    detail.update(status=body.status, evidence_ids=refs[:ANALYST_EVIDENCE_MAX],
+                  ignored_fields=ignored)
+    if (body.status == "REJECTED"
+            and len(" ".join((body.description or "").split())) < REVIEW_REASON_MIN):
+        # REJECTED always has a reason: on a finding the analyst records as refuted, the
+        # description is it (the report prints it as the refuter's reason).
+        raise refuse("validation_error", "A finding recorded as REJECTED needs its reason: a "
+                     f"description of at least {REVIEW_REASON_MIN} characters saying why it "
+                     "does not hold.", 422,
+                     fields=[{"loc": ["body", "description"], "msg": "too short"}])
+    if _is_busy(session):
+        raise refuse("project_busy", "The agent is working on this project. Your finding can be "
+                     "recorded when the turn ends.", 409)
+    key = session._finding_key(candidate)
+
+    def taken() -> dict[str, Any] | None:
+        return next((f for f in session.findings
+                     if isinstance(f, dict) and session._finding_key(f) == key), None)
+
+    if taken() is not None:
+        raise refuse("finding_exists", "A finding with this title and location is already "
+                     "recorded. Open it and edit it, or give yours another title or location.",
+                     409, finding_id=str(taken().get("id") or ""))
+    code, message = _evidence_problem(session, refs, body.status)
+    if code:
+        raise refuse(code, message, 422,
+                     fields=[{"loc": ["body", "evidence_refs"], "msg": code}])
+    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    if _is_busy(session) or taken() is not None:
+        raise refuse("finding_changed", "The project changed while the finding was checked. "
+                     "Reload it and try again.", 409)
+    try:
+        added, record = session.admit_finding(candidate, origin=_intake.ORIGIN_HUMAN,
+                                              tool=f"analyst:{subject}")
+    except _intake.FindingRejected as exc:
+        raise refuse("finding_rejected", str(exc), 422,
+                     fields=[{"loc": ["body", exc.field or "finding"], "msg": exc.reason}]
+                     ) from exc
+    detail["finding_id"] = str(record.get("id") or "")[:40]
+
+    def restore() -> None:
+        session.findings[:] = [f for f in session.findings if f is not record]
+
+    if not added:                   # cannot happen after the check above; never an update
+        raise refuse("finding_exists", "A finding with this title and location is already "
+                     "recorded.", 409)
+    _save_or_restore(session, restore, actor, pid, "finding.analyst_write", detail)
+    outcome = _status_outcome("", body.status, record)
+    audit.record("finding.analyst_write", principal=actor, project_id=pid, outcome="ok",
+                 fields=[k for k in _ANALYST_FIELDS if k in candidate],
+                 stored_status=outcome["status"], **_texts_audit(pid, candidate), **detail)
+    await session.emit("finding", finding=dict(record), updated=False)
+    return {"finding": _finding_flags(record, actor, pid), "outcome": outcome,
+            "ignored_fields": ignored}
+
+
+def _cwe_ids(value: Any) -> list[str]:
+    from .engine import intake as _intake
+    ids = _intake.normalise_cwe(value) if value not in (None, "", []) else None
+    return [ids] if isinstance(ids, str) else list(ids or [])
+
+
+def _changed(record: dict[str, Any], body: AnalystFindingPatch) -> dict[str, Any]:
+    """The fields `body` changes on `record`, compared as admission stores them: a field sent
+    with the value it already has is not a change, and a field sent as null is not sent."""
+    from .engine import intake as _intake
+    from .engine import status as _st
+    out: dict[str, Any] = {}
+    for name in _ANALYST_FIELDS:
+        if name not in body.model_fields_set:
+            continue
+        value = getattr(body, name)
+        if value is None:
+            continue
+        old = record.get(name)
+        if name in ("title", "location"):
+            same = _intake._one_line(value) == _intake._one_line(old or "")
+        elif name == "severity":
+            same = value == str(old or "").strip().upper()
+        elif name == "status":
+            same = value == _st.normalize(old)
+        elif name == "cwe":
+            same = _cwe_ids(value) == _cwe_ids(old)
+        elif name == "evidence_refs":
+            same = set(value) == {str(r) for r in old or []}
+        else:
+            same = value == (old or "")
+        if not same:
+            out[name] = value
+    return out
+
+
+@app.patch("/api/projects/{pid}/findings/{fid}")
+async def edit_finding(pid: str, fid: str, request: Request):
+    """The analyst edits a finding (batch 22, contract §4).
+
+    - On the caller's own finding (`_own_finding`: written by the analyst, under this caller's
+      subject): the fields it changes, through `intake.admit()` with origin `human`, as the
+      analyst's own write. A cited id cannot be removed here (that is a decision with a reason:
+      Remove as wrongly cited, the review route's `uncite`), and a CONFIRMED_* status needs a
+      cited tool record. REJECTED, and reopening a rejected finding, are decisions with a
+      reason (`_decide_by_edit`), sent on their own.
+    - On any other finding (the AI model's, an analyzer's, another analyst's): only a decision,
+      with a reason, exactly as the review route records it (`Session.review_finding`,
+      keep_owner, `finding:review`): `decision` accept, reject or reopen, or a `status` in any
+      of the engine's spellings (the current one accepts, REJECTED rejects, the status before
+      a rejection reopens). Its text, severity, CWE, location and evidence stay its author's:
+      an edit would put the analyst's words under the author's name (or the author's under the
+      analyst's), so it is answered 409 and the analyst writes a finding of their own instead.
+    Signing as the analyst, it refuses the harness and loopback trust alone; refused with 409
+    while a turn runs; every write and refusal is audited. The finding answered carries
+    `written_by_the_analyst` and `editable_by_you`."""
+    from .engine import grounding as _grounding
+    from .engine import status as _st
+
+    actor, session = require_project(request, pid, Permission.FINDING_WRITE)
+    detail: dict[str, Any] = {"operation": "edit", "finding_id": fid[:40]}
+
+    def refuse(code: str, message: str, status: int, **context):
+        audit.record("finding.analyst_write", principal=actor, project_id=pid,
+                     outcome="refused", reason=code, **detail)
+        if status == 422:
+            return _unprocessable(code, message, **context)
+        return APIError(code, message, status=status, **context)
+
+    _analyst_signature(actor, refuse)
+    try:
+        data = await _json_object(request)
+    except RequestValidationError:
+        refuse("invalid_body", "", 422)
+        raise
+    body = _audited_validate(AnalystFindingPatch, data, refuse)
+    ignored = _ignored_fields(data, AnalystFindingPatch)
+    detail["ignored_fields"] = ignored
+    if _is_busy(session):
+        raise refuse("project_busy", "The agent is working on this project. Your edit will be "
+                     "possible when the turn ends.", 409)
+    matches = [f for f in session.findings if isinstance(f, dict) and str(f.get("id")) == fid]
+    if not matches:
+        raise refuse("finding_not_found", "no finding with this id in the project", 404)
+    if len(matches) > 1:
+        raise refuse("ambiguous_finding", "several findings share this id; open the finding "
+                     "in the case file and edit it there", 409)
+    record = matches[0]
+    seen = body.seen_updated_at
+    if seen is not None and abs(float(record.get("updated_at") or 0) - seen) > 1e-3:
+        raise refuse("finding_changed", "The finding changed after you opened it. Read it "
+                     "again, then edit it.", 409)
+    changes = _changed(record, body)
+    detail["fields"] = sorted(changes)
+    own = _own_finding(record, actor)
+    detail["own"] = own
+    current = _st.normalize(record.get("status"))
+    # REJECTED, and leaving it, is a decision with a reason, on the analyst's own finding too.
+    rejection = "status" in changes and _st.REJECTED in (changes["status"], current)
+    if own and body.decision is None and not rejection:
+        if changes.get("status") not in (None, *ANALYST_STATUSES):
+            raise refuse("status_not_allowed", "An analyst's finding is HYPOTHESIS, "
+                         "CONFIRMED_STATIC or CONFIRMED_DYNAMIC (or REJECTED, with a reason).",
+                         422, fields=[{"loc": ["body", "status"], "msg": "not allowed"}])
+        return await _edit_own_finding(session, record, body, changes, ignored, actor, pid,
+                                       detail, refuse)
+    return await _decide_by_edit(request, session, record, body, changes, ignored, actor, pid,
+                                 detail, refuse, _grounding, own=own)
+
+
+async def _edit_own_finding(session, record, body, changes, ignored, actor, pid, detail, refuse):
+    """An edit of the analyst's own finding, through admission (origin `human`)."""
+    import copy
+
+    from .engine import grounding as _grounding
+    from .engine import intake as _intake
+    from .engine import status as _st
+    if not changes:
+        return {"finding": _finding_flags(record, actor, pid), "outcome": None, "changed": [],
+                "ignored_fields": ignored}
+    stored_refs = [str(r) for r in record.get("evidence_refs") or []]
+    if "evidence_refs" in changes:
+        removed = [r for r in stored_refs if r not in changes["evidence_refs"]]
+        if removed:
+            raise refuse("evidence_removal", "Removing a cited evidence id is a decision with "
+                         "a reason: use Remove as wrongly cited in the case file. Nothing was "
+                         "changed.", 422, fields=[{"loc": ["body", "evidence_refs"],
+                                                   "msg": "removes " + ", ".join(removed[:20])}])
+    refs = list(dict.fromkeys(stored_refs + list(changes.get("evidence_refs") or [])))
+    previous = _st.normalize(record.get("status"))
+    status = changes.get("status", previous)
+    code, message = _evidence_problem(session, refs, status)
+    if code:
+        raise refuse(code, message, 422, fields=[{"loc": ["body", "evidence_refs"], "msg": code}])
+    title = changes.get("title", record.get("title"))
+    location = changes.get("location", record.get("location") or "")
+    key = session._finding_key({"title": title, "location": location})
+
+    def collides() -> bool:
+        return any(f is not record and isinstance(f, dict) and session._finding_key(f) == key
+                   for f in session.findings)
+
+    if collides():
+        raise refuse("finding_exists", "Another finding already has this title and location.",
+                     409)
+    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    if _is_busy(session) or collides():
+        raise refuse("finding_changed", "The project changed while the edit was checked. "
+                     "Reload it and try again.", 409)
+    saved = copy.deepcopy(session.findings)
+    candidate = {"title": title, "location": location, **changes}
+    try:
+        _added, stored = session.admit_finding(candidate, origin=_intake.ORIGIN_HUMAN,
+                                               tool=f"analyst:{getattr(actor, 'subject', '')}",
+                                               finding_id=str(record.get("id") or ""))
+    except _intake.FindingRejected as exc:
+        session.findings[:] = saved
+        raise refuse("finding_rejected", str(exc), 422,
+                     fields=[{"loc": ["body", exc.field or "finding"], "msg": exc.reason}]
+                     ) from exc
+    if stored is not record:
+        # Admission wrote onto another record (an id it shares): undone, never kept.
+        session.findings[:] = saved
+        raise refuse("finding_exists", "This edit would give the finding the title and "
+                     "location, or the id, of another recorded finding.", 409)
+
+    def restore() -> None:
+        session.findings[:] = saved
+
+    _save_or_restore(session, restore, actor, pid, "finding.analyst_write", detail)
+    outcome = _status_outcome(previous, status, record)
+    audit.record("finding.analyst_write", principal=actor, project_id=pid, outcome="ok",
+                 previous_status=previous, stored_status=outcome["status"],
+                 evidence_ids=list(changes.get("evidence_refs") or [])[:ANALYST_EVIDENCE_MAX],
+                 **_texts_audit(pid, changes), **detail)
+    await session.emit("finding", finding=dict(record), updated=True)
+    return {"finding": _finding_flags(record, actor, pid), "outcome": outcome,
+            "changed": sorted(changes), "ignored_fields": ignored}
+
+
+async def _decide_by_edit(request, session, record, body, changes, ignored, actor, pid, detail,
+                          refuse, _grounding, *, own: bool = False):
+    """A decision on a finding's status, recorded as the review route records it
+    (`Session.review_finding`, the reason required): on a finding another writer owns (the AI
+    model, an analyzer, another analyst: `finding:review`), and on the caller's own finding
+    when it rejects it or reopens it (a reject keeps the status it had, so a reopen can restore
+    it; accepting one's own finding is a sign-off, so it needs `finding:review` too)."""
+    import copy
+
+    from . import report_pt as _rp
+    from .engine import intake as _intake
+    from .engine import status as _st
+    if not own:
+        # As the review route: `finding:review` (session-only), checked here and audited by
+        # `require`.
+        require_project(request, pid, Permission.FINDING_REVIEW)
+    author = _rp.author_label(record)
+    if not own and _rp._is_analyst(record):
+        author = "analyst (written by another analyst)"
+    other = sorted(k for k in changes if k != "status")
+    if other and own:
+        raise refuse("separate_edit", "A rejection, or reopening a rejected finding, is a "
+                     "decision with a reason: send it on its own, and the other changes in "
+                     "another edit. Nothing was changed.", 422,
+                     fields=[{"loc": ["body", k], "msg": "send apart"} for k in other])
+    if other:
+        raise refuse("not_the_analysts_finding",
+                     f"This finding was written by the {author}: its "
+                     + ", ".join(k.replace("_", " ") for k in other)
+                     + " stay its author's, and an edit would put your words under its name. "
+                     "Record a decision with a reason (accept it, reject it, or reopen it when "
+                     "rejected), or write a finding of your own.", 409,
+                     fields=[{"loc": ["body", k], "msg": "not editable"} for k in other])
+    current = _st.normalize(record.get("status"))
+    target = (_intake.pre_rejection_status(record) or _st.HYPOTHESIS
+              if current == _st.REJECTED else "")
+    requested = body.status if "status" in body.model_fields_set else None
+    if body.decision is not None:
+        decision = body.decision
+        if decision == "reject" and current == _st.REJECTED:
+            if own:
+                raise refuse("review_refused", "This finding is already rejected.", 422,
+                             fields=[{"loc": ["body", "decision"], "msg": "already rejected"}])
+            decision = "accept"           # agreeing with a rejection, as the review route
+        if decision == "reopen" and current != _st.REJECTED:
+            raise refuse("review_refused", "Only a rejected finding can be reopened.", 422,
+                         fields=[{"loc": ["body", "decision"], "msg": "not rejected"}])
+        expected = {"accept": current, "reject": _st.REJECTED, "reopen": target}[decision]
+        if requested is not None and requested != expected:
+            raise refuse("status_not_a_decision", f"The status sent ({requested}) is not the "
+                         f"one this decision records ({expected}). Send the decision alone, or "
+                         "the status it records.", 422,
+                         fields=[{"loc": ["body", "status"], "msg": "does not match"}])
+    elif requested is None:
+        raise refuse("nothing_to_decide", "Nothing to change. On a finding written by the "
+                     f"{author}, send a decision (accept, reject or reopen) with a reason.", 422,
+                     fields=[{"loc": ["body", "decision"], "msg": "missing"}])
+    elif requested == _st.REJECTED:
+        decision = "accept" if current == _st.REJECTED else "reject"
+    elif current == _st.REJECTED:
+        if requested != target:
+            raise refuse("review_refused", f"A rejected finding reopens to the status it had "
+                         f"before it was rejected ({target}).", 422,
+                         fields=[{"loc": ["body", "status"], "msg": "not the reopened status"}])
+        decision = "reopen"
+    elif requested == current:
+        decision = "accept"
+    else:
+        raise refuse("status_not_a_decision", f"The status of a finding written by the "
+                     f"{author} is its author's verdict: accept it as stated ({current}), "
+                     "reject it, or write a finding of your own.", 409)
+    if own and decision == "accept":
+        require_project(request, pid, Permission.FINDING_REVIEW)
+    reason = " ".join((body.reason or "").split())
+    if len(reason) < REVIEW_REASON_MIN:
+        raise refuse("validation_error", f"A decision needs a reason of at least "
+                     f"{REVIEW_REASON_MIN} characters.", 422,
+                     fields=[{"loc": ["body", "reason"], "msg": "too short"}])
+    detail["decision"] = decision
+    refs = [str(r) for r in record.get("evidence_refs") or []]
+    seen = record.get("updated_at")
+    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    if _is_busy(session) or record.get("updated_at") != seen:
+        raise refuse("finding_changed", "The finding changed while your decision was checked. "
+                     "Read it again, then decide.", 409)
+    before = copy.deepcopy(record)
+    try:
+        outcome = session.review_finding(
+            record, decision=decision, reason=reason,
+            reviewer=getattr(actor, "subject", "") or "unknown",
+            reviewer_name=reviewer_name(actor))
+    except _intake.FindingRejected as exc:
+        raise refuse("review_refused", str(exc), 422,
+                     fields=[{"loc": ["body", exc.field or "status"], "msg": exc.reason}]
+                     ) from exc
+
+    def restore() -> None:
+        record.clear()
+        record.update(before)
+
+    _save_or_restore(session, restore, actor, pid, "finding.review", detail)
+    # Audited as a review decision, with the reason's length and digest, as the review route's.
+    audit.record("finding.review", principal=actor, project_id=pid, outcome="ok",
+                 previous_status=outcome.get("previous_status"), status=outcome.get("status"),
+                 via="edit", **_texts_audit(pid, {"reason": reason}),
+                 **{k: v for k, v in detail.items() if k not in ("operation", "fields")})
+    await session.emit("finding", finding=dict(record), updated=True)
+    return {"finding": _finding_flags(record, actor, pid), "outcome": outcome,
+            "decision": decision, "changed": ["status"] if "status" in changes else [],
+            "ignored_fields": ignored}
+
+
+# ---------------------------------------------------------------- call-site ledger (batch 22)
+_LEDGER_ENTRY = re.compile(r"C-[0-9a-f]{8}")
+_LedgerOutcome = Literal["open", "needs_runtime", "confirmed", "refuted", "blocked",
+                         "not_applicable"]
+
+
+class LedgerOutcomeIn(BaseModel):
+    """The analyst's outcome for one call-site ledger entry (contract §4)."""
+    model_config = {"extra": "forbid"}
+
+    outcome: _LedgerOutcome
+    reason: str = Field(..., max_length=REVIEW_REASON_MAX)
+    evidence_refs: list[_EvidenceRef] = Field(default_factory=list,
+                                              max_length=ANALYST_EVIDENCE_MAX)
+
+
+def _ledger():
+    """`engine.ledger`, or 503 when this ReTrace has none."""
+    from . import report_pt as _rp
+    mod = _rp.ledger_module()
+    if mod is None:
+        raise APIError("ledger_unavailable", "This ReTrace has no call-site ledger.", status=503)
+    return mod
+
+
+@app.get("/api/projects/{pid}/ledger")
+async def get_ledger(pid: str, request: Request):
+    """Every call-site ledger entry, the runtime queue and the counts (contract §4), read off
+    the event loop from a copy of the project taken on it."""
+    from . import report_pt as _rp
+    _actor, session = require_project(request, pid, Permission.PROJECT_READ)
+    mod = _ledger()
+    snap = _rp._Snapshot(session)
+
+    def read() -> dict[str, Any]:
+        return {"entries": mod.entries(snap), "runtime_queue": mod.runtime_queue(snap),
+                "summary": mod.summary(snap)}
+    try:
+        return await asyncio.to_thread(read)
+    except Exception:  # noqa: BLE001 - never a partial or empty ledger served as complete
+        logging.getLogger("reforge").exception("[%s] the call-site ledger could not be read",
+                                               pid)
+        raise APIError("ledger_unavailable", "The call-site ledger could not be read.",
+                       status=503) from None
+
+
+#: Ledger outcomes that settle an entry against the finding or the call site: a judgement, as a
+#: review decision is, so they need `finding:review` (batch 22). `blocked` and `needs_runtime`
+#: say what could or could not be run, and `finding:write` records them.
+LEDGER_REVIEW_OUTCOMES = frozenset({"refuted", "not_applicable"})
+
+
+@app.post("/api/projects/{pid}/ledger/{entry_id}")
+async def record_ledger_outcome(pid: str, entry_id: str, request: Request):
+    """The analyst records an entry's outcome (`ledger.record(..., origin="human")`). An
+    analyst's outcome is never overwritten by the model. The entry is looked up by the
+    ledger's own `record` (every entry, not only the ones `entries` lists), and its refusal
+    (`OutcomeRejected`) is 422 with its message, 404 for an id it does not know. `refuted` and
+    `not_applicable` need `finding:review` (`LEDGER_REVIEW_OUTCOMES`). Signing as the analyst,
+    it refuses the harness and loopback trust alone; refused with 409 while a turn runs;
+    audited, the reason by length and keyed digest, an invalid body included."""
+    import copy
+
+    actor, session = require_project(request, pid, Permission.FINDING_WRITE)
+    detail: dict[str, Any] = {"entry_id": entry_id[:20]}
+
+    def refuse(code: str, message: str, status: int, **context):
+        audit.record("ledger.record", principal=actor, project_id=pid, outcome="refused",
+                     reason=code, **detail)
+        if status == 422:
+            return _unprocessable(code, message, **context)
+        return APIError(code, message, status=status, **context)
+
+    _analyst_signature(actor, refuse)
+    body = await _audited_body(request, LedgerOutcomeIn, refuse)
+    detail["requested"] = body.outcome
+    if body.outcome in LEDGER_REVIEW_OUTCOMES:
+        # A judgement on the call site, as a review decision: checked and audited by `require`.
+        require_project(request, pid, Permission.FINDING_REVIEW)
+    if not _LEDGER_ENTRY.fullmatch(entry_id):
+        raise refuse("entry_not_found", "no call-site ledger entry with this id", 404)
+    reason = " ".join(body.reason.split())
+    if len(reason) < REVIEW_REASON_MIN:
+        raise refuse("validation_error", f"An outcome needs a reason of at least "
+                     f"{REVIEW_REASON_MIN} characters.", 422,
+                     fields=[{"loc": ["body", "reason"], "msg": "too short"}])
+    refs = list(dict.fromkeys(body.evidence_refs))
+    code, message = _evidence_problem(session, refs, "")
+    if code:
+        raise refuse(code, message, 422, fields=[{"loc": ["body", "evidence_refs"],
+                                                  "msg": code}])
+    if _is_busy(session):
+        raise refuse("project_busy", "The agent is working on this project. Your outcome can be "
+                     "recorded when the turn ends.", 409)
+    mod = _ledger()
+    stored = getattr(session, "ledger_outcomes", None)
+    prior = stored.get(entry_id) if isinstance(stored, dict) else None
+    if isinstance(prior, dict):
+        detail["previous"] = str(prior.get("outcome") or "")
+    else:
+        # The engine's own outcome, for the audit only (the lookup that decides whether the
+        # entry exists is `record`'s, over every entry; this list is capped).
+        from . import report_pt as _rp
+        try:
+            listed = await asyncio.to_thread(mod.entries, _rp._Snapshot(session))
+        except Exception:  # noqa: BLE001 - the audit says it is not known
+            listed = []
+        current = next((e for e in listed if isinstance(e, dict) and e.get("id") == entry_id),
+                       None)
+        detail["previous"] = str((current or {}).get("outcome") or "")
+        if _is_busy(session):
+            raise refuse("project_busy", "The agent is working on this project. Your outcome "
+                         "can be recorded when the turn ends.", 409)
+    # Taken on the loop right before the write, so a restore undoes this write only.
+    had = hasattr(session, "ledger_outcomes")
+    before = copy.deepcopy(getattr(session, "ledger_outcomes", None))
+    not_found = getattr(mod, "NO_ENTRY", None)
+    try:
+        entry = mod.record(session, entry_id, body.outcome, reason=reason, evidence_refs=refs,
+                           origin="human")
+    except mod.OutcomeRejected as exc:
+        if not_found is not None and str(exc) == not_found:
+            raise refuse("entry_not_found", "no call-site ledger entry with this id", 404
+                         ) from None
+        raise refuse("outcome_rejected", str(exc), 422,
+                     fields=[{"loc": ["body", "outcome"], "msg": "rejected"}]) from exc
+    except KeyError:
+        raise refuse("entry_not_found", "no call-site ledger entry with this id", 404) from None
+
+    def restore() -> None:
+        if had:
+            session.ledger_outcomes = before
+        elif hasattr(session, "ledger_outcomes"):
+            delattr(session, "ledger_outcomes")
+
+    _save_or_restore(session, restore, actor, pid, "ledger.record", detail)
+    audit.record("ledger.record", principal=actor, project_id=pid, outcome="ok",
+                 recorded=str((entry or {}).get("outcome") or ""),
+                 evidence_ids=refs[:ANALYST_EVIDENCE_MAX],
+                 **_texts_audit(pid, {"reason": reason}), **detail)
+    await session.emit("ledger", entry=dict(entry or {}))
+    return entry
+
+
 class GraphDiffIn(BaseModel):
     session_a: str
     session_b: str
@@ -5167,6 +6031,13 @@ _register_spa_assets()
 from . import agent_bridge as _agent_bridge  # noqa: E402
 
 _agent_bridge.register(app)
+# `POST /api/projects/{pid}/findings` serves two writers (batch 22): the bridge's body
+# (`{"finding": {...}}`, origin `llm`) and the analyst's own finding (origin `human`).
+# `create_finding` tells them apart and calls the bridge's handler for the first, so the
+# bridge's direct registration of that path is replaced by it (one route, one handler).
+app.router.routes[:] = [r for r in app.router.routes
+                        if getattr(r, "endpoint", None) is not _agent_bridge.post_finding]
+app.post("/api/projects/{pid}/findings")(create_finding)
 
 
 @app.api_route("/api/{rest:path}",
