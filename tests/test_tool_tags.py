@@ -240,6 +240,8 @@ FIRST = {
     "debuggee state": "x64dbg__x64dbg_state",
     "breakpoint api inspect": "x64dbg__BreakAtApiAndInspect",
     "breakpoint address inspect": "x64dbg__BreakAndInspect",
+    "run continue debuggee": "x64dbg__DebugRun",
+    "wait for breakpoint hit": "x64dbg__WaitForBreak",
     "procmon load xml": "procmon__procmon_load_xml",
     "procmon events": "procmon__procmon_query_events",
     "procmon behavior": "procmon__procmon_behavior_summary",

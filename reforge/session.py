@@ -208,6 +208,10 @@ def _evidence_dedup_key(rec: dict[str, Any]) -> tuple:
             where)
 
 
+#: How many earlier ids a finding keeps (`Session.admit_finding`).
+PREVIOUS_IDS_MAX = 16
+
+
 class Session:
     def __init__(self, sid: str | None = None, name: str | None = None):
         self.id = sid or uuid.uuid4().hex[:12]
@@ -832,22 +836,47 @@ class Session:
         return self.admit_finding(finding, origin=origin, tool=tool, tool_version=tool_version)[0]
 
     def admit_finding(self, finding: dict[str, Any], *, origin: str = "human",
-                      tool: str = "", tool_version: str = "") -> tuple:
+                      tool: str = "", tool_version: str = "",
+                      finding_id: str | None = None) -> tuple:
         """`add_finding`, returning `(added, record)`: the stored record itself.
 
         Intake normalises title and location (one line, control characters removed), so looking
         the record up again by the caller's raw strings can miss it; the agent reports the
         admission outcome to the model from this record.
+
+        `finding_id` (batch 21): the stored finding to update, by its `id` (or an id it had
+        before an update, `previous_ids`), so a model that rewords the title or refines the
+        location updates the finding instead of forking a second one. An id no finding has falls
+        back to (title, location), as without one.
+
+        An update never makes a second record with another stored finding's (title, location)
+        or id: such a write goes to that finding instead (admission decides what it may change
+        there: a model's write on an analyst's finding is a dispute), and is refused if it would
+        still collide.
         """
         from .engine import intake as _intake
 
+        # Admission-owned: a candidate never says which ids a finding had.
+        finding = {k: v for k, v in finding.items() if k != "previous_ids"}
         key = self._finding_key(finding)
-        prior = next((f for f in self.findings if self._finding_key(f) == key), None)
+        prior = self.finding_by_id(finding_id, key) if finding_id else None
+        if prior is None:
+            prior = next((f for f in self.findings if self._finding_key(f) == key), None)
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
-        admitted, _blocked = _intake.admit(finding, origin=origin, prior=prior,
-                                           binary_sha256=sha, tool=tool, tool_version=tool_version,
-                                           known_evidence=self.evidence,
-                                           grounding=self.grounding_context())
+
+        def admit(onto):
+            return _intake.admit(finding, origin=origin, prior=onto, binary_sha256=sha, tool=tool,
+                                 tool_version=tool_version, known_evidence=self.evidence,
+                                 grounding=self.grounding_context())[0]
+        admitted = admit(prior)
+        if prior is not None:
+            twin = self._twin(prior, admitted)
+            if twin is not None:
+                prior, admitted = twin, admit(twin)
+                if self._twin(prior, admitted) is not None:
+                    raise _intake.FindingRejected(
+                        "this update would give the finding the title and location, or the id, "
+                        "of another recorded finding", "finding_id")
         try:
             from . import findings as _fx
             _fx.enrich(admitted)          # legacy read-side fields the report still consumes
@@ -855,12 +884,29 @@ class Session:
             pass
 
         if prior is not None:
+            old_id = str(prior.get("id") or "")
+            previous = [str(x) for x in prior.get("previous_ids") or [] if isinstance(x, str)]
             prior.clear()
             prior.update(admitted)
             prior["validated"] = True     # touched by an explicit add (e.g. AI validation)
+            if old_id and old_id != prior.get("id") and old_id not in previous:
+                # The id follows the content: the id the model was given still finds it, after
+                # a restart too (the record carries it).
+                previous.append(old_id)
+            if previous:
+                prior["previous_ids"] = previous[-PREVIOUS_IDS_MAX:]
             return False, prior
         self.findings.append(admitted)
         return True, admitted
+
+    def _twin(self, prior: dict[str, Any], admitted: dict[str, Any]) -> dict[str, Any] | None:
+        """Another stored finding (not `prior`) that `admitted` would duplicate: the same
+        (title, location), or the same id."""
+        key, fid = self._finding_key(admitted), str(admitted.get("id") or "")
+        return next((f for f in self.findings
+                     if isinstance(f, dict) and f is not prior
+                     and (self._finding_key(f) == key or (fid and str(f.get("id")) == fid))),
+                    None)
 
     def review_finding(self, record: dict[str, Any], *, decision: str, reason: str,
                        reviewer: str = "", reviewer_name: str = "",
@@ -912,6 +958,26 @@ class Session:
         # second copy.
         from .engine.intake import _one_line
         return (_one_line(f.get("title") or "").lower(), _one_line(f.get("location") or "").lower())
+
+    def finding_by_id(self, finding_id: Any, key: tuple | None = None) -> dict[str, Any] | None:
+        """The stored finding whose `id` is `finding_id`, or None. Ids are derived from a
+        finding's content, so two look-alikes can share one: the one with the (title, location)
+        `key` then, else the latest. An id a finding had before an update (`previous_ids`, kept
+        on the record by admission) finds it when no finding has that id now."""
+        fid = str(finding_id or "")
+        if not fid:
+            return None
+        found = [f for f in self.findings if isinstance(f, dict)]
+        matches = [f for f in found if str(f.get("id")) == fid]
+        if not matches:
+            matches = [f for f in found if fid in (f.get("previous_ids") or [])]
+        if not matches:
+            return None
+        if key is not None:
+            same = [f for f in matches if self._finding_key(f) == key]
+            if same:
+                return same[-1]
+        return matches[-1]
 
     def find_finding(self, title: str, location: str = "") -> dict[str, Any] | None:
         """The stored finding with this (title, location), as add_finding matches it."""

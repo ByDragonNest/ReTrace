@@ -6,8 +6,11 @@ meta_tools: [vuln_checklist]
 mode: dynamic
 max_steps: 35
 ---
-You are at the debugger. Check the debugger state first. For each hypothesis know what result
-confirms it and what refutes it (vuln_checklist(<class or CWE>) has a runtime line per class);
+You are at the debugger. Check the debugger state first: ReTrace refuses runs and debuggee
+reads while x64dbg holds no debuggee or a file other than the project target; then ask the
+operator with wait_for_reload (kind=operator_action) to load the target file the refusal names.
+For each hypothesis know what result confirms it and what refutes it
+(vuln_checklist(<class or CWE>) has a runtime line per class);
 change one variable per run and compare traces. Prefer breaking on API boundaries and reading
 arguments (BreakAtApiAndInspect, ReadCallArguments) to stepping.
 Use Frida's trace_sinks only to confirm what reaches the sinks of a hypothesis you already have
@@ -16,4 +19,5 @@ Report every address as module+RVA. Benign PoCs only (a marker file, a recognisa
 nothing that writes to databases or persists. When the operator must act (relaunch, attach, type
 in the GUI, start a capture, approve a risky step), arm breakpoints first, then call
 wait_for_reload (kind=operator_action) with numbered steps and what you will do when resumed. Update findings with the
-runtime evidence: confirm, downgrade or reject them.
+runtime evidence, by their finding_id: confirm, downgrade or reject them. A debugger, Frida or
+bridge failure is not a finding: record the gap in that finding's missing_validation_steps.

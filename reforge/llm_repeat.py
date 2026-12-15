@@ -180,12 +180,26 @@ def _bridge_failure(rest: str) -> Failure | None:
     return None
 
 
+#: The x64dbg bridge's transport failure ("did not complete the call") while ReTrace's last state
+#: reading of that debugger said it holds no debuggee (batch 21): not a hiccup to retry but the
+#: state the server is in, until a state reading says otherwise (`agent._note_state_reading`
+#: forgets it then). The same reason refuses a dynamic call at the target-state gate.
+DEBUGGEE_GONE = Failure(PERMANENT, "the debugger holds no live debuggee",
+                        "Call wait_for_reload with kind=\"operator_action\" so the operator loads "
+                        "the project target in x64dbg; once they have, call x64dbg_state.")
+#: An argument the tool does not declare (the gate's refusal before the call).
+UNDECLARED_ARGUMENT = Failure(PERMANENT, "it names an argument the tool does not take",
+                              "Call it with only the arguments its schema lists.")
+_NO_DEBUGGEE_MARKER = "did not complete the call"
+
+
 def classify(code: str | None, text: str, *, tool: str = "", bridge: bool = False,
-             catalogued: bool = False) -> Failure | None:
+             catalogued: bool = False, debuggee_gone: bool = False) -> Failure | None:
     """How a failed call failed: a PERMANENT or TRANSIENT Failure, or None (unknown: the ordinary
     repeat limit). `code` is the host's error code, `text` the error as the server wrote it,
     `tool` the bare name of the tool called, `bridge` whether its server is the bundled Ghidra
-    bridge (`is_bridge`), `catalogued` whether the tool registry knows the tool."""
+    bridge (`is_bridge`), `catalogued` whether the tool registry knows the tool, `debuggee_gone`
+    whether ReTrace's last state reading of the tool's debugger said it holds no debuggee."""
     if code == "unknown_tool" and catalogued:
         return _TRANSIENT_HOST           # the host lost it for now: a server stopped or restarting
     if code in HOST_CODES:
@@ -193,6 +207,8 @@ def classify(code: str | None, text: str, *, tool: str = "", bridge: bool = Fals
     if code != "tool_error":
         return None
     s = str(text or "").strip()
+    if debuggee_gone and _NO_DEBUGGEE_MARKER in s:
+        return DEBUGGEE_GONE
     if any(marker in s for marker in TRANSIENT_MARKERS):
         return _TRANSIENT_HOST
     if not bridge or not tool:

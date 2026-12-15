@@ -223,8 +223,15 @@ def test_a_resumed_role_is_offered_the_state_tool_again(env):
     model = Model()
     _role(s, _ctx(Host(), model), "The operator has acted. Continue.", resume=True)
     assert STATE in model.requests[0]["names"]
-    # A fresh delegation whose brief asks for nothing of the kind gets no such preload.
+    # A fresh delegation whose brief asks for nothing of the kind gets no such preload. Since
+    # batch 21 the dynamic mode pins the state tool (intent.DEBUGGER_CORE), so it is there as a
+    # pin; with the pins taken away, the brief's words alone still load nothing of the kind.
+    pinned = Model()
+    _role(_session(), _ctx(Host(), pinned), "Go on with the decompiled code.")
+    assert STATE in pinned.requests[0]["names"]
     fresh = Model()
+    env.setattr(agent, "resolve_mode_tools", lambda *a, **k: [])
+    env.setattr(agent, "resolve_debugger_pins", lambda *a, **k: [])
     _role(_session(), _ctx(Host(), fresh), "Go on with the decompiled code.")
     assert STATE not in fresh.requests[0]["names"]
 

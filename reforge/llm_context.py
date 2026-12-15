@@ -625,7 +625,8 @@ def trace_ids(session: Any) -> list[str]:
 
 def located_callsites(session: Any) -> tuple[list[tuple[str, str, str, list[str]]], int]:
     """Call sites the xref job located (`xref_enrich`, the graph's `FUNCTION_CALLS_IMPORT` edges
-    carrying call sites) that no recorded dataflow chain names yet: ([(sink, function, call site,
+    carrying call sites) that no recorded dataflow chain names yet and no open finding is located
+    at (`untracked_dataflows` lists the chains with no open finding): ([(sink, function, call site,
     evidence ids)], how many more). At most WM_CALLSITES rows, in the order the job wrote them
     (most promising first).
 
@@ -650,6 +651,8 @@ def located_callsites(session: Any) -> tuple[list[tuple[str, str, str, list[str]
         if not edges:
             return [], 0
         traced = {_address_value(c.get("callsite")) for c in g.chains()} - {None}
+        # A call site an open finding is located at is tracked (batch 21); a rejected one is not.
+        traced |= _open_finding_text(session)[0]
         records = {str(e.get("id")): e for e in session.evidence or []}
         labels: dict[str, str] = {}
         rows: list[tuple[str, str, str, list[str]]] = []
@@ -775,6 +778,7 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
         data.append(f"Target: {_clip(prof.get('file'), 80)} ({_clip(prof.get('format'), 20)} "
                     f"{_clip(prof.get('arch'), 20)})"
                     + (f"; missing mitigations: {_clip(', '.join(missing), 160)}" if missing else ""))
+    data.extend(target_path_lines(session))
     site_lines = callsite_hint_lines(session)
     if site_lines:
         lines.append(CALLSITE_HINT_HEAD)
@@ -791,7 +795,9 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
         for f in findings[-WM_FINDINGS:]:
             refs = [r for r in (f.get("evidence_refs") or []) if isinstance(r, str)
                     and _EVIDENCE_ID.fullmatch(r)]
-            data.append(f"- [{_clip(f.get('status'), 24)}/{_clip(f.get('severity'), 10)}] "
+            fid = str(f.get("id") or "")
+            fid = fid + " " if _FINDING_ID.fullmatch(fid) else ""
+            data.append(f"- {fid}[{_clip(f.get('status'), 24)}/{_clip(f.get('severity'), 10)}] "
                         f"{_clip(f.get('title'), 90)} @ {_clip(f.get('location'), 60)}"
                         + (f"; cites {', '.join(refs[:6])}" if refs else "; cites no evidence"))
     else:
@@ -799,12 +805,183 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
     if named:
         data.append("Not shown, by evidence id:")
         data.extend(_record_line(session, eid) for eid in named)
-    # Last: a hint, so the frame's cap cuts it before the memory above.
+    # Last: hints, so the frame's cap cuts them before the memory above.
+    flows = untracked_dataflow_lines(session)
+    if flows:
+        lines.append(UNTRACKED_FLOW_HEAD)
+    data.extend(flows)
     data.extend(site_lines)
     if not data:
         return "\n".join(lines)
     return "\n".join(lines) + frame_untrusted("working_memory", "\n".join(data),
                                               max_chars=WM_FRAME_CHARS, session=session)
+
+
+#: What a model that is not on the analyst's own compute (loopback or a declared lab host) is
+#: shown instead of the target's paths: an absolute path names the analyst's machine, the
+#: client's folders, and the file's original name. The host puts the real path back in place
+#: of an argument that is exactly one of these (`agent.fill_placeholders`).
+TARGET_PLACEHOLDER = "<project target>"
+RUN_PLACEHOLDER = "<run copy>"
+
+
+def _target_kind(session: Any) -> str:
+    prof = getattr(session, "target_profile", None) or {}
+    kind = " ".join(str(prof.get(k)) for k in ("format", "arch") if prof.get(k)) or "unknown type"
+    sha = str(prof.get("sha256") or "")
+    return f"{_SAFE_KIND.sub('_', kind)[:40]}, SHA-256 {sha if _SHA_RE.fullmatch(sha) else 'unknown'}"
+
+
+_SAFE_KIND = re.compile(r"[^A-Za-z0-9 _.+-]")
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def target_path_lines(session: Any) -> list[str]:
+    """The target's absolute path, and its run copy under the program's original name when it
+    has one (`artifacts.run_copy`, set on the session as `run_target` once the run turns to the
+    debugger or Frida): data lines, framed by the caller (the name is the uploader's).
+
+    For a model off the analyst's own compute (`session._model_local` false, the default) the
+    paths are placeholders with the file's type and SHA-256: the host substitutes them."""
+    out: list[str] = []
+    target = str(getattr(session, "target_path", "") or "")
+    run = str(getattr(session, "run_target", "") or "")
+    if not getattr(session, "_model_local", False):
+        if target:
+            out.append(f"Target file: {TARGET_PLACEHOLDER} ({_target_kind(session)}). Pass "
+                       f"{TARGET_PLACEHOLDER} as a path argument: ReTrace puts in the real path.")
+        if run and run != target:
+            out.append(f"Run copy under the program's original name, for x64dbg, Frida or a "
+                       f"launch: {RUN_PLACEHOLDER} (same file).")
+        return out
+    if target:
+        out.append(f"Target file (absolute path): {_clip(target, 300)}")
+    if run and run != target:
+        out.append("Run copy under the program's original name, for x64dbg, Frida or a launch: "
+                   + _clip(run, 300))
+    return out
+
+
+#: ReTrace's own line before the untracked dataflows (outside the frame).
+UNTRACKED_FLOW_HEAD = ("Recorded source-to-sink dataflows with no open finding are listed in the "
+                       "block below: record each as a finding (a HYPOTHESIS with "
+                       "missing_validation_steps if it is not proven), or reject it with the "
+                       "reason.")
+WM_FLOWS = 6
+_FINDING_ID = re.compile(r"F-[0-9a-f]{12}")
+
+
+def _open_finding_text(session: Any) -> tuple[set[int], str]:
+    """(addresses named in an open finding's location, the open findings' locations in lower
+    case): what an open finding covers."""
+    addrs: set[int] = set()
+    locs: list[str] = []
+    for f in session.findings or []:
+        if not isinstance(f, dict) or str(f.get("status") or "").upper() in ("REJECTED",
+                                                                            "FALSE_POSITIVE"):
+            continue
+        loc = str(f.get("location") or "")
+        locs.append(loc.lower())
+        addrs.update(v for v in (_address_value(a) for a in _ADDRESS.findall(loc)) if v)
+    return addrs, "\n".join(locs)
+
+
+def untracked_dataflows(session: Any) -> tuple[list[tuple[str, str, str, str]], int]:
+    """Dataflow chains recorded in the project's graph that no open finding covers (its location
+    names the chain's call site, or its function when the chain has no call site): ([(source,
+    sink, function, call site)], how many more). In the owner's real run the model traced a live
+    candidate three times and never filed it. The graph is read only when it exists."""
+    from . import workspace
+
+    try:
+        pid = str(getattr(session, "id", "") or "")
+        if not workspace.is_project_id(pid) or workspace.is_deleted(pid):
+            return [], 0
+        path = workspace.workspace_dir() / pid / "graph.sqlite"
+        if not path.is_file():
+            return [], 0
+        from .evidence_graph import EvidenceGraph
+
+        chains = EvidenceGraph(str(path)).chains()
+        if not chains:
+            return [], 0
+        addrs, locs = _open_finding_text(session)
+        rows: list[tuple[str, str, str, str]] = []
+        more = 0
+        for c in chains:
+            cs = str(c.get("callsite") or "")
+            fn = str(c.get("function") or "")
+            value = _address_value(cs) if _ADDRESS.fullmatch(cs) else None
+            if value is not None and value in addrs:
+                continue
+            if value is None and fn and fn.lower() in locs:
+                continue
+            if len(rows) >= WM_FLOWS:
+                more += 1
+                continue
+            rows.append((str(c.get("source") or ""), str(c.get("sink") or ""), fn,
+                         cs if value is not None else ""))
+        return rows, more
+    except Exception as exc:  # noqa: BLE001 - a hint, never a reason to fail a step
+        log.debug("recorded dataflows not read: %s", type(exc).__name__)
+        return [], 0
+
+
+def untracked_dataflow_lines(session: Any) -> list[str]:
+    """The untracked dataflows as data lines ("" when none). A chain is named by its ends and its
+    function; its call site only when it names no function (a traced call site is no longer a
+    call-site hint, `located_callsites`)."""
+    rows, more = untracked_dataflows(session)
+    if not rows:
+        return []
+    lines = ["Recorded dataflows with no open finding:"]
+    for source, sink, fn, cs in rows:
+        where = f" in {_clip(fn, 60)}" if fn else (f" at {cs}" if cs else "")
+        lines.append(f"- {_clip(source, 40)} -> {_clip(sink, 40)}{where}")
+    if more:
+        lines.append(f"... {more} more recorded dataflow(s) with no open finding")
+    return lines
+
+
+def unfiled_addresses(session: Any, limit: int = 5) -> list[str]:
+    """Addresses a model's finding's text names (description, evidence, missing steps; rejected
+    findings included) that no finding is located at, outside the target's data sections: the
+    candidates a model described and never filed.
+    Only `0x` values of at least 0x10000 count (a buffer size or an offset is not a call site).
+    In ReTrace's own `0x` form, at most `limit`."""
+    located: set[int] = set()
+    named: list[int] = []
+    for f in session.findings or []:
+        if not isinstance(f, dict):
+            continue
+        located.update(v for v in (_address_value(a) for a in
+                                   _ADDRESS.findall(str(f.get("location") or ""))) if v)
+        if f.get("origin") != "llm":
+            continue                 # what an analyzer or the analyst wrote is not a lead lost
+        text = " ".join(str(f.get(k) or "") for k in ("description", "evidence", "plain"))
+        text += " " + " ".join(str(x) for x in f.get("missing_validation_steps") or []
+                               if isinstance(x, str))
+        for a in _ADDRESS.findall(text):
+            v = _address_value(a)
+            if v is not None and v >= 0x10000 and v not in named:
+                named.append(v)
+    data = _data_address(session)
+    return [hex(v) for v in named if v not in located and not data(v)][:limit]
+
+
+def _data_address(session: Any):
+    """A test: is an address inside a section of the target that holds no code (a global
+    buffer, a string table)? Only when the image map knows the sections; else nothing is."""
+    try:
+        from .engine import grounding as _grounding
+        img = _grounding.image_map(str(getattr(session, "target_path", "") or ""),
+                                   str(getattr(session, "id", "") or ""))
+    except Exception:  # noqa: BLE001 - no map: no address is ruled out
+        img = None
+    regions = [r for r in getattr(img, "regions", ()) or () if r.kind != "header"]
+    if not regions:
+        return lambda _v: False
+    return lambda v: any(r.start <= v < r.end and not r.executable for r in regions)
 
 
 def safe_tool_label(name: Any) -> str:
