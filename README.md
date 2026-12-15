@@ -52,9 +52,15 @@ server, and enforces a **semi-autonomous approval gate**: anything that runs cod
 memory/registers, patches/assembles, or writes/deletes files pauses for your approval before it
 executes.
 
-Everything that matters — findings, severities, CVSS, the report — is **deterministic and
-LLM-independent** by default. The model can assist (chat, optional narrative enrichment,
-triage suggestions), but it is never the sole source of truth for a finding.
+Findings are **LLM-first** by default (`finding_authority = "llm"` in `reforge/settings.py`,
+ADR 0006): the model investigates and writes the findings and decides the status, severity and
+CVSS of its own findings, while the deterministic engine reviews each one and attaches its verdict
+as advice (`deterministic_review`). What the model says about its own proof is never believed:
+provenance comes only from tool evidence ReTrace holds, and a confirmed status needs a cited tool
+record (`reforge/engine/intake.py`, ADR 0007). With `finding_authority = "deterministic"`, which is
+also the automatic fallback when no model is available, status, severity and CVSS come from the
+deterministic engine and the model may only enrich prose. The report is built from the stored
+findings either way, so a complete report exists with no model configured.
 
 ## Architecture
 
@@ -103,11 +109,11 @@ imported lazily, so the application starts and runs with any of them missing:
 | `knowledge` | PDF ingestion for `consult_methodology` |
 | `neo4j` | optional Neo4j mirror of the Evidence Graph |
 | `oidc` | OIDC bearer-token validation (identity on a shared install) |
-| `servers` | optional dependencies of the bundled MCP servers |
 | `dev` | pytest, ruff, mypy |
 
 `requirements.txt` is kept as a mirror for `pip install -r` workflows and is checked against
-`pyproject.toml` by the test suite. `angr` (for `reach_mcp`) goes in its own virtualenv — see
+`pyproject.toml` by the test suite. The bundled MCP servers' optional dependencies are not an
+extra: install them with `pip install -r requirements-servers.txt`. `angr` (for `reach_mcp`) goes in its own virtualenv — see
 `requirements-angr.txt`.
 
 ### Configuration
@@ -417,12 +423,21 @@ Click **Report** for the structured write-up.
    disassembly/decompilation/xrefs, x64dbg for dynamic confirmation, Procmon for runtime
    behaviour, plus the bundled hardening/crypto/tshark/bindiff servers) and
    records **evidence** for everything it observes.
-3. **Findings get promoted, not asserted.** The agent (or the deterministic heuristic engine)
-   proposes a finding with severity, CWE, location and evidence references. The
-   **Finding Validator** (`reforge/finding_validator.py`) gates status transitions:
-   `HYPOTHESIS → SUSPICIOUS → CONFIRMED` requires a precise call site, a linked evidence ID and,
-   for HIGH/CRITICAL, dynamic confirmation. Import/string-only "findings" are forced to low
-   confidence — no bare assertions make it into the report un-flagged.
+3. **Findings are checked against evidence, not asserted.** The agent (or the deterministic
+   heuristic engine) proposes a finding with severity, CWE, location and evidence references, and
+   every finding enters through one door, `engine/intake.admit()`. The status lattice
+   (`reforge/engine/status.py`) is
+   `OBSERVATION < INDICATOR < HYPOTHESIS < PROBABLE < CONFIRMED_STATIC < CONFIRMED_DYNAMIC`, with
+   `REJECTED` terminal. The evidence sets a ceiling: an isolated import or string reaches
+   `INDICATOR`, a call site with an incomplete source→sink `HYPOTHESIS`, two independent component
+   fingerprints `PROBABLE`, a complete source→sink in a reachable function with the control
+   observed absent `CONFIRMED_STATIC`, and behaviour reproduced at runtime `CONFIRMED_DYNAMIC`.
+   Under `finding_authority = "deterministic"` the ceiling caps the status; under the default
+   `llm` authority the model's status stands and the engine's verdict is attached as advice, but
+   a `CONFIRMED_*` status still needs a cited tool record and `CONFIRMED_DYNAMIC` a runtime record
+   the host produced. The **Finding Validator** (`reforge/finding_validator.py`) presents that
+   verdict with a confidence score and warnings (HIGH/CRITICAL without a precise call site, no
+   evidence ID, import/string-only) — no bare assertion makes it into the report un-flagged.
 4. **Everything lands in the Evidence Graph.** A persistent, queryable SQLite graph
    (`reforge/evidence_graph.py`) of typed nodes (binary, function, import, string, sink, source,
    toolcall, evidence, finding, dynamic_event, component, risk, …) and typed edges
@@ -445,7 +460,8 @@ appendices (tool execution log, collected evidence, validation warnings).
 
 It's **fully deterministic** — built straight from the structured findings and the target
 profile, so a complete report exists even with no LLM configured. If a provider is configured
-**and** `REPORT_USE_LLM_ENRICHMENT = True` in `config.py`, an optional AI-assisted management
+**and** `report_use_llm_enrichment` is `true` in `settings.json` (or
+`REFORGE_REPORT_USE_LLM_ENRICHMENT=true`), an optional AI-assisted management
 summary + prioritized remediation plan is appended — purely additive, it never changes the
 deterministic numbers, tables or structure. The report is English, like the rest of the
 product; `report_pt.generate(lang=…)` accepts the argument and ignores it, so an old call site
@@ -535,7 +551,7 @@ truth):
   `POST /api/jobs/{id}/cancel`. UI: **Job** tab.
 - **Evidence Graph diff** (`reforge/graph_diff.py`) — compares two analysis runs: added/removed
   functions, imports, sinks, sources, findings, components, plus security-relevant changes (a
-  finding moving `HYPOTHESIS → CONFIRMED`, a sink becoming validated) and new source→sink edges.
+  finding moving `HYPOTHESIS → CONFIRMED_STATIC`, a sink becoming validated) and new source→sink edges.
   API: `POST /api/graph/diff`.
 - **Interoperable export** (`reforge/sbom_sarif.py`) — **SARIF 2.1.0** from findings (consumable
   by GitHub code scanning / VS Code) and a **CycloneDX 1.5** SBOM of embedded third-party
@@ -576,8 +592,9 @@ x64dbg's run/step) are classed `dynamic_execution` in their manifests, and `frid
 `driver` are on by default. A `dynamic_execution` call asks for approval even in `autonomous`
 mode whenever the target would run unisolated (no VM), and a project in static mode refuses
 them outright; outside the workstation profile they require VM isolation. Those two rules are
-implemented by W2-16 (the gate path); until it lands, `autonomous` mode runs them without asking,
-as it does x64dbg's.
+enforced by the approval gate (`reforge/policy.py`): a call that runs the target unisolated is
+gated before the `autonomous` check, so `autonomous` mode runs a target without asking only when
+it is isolated in a VM.
 
 `x64dbg` is marked `"platforms": ["windows"]` and is not started by default on macOS or Linux.
 Enable it in *Servers & tools* to use it anyway: its bridge can drive x64dbg on a remote Windows
@@ -655,7 +672,7 @@ ReTrace workspace when `reforge` is importable, and no host record is required.
   config/script from writable locations, command-execution sinks, weak ACLs (Procmon); cleartext
   transport, HTTP Basic/credential exposure, sensitive data in plaintext payloads (PCAP). Runs
   automatically on upload, shown in the Artifacts panel.
-- **Local LLM** — set `LOCAL_BASE_URL` / `LOCAL_MODEL` in `config.py` to any OpenAI-compatible
+- **Local LLM** — set `local_base_url` / `local_model` in `settings.json` (or the Settings UI) to any OpenAI-compatible
   endpoint (Ollama, LM Studio, llama.cpp). `reforge/llm.py` keeps a neutral message history and
   adapts it to either backend, so the agent loop, the approval gate, retrieval and findings all
   work identically on cloud or local.
