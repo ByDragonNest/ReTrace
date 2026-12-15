@@ -1448,7 +1448,7 @@ def test_the_journal_never_lowers_or_erases_a_settled_row(tmp_path):
     {"role": "x" * 65},
     {"role": "<script>"},
     {"purpose": "anything the planter likes"},
-    {"provider": "openrouter"},
+    {"provider": "acme-router"},          # not a provider ReTrace has (openrouter now is)
     {"cost_note": "free"},
     {"call_id": "not-an-id"},
     {"extra_key": 1},

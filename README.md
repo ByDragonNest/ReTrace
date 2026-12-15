@@ -131,12 +131,30 @@ partial relaxation. `reforge/settings.py` is the full, documented list.
 
 **Secrets are never configuration.** Provider keys and the access token live in the secrets store
 under `REFORGE_STATE_DIR`, or come from the environment (`ANTHROPIC_API_KEY`,
-`REFORGE_TOKEN`, `REFORGE_NEO4J_PASSWORD`). They are never written to `settings.json`, to the
+`OPENROUTER_API_KEY`, `REFORGE_TOKEN`, `REFORGE_NEO4J_PASSWORD`). They are never written to `settings.json`, to the
 source tree, to a report or to a log.
 
 - **LLM**: leave `llm_provider = "auto"`. Set `ANTHROPIC_API_KEY` for the cloud model, or point
   `local_base_url` / `local_model` at a local Ollama / LM Studio endpoint. No key and no local URL
   = offline static analysis only — ReTrace still works, it just won't have an agent to chat with.
+  `auto` picks Anthropic when its key is set, then OpenRouter when its key is set, then the local
+  endpoint.
+- **OpenRouter** (many models behind one API): `llm_provider = "openrouter"`, the key in
+  Settings or `OPENROUTER_API_KEY`, and `openrouter_model` as OpenRouter names it
+  (`anthropic/claude-sonnet-4.5`, `qwen/qwen3-30b-a3b`). It is a cloud provider: every request
+  is classified, redacted and recorded in the egress ledger, and refused under `local_only`.
+  `openrouter_data_policy` defaults to `zdr`: only zero-data-retention endpoints of providers that
+  do not collect data (`deny_data_collection` and `account_default` relax it). Each call's exact
+  cost, as OpenRouter reports it, is what the project's spend records; with a spend ceiling set,
+  ReTrace fetches the model's highest published price before the first call and refuses a model
+  it cannot price.
+- **Prompt profile**: `prompt_profile = "auto"` gives the compact prompt and capped tool menu to
+  the `local` provider and the full ones to cloud providers. A small model reached through
+  OpenRouter wants `compact`; a large model on a lab GPU box wants `full`.
+- **Step limits**: `max_agent_steps` (default 40) bounds one turn and the team lead;
+  `team_role_max_steps`, when set, bounds every team role (otherwise each role's own `max_steps`).
+  `0` removes the limit: the run then continues until the model stops, you stop it, the loop
+  guards end it or the spend ceiling is reached, so set `project_budget_usd` too.
 - **Reference books** for the `consult_methodology` tool: drop PDFs into `knowledge/` (or set
   `knowledge_dir`). ReTrace ships its own built-in methodology inside the package
   (`reforge/knowledge/`: the methodology, reconstruction recipes and one checklist per

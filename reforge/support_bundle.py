@@ -33,8 +33,8 @@ from typing import Any, Dict, List
 
 #: Config keys whose value is never included, whatever it looks like.
 _NEVER_INCLUDE = {
-    "anthropic_api_key", "nvd_api_key", "neo4j_password", "auth_token", "local_api_key",
-    "oidc_audience",
+    "anthropic_api_key", "openrouter_api_key", "nvd_api_key", "neo4j_password", "auth_token",
+    "local_api_key", "oidc_audience",
 }
 _SECRET_SHAPED = ("key", "token", "secret", "password", "credential")
 #: Config keys whose value is a list of paths: a path names a client folder as often as not, so
@@ -95,6 +95,7 @@ def _safe_config() -> Dict[str, Any]:
         out[key] = value
     # Whether a credential exists is diagnostic; its value never is.
     out["_has_anthropic_key"] = bool(getattr(config, "ANTHROPIC_API_KEY", ""))
+    out["_has_openrouter_key"] = bool(getattr(config, "OPENROUTER_API_KEY", ""))
     out["_has_auth_token"] = bool(getattr(config, "AUTH_TOKEN", ""))
     return out
 

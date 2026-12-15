@@ -580,6 +580,7 @@
           <label><input type="radio" name="prov" value="auto"><span>Auto</span></label>
           <label><input type="radio" name="prov" value="local"><span>Local</span></label>
           <label><input type="radio" name="prov" value="anthropic"><span>Anthropic</span></label>
+          <label><input type="radio" name="prov" value="openrouter"><span>OpenRouter</span></label>
           <label><input type="radio" name="prov" value="none"><span>None</span></label>
         </div>
       </div>
@@ -592,6 +593,28 @@
         <h3>Anthropic</h3>
         <div class="field"><label for="setAnthModel">Model</label><input id="setAnthModel" placeholder="claude-sonnet-4-5"></div>
         <div class="field"><label for="setAnthKey">API key</label><input id="setAnthKey" type="password" placeholder="sk-ant-…" autocomplete="off"></div>
+      </div>
+      <div class="set-section">
+        <h3>OpenRouter <span class="faint-note">a cloud provider: requests leave this machine</span></h3>
+        <div class="field"><label for="setOrModel">Model</label><input id="setOrModel" placeholder="anthropic/claude-sonnet-4.5"></div>
+        <div class="field"><label for="setOrKey">API key</label><input id="setOrKey" type="password" placeholder="sk-or-…" autocomplete="off"></div>
+        <div class="field"><label for="setOrPolicy">Data policy</label><select id="setOrPolicy">
+          <option value="zdr">Zero data retention, no data collection (strictest)</option>
+          <option value="deny_data_collection">No data collection</option>
+          <option value="account_default">Account default</option>
+        </select></div>
+      </div>
+      <div class="set-section">
+        <h3>Model behaviour</h3>
+        <div class="field"><label for="setPromptProfile">Prompt profile</label><select id="setPromptProfile">
+          <option value="auto">Auto (compact for Local, full for cloud)</option>
+          <option value="full">Full (frontier models)</option>
+          <option value="compact">Compact (20-30B models)</option>
+        </select></div>
+        <div class="field"><label for="setMaxSteps">Step limit</label><input id="setMaxSteps" type="number" min="0" step="1" placeholder="40"></div>
+        <div class="field"><label for="setRoleSteps">Team role step limit</label><input id="setRoleSteps" type="number" min="0" step="1" placeholder="each role's own"></div>
+        <span class="faint-note">0 = no limit. Leave the team role limit empty to keep each role's own.</span>
+        <p id="setStepsWarn" class="set-msg" role="status" hidden></p>
       </div>
       <div class="set-section">
         <h3 id="safetyHeading">Safety mode</h3>

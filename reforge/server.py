@@ -2656,9 +2656,15 @@ async def analyze(body: AnalyzeIn, request: Request):
 
 
 class SettingsIn(BaseModel):
-    provider: str | None = None            # auto | anthropic | local | none
+    provider: str | None = None            # auto | anthropic | openrouter | local | none
     anthropic_model: str | None = None
     anthropic_api_key: str | None = None
+    openrouter_model: str | None = None
+    openrouter_api_key: str | None = None  # a secret: secrets store, never echoed
+    openrouter_data_policy: str | None = None   # zdr | deny_data_collection | account_default
+    prompt_profile: str | None = None      # auto | full | compact
+    max_agent_steps: int | None = None     # 0 = no limit
+    team_role_max_steps: int | None = None  # 0 = no limit, -1 = each role's own
     local_model: str | None = None
     local_base_url: str | None = None
     local_model_hosts: list[str] | None = None   # lab hosts that count as local (normalised)
@@ -2728,7 +2734,8 @@ async def update_settings(body: SettingsIn, request: Request):
     actor = require(request, Permission.SETTINGS_WRITE)
     audit.record("settings.write", principal=actor,
                  changed=sorted(k for k, v in body.model_dump().items()
-                                if v is not None and k != "anthropic_api_key"),
+                                if v is not None
+                                and k not in ("anthropic_api_key", "openrouter_api_key")),
                  safety_mode=body.safety_mode, persist=body.persist)
     try:
         config.apply_runtime(
@@ -2737,6 +2744,10 @@ async def update_settings(body: SettingsIn, request: Request):
             local_base_url=body.local_base_url, require_approval=body.require_approval,
             safety_mode=body.safety_mode, deployment_profile=body.deployment_profile,
             local_model_hosts=body.local_model_hosts, analyst_name=body.analyst_name,
+            openrouter_model=body.openrouter_model, openrouter_api_key=body.openrouter_api_key,
+            openrouter_data_policy=body.openrouter_data_policy,
+            prompt_profile=body.prompt_profile, max_agent_steps=body.max_agent_steps,
+            team_role_max_steps=body.team_role_max_steps,
             # Under local_only, a new endpoint that every call would refuse is refused here,
             # with the reason, instead of failing every turn later.
             refuse_unusable_endpoint=(body.local_base_url is not None
@@ -2755,7 +2766,11 @@ async def update_settings(body: SettingsIn, request: Request):
             "local_base_url": body.local_base_url, "safety_mode": body.safety_mode,
             "local_model_hosts": body.local_model_hosts,
             "deployment_profile": body.deployment_profile,
-            "analyst_name": body.analyst_name}.items() if v is not None}
+            "analyst_name": body.analyst_name, "openrouter_model": body.openrouter_model,
+            "openrouter_api_key": body.openrouter_api_key,
+            "openrouter_data_policy": body.openrouter_data_policy,
+            "prompt_profile": body.prompt_profile, "max_agent_steps": body.max_agent_steps,
+            "team_role_max_steps": body.team_role_max_steps}.items() if v is not None}
         try:
             # Off the event loop: it writes the settings file and, for a provider key, the
             # secrets store under its lock (`auth.secrets_lock`, bounded wait).

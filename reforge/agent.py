@@ -498,7 +498,7 @@ def offered_tool_names(session: Session, registry: ToolRegistry, tools: List[Dic
     """
     from . import team as _team
     names = set(_llm_mod.offered_names(tools))
-    if (provider or getattr(config, "LLM_PROVIDER", "")) != "local":
+    if not _compact(provider):
         return frozenset(names)
     if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
         return frozenset(names)
@@ -513,8 +513,33 @@ def offered_tool_names(session: Session, registry: ToolRegistry, tools: List[Dic
     return frozenset(names)
 
 
-def _is_local(provider: str | None) -> bool:
-    return (provider or getattr(config, "LLM_PROVIDER", "")) == "local"
+def _compact(provider: str | None) -> bool:
+    """Whether this provider's model gets the compact prompt and the capped tool menu: the
+    `prompt_profile` setting (`config.prompt_compact`), by default the `local` provider. It is
+    about the MODEL's size (a 20-30B model reached through OpenRouter wants it too), never about
+    where the request goes: egress, the Ollama path and the context window follow the provider
+    and its endpoint."""
+    return config.prompt_compact(provider or getattr(config, "LLM_PROVIDER", ""))
+
+
+def _stall_guard(provider: str | None, max_steps: int) -> bool:
+    """Whether `loop_stall_limit` ends a turn: always for a compact-profile model (a small model
+    repeats itself), and for any model when the turn has no step limit (`max_agent_steps=0`),
+    where it is one of the guards that end an unbounded run."""
+    return _compact(provider) or not max_steps or max_steps <= 0
+
+
+def _steps(max_steps: int):
+    """Step numbers 1, 2, ... up to `max_steps`, or without end when it is 0 (no limit)."""
+    import itertools
+    if max_steps and max_steps > 0:
+        return range(1, max_steps + 1)
+    return itertools.count(1)
+
+
+def _step_label(step: int, max_steps: int) -> str:
+    """"12/40" with a limit, "12" without one."""
+    return f"{step}/{max_steps}" if max_steps and max_steps > 0 else str(step)
 
 
 def _local_cap() -> int:
@@ -686,7 +711,7 @@ def local_tool_plan(session: Session, candidates, cap: int | None = None):
 def exposed_mcp_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[str]:
     """The MCP tools `build_tools` puts in the request for this agent and provider."""
     cands = _mcp_candidates(session, registry)
-    if not _is_local(provider):
+    if not _compact(provider):
         return list(cands)
     return local_tool_plan(session, cands)[0]
 
@@ -879,7 +904,7 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
     _prune_loaded(session, registry)
     load_companions(session, registry)
     cands = _mcp_candidates(session, registry)
-    if not _is_local(provider):
+    if not _compact(provider):
         return meta + list(cands.values())
     # Local models (small context, weak function calling) get their mode's meta tools and at
     # most LOCAL_MAX_TOOLS MCP tools: the latest search, the mode's tools, then the most recent.
@@ -956,7 +981,7 @@ async def _load_and_report(session, registry, found: List[str], head: str) -> st
     """
     provider = _search_provider(session)
     step_batch = list(getattr(session, "last_search", None) or [])   # this step's earlier searches
-    if not _is_local(provider):
+    if not _compact(provider):
         session.note_tools(list(reversed(found)))   # best match most recent
         session.last_search = list(dict.fromkeys(step_batch + list(found)))
         companions = load_companions(session, registry)
@@ -1359,7 +1384,7 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
         return ""                         # a dispute or an enrichment: not the model's verdict
     # A local model gets one line each for the ids, the verdict and the next step (W2-6): a small
     # model acts on a short list, not on a paragraph.
-    compact = _is_local(_search_provider(session))
+    compact = _compact(_search_provider(session))
     sep = "\n" if compact else " "
     refs = _ref_check(session, args)
     parts: List[str] = []
@@ -1602,7 +1627,7 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
         feedback = _admission_feedback(session, args, stored, str(last or ""), noted=noted,
                                        not_applied=not_applied)
         if feedback:
-            text += ("\n" if _is_local(_search_provider(session)) else " ") + feedback
+            text += ("\n" if _compact(_search_provider(session)) else " ") + feedback
     return {"is_error": False, "text": text}
 
 
@@ -4291,10 +4316,10 @@ def _prompt_mode(session: Session, provider: str | None) -> Optional[str]:
     role = getattr(session, "active_role", None)
     if role:
         own = work_mode(session)
-        if _is_local(provider):
+        if _compact(provider):
             return own if _WORKFLOW_SERVER.get(own) in (role.get("servers") or []) else None
         return own if mode in ("static", "dynamic") else mode
-    if getattr(session, "_lead_mode", False) and _is_local(provider):
+    if getattr(session, "_lead_mode", False) and _compact(provider):
         return "lead"
     return mode
 
@@ -4325,7 +4350,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         # reading from before is stale, and unconfirmed exit claims are counted afresh.
         session._dbg_reading = None
         session._reload_unconfirmed = 0
-    for step in range(1, max_steps + 1):
+    for step in _steps(max_steps):
         if getattr(session, "_budget_refusal", None) is not None:
             break                           # a role hit the ceiling: the analyst was told
         t_step = time.perf_counter()
@@ -4342,7 +4367,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         p_mode = _prompt_mode(session, provider_name)
         try:
             from . import workflow as _wf
-            if provider_name == "local":
+            if _compact(provider_name):
                 # Compact: just the phase name + next steps (avoids context overflow)
                 g = _wf.guidance(session)
                 wf_block = (f"[Phase {g['index']+1}/8: {g['title']}] "
@@ -4376,22 +4401,24 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
                      view.full_tokens)
         if num_ctx:
             pct = approx_tok / num_ctx
-            log.info("[%s] step %d/%d — LLM (tools=%d) — context ~%d tok (%.0f%% of num_ctx=%d)",
-                     session.id, step, max_steps, len(tools), approx_tok, pct * 100, num_ctx)
+            log.info("[%s] step %s — LLM (tools=%d) — context ~%d tok (%.0f%% of num_ctx=%d)",
+                     session.id, _step_label(step, max_steps), len(tools), approx_tok, pct * 100,
+                     num_ctx)
             if pct >= 0.85 and not ctx_warned:
                 ctx_warned = True
                 log.warning("[%s] ⚠ context at %.0f%% of num_ctx — risk of truncation or a stall",
                             session.id, pct * 100)
                 await session.emit("ctx_warning", tokens=approx_tok, ctx=num_ctx, pct=round(pct, 2))
         else:
-            log.info("[%s] step %d/%d — calling the LLM (tools exposed=%d, context ~%d tok)",
-                     session.id, step, max_steps, len(tools), approx_tok)
+            log.info("[%s] step %s — calling the LLM (tools exposed=%d, context ~%d tok)",
+                     session.id, _step_label(step, max_steps), len(tools), approx_tok)
 
         from . import model_gateway as _mg
         meter = _metered_call(session, llm, provider_name, model_name, sys_prompt=sys_prompt,
                               tools=tools, step=step, phase=_phase_key(session),
                               messages=view.messages)
         try:
+            await meter.prepare()           # a provider's published price, when a ceiling needs it
             meter.open()                    # the ceiling, before anything is sent
         except _mg.BudgetExceeded as exc:
             await _budget_stop(session, exc)
@@ -4472,9 +4499,11 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             # Progress = a new finding was recorded, or a not-seen-before tool call was made.
             progressed = (len(session.findings) > f_before) or (len(session._call_counts) > c_before)
             stagnation = 0 if progressed else stagnation + 1
-            # Only break on stagnation for weak local models. With the cloud API, let the
-            # turn run to its natural completion (the completion contract ends it).
-            if stagnation >= getattr(config, "LOOP_STALL_LIMIT", 3) and provider_name == "local":
+            # Break on stagnation for small (compact-profile) models, and for every model when
+            # the turn has no step limit. Otherwise a frontier model's turn runs to its natural
+            # completion (the completion contract, or the step limit, ends it).
+            if (stagnation >= getattr(config, "LOOP_STALL_LIMIT", 3)
+                    and _stall_guard(provider_name, max_steps)):
                 log.warning("[%s] ⟳ stop: %d steps with no progress (repetitive loop)",
                             session.id, stagnation)
                 await _delta("\n(Analysis stopped: a repetitive loop with no progress was detected. "
@@ -4490,7 +4519,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             log.info("[%s] ⤵ auto-continue %d/%d (model stalled with no tool call)",
                      session.id, nudges, AUTO_CONTINUE_MAX)
             await session.emit("status", text="Continuing the analysis…", busy=True)
-            nudge = _NUDGE_LOCAL if provider_name == "local" else _NUDGE
+            nudge = _NUDGE_LOCAL if _compact(provider_name) else _NUDGE
             session.messages.append({"role": "user", "content": nudge})
             continue
         if not stalled and not completion_checked:
@@ -4543,8 +4572,9 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
             n = promote_leads(session, "no model configured")
             await session.emit("note", text=f"Deterministic fallback: {n} lead(s) recorded as findings.")
         await session.emit("error",
-                           text="No LLM configured. Set ANTHROPIC_API_KEY or "
-                                "REFORGE_LLM_BASE_URL, or use offline static analysis instead.")
+                           text="No LLM configured. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, "
+                                "or point local_base_url at a local model server, or use offline "
+                                "static analysis instead.")
         session.busy = False
         session.turn_request = None
         await session.emit("done")
@@ -4622,6 +4652,9 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
             try:
                 # Off the event loop: a server's state can ask a loopback port (Ghidra plugin).
                 session.note_agent_run(await asyncio.to_thread(_team.run_server_report, ctx))
+                if session.agent_runs:
+                    # The step limit this run had (0: none), for the report.
+                    session.agent_runs[-1]["step_limit"] = int(config.MAX_AGENT_STEPS or 0)
             except Exception:  # noqa: BLE001 - a coverage record never stops a turn
                 log.debug("[%s] single-agent run record failed", session.id, exc_info=True)
         await session.emit("agent_mode", mode=mode)

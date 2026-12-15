@@ -131,6 +131,131 @@ def classify(text: str, *, declared: Optional[DataClass] = None,
     return DataClass.FINDINGS
 
 
+# --------------------------------------------------------------------------- one part at a time
+# A model request is a conversation, not one text. It used to be classified as one string: the
+# system prompt, every message and every tool result joined. The cloud system prompt alone is about
+# 12,000 characters, past BULK_EXTRACT_CHARS, so under `hybrid` (which `team` forces) every agent
+# turn to a cloud model was refused as ARTIFACT_BYTES; and twenty tool results of 500 characters
+# each were "a bulk extract" although none of them was one. The size rule exists to stop a large
+# verbatim extract of the target. So the rules now apply to each part of the request on its own,
+# and the request is as sensitive as its most sensitive part:
+#
+#   PART_TARGET    carries target-derived content: a tool result, or a block ReTrace framed as
+#                  untrusted data (`agent.frame_untrusted`) wherever it sits. Size and content
+#                  rules, as `classify` has always applied them, to this part alone.
+#   PART_LISTING   a target-derived part whose shape is known to be findings or metadata
+#                  (ReTrace's own findings_review and project_status results): the content rules,
+#                  not the size rule (`classify(by_size=False)`).
+#   PART_AUTHORED  written by ReTrace, the analyst or the model: the system prompt, the analyst's
+#                  messages, the model's replies and the arguments it wrote, with every framed
+#                  block taken out of them (each framed block is a PART_TARGET). It cannot be an
+#                  extract of the artifact, so no size rule; and it talks ABOUT code (the system
+#                  prompt says "decompile", a reply names FUN_00401000), so a word or a name is
+#                  not enough either. It is refused by the shape of code only (`classify_authored`):
+#                  a hex dump, a disassembly listing, or a code marker inside a C-like block. That
+#                  still catches decompiled code an earlier local-model turn quoted into a reply
+#                  before the project was switched to a cloud provider.
+PART_TARGET = "target"
+PART_LISTING = "listing"
+PART_AUTHORED = "authored"
+
+#: Lines of an instruction listing without addresses ("mov eax, [ebp+8]"): three or more in one
+#: authored part are a listing, not a sentence about one instruction. The first operand must be a
+#: register, a memory operand or a size prefix, so prose lines that start with "and", "test" or
+#: "call" are not instructions.
+_ASM_LINE = re.compile(
+    r"^\s*(?:push|pop|mov[a-z]*|lea|call|jmp|j[a-z]{1,3}|xor|add|sub|cmp|test|and|or|shl|shr|"
+    r"sar|imul|idiv|inc|dec)\s+(?:(?:byte|word|dword|qword)\s+ptr\b|\[|"
+    r"(?:[re]?(?:ax|bx|cx|dx|si|di|sp|bp|ip)|r(?:[89]|1[0-5])[dwb]?|[abcd][lh])\b)",
+    re.IGNORECASE | re.MULTILINE)
+#: The code markers that are names or instructions (not the word "decompile").
+_IDENTIFIER_MARKERS = tuple(m for m in _CODE_MARKERS if "decompil" not in m.pattern)
+_DISASM_LISTING = _CODE_MARKERS[1]
+
+
+def classify_authored(text: str) -> DataClass:
+    """Classify text written by ReTrace, the analyst or the model (PART_AUTHORED): refused by
+    the shape of code, never by its length or by the words it uses."""
+    if not text:
+        return DataClass.METADATA
+    if _HEXDUMP.search(text):
+        return DataClass.ARTIFACT_BYTES
+    if _DISASM_LISTING.search(text) or len(_ASM_LINE.findall(text)) >= 3:
+        return DataClass.DERIVED_ANALYSIS
+    if _C_BLOCK.search(text) and any(m.search(text) for m in _IDENTIFIER_MARKERS):
+        return DataClass.DERIVED_ANALYSIS
+    return DataClass.FINDINGS
+
+
+# The opening and closing markers `agent.frame_untrusted` writes. The nonce is per frame and the
+# framed text cannot contain a marker (`agent.defuse_markers`), so a frame ends where its own
+# closing marker is. A frame with no closing marker runs to the end of the text: what follows an
+# opening marker is never taken for authored text.
+_FRAME_OPEN = re.compile(r"\[UNTRUSTED DATA ([0-9a-f]{16}) from [^\]\n]*\]")
+
+
+def split_frames(text: str) -> Tuple[str, List[str]]:
+    """(the text outside every untrusted-data frame, [each frame's content])."""
+    text = str(text or "")
+    outside: List[str] = []
+    framed: List[str] = []
+    pos = 0
+    while True:
+        m = _FRAME_OPEN.search(text, pos)
+        if m is None:
+            outside.append(text[pos:])
+            break
+        outside.append(text[pos:m.start()])
+        end_marker = f"[END UNTRUSTED DATA {m.group(1)}]"
+        end = text.find(end_marker, m.end())
+        if end < 0:
+            framed.append(text[m.end():])
+            break
+        framed.append(text[m.end():end])
+        pos = end + len(end_marker)
+    return "".join(outside), framed
+
+
+@dataclass
+class Part:
+    """One part of a model request, for classification: what kind it is and its text."""
+    kind: str
+    text: str
+    label: str = ""      # where it came from ("system", "tool_result", ...): for the ledger
+
+
+def authored_parts(text: str, label: str) -> List[Part]:
+    """An authored text as parts: itself without its frames, and each frame as target content."""
+    outside, framed = split_frames(text)
+    parts = [Part(PART_AUTHORED, outside, label)]
+    parts.extend(Part(PART_TARGET, f, label + ":framed") for f in framed)
+    return parts
+
+
+def classify_part(part: Part) -> DataClass:
+    if part.kind == PART_AUTHORED:
+        return classify_authored(part.text)
+    if part.kind == PART_LISTING:
+        return classify(part.text, by_size=False)
+    return classify(part.text)
+
+
+def classify_parts(parts: List[Part]) -> Tuple[DataClass, Dict[str, Any]]:
+    """The most sensitive class among `parts`, and what decided it (shape only: counts, kinds
+    and sizes, never text). No parts at all is METADATA, like an empty payload."""
+    worst, decided_by = DataClass.METADATA, None
+    for part in parts or []:
+        cls = classify_part(part)
+        if _SENSITIVITY.index(cls) > _SENSITIVITY.index(worst):
+            worst, decided_by = cls, part
+    detail: Dict[str, Any] = {"classified_parts": len(parts or []),
+                              "largest_part_chars": max((len(p.text or "") for p in parts or []),
+                                                        default=0)}
+    if decided_by is not None:
+        detail["decided_by"] = decided_by.label or decided_by.kind
+    return worst, detail
+
+
 def active_profile(cfg) -> Profile:
     """The operating profile in force, derived from configuration."""
     raw = str(getattr(cfg, "OPERATING_PROFILE", "") or "").strip().lower()
@@ -146,7 +271,8 @@ def is_remote(provider: str) -> bool:
     The `local` provider is not decided here: whether it is local depends on where its endpoint
     is (`classify_endpoint`), not on what it is called.
     """
-    return str(provider or "").lower() in ("anthropic", "openai", "frontier", "external_harness")
+    return str(provider or "").lower() in ("anthropic", "openai", "openrouter", "frontier",
+                                           "external_harness")
 
 
 # --------------------------------------------------------------------------- endpoints
@@ -349,16 +475,28 @@ def _endpoint_for(provider: str, cfg, endpoint: Optional[Endpoint]) -> Endpoint:
 
 def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
              declared: Optional[DataClass] = None,
-             endpoint: Optional[Endpoint] = None) -> EgressDecision:
-    """Decide whether this payload may go to this endpoint under the active profile."""
+             endpoint: Optional[Endpoint] = None,
+             parts: Optional[List[Part]] = None) -> EgressDecision:
+    """Decide whether this payload may go to this endpoint under the active profile.
+
+    `parts`, when given, is the payload split into its parts (`Part`): the class is then the most
+    sensitive part's (`classify_parts`), each part judged by the rules for its kind. Without it,
+    `text` is classified as one payload. `declared` wins over both. `text` is still the whole
+    payload: its length is what the ledger records as `payload_chars`."""
     profile = active_profile(cfg)
-    data_class = classify(text, declared=declared)
+    part_detail: Dict[str, Any] = {}
+    if declared is not None:
+        data_class = declared
+    elif parts is not None:
+        data_class, part_detail = classify_parts(parts)
+    else:
+        data_class = classify(text)
     ep = _endpoint_for(provider, cfg, endpoint)
 
     def decide(allowed: bool, reason: str) -> EgressDecision:
         return EgressDecision(allowed, profile, data_class, provider, model, purpose,
                               payload_chars=len(text or ""), reason=reason,
-                              extra=ep.as_ledger())
+                              extra={**ep.as_ledger(), **part_detail})
 
     # No model at all, wherever it runs: checked before anything about the endpoint.
     if profile is Profile.OFFLINE_DETERMINISTIC:
@@ -387,7 +525,8 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
 def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
           declared: Optional[DataClass] = None,
           sent: Optional[str] = None,
-          endpoint: Optional[Endpoint] = None) -> Tuple[str, EgressDecision]:
+          endpoint: Optional[Endpoint] = None,
+          parts: Optional[List[Part]] = None) -> Tuple[str, EgressDecision]:
     """Evaluate, redact and record. Returns the text to actually send.
 
     Raises EgressDenied when the profile forbids it. Both outcomes are recorded: a refusal is as
@@ -402,9 +541,12 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
 
     Redaction applies to every request that leaves this machine (`Endpoint.off_host`), a
     declared lab host included; a loopback request is sent as it is.
+
+    `parts`: the payload before redaction, part by part (`evaluate`). Both providers pass it for
+    every model request, so a request is judged one part at a time and never as one block.
     """
     decision = evaluate(text, provider=provider, model=model, purpose=purpose, cfg=cfg,
-                        declared=declared, endpoint=endpoint)
+                        declared=declared, endpoint=endpoint, parts=parts)
 
     outbound = text or ""
     if decision.allowed and decision.extra.get("off_host"):
@@ -636,14 +778,18 @@ async def response_hook(response) -> None:
         pass
 
 
-def http_client(*, timeout: float, trust_env: bool = False):
+def http_client(*, timeout: float, trust_env: bool = False, transport=None):
     """The httpx client a provider sends with: no redirects, proxies only when `trust_env`,
-    `attempt_hook` on every request and `response_hook` on every response."""
+    `attempt_hook` on every request and `response_hook` on every response.
+
+    `transport` replaces the network (a test's fake transport): the hooks and the wrapper below
+    still run on every request, so a test exercises the same send-time checks."""
     import httpx
 
+    kwargs: Dict[str, Any] = {"transport": transport} if transport is not None else {}
     client = httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
                                event_hooks={"request": [attempt_hook],
-                                            "response": [response_hook]})
+                                            "response": [response_hook]}, **kwargs)
     # The transports are wrapped after construction, not passed in: a `transport=` argument would
     # make httpx ignore the environment's proxies, which the cloud client must keep (`trust_env`).
     wrap = _attempt_transport_class()

@@ -176,7 +176,9 @@ def budget_for(provider: Optional[str], llm: Any = None, cfg: Any = None,
 
 def _calib_key(provider: Optional[str], cfg: Any) -> str:
     provider = provider or getattr(cfg, "LLM_PROVIDER", "")
-    model = getattr(cfg, "LOCAL_MODEL" if provider == "local" else "ANTHROPIC_MODEL", "")
+    attr = {"local": "LOCAL_MODEL", "openrouter": "OPENROUTER_MODEL"}.get(provider,
+                                                                        "ANTHROPIC_MODEL")
+    model = getattr(cfg, attr, "")
     return f"{provider}:{model}"
 
 

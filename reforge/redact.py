@@ -1335,7 +1335,8 @@ def _known_secrets() -> Iterable[str]:
         return []
     import os
     values = [getattr(config, name, "")
-              for name in ("ANTHROPIC_API_KEY", "LOCAL_API_KEY", "AUTH_TOKEN")]
+              for name in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "LOCAL_API_KEY",
+                           "AUTH_TOKEN")]
     # Access tokens this process rotated away (`auth.REPLACED_TOKENS`): no longer credentials,
     # but text written before the rotation can still carry one, and it stays a secret.
     try:

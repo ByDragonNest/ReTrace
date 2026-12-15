@@ -1434,8 +1434,28 @@ def reproducibility(session: Session) -> Dict[str, Any]:
         "tools": tools,
         "prompts": prompt_versions,
         "analysis_config": _analysis_config_fingerprint(),
+        "step_limits": _step_limits(session),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     }
+
+
+def _step_limits(session: Session) -> List[str]:
+    """The step limit each recorded run had: "single: 40 (2 runs)", "static: none", in the
+    order first seen. A run recorded before limits were kept is not listed."""
+    from . import config
+    seen: Dict[str, Dict[str, int]] = {}
+    rows = [("single", r) for r in getattr(session, "agent_runs", None) or [] if isinstance(r, dict)]
+    rows += [(str(r.get("role") or "role"), r)
+             for r in getattr(session, "role_reports", None) or [] if isinstance(r, dict)]
+    for who, rec in rows:
+        if "step_limit" not in rec:
+            continue
+        label = config.step_limit_text(rec.get("step_limit"))
+        seen.setdefault(_ident(who, 40), {}).setdefault(label, 0)
+        seen[_ident(who, 40)][label] += 1
+    return [f"{who}: " + ", ".join(f"{lim} ({n} run{'s' if n != 1 else ''})"
+                                    for lim, n in limits.items())
+            for who, limits in seen.items()]
 
 
 def _analysis_config_fingerprint() -> Dict[str, Any]:
@@ -1455,6 +1475,8 @@ def _analysis_config_fingerprint() -> Dict[str, Any]:
         "report_use_llm_enrichment": getattr(config, "REPORT_USE_LLM_ENRICHMENT", None),
         "llm_provider": getattr(config, "LLM_PROVIDER", ""),
         "model": config.active_model() if hasattr(config, "active_model") else "",
+        "max_agent_steps": getattr(config, "MAX_AGENT_STEPS", None),
+        "prompt_profile": getattr(config, "PROMPT_PROFILE", None),
     }
     blob = json.dumps(relevant, sort_keys=True, default=str)
     relevant["fingerprint"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
@@ -1476,6 +1498,8 @@ def _reproducibility_section(session: Session) -> List[str]:
     L += [f"| Analysis configuration | `{cfg['fingerprint']}` |",
           _row("LLM provider / model", f"{cfg['llm_provider'] or 'none'} / {cfg['model'] or '—'}"),
           f"| LLM narrative enrichment | {'on' if cfg['report_use_llm_enrichment'] else 'off'} |",
+          _row("Step limit per run", "; ".join(data.get("step_limits") or [])
+               or "not recorded"),
           f"| Generated | {data['generated_at']} |", ""]
     if data["tools"]:
         # Tool names reach this table from finding records (a bridge writer names its own).

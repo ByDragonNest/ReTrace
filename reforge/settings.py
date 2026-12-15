@@ -36,7 +36,7 @@ log = logging.getLogger("reforge.settings")
 
 SETTINGS_FILENAME = "settings.json"
 
-Provider = Literal["auto", "anthropic", "local", "none"]
+Provider = Literal["auto", "anthropic", "openrouter", "local", "none"]
 SafetyMode = Literal["safe", "assisted", "autonomous"]
 Profile = Literal["workstation", "team"]
 
@@ -75,6 +75,9 @@ FAIL_CLOSED_VALUES: Dict[str, Any] = {
     # A mistyped provider must not become `auto`, which picks the cloud provider when a key is
     # set: no model at all until it is corrected (deterministic analysis still runs).
     "llm_provider": "none",
+    # An unreadable OpenRouter data policy is the strictest one: zero-data-retention endpoints of
+    # providers that do not collect data.
+    "openrouter_data_policy": "zdr",
     # Identity: an unreadable audience is empty, and an empty audience refuses every bearer token
     # outside the workstation profile (`identity_providers.validate_bearer`); an unreadable roles
     # claim reads no roles rather than the conventional `roles` claim nobody configured.
@@ -158,6 +161,31 @@ class Settings(BaseModel):
     local_max_tools: int = Field(6, ge=1)
     local_temperature: float = Field(0.2, ge=0.0, le=2.0)
     local_keep_alive: str = "30m"
+    openrouter_model: str = Field(
+        "anthropic/claude-sonnet-4.5", min_length=1, max_length=200,
+        description="The model OpenRouter is asked for, as OpenRouter names it (`author/slug`, "
+                    "e.g. `anthropic/claude-sonnet-4.5`, `qwen/qwen3-30b-a3b`). Used when "
+                    "llm_provider is `openrouter`. The API key is a secret: it lives in the "
+                    "secrets store or OPENROUTER_API_KEY, never in this file.")
+    openrouter_data_policy: Literal["zdr", "deny_data_collection", "account_default"] = Field(
+        "zdr",
+        description="Which OpenRouter providers may serve a request. `zdr` (default, the "
+                    "strictest documented option): only Zero Data Retention endpoints of "
+                    "providers that do not collect user data (`provider.zdr: true`, "
+                    "`provider.data_collection: \"deny\"`). `deny_data_collection`: providers "
+                    "that do not collect data. `account_default`: nothing is sent and the "
+                    "OpenRouter account's privacy settings decide. Fewer models are available "
+                    "under `zdr`; relax it only for models no ZDR endpoint serves.")
+    prompt_profile: Literal["auto", "full", "compact"] = Field(
+        "auto",
+        description="Which prompt and tool menu the model gets. `full`: the complete system "
+                    "prompt and every loaded tool, for frontier models. `compact`: the short "
+                    "prompt, the capped tool menu (local_max_tools) and the small-model loop "
+                    "guards, for 20-30B models. `auto`: compact for the `local` provider, full for "
+                    "`anthropic` and `openrouter`. A small model reached through OpenRouter "
+                    "wants `compact`; a large model on a lab GPU box wants `full`. Egress and "
+                    "the Ollama-specific behaviour follow the provider and its endpoint, never "
+                    "this setting.")
 
     # ---- generation ------------------------------------------------------------------------
     max_tokens: int = Field(4096, ge=256)
@@ -174,7 +202,24 @@ class Settings(BaseModel):
                     "because a local model is slow in ways a cloud one is not: the first call "
                     "loads weights from disk, and replies are not streamed, so a 2,000-token answer "
                     "at 20 tok/s is 100 s of wall clock before anything comes back.")
-    max_agent_steps: int = Field(40, ge=1)
+    max_agent_steps: int = Field(
+        40, ge=0,
+        description="Model steps one agent turn may take (single mode, and the team lead). 0 means "
+                    "no limit: the run continues until the model stops, the analyst stops it, "
+                    "or another guard ends it (repeat_call_limit, loop_stall_limit, the spend "
+                    "ceiling project_budget_usd, the context limit). 0 rather than null so the "
+                    "value stays an integer in the settings file, the environment "
+                    "(REFORGE_MAX_AGENT_STEPS=0) and the API. Without a limit, set a spend "
+                    "ceiling.")
+    team_role_max_steps: int | None = Field(
+        None, ge=0,
+        description="Model steps EVERY team role may take for one delegated task, when set. "
+                    "Unset (null, the default): each role keeps its own limit, the max_steps in "
+                    "its roles/*.md front matter (25 when it has none), capped by "
+                    "max_agent_steps as before. Set, it overrides the front matter: every "
+                    "shipped role declares max_steps, so a setting the front matter could "
+                    "override would change nothing. 0 means no limit, with the same guards as "
+                    "max_agent_steps. Through the API, -1 puts it back to unset.")
     repeat_call_limit: int = Field(3, ge=1)
     loop_stall_limit: int = Field(3, ge=1)
     tool_result_max_chars: int = Field(
@@ -619,6 +664,15 @@ class Settings(BaseModel):
         if forced and not _QUIET.get():
             log.warning("deployment_profile=%s overrode: %s",
                         self.deployment_profile, ", ".join(forced))
+        unbounded = [f for f in ("max_agent_steps", "team_role_max_steps") if getattr(self, f) == 0]
+        if unbounded and not _QUIET.get():
+            # Allowed on a shared install too, but said: a run with no step limit is ended only
+            # by the model, the analyst, the loop guards and the spend ceiling.
+            log.warning("deployment_profile=%s with no step limit (%s=0): runs continue until the "
+                        "model stops, the analyst stops them or a guard ends them%s",
+                        self.deployment_profile, ", ".join(unbounded),
+                        "" if self.project_budget_usd > 0 else
+                        "; no spend ceiling is set (project_budget_usd), set one")
         return self
 
     # -------------------------------------------------------------------------- derived
@@ -630,15 +684,27 @@ class Settings(BaseModel):
     def effective_log_level(self) -> str:
         return "DEBUG" if self.verbose else self.log_level
 
-    def resolve_provider(self, has_anthropic_key: bool) -> str:
-        """'auto' resolves against what is actually configured; everything else is taken as-is."""
+    def resolve_provider(self, has_anthropic_key: bool, has_openrouter_key: bool = False) -> str:
+        """'auto' resolves against what is actually configured; everything else is taken as-is.
+
+        A provider key is something the operator set; `local_base_url` always has its default.
+        So a key decides first: Anthropic's (the precedence it has always had), then
+        OpenRouter's, never OpenRouter without its key; then the local endpoint."""
         if self.llm_provider != "auto":
             return self.llm_provider
         if has_anthropic_key:
             return "anthropic"
+        if has_openrouter_key:
+            return "openrouter"
         if self.local_base_url:
             return "local"
         return "none"
+
+    def prompt_profile_for(self, provider: str) -> str:
+        """`full` or `compact` for `provider`, from `prompt_profile`."""
+        if self.prompt_profile in ("full", "compact"):
+            return self.prompt_profile
+        return "compact" if provider == "local" else "full"
 
     # -------------------------------------------------------------------------- persistence
     def save(self, state_root: Path, changes: Dict[str, Any] | None = None,

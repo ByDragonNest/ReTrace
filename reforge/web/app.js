@@ -5528,6 +5528,17 @@ function ensureAnalystNameField(){
     `<span class="faint-note">${esc("Printed in the report next to each decision you record on a finding (Reviewed by <name>).")}</span>`;
   body.prepend(sec);
 }
+// A run with no step limit is ended only by the model, the analyst and the guards: say so.
+function stepsWarning(budget){
+  const n=v=>{const t=String(v??"").trim(); return t===""?null:Number(t);};
+  const off=[n($("#setMaxSteps").value), n($("#setRoleSteps").value)].some(v=>v===0);
+  const w=$("#setStepsWarn"); w.hidden=!off;
+  w.textContent=off?("With no step limit, runs continue until the model stops, the budget runs out or you stop them."
+    +(budget>0?"":" No spend ceiling is set: set project_budget_usd.")):"";
+}
+let _setBudget=0;
+$("#setMaxSteps").addEventListener("input",()=>stepsWarning(_setBudget));
+$("#setRoleSteps").addEventListener("input",()=>stepsWarning(_setBudget));
 $("#settingsBtn").addEventListener("click",async()=>{
   const s=await (await fetch("/api/settings")).json();
   ensureLocalHostsField();
@@ -5538,6 +5549,11 @@ $("#settingsBtn").addEventListener("click",async()=>{
   $("#setLocalModel").value=s.local_model||""; $("#setLocalUrl").value=s.local_base_url||"";
   $("#setAnthModel").value=s.anthropic_model||""; $("#setAnthKey").value="";
   $("#setAnthKey").placeholder=s.has_anthropic_key?(s.anthropic_key_masked||"•••• (set)"):"sk-ant-…";
+  $("#setOrModel").value=s.openrouter_model||""; $("#setOrKey").value="";
+  $("#setOrKey").placeholder=s.has_openrouter_key?(s.openrouter_key_masked||"•••• (set)"):"sk-or-…";
+  $("#setOrPolicy").value=s.openrouter_data_policy||"zdr"; $("#setPromptProfile").value=s.prompt_profile||"auto";
+  $("#setMaxSteps").value=s.max_agent_steps??""; $("#setRoleSteps").value=s.team_role_max_steps??"";
+  _setBudget=Number(s.project_budget_usd)||0; stepsWarning(_setBudget);
   const sm=document.querySelector(`input[name=safety][value="${s.safety_mode||"assisted"}"]`); if(sm) sm.checked=true;
   showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning].filter(Boolean).join(" "), "", s.project_budget_problem); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
 });
@@ -5550,7 +5566,11 @@ $("#saveSettings").addEventListener("click",async()=>{
     local_base_url:$("#setLocalUrl").value.trim()||null,anthropic_model:$("#setAnthModel").value.trim()||null,
     anthropic_api_key:key||null,safety_mode:safety?safety.value:null,persist:$("#setPersist").checked,
     local_model_hosts:$("#setLocalHosts")?$("#setLocalHosts").value.split(",").map(h=>h.trim()).filter(Boolean):null,
-    analyst_name:$("#setAnalystName")?$("#setAnalystName").value.trim():null};
+    analyst_name:$("#setAnalystName")?$("#setAnalystName").value.trim():null,
+    openrouter_model:$("#setOrModel").value.trim()||null,openrouter_api_key:$("#setOrKey").value||null,
+    openrouter_data_policy:$("#setOrPolicy").value||null,prompt_profile:$("#setPromptProfile").value||null,
+    max_agent_steps:$("#setMaxSteps").value.trim()===""?null:Number($("#setMaxSteps").value),
+    team_role_max_steps:$("#setRoleSteps").value.trim()===""?-1:Number($("#setRoleSteps").value)};
   $("#saveSettings").textContent="Applying…"; $("#saveSettings").disabled=true;
   try{ const resp=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const r=await resp.json().catch(()=>({}));
@@ -5558,7 +5578,7 @@ $("#saveSettings").addEventListener("click",async()=>{
       $("#setMsg").textContent="Not applied: "+((r.error&&r.error.message)||r.detail||("HTTP "+resp.status)); return;
     }
     _reviewerAsked=false; _reviewerName=null;      // the name decisions are recorded under may have changed
-    const model=r.provider_resolved==="local"?r.local_model:r.anthropic_model;
+    const model=r.provider_resolved==="local"?r.local_model:r.provider_resolved==="openrouter"?r.openrouter_model:r.anthropic_model;
     renderModel(r.provider_resolved,model); renderSafety(r.safety_mode); $("#llmBanner").hidden=r.provider_resolved!=="none"?true:false;
     if(r.persist_error) $("#setMsg").textContent="Error: "+r.persist_error;
     else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning].filter(Boolean).join(" "),
