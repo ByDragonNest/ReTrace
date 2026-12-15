@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from reforge import __main__ as cli  # noqa: E402
-from reforge import config, identity_providers as idp  # noqa: E402
+from reforge import config  # noqa: E402
+from reforge import identity_providers as idp
 from reforge import settings as settings_mod  # noqa: E402
 from reforge.settings import Settings  # noqa: E402
 

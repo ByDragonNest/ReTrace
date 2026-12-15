@@ -11,8 +11,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from reforge import assessment as A                                  # noqa: E402
-from reforge.session import Session                                  # noqa: E402
+from reforge import assessment as A  # noqa: E402
+from reforge.session import Session  # noqa: E402
 
 
 def _target(s, **profile):
@@ -297,8 +297,9 @@ def test_assessment_endpoint_and_project_payload():
     import logging
     logging.disable(logging.CRITICAL)
     from fastapi.testclient import TestClient
-    from reforge.server import app, store
+
     from reforge import config
+    from reforge.server import app, store
 
     headers = {"X-Reforge-Token": config.AUTH_TOKEN}
     with TestClient(app) as c:
@@ -333,6 +334,7 @@ def test_assessment_endpoint_and_project_payload():
 def test_approval_event_carries_risk_metadata():
     """The approval card can only ask for informed consent if the event says what is at stake."""
     import asyncio
+
     from reforge.session import Session
 
     s = Session("p", "demo")

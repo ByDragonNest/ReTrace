@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from . import config
 
@@ -42,12 +42,12 @@ def is_enabled() -> bool:
     return bool(getattr(config, "NEO4J_ENABLED", False))
 
 
-def status() -> Dict[str, Any]:
+def status() -> dict[str, Any]:
     """Report whether Neo4j sync is enabled, the driver is present, and the server is reachable."""
     enabled = is_enabled()
     have_driver = driver_available()
-    reachable: Optional[bool] = None
-    error: Optional[str] = None
+    reachable: bool | None = None
+    error: str | None = None
     if enabled and have_driver:
         try:
             drv = _connect()
@@ -103,9 +103,9 @@ def _rel(edge_type: str) -> str:
     return r or "RELATED"
 
 
-def _clean_props(d: Dict[str, Any]) -> Dict[str, Any]:
+def _clean_props(d: dict[str, Any]) -> dict[str, Any]:
     """Neo4j properties must be primitives or arrays of primitives. Flatten anything else to JSON."""
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for k, v in (d or {}).items():
         key = re.sub(r"[^A-Za-z0-9_]", "_", str(k))
         if isinstance(v, (str, int, float, bool)) or v is None:
@@ -117,7 +117,7 @@ def _clean_props(d: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _node_fields(n: Dict[str, Any]) -> Tuple[str, str, Dict[str, Any]]:
+def _node_fields(n: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
     nid = str(n.get("id") or n.get("node_id") or "")
     ntype = n.get("type") or n.get("node_type") or "node"
     props = _clean_props(n.get("properties") or n.get("attrs") or {})
@@ -128,7 +128,7 @@ def _node_fields(n: Dict[str, Any]) -> Tuple[str, str, Dict[str, Any]]:
     return nid, _label(ntype), props
 
 
-def _edge_fields(e: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
+def _edge_fields(e: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
     src = str(e.get("source") or e.get("src") or e.get("from") or "")
     dst = str(e.get("target") or e.get("dst") or e.get("to") or "")
     etype = e.get("type") or e.get("edge_type") or "related"
@@ -137,7 +137,7 @@ def _edge_fields(e: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------- sync
-def sync_graph(project_id: str, graph_json: Dict[str, Any]) -> Dict[str, Any]:
+def sync_graph(project_id: str, graph_json: dict[str, Any]) -> dict[str, Any]:
     """Mirror a project's graph payload into Neo4j (MERGE-based, scoped by project_id).
 
     Returns counts. Raises RuntimeError with a clear message if sync isn't possible so the caller
@@ -183,7 +183,7 @@ def sync_graph(project_id: str, graph_json: Dict[str, Any]) -> Dict[str, Any]:
             "database": db, "uri": config.NEO4J_URI}
 
 
-def delete_project(project_id: str) -> Dict[str, Any]:
+def delete_project(project_id: str) -> dict[str, Any]:
     """Delete a deleted project's mirror from Neo4j (`session.remove_project_files`).
 
     A synced graph holds the project's function names, strings and finding titles; deleting the
@@ -208,14 +208,14 @@ def delete_project(project_id: str) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- Cypher export (fallback)
-def _cypher_literal(props: Dict[str, Any]) -> str:
+def _cypher_literal(props: dict[str, Any]) -> str:
     parts = []
     for k, v in props.items():
         parts.append(f"{k}: {json.dumps(v, ensure_ascii=False, default=str)}")
     return "{" + ", ".join(parts) + "}"
 
 
-def to_cypher(project_id: str, graph_json: Dict[str, Any]) -> str:
+def to_cypher(project_id: str, graph_json: dict[str, Any]) -> str:
     """Generate a standalone Cypher script that builds this project's graph in any Neo4j instance.
 
     This is the fallback when the driver/server isn't available: the analyst pastes it into Neo4j
@@ -223,7 +223,7 @@ def to_cypher(project_id: str, graph_json: Dict[str, Any]) -> str:
     """
     nodes = graph_json.get("nodes") or []
     edges = graph_json.get("edges") or []
-    lines: List[str] = [
+    lines: list[str] = [
         f"// ReTrace graph export — project {project_id}",
         f"// {len(nodes)} nodes, {len(edges)} edges",
         f"MATCH (n:ReforgeNode {{project_id: {json.dumps(project_id)}}}) DETACH DELETE n;",

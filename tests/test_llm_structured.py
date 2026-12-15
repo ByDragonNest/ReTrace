@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
-from reforge import llm, llm_cache, llm_schema, prompts
+from reforge import llm, llm_schema, prompts
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -129,26 +129,29 @@ def test_the_raw_reply_is_truncated_on_the_error():
     assert len(exc.value.raw) <= 2000
 
 
-# --------------------------------------------------------------------------- cache keying
-def test_the_cache_key_covers_everything_that_changes_the_answer(tmp_path):
-    cache = llm_cache.LLMCache(tmp_path)
-    base = dict(provider="local", model="m", prompt_version="v1", schema="S@1", payload="p")
-    key = cache.key(**base)
-    for field, other in [("provider", "anthropic"), ("model", "m2"),
-                         ("prompt_version", "v2"), ("schema", "S@2"), ("payload", "q")]:
-        assert cache.key(**{**base, field: other}) != key, f"{field} is not in the cache key"
+# --------------------------------------------------------------------------- cache use
+# `structured()` takes any object with key/get/put/delete. The disk cache that used to be passed
+# here (reforge/llm_cache.py) had no caller in the product and was removed; these tests keep the
+# contract `structured()` itself owns.
+class _DictCache:
+    def __init__(self):
+        self.store = {}
+
+    def key(self, *, provider, model, prompt_version, schema, payload):
+        return (provider, model, prompt_version, schema, payload)
+
+    def get(self, key):
+        return self.store.get(key)
+
+    def put(self, key, value):
+        self.store[key] = value
+
+    def delete(self, key):
+        self.store.pop(key, None)
 
 
-def test_the_cache_key_cannot_be_confused_by_field_boundaries(tmp_path):
-    """Without a separator, ('ab','c') and ('a','bc') hash identically."""
-    cache = llm_cache.LLMCache(tmp_path)
-    a = cache.key(provider="ab", model="c", prompt_version="v", schema="s", payload="p")
-    b = cache.key(provider="a", model="bc", prompt_version="v", schema="s", payload="p")
-    assert a != b
-
-
-def test_a_cached_answer_is_reused_and_the_model_is_not_called_again(tmp_path):
-    cache = llm_cache.LLMCache(tmp_path)
+def test_a_cached_answer_is_reused_and_the_model_is_not_called_again():
+    cache = _DictCache()
     client = _FakeLLM({"exploitable": True, "confidence": 0.8})
     kwargs = dict(system="s", user="u", cache=cache, provider="local",
                   model_name="m", prompt_version="v1")
@@ -158,9 +161,9 @@ def test_a_cached_answer_is_reused_and_the_model_is_not_called_again(tmp_path):
     assert len(client.prompts_seen) == 1, "the second call should have been a cache hit"
 
 
-def test_editing_the_prompt_invalidates_the_cache(tmp_path):
+def test_editing_the_prompt_invalidates_the_cache():
     """An upgraded prompt must not keep serving answers produced by the old one."""
-    cache = llm_cache.LLMCache(tmp_path)
+    cache = _DictCache()
     client = _FakeLLM({"exploitable": True, "confidence": 0.8},
                       {"exploitable": False, "confidence": 0.2})
     run(llm_schema.structured(client, Verdict, system="s", user="u", cache=cache,
@@ -169,21 +172,6 @@ def test_editing_the_prompt_invalidates_the_cache(tmp_path):
                                     provider="local", model_name="m", prompt_version="v2"))
     assert out.exploitable is False
     assert len(client.prompts_seen) == 2
-
-
-def test_the_cache_can_be_disabled(tmp_path):
-    cache = llm_cache.LLMCache(tmp_path, enabled=False)
-    cache.put(cache.key(provider="a", model="b", prompt_version="c", schema="d", payload="e"), 1)
-    assert cache.get(cache.key(provider="a", model="b", prompt_version="c",
-                               schema="d", payload="e")) is None
-
-
-def test_the_cache_evicts_oldest_entries(tmp_path):
-    cache = llm_cache.LLMCache(tmp_path, max_entries=5)
-    for i in range(12):
-        cache.put(cache.key(provider="p", model="m", prompt_version="v",
-                            schema="s", payload=str(i)), {"i": i})
-    assert cache.stats()["entries"] <= 5
 
 
 # --------------------------------------------------------------------------- prompt versioning

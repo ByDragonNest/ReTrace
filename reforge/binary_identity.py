@@ -28,7 +28,7 @@ import platform
 import sys
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 #: The most of a signature (or a load-command area) read.
 _SIG_MAX = 4 * 1024 * 1024
@@ -38,7 +38,7 @@ HASH_MAX_BYTES = 1 << 30
 #: Characters of an identifier shown.
 _NAME_MAX = 120
 #: Results kept per file version (device, inode, size, mtime, ctime).
-_CACHE: Dict[Tuple[int, ...], Dict[str, Any]] = {}
+_CACHE: dict[tuple[int, ...], dict[str, Any]] = {}
 _CACHE_MAX = 64
 
 
@@ -51,12 +51,12 @@ def _clean(text: str) -> str:
     return out[:_NAME_MAX]
 
 
-def _version(st: os.stat_result) -> Tuple[int, ...]:
+def _version(st: os.stat_result) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime)),
             getattr(st, "st_ctime_ns", int(st.st_ctime)))
 
 
-def identify(path: str) -> Dict[str, Any]:
+def identify(path: str) -> dict[str, Any]:
     """{"name", "sha256", "size", "signing"?} of the file at `path`, or {} when it cannot be read;
     {"name", "size", "too_large": True} past HASH_MAX_BYTES.
 
@@ -77,7 +77,7 @@ def identify(path: str) -> Dict[str, Any]:
             key = _version(st)
             if key in _CACHE:
                 return dict(_CACHE[key])
-            out: Dict[str, Any] = {"name": _clean(Path(path).name), "size": int(st.st_size)}
+            out: dict[str, Any] = {"name": _clean(Path(path).name), "size": int(st.st_size)}
             if st.st_size > HASH_MAX_BYTES:
                 out["too_large"] = True
             else:
@@ -99,11 +99,11 @@ def identify(path: str) -> Dict[str, Any]:
 
 
 #: version -> SHA-256 of the files `file_digest` hashed. Bounded.
-_DIGESTS: Dict[Tuple[int, ...], str] = {}
+_DIGESTS: dict[tuple[int, ...], str] = {}
 _DIGESTS_MAX = 16
 
 
-def file_version(path: str) -> Optional[Tuple[int, ...]]:
+def file_version(path: str) -> tuple[int, ...] | None:
     """(device, inode, size, mtime, ctime) of the regular file at `path`, the final link not
     followed; None when it is not one."""
     try:
@@ -114,7 +114,7 @@ def file_version(path: str) -> Optional[Tuple[int, ...]]:
     return _version(st) if _stat.S_ISREG(st.st_mode) else None
 
 
-def file_digest(path: str) -> Tuple[str, Optional[Tuple[int, ...]]]:
+def file_digest(path: str) -> tuple[str, tuple[int, ...] | None]:
     """(SHA-256, version) of the regular file at `path`, or ("", None): read through one
     descriptor that does not follow a final link or block on a FIFO, at most HASH_MAX_BYTES, and
     unchanged (size, mtime, ctime) while it was read. Cached per version. For the runtime
@@ -149,7 +149,7 @@ def file_digest(path: str) -> Tuple[str, Optional[Tuple[int, ...]]]:
     return _DIGESTS[key], key
 
 
-def signing_identity(path: str) -> Optional[Dict[str, Any]]:
+def signing_identity(path: str) -> dict[str, Any] | None:
     """The code-signing identity the file carries, unverified, or None."""
     try:
         with open(path, "rb") as fh:
@@ -158,7 +158,7 @@ def signing_identity(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _signing_from(fh, size: int) -> Optional[Dict[str, Any]]:
+def _signing_from(fh, size: int) -> dict[str, Any] | None:
     try:
         fh.seek(0)
         head = fh.read(4)
@@ -184,7 +184,7 @@ def _host_cputype() -> int:
     return -1
 
 
-def _macho_slices(fh, size: int) -> List[Tuple[int, int]]:
+def _macho_slices(fh, size: int) -> list[tuple[int, int]]:
     """(offset, cputype) of each image, distinct offsets only (a fat header may point all its
     entries at one image; it is read once)."""
     fh.seek(0)
@@ -198,7 +198,7 @@ def _macho_slices(fh, size: int) -> List[Tuple[int, int]]:
             return []
         entry = 20 if magic == 0xCAFEBABE else 32
         table = fh.read(count * entry)
-        out: List[Tuple[int, int]] = []
+        out: list[tuple[int, int]] = []
         seen = set()
         for i in range(min(count, len(table) // entry)):
             rec = table[i * entry:(i + 1) * entry]
@@ -214,7 +214,7 @@ def _macho_slices(fh, size: int) -> List[Tuple[int, int]]:
     return []
 
 
-def _macho_identity(fh, size: int) -> Optional[Dict[str, Any]]:
+def _macho_identity(fh, size: int) -> dict[str, Any] | None:
     """The identity of the slice this machine would run; else of the first signed slice, with
     the slice named. At most two slices' signatures are read."""
     slices = _macho_slices(fh, size)
@@ -231,7 +231,7 @@ def _macho_identity(fh, size: int) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _slice_identity(fh, base: int, size: int) -> Optional[Dict[str, str]]:
+def _slice_identity(fh, base: int, size: int) -> dict[str, str] | None:
     fh.seek(base)
     hdr = fh.read(32)
     if len(hdr) < 28 or hdr[:4] not in _THIN:
@@ -263,7 +263,7 @@ def _slice_identity(fh, base: int, size: int) -> Optional[Dict[str, str]]:
     return None
 
 
-def _code_directory(blob: bytes) -> Optional[Dict[str, str]]:
+def _code_directory(blob: bytes) -> dict[str, str] | None:
     def u32(off: int) -> int:
         return int.from_bytes(blob[off:off + 4], "big") if 0 <= off and off + 4 <= len(blob) else -1
 
@@ -302,7 +302,7 @@ _OID_CN = bytes.fromhex("550403")         # 2.5.4.3 commonName
 _OID_O = bytes.fromhex("55040a")          # 2.5.4.10 organizationName
 
 
-def _pe_security_directory(fh, size: int) -> Tuple[int, int]:
+def _pe_security_directory(fh, size: int) -> tuple[int, int]:
     """(file offset, size) of the PE security directory (Authenticode), read from the headers of
     the open file; (0, 0) when there is none or the headers do not parse."""
     fh.seek(0x3C)
@@ -336,7 +336,7 @@ def _pe_security_directory(fh, size: int) -> Tuple[int, int]:
     return int.from_bytes(entry[0:4], "little"), int.from_bytes(entry[4:8], "little")
 
 
-def _pe_signer(fh, size: int) -> Optional[Dict[str, Any]]:
+def _pe_signer(fh, size: int) -> dict[str, Any] | None:
     """Subject CN / O of the Authenticode signer certificate, from the open file."""
     off, length = _pe_security_directory(fh, size)
     if not off or length < 8 or length > _SIG_MAX or off + length > size:
@@ -355,7 +355,7 @@ def _pe_signer(fh, size: int) -> Optional[Dict[str, Any]]:
     return {"format": "PE", **subject, "verified": False}
 
 
-def _tlv(data: bytes, pos: int) -> Tuple[int, int, int]:
+def _tlv(data: bytes, pos: int) -> tuple[int, int, int]:
     """(tag, start of value, end of value) of the DER element at `pos`; raises ValueError."""
     if pos + 2 > len(data):
         raise ValueError("truncated")
@@ -377,7 +377,7 @@ def _tlv(data: bytes, pos: int) -> Tuple[int, int, int]:
     return tag, pos, pos + length
 
 
-def _children(data: bytes, start: int, end: int) -> List[Tuple[int, int, int, int]]:
+def _children(data: bytes, start: int, end: int) -> list[tuple[int, int, int, int]]:
     """(tag, element start, value start, value end) of each element in data[start:end]."""
     out = []
     pos = start
@@ -390,7 +390,7 @@ def _children(data: bytes, start: int, end: int) -> List[Tuple[int, int, int, in
     return out
 
 
-def _pkcs7_signer_subject(der: bytes) -> Dict[str, str]:
+def _pkcs7_signer_subject(der: bytes) -> dict[str, str]:
     try:
         tag, vs, ve = _tlv(der, 0)                       # ContentInfo
         ci = _children(der, vs, ve)
@@ -432,8 +432,8 @@ def _pkcs7_signer_subject(der: bytes) -> Dict[str, str]:
     return {}
 
 
-def _name_fields(der: bytes, start: int, end: int) -> Dict[str, str]:
-    out: Dict[str, str] = {}
+def _name_fields(der: bytes, start: int, end: int) -> dict[str, str]:
+    out: dict[str, str] = {}
     for _t, _s, rvs, rve in _children(der, start, end):          # RDN SETs
         for _t2, _s2, avs, ave in _children(der, rvs, rve):      # AttributeTypeAndValue
             pair = _children(der, avs, ave)
@@ -452,14 +452,14 @@ def _name_fields(der: bytes, start: int, end: int) -> Dict[str, str]:
     return out
 
 
-def card_identity(path: str) -> Dict[str, Any]:
+def card_identity(path: str) -> dict[str, Any]:
     """What the approval card shows: {"sha256"} or {"too_large": True, "size"}, and "signing"
     when the file carries one. Signing fields have control and format characters masked; the
     card labels them as read from the file and not verified."""
     ident = identify(path)
     if not ident:
         return {}
-    out: Dict[str, Any] = ({"sha256": ident["sha256"]} if ident.get("sha256")
+    out: dict[str, Any] = ({"sha256": ident["sha256"]} if ident.get("sha256")
                            else {"too_large": True, "size": ident.get("size", 0)})
     if ident.get("signing"):
         out["signing"] = {k: v for k, v in ident["signing"].items()

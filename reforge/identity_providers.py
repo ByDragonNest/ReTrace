@@ -23,7 +23,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from .identity import ANONYMOUS, LOCAL_OPERATOR, Principal, parse_roles
 
@@ -93,8 +93,8 @@ JWKS_CACHE_MAX = 8
 
 _cache_lock = threading.Lock()
 _discovery_lock = threading.Lock()
-_key_sets: "OrderedDict[Tuple[str, str], _IssuerKeys]" = OrderedDict()
-_discovered: Dict[str, Tuple[float, str, str]] = {}     # issuer -> (monotonic, url, error)
+_key_sets: OrderedDict[tuple[str, str], _IssuerKeys] = OrderedDict()
+_discovered: dict[str, tuple[float, str, str]] = {}     # issuer -> (monotonic, url, error)
 
 
 def _now() -> float:
@@ -273,7 +273,7 @@ def _check_explicit_jwks_url(url: str) -> None:
         raise IdentityProviderUnavailable(f"oidc_jwks_url {problem} on a shared install")
 
 
-def _cached_discovery(issuer: str) -> Optional[str]:
+def _cached_discovery(issuer: str) -> str | None:
     with _cache_lock:
         hit = _discovered.get(issuer)
     if hit:
@@ -348,8 +348,8 @@ def _looks_like_a_jwt(token: str) -> bool:
 def validate_bearer(token: str, *, issuer: str, audience: str,
                     jwks_url: str = "", require_audience: bool = True,
                     strict: bool = True,
-                    allow_fetch: Optional[bool] = None,
-                    jwks_ttl_s: Any = None) -> Dict[str, Any]:
+                    allow_fetch: bool | None = None,
+                    jwks_ttl_s: Any = None) -> dict[str, Any]:
     """Verify a JWT's signature, issuer, audience and expiry. Returns its claims.
 
     Everything here is a hard failure. A token that cannot be verified is not a token with fewer
@@ -416,8 +416,8 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
     return claims
 
 
-def principal_from_claims(claims: Dict[str, Any], *, roles_claim: str = "roles",
-                          role_map: Optional[Dict[str, str]] = None,
+def principal_from_claims(claims: dict[str, Any], *, roles_claim: str = "roles",
+                          role_map: dict[str, str] | None = None,
                           default_role: str = "") -> Principal:
     """Map verified claims onto a Principal.
 
@@ -432,7 +432,7 @@ def principal_from_claims(claims: Dict[str, Any], *, roles_claim: str = "roles",
             node = (node or {}).get(part) if isinstance(node, dict) else None
         raw = node
 
-    values: List[str] = []
+    values: list[str] = []
     if isinstance(raw, str):
         values = [raw]
     elif isinstance(raw, (list, tuple)):
@@ -501,7 +501,7 @@ def resolve(request, cfg) -> Principal:
 # --------------------------------------------------------------------------- off the event loop
 #: False while `resolve_async` tries the cache on the event loop (a context variable, so the
 #: signature of `resolve` stays `(request, cfg)` and concurrent requests do not share it).
-_fetch_allowed: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+_fetch_allowed: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "reforge_oidc_fetch_allowed", default=True)
 
 
@@ -531,7 +531,7 @@ class _FetchSlots:
             self.in_use -= 1
 
 
-_slots: Optional[_FetchSlots] = None
+_slots: _FetchSlots | None = None
 
 
 def _fetch_limiter() -> _FetchSlots:

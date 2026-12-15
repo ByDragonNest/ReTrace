@@ -48,9 +48,10 @@ import hashlib
 import random
 import re
 import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any
 
 #: The text ReTrace's host reads for an MCP result with no content (`MCPHost._flatten`).
 from reforge.evidence import NO_OUTPUT
@@ -71,9 +72,9 @@ class FormatError(ValueError):
 
 
 # --------------------------------------------------------------------------- the bridge's constants
-def _constants(path: Path, names: Sequence[str]) -> Dict[str, Any]:
+def _constants(path: Path, names: Sequence[str]) -> dict[str, Any]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    found: Dict[str, Any] = {}
+    found: dict[str, Any] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for t in node.targets:
@@ -86,7 +87,7 @@ def _constants(path: Path, names: Sequence[str]) -> Dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
-def constants() -> Dict[str, Any]:
+def constants() -> dict[str, Any]:
     """OUTPUT_CAP, _CALLERS_MARKER_ROOM, _MIN_CODE_SHOWN, CALLERS_RULE and decompile_callers'
     default `limit` (CALLERS_LIMIT) of the bridge, NAME_CAP of the contract and the truncation
     MARKER of servers/_out.py, read from their source."""
@@ -130,7 +131,7 @@ def is_hidden(ch: str) -> bool:
     return unicodedata.category(ch) in _HIDDEN
 
 
-def one_line(value: Any, cap: Optional[int] = None) -> str:
+def one_line(value: Any, cap: int | None = None) -> str:
     text = str(value)
     if cap is not None and len(text) > cap:
         text = text[:cap] + "\u2026"
@@ -168,7 +169,7 @@ def untrusted_text(value: Any) -> str:
     return "".join(out)
 
 
-def _body(value: Any, limit: Optional[int], keep: str):
+def _body(value: Any, limit: int | None, keep: str):
     raw = str(value)
     total = len(raw)
     head_kept = keep == "head"
@@ -187,7 +188,7 @@ def fence_for(body: str) -> str:
     return "`" * max(3, max((len(run) for run in _BACKTICKS.findall(body)), default=0) + 1)
 
 
-def fence(value: Any, limit: Optional[int] = None, *, lang: str = "text",
+def fence(value: Any, limit: int | None = None, *, lang: str = "text",
           keep: str = "tail") -> str:
     """`_contract.fence`: the compact frame."""
     body, _shown, _total = _body(value, limit, keep)
@@ -203,7 +204,7 @@ def _visible(line: str) -> str:
     return "".join(f"\\u{ord(ch):04x}" if ch != "\t" and is_hidden(ch) else ch for ch in line)
 
 
-def _v1_lines(text: str) -> List[str]:
+def _v1_lines(text: str) -> list[str]:
     lines = (text or "").split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -219,12 +220,12 @@ def plugin_code(reply: str, *, by: str) -> str:
 
 
 # --------------------------------------------------------------------------- the bridge
-def _code_block(code: str, room: Optional[int] = None) -> str:
+def _code_block(code: str, room: int | None = None) -> str:
     limit = room if room is not None and len(code) > room else None
     return fence(code, limit, lang="c", keep="head")
 
 
-def _fit_block(code: str, budget: int) -> Tuple[Optional[str], int]:
+def _fit_block(code: str, budget: int) -> tuple[str | None, int]:
     least = constants()["_MIN_CODE_SHOWN"]
     block = _code_block(code)
     if len(block) <= budget:
@@ -273,7 +274,7 @@ def decompiled(reply: str, *, by: str = "name") -> str:
                         _HINT_BY_NAME if by == "name" else _HINT_BY_ADDRESS)
 
 
-def _more(start: int, shown: int, total: Optional[int], unit: str) -> str:
+def _more(start: int, shown: int, total: int | None, unit: str) -> str:
     marker = constants()["MARKER"]
     nxt = start + shown
     span = f"{start + 1}-{nxt}"
@@ -282,8 +283,8 @@ def _more(start: int, shown: int, total: Optional[int], unit: str) -> str:
     return f"{marker}showing {span} of {int(total)} {unit}; call again with offset={nxt})"
 
 
-def callers(name: str, sites: Sequence[Tuple[str, str]], code_at: Mapping[str, str], *,
-            tags: TagSource, limit: Optional[int] = None, offset: int = 0,
+def callers(name: str, sites: Sequence[tuple[str, str]], code_at: Mapping[str, str], *,
+            tags: TagSource, limit: int | None = None, offset: int = 0,
             complete: bool = True, skipped: int = 0) -> str:
     """What `decompile_callers(name, limit, offset)` answers in compact mode. `sites`: the call
     sites as the bridge keeps them from the plugin's references, in order, one per calling
@@ -343,7 +344,7 @@ def callers(name: str, sites: Sequence[Tuple[str, str]], code_at: Mapping[str, s
 #: is the plugin reply `tests/test_ghidra_bridge.py` pins (written from the plugin source). The
 #: two empty replies are `ASSUMED_MISSES`. decompile_callers asks function_xrefs; string_uses
 #: asks strings with the substring as the plugin's filter.
-PLUGIN_MISS: Dict[str, Tuple[str, str]] = {
+PLUGIN_MISS: dict[str, tuple[str, str]] = {
     "ghidra__decompile_function": ("decompile", "Function not found"),
     "ghidra__decompile_function_by_address": (
         "decompile_function", "No function found at or containing address {address}"),
@@ -377,11 +378,11 @@ _PAGES = {"ghidra__get_xrefs_to": {"limit": (1, 500), "offset": (0, 10_000_000)}
           "ghidra__string_uses": {"limit": (1, 100), "offset": (0, 10_000_000)}}
 
 
-def _source_values(path: Path) -> Dict[str, Any]:
+def _source_values(path: Path) -> dict[str, Any]:
     """The module-level assignments of `path` that are literals, or literals built from string
     names, frozensets, tuples and dicts of them (the bridge's failure and hint tables)."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    names: Dict[str, Any] = {}
+    names: dict[str, Any] = {}
 
     def value(node: ast.AST) -> Any:
         if isinstance(node, ast.Constant):
@@ -429,7 +430,7 @@ def _default_hint(path: Path) -> str:
 
 
 @lru_cache(maxsize=1)
-def failure_tables() -> Dict[str, Any]:
+def failure_tables() -> dict[str, Any]:
     """The bridge's `_V1_FAILURES`, `_V1_HINTS`, `_NO_PROGRAM`, `_v1_failure`'s default hint and
     its ADDRESS_PATTERN, read from its source."""
     found = _source_values(BRIDGE)
@@ -442,7 +443,7 @@ def failure_tables() -> Dict[str, Any]:
             "address": re.compile(found["ADDRESS_PATTERN"])}
 
 
-def v1_failure(endpoint: str, reply: str) -> Optional[str]:
+def v1_failure(endpoint: str, reply: str) -> str | None:
     """`_v1_failure`: the ToolError message the bridge raises when a one-line 1.x reply is one of
     that endpoint's failures, else None."""
     t = failure_tables()
@@ -490,14 +491,14 @@ def miss_argument(tool: str, args: Mapping[str, Any]) -> str:
     return value
 
 
-def plugin_miss(tool: str, args: Mapping[str, Any]) -> Tuple[str, str]:
+def plugin_miss(tool: str, args: Mapping[str, Any]) -> tuple[str, str]:
     """(endpoint, reply) of the 1.x plugin when it has nothing for `args`."""
     value = miss_argument(tool, args)
     endpoint, reply = PLUGIN_MISS[tool]
     return endpoint, reply.replace("{" + _MISS_ARG[tool] + "}", value)
 
 
-def miss(tool: str, args: Mapping[str, Any], *, skipped: int = 0) -> Tuple[str, bool]:
+def miss(tool: str, args: Mapping[str, Any], *, skipped: int = 0) -> tuple[str, bool]:
     """(text, is_error) ReTrace's host reads when `tool` is called with `args` and Ghidra has
     nothing for them: no such function, no function at or containing the address, no
     references, no match. The 1.x plugin's reply (`PLUGIN_MISS`) goes through the bridge as the
@@ -967,7 +968,7 @@ _HEADING = re.compile(r"^## Caller (.+) \(call site ([^()\s]+)\) \[t:([0-9a-f]{8
 _MORE_TOTAL = re.compile("^\u2026" r"\(truncated: showing (\d+)-(\d+)(?: of (\d+))? calling functions; ")
 
 
-def read_decompiled(text: str) -> Optional[str]:
+def read_decompiled(text: str) -> str | None:
     """The code of a compact decompile answer (the fence's content), or None when `text` is not
     one whole fenced block. A cut answer (a marker after the block) is not read back."""
     lines = str(text).rstrip("\n").split("\n")
@@ -982,7 +983,7 @@ def read_decompiled(text: str) -> Optional[str]:
     return "\n".join(body)
 
 
-def read_callers(text: str) -> Optional[Dict[str, Any]]:
+def read_callers(text: str) -> dict[str, Any] | None:
     """{name, callers: [(address, function, code, tag)], total, more} of a compact callers
     answer, or None when `text` is not one. Strict: every line is accounted for."""
     rule = constants()["CALLERS_RULE"]
@@ -997,7 +998,7 @@ def read_callers(text: str) -> Optional[Dict[str, Any]]:
             return None
         more, total = True, int(m.group(3)) if m.group(3) else None
         i += 2
-    found: List[Tuple[str, str, str, str]] = []
+    found: list[tuple[str, str, str, str]] = []
     while i < len(lines):
         h = _HEADING.match(lines[i])
         if not h or i + 1 >= len(lines):
@@ -1032,7 +1033,7 @@ class _Replay:
 
 
 def reshape(tool: str, args: Mapping[str, Any], text: str,
-            tags: Optional[TagSource] = None) -> Optional[str]:
+            tags: TagSource | None = None) -> str | None:
     """The bridge's answer rebuilt from what `text` holds (its code, its callers and their tags),
     or None when `text` is not in the bridge's compact shape at all. Equal to `text` exactly
     when the taped answer is shaped the way the bridge shapes it. `tags`: draw the callers'
@@ -1069,13 +1070,13 @@ def retagged(args: Mapping[str, Any], text: str, tags: TagSource) -> str:
     return again + "\n" if text.endswith("\n") and not again.endswith("\n") else again
 
 
-def parse_xrefs(name: str, text: str) -> Tuple[List[Tuple[str, str]], int]:
+def parse_xrefs(name: str, text: str) -> tuple[list[tuple[str, str]], int]:
     """(call sites, skipped) decompile_callers keeps of `name` from the reference lines in
     `text` (the bridge's loop over `parse_ref_line`): the sites in order, CALL/JUMP references
     only, not the function's own thunk, the first site of each calling function (or address,
     when no function holds it); `skipped` counts the references it left out as not a call or
     the own thunk (a repeated caller is not counted)."""
-    sites: List[Tuple[str, str]] = []
+    sites: list[tuple[str, str]] = []
     skipped = 0
     seen = set()
     for line in _v1_lines(str(text)):

@@ -44,10 +44,13 @@ from __future__ import annotations
 import re
 import time
 import unicodedata
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from collections.abc import Iterable, Mapping
+from typing import Any
 
-from . import adapter, llm_safety, schema as _schema, status as st
 from .. import evidence as _ev
+from . import adapter, llm_safety
+from . import schema as _schema
+from . import status as st
 
 #: Bumped when the stored shape changes in a way a reader must know about.
 SCHEMA_VERSION = 1
@@ -106,7 +109,7 @@ def normalise_cwe(value: Any) -> Any:
     survive, so a newline and a forged report section after the id do not (W1-4 review S2).
     """
     items = list(value) if isinstance(value, (list, tuple)) else [value]
-    ids: List[str] = []
+    ids: list[str] = []
     for item in items:
         if not isinstance(item, (str, int)) or isinstance(item, bool):
             continue
@@ -126,7 +129,7 @@ _CVSS_BASE = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
 _MAX_RATIONALE = 300
 
 
-def cvss_rationale(value: Any) -> Tuple[Dict[str, str], List[str]]:
+def cvss_rationale(value: Any) -> tuple[dict[str, str], list[str]]:
     """`cvss_rationale` as stored: `{metric: one short line}` for the eight base metrics only.
 
     Each value is one line without control characters, clipped to _MAX_RATIONALE characters (the
@@ -138,8 +141,8 @@ def cvss_rationale(value: Any) -> Tuple[Dict[str, str], List[str]]:
         return {}, []
     if not isinstance(value, Mapping):
         return {}, ["dropped cvss_rationale: expected a mapping of CVSS base metric to text"]
-    out: Dict[str, str] = {}
-    notes: List[str] = []
+    out: dict[str, str] = {}
+    notes: list[str] = []
     for key, text in value.items():
         # ASCII only: "ſ".upper() is "S".
         metric = key.strip().upper() if isinstance(key, str) and key.isascii() else ""
@@ -178,7 +181,7 @@ def _stated_source(origin: str, tool: str) -> str:
     return "analyzer"
 
 
-def stated_cvss(value: Any) -> Tuple[str, str]:
+def stated_cvss(value: Any) -> tuple[str, str]:
     """The writer's `cvss_vector` as stored: (text, note).
 
     The canonical vector when it parses (`engine.cvss`), otherwise the text one-lined, stripped
@@ -237,10 +240,10 @@ def _clip_text(value: str, limit: int) -> str:
     return value[:limit - 1].rstrip() + "…"
 
 
-def _cap_free_text(merged: Dict[str, Any]) -> List[str]:
+def _cap_free_text(merged: dict[str, Any]) -> list[str]:
     """Clip the free-text fields a writer can fill without bound, so no field can make the
     report or its export slow (the review's 60 KB `evidence` field). Returns the notes."""
-    notes: List[str] = []
+    notes: list[str] = []
     loc = merged.get("location")
     if isinstance(loc, str) and len(loc) > _MAX_LOCATION:
         merged["location"] = _clip_text(loc, _MAX_LOCATION)
@@ -292,7 +295,7 @@ class EvidenceRequired(FindingRejected):
         super().__init__(reason, "evidence_refs")
 
 
-def validate(candidate: Any) -> Dict[str, Any]:
+def validate(candidate: Any) -> dict[str, Any]:
     """Structural validation. Raises FindingRejected; never repairs.
 
     Deliberately narrow: this checks that the record is *a finding*, not that its content is
@@ -348,7 +351,7 @@ def _present(value: Any) -> bool:
     return value not in (None, "", [], {}, False, 0)
 
 
-def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+def strip_proof_fields(candidate: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Remove what an untrusted candidate asserts about its own proof. Returns (clean, notes).
 
     Stripped: `evidence_bundle` keys other than the ones that can only lower the ceiling,
@@ -357,7 +360,7 @@ def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[
     which the caller records in `blocked_enrichment`.
     """
     out = dict(candidate)
-    notes: List[str] = []
+    notes: list[str] = []
 
     def note(name: str) -> None:
         notes.append(f"stripped self-asserted proof field '{name}' "
@@ -428,8 +431,8 @@ def _engine_gap(value: Any) -> bool:
     return text in exact
 
 
-def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, Any]]]
-               ) -> Dict[str, Any]:
+def provenance(refs: Iterable[Any], known: Mapping[str, Mapping[str, Any]] | None
+               ) -> dict[str, Any]:
     """What the cited evidence records prove, read from the records alone.
 
     `tool_refs`: cited ids resolving to a tool's output (not `llm`, not `user`, not an echo
@@ -438,8 +441,8 @@ def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, An
     (`grounding.runtime_relevant`); it never removes runtime proof here (W25-5 fix round 1).
     """
     known = known or {}
-    tool_refs: List[str] = []
-    runtime_refs: List[str] = []
+    tool_refs: list[str] = []
+    runtime_refs: list[str] = []
     for ref in refs or []:
         rec = known.get(str(ref))
         if rec is None or not _ev.is_tool_record(rec):
@@ -451,9 +454,9 @@ def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, An
             "tool_refs": tool_refs, "host_runtime_refs": runtime_refs}
 
 
-def identity_bound(prov: Optional[Dict[str, Any]],
-                   known: Optional[Mapping[str, Mapping[str, Any]]],
-                   grounding: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+def identity_bound(prov: dict[str, Any] | None,
+                   known: Mapping[str, Mapping[str, Any]] | None,
+                   grounding: Any | None = None) -> dict[str, Any] | None:
     """`prov` without the host runtime records that ran another program (batch 18, P1-1).
 
     A cited host runtime record whose host-computed identity (`evidence.runtime_identity`: the
@@ -484,12 +487,12 @@ def identity_bound(prov: Optional[Dict[str, Any]],
             "other_image_refs": other}
 
 
-def _evidence_gap(cited: List[str], unresolved: List[str],
-                  known: Optional[Mapping[str, Mapping[str, Any]]]) -> str:
+def _evidence_gap(cited: list[str], unresolved: list[str],
+                  known: Mapping[str, Mapping[str, Any]] | None) -> str:
     """Name what is missing for a CONFIRMED claim, in words a model can act on."""
     if not cited and not unresolved:
         return "it cites no evidence id"
-    parts: List[str] = []
+    parts: list[str] = []
     if unresolved:
         parts.append("evidence ids not found: " + ", ".join(unresolved))
     not_tool = [r for r in cited if r not in unresolved]
@@ -509,7 +512,7 @@ def _origin_of(f: Mapping[str, Any]) -> str:
     return origin if origin in ORIGINS else ORIGIN_HUMAN
 
 
-def _owner(origin: str, prior_origin: Optional[str]) -> str:
+def _owner(origin: str, prior_origin: str | None) -> str:
     """Who owns the finding after this write.
 
     The model never takes ownership of a finding it did not create (ADR 0007 §4); an analyst's
@@ -526,9 +529,9 @@ def _owner(origin: str, prior_origin: Optional[str]) -> str:
 
 
 def _model_dispute(prior: Mapping[str, Any], candidate: Mapping[str, Any], tool: str,
-                   refs: List[str]) -> Optional[Dict[str, Any]]:
+                   refs: list[str]) -> dict[str, Any] | None:
     """The status/severity change a model proposed on a finding it does not own, or None."""
-    changes: Dict[str, Any] = {}
+    changes: dict[str, Any] = {}
     want_status = candidate.get("status")
     if want_status not in (None, "") and st.normalize(want_status) != st.normalize(prior.get("status")):
         changes["status"] = st.normalize(want_status)
@@ -560,7 +563,7 @@ _VERDICT_FIELDS = (
 
 
 def _foreign_write(prior: Mapping[str, Any], candidate: Mapping[str, Any]
-                   ) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
+                   ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
     """A model's write on a finding it does not own. Returns (record, blocked, enrichment).
 
     The record is the prior, unchanged. ALL of the model's prose (`description`, `impact`,
@@ -573,8 +576,8 @@ def _foreign_write(prior: Mapping[str, Any], candidate: Mapping[str, Any]
     too, never silently dropped.
     """
     record = dict(prior)
-    blocked: List[str] = []
-    enrichment: Dict[str, Any] = {}
+    blocked: list[str] = []
+    enrichment: dict[str, Any] = {}
     for key, value in candidate.items():
         if value in (None, "", [], {}) or key in ("title", "location", "dispute_reason"):
             continue
@@ -590,15 +593,15 @@ def _foreign_write(prior: Mapping[str, Any], candidate: Mapping[str, Any]
 
 
 def _reviewed_enrichment(enrichment: Mapping[str, Any], refs: Iterable[Any]
-                         ) -> Tuple[Dict[str, Any], List[str]]:
+                         ) -> tuple[dict[str, Any], list[str]]:
     """The unsupported-claim filter `sanitize_enrichment` applies to descriptions, applied to
     every text the model leaves beside a finding. Returns (kept text, the fields the filter
     removed a sentence from, or dropped entirely)."""
     from . import claims as cl
 
     known = {str(r) for r in refs or []}
-    out: Dict[str, Any] = {}
-    filtered: List[str] = []
+    out: dict[str, Any] = {}
+    filtered: list[str] = []
     for key, value in enrichment.items():
         if isinstance(value, str):
             review = cl.review(value, known)
@@ -611,16 +614,16 @@ def _reviewed_enrichment(enrichment: Mapping[str, Any], refs: Iterable[Any]
     return out, filtered
 
 
-def _trim_history(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _trim_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """At most _HISTORY_MAX entries, and the creator's entry is never evicted."""
     if len(history) <= _HISTORY_MAX:
         return history
     return [history[0]] + history[-(_HISTORY_MAX - 1):]
 
 
-def _provenance_cap(declared: str, prov: Mapping[str, Any], unresolved: List[str],
-                    known: Optional[Mapping[str, Mapping[str, Any]]], refs: List[Any]
-                    ) -> Tuple[str, str]:
+def _provenance_cap(declared: str, prov: Mapping[str, Any], unresolved: list[str],
+                    known: Mapping[str, Mapping[str, Any]] | None, refs: list[Any]
+                    ) -> tuple[str, str]:
     """Rules 2-3 as a cap, for a status the model's authority would otherwise keep.
 
     Returns (status, note); the note is empty when the status stands.
@@ -643,15 +646,15 @@ def _provenance_cap(declared: str, prov: Mapping[str, Any], unresolved: List[str
     return declared, ""
 
 
-def admit(candidate: Dict[str, Any], *, origin: str,
-          prior: Optional[Dict[str, Any]] = None,
+def admit(candidate: dict[str, Any], *, origin: str,
+          prior: dict[str, Any] | None = None,
           binary_sha256: str = "",
           tool: str = "", tool_version: str = "",
-          known_evidence: Optional[_ev.EvidenceStore] = None,
+          known_evidence: _ev.EvidenceStore | None = None,
           unbacked_confirmation: str = "refuse",
-          grounding: Optional[Any] = None,
+          grounding: Any | None = None,
           keep_owner: bool = False,
-          close_dispute: bool = True) -> Tuple[Dict[str, Any], List[str]]:
+          close_dispute: bool = True) -> tuple[dict[str, Any], list[str]]:
     """Validate, sanitise, gate and stamp a finding. Returns (admitted, rejected_changes).
 
     `prior` is the existing finding being updated, if any. `known_evidence` is the session's
@@ -684,7 +687,7 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                               "origin")
 
     merged = validate(candidate)
-    rejected: List[str] = []
+    rejected: list[str] = []
     # Normalised, not refused (W1-4 review): a title or location is one line without control
     # characters, so it cannot open a heading, a section or a table row wherever it is quoted;
     # a CWE is stored as the ids it names, upper case. Each change is reported.
@@ -733,7 +736,7 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
     # Facts stay verified (ADR 0006 §2), now in both authority modes: a cited id must exist.
     known = _ev.index(known_evidence)
-    unresolved: List[str] = []
+    unresolved: list[str] = []
     if known is not None and merged.get("evidence_refs") is not None:
         refs = list(dict.fromkeys(str(r) for r in merged.get("evidence_refs") or []))
         unresolved = [r for r in refs if r not in known]
@@ -769,11 +772,11 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                         "supplies is not scored under deterministic authority")
 
     prose_only = prior is not None and origin == ORIGIN_LLM and not llm_authority
-    enrichment: Dict[str, Any] = {}
+    enrichment: dict[str, Any] = {}
     #: Model-text fields this write supplied (their filter mark is decided again) and those the
     #: claim filter removed something from (FILTERED_FIELD).
-    rewritten: List[str] = []
-    filtered_now: List[str] = []
+    rewritten: list[str] = []
+    filtered_now: list[str] = []
     if prior is not None:
         if held:
             merged = dict(prior)
@@ -972,8 +975,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
 
 def engine_review(finding: Mapping[str, Any], *,
-                  known_evidence: Optional[_ev.EvidenceStore] = None,
-                  grounding: Optional[Any] = None) -> Dict[str, Any]:
+                  known_evidence: _ev.EvidenceStore | None = None,
+                  grounding: Any | None = None) -> dict[str, Any]:
     """The engine's verdict on a stored finding, recomputed from the evidence it cites.
 
     The same computation admission stores as `deterministic_review` (ADR 0007 §6): ids are
@@ -1012,8 +1015,8 @@ def engine_review(finding: Mapping[str, Any], *,
 
 
 def engine_view(findings: Iterable[Mapping[str, Any]], *,
-                known_evidence: Optional[_ev.EvidenceStore] = None,
-                binary_sha256: str = "", grounding: Optional[Any] = None) -> List[Dict[str, Any]]:
+                known_evidence: _ev.EvidenceStore | None = None,
+                binary_sha256: str = "", grounding: Any | None = None) -> list[dict[str, Any]]:
     """`engine_review` over every finding, then deduplication: the report's view (ADR 0007 §6)."""
     from . import dedup
 
@@ -1054,16 +1057,16 @@ def _reviewer(reviewer: str) -> str:
 
 
 def _decision_entry(decision: str, reason: str, by: str, ts: float,
-                    **extra: Any) -> Dict[str, Any]:
+                    **extra: Any) -> dict[str, Any]:
     return {"origin": ORIGIN_HUMAN, "action": _REVIEW_ACTION.get(decision, decision), "ts": ts,
             "tool": f"analyst:{by}", "reason": reason, **extra}
 
 
-def review_finding(finding: Dict[str, Any], *, decision: str, reason: str, reviewer: str = "",
+def review_finding(finding: dict[str, Any], *, decision: str, reason: str, reviewer: str = "",
                    reviewer_name: str = "",
-                   known_evidence: Optional[_ev.EvidenceStore] = None,
-                   binary_sha256: str = "", grounding: Optional[Any] = None
-                   ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                   known_evidence: _ev.EvidenceStore | None = None,
+                   binary_sha256: str = "", grounding: Any | None = None
+                   ) -> tuple[dict[str, Any], dict[str, Any]]:
     """An analyst's decision on a stored finding (ADR 0007 §5, W3-2). Returns (record, outcome).
 
     - `accept`: the analyst agrees with the verdict as it stands (any status, a rejection
@@ -1137,7 +1140,7 @@ def pre_rejection_status(f: Mapping[str, Any]) -> str:
     return ""
 
 
-def _carry_pre_rejection(review: Dict[str, Any], before: Mapping[str, Any]) -> None:
+def _carry_pre_rejection(review: dict[str, Any], before: Mapping[str, Any]) -> None:
     """Record, on a decision that leaves the finding REJECTED, the status it had before it was
     rejected: the status just replaced, or the one carried by the earlier decision when it was
     already REJECTED (reject again, confirm a rejection, apply a dispute to REJECTED). Reopen
@@ -1151,7 +1154,7 @@ def _carry_pre_rejection(review: Dict[str, Any], before: Mapping[str, Any]) -> N
 
 
 def _outcome(decision: str, before: str, requested: str,
-             record: Mapping[str, Any]) -> Dict[str, Any]:
+             record: Mapping[str, Any]) -> dict[str, Any]:
     stored = st.normalize(record.get("status"))
     out = {"decision": decision, "previous_status": before, "requested_status": requested,
            "status": stored, "capped": stored != requested}
@@ -1163,11 +1166,11 @@ def _outcome(decision: str, before: str, requested: str,
     return out
 
 
-def apply_model_dispute(finding: Dict[str, Any], *, reason: str, reviewer: str = "",
+def apply_model_dispute(finding: dict[str, Any], *, reason: str, reviewer: str = "",
                         reviewer_name: str = "",
-                        known_evidence: Optional[_ev.EvidenceStore] = None,
-                        binary_sha256: str = "", grounding: Optional[Any] = None
-                        ) -> Dict[str, Any]:
+                        known_evidence: _ev.EvidenceStore | None = None,
+                        binary_sha256: str = "", grounding: Any | None = None
+                        ) -> dict[str, Any]:
     """Apply a pending `model_dispute` as an analyst decision (ADR 0007 §4-5).
 
     The caller must hold `finding:review` (checked at the route). The change is admitted with
@@ -1203,11 +1206,11 @@ def apply_model_dispute(finding: Dict[str, Any], *, reason: str, reviewer: str =
     return admitted
 
 
-def uncite_evidence(finding: Dict[str, Any], *, evidence_ids: Iterable[Any], reason: str,
+def uncite_evidence(finding: dict[str, Any], *, evidence_ids: Iterable[Any], reason: str,
                     reviewer: str = "",
-                    known_evidence: Optional[_ev.EvidenceStore] = None,
-                    binary_sha256: str = "", grounding: Optional[Any] = None
-                    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                    known_evidence: _ev.EvidenceStore | None = None,
+                    binary_sha256: str = "", grounding: Any | None = None
+                    ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Remove evidence ids an analyst finds wrongly cited (R1-11). Returns (record, outcome).
 
     Evidence ids otherwise only accumulate (`admit`). The finding is re-derived without them
@@ -1244,11 +1247,11 @@ def uncite_evidence(finding: Dict[str, Any], *, evidence_ids: Iterable[Any], rea
     return admitted, _outcome("uncite", before, before, admitted)
 
 
-def recite_evidence(finding: Dict[str, Any], *, evidence_ids: Iterable[Any], reason: str,
+def recite_evidence(finding: dict[str, Any], *, evidence_ids: Iterable[Any], reason: str,
                     reviewer: str = "",
-                    known_evidence: Optional[_ev.EvidenceStore] = None,
-                    binary_sha256: str = "", grounding: Optional[Any] = None
-                    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                    known_evidence: _ev.EvidenceStore | None = None,
+                    binary_sha256: str = "", grounding: Any | None = None
+                    ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Undo `uncite_evidence`: cite again ids an analyst removed from this finding. Only ids in
     `analyst_uncited` can be named; the finding is re-derived with them under its owner's
     rules, and they leave `analyst_uncited`. Like `uncite`, it decides nothing about the
@@ -1283,7 +1286,7 @@ def recite_evidence(finding: Dict[str, Any], *, evidence_ids: Iterable[Any], rea
     return admitted, _outcome("recite", before, before, admitted)
 
 
-def _withhold_model_cvss(f: Dict[str, Any]) -> None:
+def _withhold_model_cvss(f: dict[str, Any]) -> None:
     """Under deterministic authority a model-owned finding carries no CVSS score or vector,
     whatever its metrics cite: the model's (or a bridge harness's) CVSS is never the finding's
     in that mode. `cvss_justified` stays as the engine's per-metric reading, for review."""
@@ -1300,13 +1303,13 @@ def _llm_has_authority() -> bool:
         return True
 
 
-def is_admitted(finding: Dict[str, Any]) -> bool:
+def is_admitted(finding: dict[str, Any]) -> bool:
     """True when a stored finding already carries the current admission stamp."""
     return finding.get("schema_version") == SCHEMA_VERSION and bool(finding.get("origin"))
 
 
-def admit_legacy(finding: Dict[str, Any], *, binary_sha256: str = "",
-                 known_evidence: Optional[_ev.EvidenceStore] = None) -> Dict[str, Any]:
+def admit_legacy(finding: dict[str, Any], *, binary_sha256: str = "",
+                 known_evidence: _ev.EvidenceStore | None = None) -> dict[str, Any]:
     """Bring a finding stored before write-time admission up to the canonical shape.
 
     Used when loading an existing project. Best-effort by design: a legacy record that cannot be

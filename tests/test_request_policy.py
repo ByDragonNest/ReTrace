@@ -27,6 +27,7 @@ from reforge.workspace import UnsafePathError
 @pytest.fixture()
 def client():
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     with TestClient(app) as c:
         c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})

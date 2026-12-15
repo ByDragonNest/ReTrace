@@ -34,7 +34,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # --------------------------------------------------------------------------- correlation
 _correlation: contextvars.ContextVar[str] = contextvars.ContextVar("correlation_id", default="")
@@ -55,7 +55,7 @@ def set_context(*, correlation_id: str = "", actor: str = "", project: str = "")
         _project.set(project)
 
 
-def context() -> Dict[str, str]:
+def context() -> dict[str, str]:
     return {"correlation_id": _correlation.get(), "actor": _actor.get(),
             "project": _project.get()}
 
@@ -143,7 +143,7 @@ class Histogram:
     help: str = ""
     count: int = 0
     total: float = 0.0
-    samples: List[float] = field(default_factory=list)
+    samples: list[float] = field(default_factory=list)
     max_samples: int = 2048
 
     def observe(self, value: float) -> None:
@@ -174,13 +174,13 @@ class Metrics:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._counters: Dict[str, float] = {}
-        self._help: Dict[str, str] = {}
-        self._histograms: Dict[str, Histogram] = {}
+        self._counters: dict[str, float] = {}
+        self._help: dict[str, str] = {}
+        self._histograms: dict[str, Histogram] = {}
         self.started_at = time.time()
 
     @staticmethod
-    def _key(name: str, labels: Optional[Dict[str, str]]) -> str:
+    def _key(name: str, labels: dict[str, str] | None) -> str:
         if not labels:
             return name
         rendered = ",".join(f'{k}="{v}"' for k, v in sorted(labels.items()))
@@ -204,7 +204,7 @@ class Metrics:
             if help:
                 self._help.setdefault(name, help)
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "uptime_seconds": round(time.time() - self.started_at, 1),
@@ -220,7 +220,7 @@ class Metrics:
 
     def prometheus(self) -> str:
         """Prometheus text exposition. The same numbers scrape into a backend when one exists."""
-        lines: List[str] = []
+        lines: list[str] = []
         snap = self.snapshot()
         lines.append("# HELP retrace_uptime_seconds Seconds since this process started.")
         lines.append("# TYPE retrace_uptime_seconds gauge")
@@ -267,7 +267,7 @@ METRICS = Metrics()
 _REFUSALS = ("401", "403", "429")
 
 
-def service_level_indicators() -> Dict[str, Any]:
+def service_level_indicators() -> dict[str, Any]:
     """The four SLIs defined in docs/observability-and-slo.md, computed from live counters.
 
     Reported as `null` rather than a flattering default when there is no traffic: an availability
@@ -300,7 +300,7 @@ def service_level_indicators() -> Dict[str, Any]:
     }
 
 
-def _ratio(counters: Dict[str, float], prefix: str, good_label: str) -> Optional[float]:
+def _ratio(counters: dict[str, float], prefix: str, good_label: str) -> float | None:
     total = sum(v for k, v in counters.items() if k.startswith(prefix))
     good = sum(v for k, v in counters.items() if k.startswith(prefix) and good_label in k)
     return round(good / total, 4) if total else None

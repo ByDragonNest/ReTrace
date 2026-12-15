@@ -85,9 +85,10 @@ import os
 import re
 import sys
 import time as _real_time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any
 
 from .bridge_format import SERVERS
 from .scenario import strict_load
@@ -121,7 +122,7 @@ REGISTERS_X64 = {**{k: str for k in ("cax", "ccx", "cdx", "cbx", "csp", "cbp", "
                                      "eflags", "gs", "fs", "es", "ds", "cs", "ss",
                                      "dr0", "dr1", "dr2", "dr3", "dr6", "dr7")},
                  "flags": _FLAGS, "lastError": _CODE, "lastStatus": _CODE}
-PLUGIN: Dict[str, Any] = {
+PLUGIN: dict[str, Any] = {
     "Is_Debugging": {"isDebugging": bool},
     "IsDebugActive": {"isRunning": bool},
     "RegisterDump": REGISTERS_X64,
@@ -142,7 +143,7 @@ PLUGIN: Dict[str, Any] = {
 
 #: The parts of `PLUGIN` no server docstring or code names: the tapes' assumptions, pinned here so
 #: that widening one is a visible change (`plugin_problems`).
-ASSUMED: Dict[str, Tuple[str, ...]] = {
+ASSUMED: dict[str, tuple[str, ...]] = {
     "Disasm/GetInstructionRange[]": ("address", "instruction", "size"),
     # GetModuleList's docstring says only "modules (list of objects)"; these are the keys its
     # code reads (`name`, `base`, `size`, `entry`, `path`), in a bare list, one of the payload
@@ -165,9 +166,9 @@ _REGISTER_GROUPS = {"r8-r15 on x64": [f"r{i}" for i in range(8, 16)],
                     "flags object": ["flags"]}
 
 
-def _doc_items(doc: str) -> List[Tuple[int, str, str]]:
+def _doc_items(doc: str) -> list[tuple[int, str, str]]:
     """(indent, key, text) of each `- key: text` line of a docstring, continuation lines joined."""
-    items: List[Tuple[int, str, str]] = []
+    items: list[tuple[int, str, str]] = []
     for line in doc.split("\n"):
         m = re.match(r"^(\s*)- (\w+): ?(.*)$", line)
         if m:
@@ -178,15 +179,15 @@ def _doc_items(doc: str) -> List[Tuple[int, str, str]]:
     return items
 
 
-def documented_plugin(server) -> Tuple[Dict[str, List[str]], List[str]]:
+def documented_plugin(server) -> tuple[dict[str, list[str]], list[str]]:
     """({path: [keys in order]}, problems): the plugin's JSON as servers/x64dbg.py documents it
     (the docstrings of the tools that pass a reply through) and reads it (its code). Paths:
     `Endpoint` for the reply's keys, `Endpoint.key[]` for a list's elements. A docstring this
     cannot read is a problem, not a guess."""
     doc = {fn: inspect.getdoc(getattr(server, fn)) or "" for fn in
            ("GetCallStack", "GetThreadList", "StringGetAt", "GetRegisterDump")}
-    out: Dict[str, List[str]] = {}
-    problems: List[str] = []
+    out: dict[str, list[str]] = {}
+    problems: list[str] = []
     for endpoint, fn, nested in (("GetCallStack", "GetCallStack", "entries"),
                                  ("String/GetAt", "StringGetAt", None)):
         items = _doc_items(doc[fn])
@@ -203,7 +204,7 @@ def documented_plugin(server) -> Tuple[Dict[str, List[str]], List[str]]:
     else:
         problems.append("GetThreadList: the thread keys are no longer listed as expected")
     m = re.search(r"register values \((.+?)\)", " ".join(doc["GetRegisterDump"].split()))
-    regs: List[str] = []
+    regs: list[str] = []
     for token in (m.group(1).split(",") if m else []):
         token = token.strip()
         if token in _REGISTER_GROUPS:
@@ -221,7 +222,7 @@ def documented_plugin(server) -> Tuple[Dict[str, List[str]], List[str]]:
     return out, problems
 
 
-def _keys_at(template: Any, path: str) -> Optional[List[str]]:
+def _keys_at(template: Any, path: str) -> list[str] | None:
     node = template
     for part in path.split("."):
         if part.endswith("[]"):
@@ -237,7 +238,7 @@ def _keys_at(template: Any, path: str) -> Optional[List[str]]:
     return list(node) if isinstance(node, dict) else None
 
 
-def plugin_problems(server, plugin: Optional[Dict[str, Any]] = None) -> List[str]:
+def plugin_problems(server, plugin: dict[str, Any] | None = None) -> list[str]:
     """How `plugin` (default `PLUGIN`) differs from the plugin JSON the server documents and
     reads (`documented_plugin`), plus `ASSUMED`. Every key table must EQUAL its source, in
     order: a key added to the tapes' trust root without the server naming it is a problem."""
@@ -275,7 +276,7 @@ def plugin_problems(server, plugin: Optional[Dict[str, Any]] = None) -> List[str
     return problems
 
 
-def conforms(value: Any, template: Any, where: str = "") -> List[str]:
+def conforms(value: Any, template: Any, where: str = "") -> list[str]:
     """What is wrong with `value` as the plugin's reply of shape `template` (empty: nothing).
     A dict must hold exactly the template's keys, in its order."""
     if isinstance(template, dict):
@@ -297,7 +298,7 @@ def endpoint_of(key: str) -> str:
     return key.split("?", 1)[0]
 
 
-def check_world(name: str, world: Dict[str, Any]) -> List[str]:
+def check_world(name: str, world: dict[str, Any]) -> list[str]:
     """Every reply of `world` in the plugin's documented JSON (`PLUGIN`)."""
     problems = []
     for key, reply in world.items():
@@ -322,7 +323,7 @@ class _Clock:
     def sleep(self, seconds: float) -> None:
         self.now += max(0.0, float(seconds))
 
-    def gmtime(self, secs: Optional[float] = None):
+    def gmtime(self, secs: float | None = None):
         return _real_time.gmtime(self.now if secs is None else secs)
 
     def strftime(self, fmt: str, t: Any = None) -> str:
@@ -342,13 +343,13 @@ def load_server():
     return module
 
 
-def _key(endpoint: str, params: Optional[Dict[str, Any]]) -> str:
+def _key(endpoint: str, params: dict[str, Any] | None) -> str:
     if not params:
         return endpoint
     return endpoint + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
 
 
-async def _call(server, tool: str, args: Dict[str, Any]) -> Tuple[str, bool]:
+async def _call(server, tool: str, args: dict[str, Any]) -> tuple[str, bool]:
     from mcp.server.fastmcp.exceptions import ToolError
 
     from reforge.mcp_host import MCPHost
@@ -362,15 +363,15 @@ async def _call(server, tool: str, args: Dict[str, Any]) -> Tuple[str, bool]:
     return MCPHost._flatten(SimpleNamespace(content=list(blocks))), False
 
 
-def generate(server, tool: str, args: Dict[str, Any], world: Dict[str, Any],
-             clock: float) -> Tuple[str, bool]:
+def generate(server, tool: str, args: dict[str, Any], world: dict[str, Any],
+             clock: float) -> tuple[str, bool]:
     """(text, is_error) ReTrace's host reads of `tool` (bare name) called with `args`, the plugin
     answering from `world`, the clock at `clock`. Raises WorldError when the server asked the
     plugin for anything the world does not declare."""
-    asked: List[str] = []
-    missing: List[str] = []
+    asked: list[str] = []
+    missing: list[str] = []
 
-    def bridge(endpoint: str, params: Optional[Dict[str, Any]] = None):
+    def bridge(endpoint: str, params: dict[str, Any] | None = None):
         key = _key(endpoint, params)
         asked.append(key)
         if key in world:
@@ -402,18 +403,18 @@ def generate(server, tool: str, args: Dict[str, Any], world: Dict[str, Any],
 
 
 # --------------------------------------------------------------------------- tapes
-def tape_paths(root: Path = SCENARIOS_DIR) -> List[Path]:
+def tape_paths(root: Path = SCENARIOS_DIR) -> list[Path]:
     return sorted(p for p in root.glob("*/tape.yaml"))
 
 
-def generated_entries(tape: Dict[str, Any]) -> Iterator[Tuple[int, Dict[str, Any]]]:
+def generated_entries(tape: dict[str, Any]) -> Iterator[tuple[int, dict[str, Any]]]:
     """(index in `calls`, entry) of every x64dbg entry the tape generates."""
     for i, e in enumerate(tape.get("calls") or []):
         if str(e.get("tool", "")).startswith(PREFIX) and e.get("x64dbg") is not None:
             yield i, e
 
 
-def spec_of(tape: Dict[str, Any], entry: Dict[str, Any]) -> Tuple[str, Dict[str, Any], Dict]:
+def spec_of(tape: dict[str, Any], entry: dict[str, Any]) -> tuple[str, dict[str, Any], dict]:
     """(bare tool, args, world) an entry's answer is generated from."""
     plugin = tape.get("x64dbg_plugin") or {}
     worlds = plugin.get("worlds") or {}
@@ -427,11 +428,11 @@ def spec_of(tape: Dict[str, Any], entry: Dict[str, Any]) -> Tuple[str, Dict[str,
     return str(entry["tool"])[len(PREFIX):], dict(args), dict(worlds[name])
 
 
-def clock_of(tape: Dict[str, Any]) -> float:
+def clock_of(tape: dict[str, Any]) -> float:
     return float((tape.get("x64dbg_plugin") or {}).get("clock") or 0)
 
 
-def regenerate(tape: Dict[str, Any], server=None) -> Dict[int, Tuple[str, bool]]:
+def regenerate(tape: dict[str, Any], server=None) -> dict[int, tuple[str, bool]]:
     """{index: (text, is_error)} for every generated entry of `tape`."""
     server = server or load_server()
     out = {}
@@ -441,7 +442,7 @@ def regenerate(tape: Dict[str, Any], server=None) -> Dict[int, Tuple[str, bool]]
     return out
 
 
-def drift(tape: Dict[str, Any], server=None) -> List[str]:
+def drift(tape: dict[str, Any], server=None) -> list[str]:
     """The generated entries whose taped text or error flag differs from the server's answer."""
     problems = []
     for i, (text, err) in regenerate(tape, server).items():
@@ -451,11 +452,11 @@ def drift(tape: Dict[str, Any], server=None) -> List[str]:
     return problems
 
 
-def _rewrite(path: Path, texts: Dict[int, Tuple[str, bool]]) -> str:
+def _rewrite(path: Path, texts: dict[int, tuple[str, bool]]) -> str:
     """The tape's source with each generated entry's `text: |` block replaced. Entries are the
     `  - ` items under `calls:`, counted in order (block or flow style); comments elsewhere stay."""
     lines = path.read_text(encoding="utf-8").split("\n")
-    out: List[str] = []
+    out: list[str] = []
     in_calls = False
     index = -1
     i = 0
@@ -486,7 +487,7 @@ def _rewrite(path: Path, texts: Dict[int, Tuple[str, bool]]) -> str:
     return "\n".join(out)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m evals.x64dbg_tapes",
                                  description="Generate the taped x64dbg answers with the real "
                                              "server (needs the MCP SDK).")

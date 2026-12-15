@@ -249,6 +249,7 @@ def test_a_frame_that_never_ends_aborts_and_reconnects():
 def door(tmp_path, monkeypatch):
     """Clients on a LAN address over plain HTTP: no Sec-Fetch-* unless a test sends it."""
     from fastapi.testclient import TestClient
+
     from reforge import server
 
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)

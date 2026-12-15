@@ -45,6 +45,7 @@ _AKID = "AKIA" "ABCDEFGHIJKLMNOP"
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
@@ -138,6 +139,7 @@ def test_an_output_just_over_the_excerpt_is_kept_in_full(api, size):
 @pytest.mark.skipif(not hasattr(__import__("os"), "link"), reason="no hard links")
 def test_a_hard_linked_or_symlinked_evidence_file_is_refused(api, tmp_path):
     import os
+
     from reforge import workspace
     pid, _s, long_id, _ = _project(api)
     path = workspace.project_dir(pid) / "evidence" / f"{long_id}.txt"
@@ -280,7 +282,8 @@ def _parity_session():
 def test_report_placement_matches_the_report_view(monkeypatch, authority):
     """The case file's "In the report" says what the report does: the same bucket and the same
     CVSS line as `report_view` and `cvss_assessment`, for every finding."""
-    from reforge import finding_validator as fv, report_pt as rp
+    from reforge import finding_validator as fv
+    from reforge import report_pt as rp
     monkeypatch.setattr(config, "FINDING_AUTHORITY", authority)
     s = _parity_session()
     out = fv.validate_session(s)

@@ -33,9 +33,12 @@ records, never by what the finding says about itself:
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from collections.abc import Mapping
+from typing import Any
 
-from . import antifp, cvss, dedup, evidence_gate, grounding as _grounding, schema, status as st
+from . import antifp, cvss, dedup, evidence_gate, schema
+from . import grounding as _grounding
+from . import status as st
 
 # `@` used to count as a precise location on its own, so "parse_packet @ main" was a call site.
 _PRECISE_LOC = re.compile(r"0x[0-9a-f]+|\bfun_[0-9a-f]+|\bsub_[0-9a-f]+", re.I)
@@ -69,7 +72,7 @@ NO_S2S_EVIDENCE = ("source->sink written by the finding's author, not derived fr
                    "(kept for display; does not promote)")
 
 
-def no_runtime_reason(provenance: Optional[Mapping[str, Any]]) -> str:
+def no_runtime_reason(provenance: Mapping[str, Any] | None) -> str:
     """Why a dynamic confirmation has no runtime proof: OTHER_IMAGE_RUNTIME with the ids of the
     records that ran another program (ids ReTrace assigned, at most five), or NO_HOST_RUNTIME."""
     other = [str(r) for r in (provenance or {}).get("other_image_refs") or []
@@ -80,15 +83,15 @@ def no_runtime_reason(provenance: Optional[Mapping[str, Any]]) -> str:
     return f"{OTHER_IMAGE_RUNTIME} ({', '.join(other[:5])}{more})"
 
 
-def _text(f: Dict[str, Any]) -> str:
+def _text(f: dict[str, Any]) -> str:
     ev = f.get("evidence")
     ev = " ".join(str(x) for x in ev) if isinstance(ev, (list, tuple)) else str(ev or "")
     return " ".join([ev, str(f.get("description") or ""), str(f.get("evidence_source") or ""),
                      str(f.get("evidence_type") or "")]).lower()
 
 
-def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None
-                 ) -> Dict[str, Any]:
+def infer_bundle(f: dict[str, Any], *, provenance: dict[str, Any] | None = None
+                 ) -> dict[str, Any]:
     """Reconstruct an evidence_bundle from a legacy finding's fields.
 
     An already-present, non-empty `evidence_bundle` is returned as-is (engine-authored findings
@@ -111,7 +114,7 @@ def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = No
     text = _text(f)
     declared = st.normalize(f.get("status"))
     loc = str(f.get("location") or "")
-    bundle: Dict[str, Any] = {}
+    bundle: dict[str, Any] = {}
 
     # Neutral observation / hardening posture.
     if f.get("vuln_type") == "hardening" or declared == st.OBSERVATION:
@@ -173,8 +176,8 @@ def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = No
     return bundle
 
 
-def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location: str = ""
-          ) -> Tuple[Dict[str, Any], List[str]]:
+def bound(bundle: dict[str, Any], provenance: dict[str, Any] | None, location: str = ""
+          ) -> tuple[dict[str, Any], list[str]]:
     """Keep only what the cited evidence records support. Returns (bundle, why).
 
     `provenance` is `{"tool_evidence": bool, "host_runtime": bool}` (see `intake.provenance`);
@@ -189,7 +192,7 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
         return bundle, []
     src = dict(bundle or {})
     out = {k: v for k, v in src.items() if k in NON_PROMOTING_KEYS}
-    why: List[str] = []
+    why: list[str] = []
     if _PRECISE_LOC.search(location or ""):
         for key in ("call_site", "code_site"):
             if src.get(key):
@@ -229,9 +232,9 @@ def disagrees(f: Mapping[str, Any]) -> bool:
     return not is_rejection(f)
 
 
-def _antifp_lift(g: Dict[str, Any], provenance: Optional[Mapping[str, Any]],
-                 known: Optional[Mapping[str, Mapping[str, Any]]],
-                 grounding: Optional["_grounding.Context"]) -> Dict[str, Any]:
+def _antifp_lift(g: dict[str, Any], provenance: Mapping[str, Any] | None,
+                 known: Mapping[str, Mapping[str, Any]] | None,
+                 grounding: _grounding.Context | None) -> dict[str, Any]:
     """Whether the strcpy/memcpy anti-FP rule is lifted for this finding (batch 19, P1-2).
 
     Only for an untrusted author (`provenance` set) whose cited records include a host runtime
@@ -252,9 +255,9 @@ def _antifp_lift(g: Dict[str, Any], provenance: Optional[Mapping[str, Any]],
     if not words:
         return {}
     refs = provenance.get("host_runtime_refs") or ()
-    bound: List[Any] = []
-    whys: List[str] = []
-    missing: List[str] = []
+    bound: list[Any] = []
+    whys: list[str] = []
+    missing: list[str] = []
     for word in sorted(words):
         binding, why_not = _grounding.bind_runtime_callsite(g, known or {}, grounding, {word},
                                                             refs)
@@ -285,10 +288,10 @@ LIFT_CAPPED = ("anti-FP lift: at most PROBABLE; the bound stop shows the copy wa
                "this call site, not that it overflowed (no bound fault in the claimed function)")
 
 
-def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
-           known: Optional[Mapping[str, Mapping[str, Any]]] = None,
-           grounding: Optional["_grounding.Context"] = None,
-           grounding_caps: bool = True) -> Dict[str, Any]:
+def review(f: dict[str, Any], *, provenance: dict[str, Any] | None = None,
+           known: Mapping[str, Mapping[str, Any]] | None = None,
+           grounding: _grounding.Context | None = None,
+           grounding_caps: bool = True) -> dict[str, Any]:
     """Gate ONE finding: a copy carrying the engine's verdict. The only place a verdict is made.
 
     The copy's `status` is the engine-capped status; `deterministic_review` records it next to
@@ -327,7 +330,7 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     g = dict(f)
     declared = st.normalize(g.get("status"))
     g["declared_status"] = declared
-    checks: Optional[List[Dict[str, Any]]] = None
+    checks: list[dict[str, Any]] | None = None
     if grounding is not None and provenance is not None:
         checks = _grounding.review(g, known or {}, grounding, status=declared)
     failed = _grounding.failed(checks)
@@ -442,11 +445,11 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     return g
 
 
-def normalize(findings: List[Dict[str, Any]], binary_sha256: str = "", *,
-              provenance: Optional[Dict[str, Any]] = None,
-              known: Optional[Mapping[str, Mapping[str, Any]]] = None,
-              grounding: Optional["_grounding.Context"] = None,
-              grounding_caps: bool = True) -> List[Dict[str, Any]]:
+def normalize(findings: list[dict[str, Any]], binary_sha256: str = "", *,
+              provenance: dict[str, Any] | None = None,
+              known: Mapping[str, Mapping[str, Any]] | None = None,
+              grounding: _grounding.Context | None = None,
+              grounding_caps: bool = True) -> list[dict[str, Any]]:
     """Return gated + risk-scored + deduplicated COPIES of `findings` for the report/agent view."""
     work = [review(f, provenance=provenance, known=known, grounding=grounding,
                    grounding_caps=grounding_caps)

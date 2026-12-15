@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import pytest
 
-from reforge.engine import intake, status as st
+from reforge.engine import intake
+from reforge.engine import status as st
 from reforge.session import Session
 
 
@@ -431,6 +432,7 @@ def test_an_echo_server_record_does_not_count_as_tool_evidence(authority):
 def test_the_agent_tells_the_model_and_stores_nothing(authority):
     """Admission-feedback part 2: CONFIRMED with only an invented id is a tool error."""
     import asyncio
+
     from reforge import agent
 
     s = Session("adr7", "adr7")
@@ -470,6 +472,7 @@ def test_dynamic_needs_a_runtime_record_the_host_produced(authority):
 
 def test_the_capped_dynamic_label_is_returned_to_the_model(monkeypatch):
     import asyncio
+
     from reforge import agent
 
     monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
@@ -745,7 +748,7 @@ _FALSE_OUTPUT = (  # servers/fuzz_mcp.py triage_crash(binary="/usr/bin/false", .
                  id="another-binary-real-crash"),
     pytest.param(_triage(PROJECT_TARGET, 1, "unknown"), PROJECT_TARGET,
                  id="target-nonzero-exit-unclassified"),
-    pytest.param(f"# Triage: c1.bin\n\n**Hang**, not a crash: no termination within 30s.\n"
+    pytest.param("# Triage: c1.bin\n\n**Hang**, not a crash: no termination within 30s.\n"
                  "A hang is still an availability finding (CWE-834 Excessive Iteration or "
                  "CWE-835 Infinite Loop), but it is classified separately from crashes.",
                  PROJECT_TARGET, id="hang"),
@@ -1070,7 +1073,8 @@ def test_a_non_owners_prose_cannot_lower_a_finding_through_the_gate(authority, w
 def _assert_views_match_stored(s, f):
     """Review R2: the report view and the validator must show the stored verdict, not one
     re-derived over the model's text (anti-FP read it at report time)."""
-    from reforge import finding_validator as fv, report_pt
+    from reforge import finding_validator as fv
+    from reforge import report_pt
 
     view = next(v for v in report_pt._engine_view(s) if v["title"] == f["title"])
     assert view["status"] == f["status"]
@@ -1120,7 +1124,8 @@ def test_the_owner_re_deriving_after_a_model_enrichment_keeps_its_verdict(author
 def test_a_models_rejected_look_alike_does_not_swallow_a_foreign_finding(authority):
     """Review B4 (PoC P5): report-time dedup merged a model-owned REJECTED "(false positive)"
     into a static finding, the REJECTED won, and the report body came out empty."""
-    from reforge import findings as fx, report_pt
+    from reforge import findings as fx
+    from reforge import report_pt
 
     s = Session("adr7", "adr7")
     s.add_finding({"title": "Buffer overflow in FUN_00401400", "cwe": "CWE-120",
@@ -1173,7 +1178,9 @@ def test_the_report_view_does_not_trust_proof_stored_before_adr_0007(authority):
     """Review item 5 (probe2): a stamped pre-ADR record with a model bundle showed
     CONFIRMED_DYNAMIC in the report while the validator said INDICATOR."""
     import time
-    from reforge import finding_validator as fv, report_pt
+
+    from reforge import finding_validator as fv
+    from reforge import report_pt
 
     pre = {"title": "Overflow", "severity": "CRITICAL", "status": "CONFIRMED_DYNAMIC",
            "location": "x", "origin": "llm", "schema_version": 1, "admitted_at": time.time(),
@@ -1214,6 +1221,7 @@ def test_a_stale_capped_note_is_cleared(authority):
 def test_the_model_is_not_told_its_fields_merged_when_they_did_not(authority):
     """Review item 8."""
     import asyncio
+
     from reforge import agent
 
     s = Session("adr7", "adr7")

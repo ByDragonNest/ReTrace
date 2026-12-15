@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from reforge import config, db as dbmod, migrations
+from reforge import config, migrations
+from reforge import db as dbmod
 from reforge.db import StaleWrite
 
 

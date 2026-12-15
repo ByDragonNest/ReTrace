@@ -16,7 +16,6 @@ import asyncio
 import io
 import json
 import logging
-import re
 import shutil
 import subprocess
 import zipfile

@@ -13,12 +13,11 @@ import importlib
 import importlib.metadata as md
 import shutil
 import sys
-from typing import Dict, List, Optional, Tuple
 
 OK, KO, WARN = "[ OK ]", "[ -- ]", "[ !! ]"
 
 # server -> (required python modules, required external executables, notes)
-SERVERS: Dict[str, Tuple[List[str], List[str], str]] = {
+SERVERS: dict[str, tuple[list[str], list[str], str]] = {
     "attack_surface_mcp": (["mcp", "pefile"], [], "sink catalogue from reforge.sinks"),
     "winsec_mcp":         (["mcp", "pefile"], [], "ACL/service checks on Windows only"),
     "driver_mcp":         (["mcp", "pefile"], [], "device_access_check on Windows only"),
@@ -45,7 +44,7 @@ EXTERNAL = {
 }
 
 
-def _version(mod: str) -> Optional[str]:
+def _version(mod: str) -> str | None:
     try:
         return md.version(mod)
     except Exception:  # noqa: BLE001

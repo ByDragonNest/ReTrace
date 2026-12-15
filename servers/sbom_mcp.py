@@ -14,24 +14,26 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import subprocess
+import sys
 import time
 from collections import defaultdict
-from typing import Annotated, Any, Dict, List
+from typing import Annotated, Any
 
 from pydantic import Field
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _toolpath import resolve as _tool, missing_message as _tool_missing
-from _reforge_locator import ensure_reforge, missing_reforge_message
-from _contract import NAME_CAP, ToolError, offload, one_line, target_block
 import _out
+from _contract import NAME_CAP, ToolError, offload, one_line, target_block
+from _reforge_locator import ensure_reforge, missing_reforge_message
+from _toolpath import missing_message as _tool_missing
+from _toolpath import resolve as _tool
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 
 from mcp.server.fastmcp import FastMCP
+
 try:
     from reforge.libs import scan_file as _scan_file
     _IMPORT_ERROR = ""
@@ -62,7 +64,7 @@ Timeout = Annotated[int, Field(ge=10, le=MAX_TIMEOUT,
 _NO_SELF_UPDATE = {"SYFT_CHECK_FOR_APP_UPDATE": "false", "GRYPE_CHECK_FOR_APP_UPDATE": "false"}
 
 
-def _run(cmd: List[str], timeout: int = 300) -> Dict[str, Any]:
+def _run(cmd: list[str], timeout: int = 300) -> dict[str, Any]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace",
                            env={**os.environ, **_NO_SELF_UPDATE})
@@ -253,7 +255,7 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: Timeo
                 "On a statically linked binary it may see nothing: always cross-check "
                 "with `detect_components`.")
     matches.sort(key=lambda x: -SEV_ORDER.get(x["severity"], 0))
-    by_pkg: Dict[str, List[dict]] = defaultdict(list)
+    by_pkg: dict[str, list[dict]] = defaultdict(list)
     for m in matches:
         by_pkg[f"{m['package']} {m['version']}"].append(m)
 
@@ -378,11 +380,11 @@ def cve_lookup(product: Annotated[str, Field(
     Next: for a relevant CVE, show that the vulnerable function is present and reachable in the
     binary (decompiler, reach) before reporting it."""
     try:
-        import urllib.request
         import urllib.error
+        import urllib.request
     except ImportError:
         raise ToolError("urllib is unavailable in this Python; cve_lookup cannot run.") from None
-    payload: Dict[str, Any] = {"version": version, "package": {"name": product}}
+    payload: dict[str, Any] = {"version": version, "package": {"name": product}}
     if ecosystem:
         payload["package"]["ecosystem"] = ecosystem
     req = urllib.request.Request(

@@ -181,7 +181,8 @@ def test_a_row_version_exists_for_optimistic_locking(tmp_path):
 
 # --------------------------------------------------------------------------- integration
 def test_the_listing_query_replaces_the_scan(tmp_path, monkeypatch):
-    from reforge import config, db as dbmod
+    from reforge import config
+    from reforge import db as dbmod
 
     monkeypatch.setattr(config, "PROJECTS_DB", tmp_path / "p.db")
     dbmod.init()
@@ -196,7 +197,8 @@ def test_the_listing_query_replaces_the_scan(tmp_path, monkeypatch):
 def test_a_saved_project_maintains_the_owner_column(tmp_path, monkeypatch):
     """A column nothing writes is worse than no column: the query would answer 'no owner' for
     every row while the payload said otherwise."""
-    from reforge import config, db as dbmod
+    from reforge import config
+    from reforge import db as dbmod
 
     monkeypatch.setattr(config, "PROJECTS_DB", tmp_path / "p.db")
     dbmod.init()
@@ -208,7 +210,8 @@ def test_a_saved_project_maintains_the_owner_column(tmp_path, monkeypatch):
 
 def test_the_row_version_increments_on_each_save(tmp_path, monkeypatch):
     """What optimistic locking is built on: a write that did not see the previous one is visible."""
-    from reforge import config, db as dbmod
+    from reforge import config
+    from reforge import db as dbmod
 
     monkeypatch.setattr(config, "PROJECTS_DB", tmp_path / "p.db")
     dbmod.init()

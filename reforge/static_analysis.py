@@ -20,13 +20,9 @@ import re
 import subprocess
 import sys
 import threading
-from typing import Any, Dict, List
+from typing import Any
 
-from . import hardening
-from . import sinks
-from . import libs
-from . import cryptosec
-from . import winsurface
+from . import cryptosec, hardening, libs, sinks, winsurface
 from .engine import schema as _schema
 
 try:
@@ -94,7 +90,7 @@ def _section_length(section, size: int) -> "int | None":
     return max(0, end - start)
 
 
-def _pe_profile(data: bytes) -> Dict[str, Any]:
+def _pe_profile(data: bytes) -> dict[str, Any]:
     if not _HAVE_PEFILE:
         return {"pefile": False}
     try:
@@ -110,7 +106,7 @@ def _pe_profile(data: bytes) -> Dict[str, Any]:
     # Section headers can all point at the same raw bytes (hundreds of them, a hostile file):
     # each raw range is measured once, and past _ENTROPY_BUDGET bytes measured a section's
     # entropy is read from its first _ENTROPY_SAMPLE bytes.
-    measured: Dict[Any, float] = {}
+    measured: dict[Any, float] = {}
     spent = 0
     for s in pe.sections:
         try:
@@ -146,7 +142,7 @@ def _pe_profile(data: bytes) -> Dict[str, Any]:
             "timestamp": ts, "import_count": len(set(imports)), "_pe": pe}
 
 
-def _guarded(what: str, gaps: List[str], fn, *args):
+def _guarded(what: str, gaps: list[str], fn, *args):
     """`fn(*args)`, or None with a coverage gap naming `what` when it raises."""
     try:
         return fn(*args)
@@ -156,7 +152,7 @@ def _guarded(what: str, gaps: List[str], fn, *args):
         return None
 
 
-def _read(what: str, gaps: List[str], applies: Any, read, judge):
+def _read(what: str, gaps: list[str], applies: Any, read, judge):
     """(result, findings) of a reader and its finding builder when `applies`, else (None, []);
     (None, []) with a coverage gap when either raises."""
     if not applies:
@@ -170,7 +166,7 @@ def _read(what: str, gaps: List[str], applies: Any, read, judge):
         return None, []
 
 
-def analyze(path: str) -> Dict[str, Any]:
+def analyze(path: str) -> dict[str, Any]:
     if not os.path.isfile(path):
         return {"error": f"File not found: {path}"}
     with open(path, "rb") as fh:
@@ -180,17 +176,17 @@ def analyze(path: str) -> Dict[str, Any]:
     is_pe = data[:2] == b"MZ"
     overall_entropy = round(_entropy(data), 2)
 
-    pe: Dict[str, Any] = _pe_profile(data) if is_pe else {"pefile": False}
+    pe: dict[str, Any] = _pe_profile(data) if is_pe else {"pefile": False}
     # The parsed image, handed to the W4-5 readers so they do not parse it again; never returned.
     pe_obj = pe.pop("_pe", None)
-    imports: List[str] = list(pe.get("imports") or [])
+    imports: list[str] = list(pe.get("imports") or [])
     # A ReTrace finding is a *vulnerability lead*, not an inventory of which APIs a program imports.
     # "CreateFile / sprintf / LoadLibrary are present" is attack-surface mapping — it is not a
     # vulnerability and it drowns the report in noise. So the offline seed does NOT emit
     # sink-presence findings. Those live in `attack_surface` below purely as investigation targets
     # for the static/dynamic phase; only a demonstrated source→sink path (via Ghidra xrefs) or an
     # observed runtime behaviour (x64dbg/procmon) becomes an actual finding.
-    findings: List[Dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
 
     # packing heuristic — corroboration required (a lone high-entropy .rsrc is usually just
     # compressed media/icons, NOT packing; flagging it MEDIUM on every installer was a false
@@ -269,7 +265,7 @@ def analyze(path: str) -> Dict[str, Any]:
     attack = sinks.inventory(imports)
     # Each reader below runs guarded: one that fails on a hostile input becomes a coverage gap in
     # the report, and the rest of the baseline (mitigations, other readers) is kept.
-    gaps: List[str] = []
+    gaps: list[str] = []
     libsres = _guarded("Component fingerprinting and the lifecycle table", gaps,
                        libs.audit, path) or {}
     if libsres.get("findings"):

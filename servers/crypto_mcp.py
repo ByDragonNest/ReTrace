@@ -4,7 +4,6 @@ reforge.cryptosec. Secrets are redacted in the output.
 import os
 import sys
 
-
 # Make sibling modules importable regardless of the CWD used to spawn this process.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -14,6 +13,7 @@ _REFORGE_ROOT, _TRIED = ensure_reforge()
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+
 try:
     from reforge.cryptosec import scan
     _IMPORT_ERROR = ""

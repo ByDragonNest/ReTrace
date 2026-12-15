@@ -20,12 +20,10 @@ import os
 import re
 
 import pytest
+from test_untrusted_output_batch11 import DECOMPILED, EVIL, RAW, _ghidra, _load, _no_forgery, _seen
 
 from reforge import config, evidence, llm_context, mcp_host
 from reforge.agent import frame_untrusted
-
-from test_untrusted_output_batch11 import (DECOMPILED, EVIL, RAW, _blocks, _ghidra, _load,
-                                           _no_forgery, _seen)
 
 FENCE = re.compile(r"^(`{3,})([A-Za-z0-9_+.-]*)$")
 

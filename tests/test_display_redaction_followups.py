@@ -22,8 +22,8 @@ import hashlib
 import json
 
 import pytest
-
 import test_agent_paths_and_approvals as ap
+
 from reforge import agent, config, policy, redact, team, textfold
 from reforge.llm import ToolCall, TurnResult
 from reforge.session import Session
@@ -133,7 +133,8 @@ def test_the_tool_log_route_serves_a_saved_projects_raw_arguments_redacted(tmp_p
 
 
 def test_the_tool_log_view_redacts_each_entry_once(monkeypatch):
-    from reforge import server, session as session_mod
+    from reforge import server
+    from reforge import session as session_mod
 
     s = Session("dddd11112222", "memo")
     for n in range(3):

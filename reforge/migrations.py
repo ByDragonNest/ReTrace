@@ -21,9 +21,9 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
 
 log = logging.getLogger("reforge.migrations")
 
@@ -123,7 +123,7 @@ def _m004_down(con: sqlite3.Connection) -> None:
     pass
 
 
-MIGRATIONS: List[Migration] = [
+MIGRATIONS: list[Migration] = [
     Migration(1, "project_owner", _m001_up, _m001_down,
               "Ownership as a column and an index, backfilled from the payload."),
     Migration(2, "project_version", _m002_up, _m002_down,
@@ -159,7 +159,7 @@ def _ensure_table(con: sqlite3.Connection) -> None:
     """)
 
 
-def applied(con: sqlite3.Connection) -> List[int]:
+def applied(con: sqlite3.Connection) -> list[int]:
     _ensure_table(con)
     return [row[0] for row in con.execute(
         "SELECT version FROM schema_migrations ORDER BY version")]
@@ -174,7 +174,7 @@ def target_version() -> int:
     return max((m.version for m in MIGRATIONS), default=0)
 
 
-def backup(db_path: Path) -> Optional[Path]:
+def backup(db_path: Path) -> Path | None:
     """Copy the database beside itself with a timestamp. Returns the copy, or None if there is
     nothing to back up (a database that does not exist yet cannot be lost)."""
     source = Path(db_path)
@@ -182,6 +182,10 @@ def backup(db_path: Path) -> Optional[Path]:
         return None
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     target = source.with_name(f"{source.name}.backup-{stamp}")
+    # A full copy of the engagement data: owner-only (0600) before SQLite writes into it.
+    from . import state_perms
+
+    state_perms.ensure_private_file(target)
     # sqlite3's own backup API rather than a file copy: a copy taken while a write is in flight
     # can be torn, and this is the one moment that must not produce a corrupt rescue copy.
     with sqlite3.connect(str(source)) as src, sqlite3.connect(str(target)) as dst:
@@ -192,7 +196,7 @@ def backup(db_path: Path) -> Optional[Path]:
     return target
 
 
-def prune_backups(db_path: Path, keep: Optional[int] = None) -> List[Path]:
+def prune_backups(db_path: Path, keep: int | None = None) -> list[Path]:
     """Keep the most recent `keep` backups, delete the rest. Never the newest.
 
     They accumulate beside the database, one full copy each, and an unbounded series of them
@@ -216,7 +220,7 @@ def prune_backups(db_path: Path, keep: Optional[int] = None) -> List[Path]:
     return removed
 
 
-def migrate(db_path: Path, *, to: Optional[int] = None) -> Dict[str, object]:
+def migrate(db_path: Path, *, to: int | None = None) -> dict[str, object]:
     """Apply pending migrations, backing the database up first. Returns what happened."""
     db_path = Path(db_path)
     goal = target_version() if to is None else to
@@ -231,7 +235,7 @@ def migrate(db_path: Path, *, to: Optional[int] = None) -> Dict[str, object]:
     except (OSError, sqlite3.Error) as exc:
         raise MigrationError(f"could not back up {db_path} before migrating: {exc}") from exc
 
-    done: List[str] = []
+    done: list[str] = []
     con = sqlite3.connect(str(db_path))
     try:
         _foreign_keys_off(con)
@@ -260,7 +264,7 @@ def migrate(db_path: Path, *, to: Optional[int] = None) -> Dict[str, object]:
             "backup": str(backup_path) if backup_path else None}
 
 
-def rollback(db_path: Path, *, to: int) -> Dict[str, object]:
+def rollback(db_path: Path, *, to: int) -> dict[str, object]:
     """Reverse migrations down to `to`. Backs up first, same as forward."""
     db_path = Path(db_path)
     with sqlite3.connect(str(db_path)) as probe:
@@ -269,7 +273,7 @@ def rollback(db_path: Path, *, to: int) -> Dict[str, object]:
         return {"from": start, "to": start, "reverted": [], "backup": None}
 
     backup_path = backup(db_path)
-    reverted: List[str] = []
+    reverted: list[str] = []
     con = sqlite3.connect(str(db_path))
     try:
         _foreign_keys_off(con)
@@ -288,7 +292,7 @@ def rollback(db_path: Path, *, to: int) -> Dict[str, object]:
             "backup": str(backup_path) if backup_path else None}
 
 
-def status(db_path: Path) -> Dict[str, object]:
+def status(db_path: Path) -> dict[str, object]:
     db_path = Path(db_path)
     if not db_path.is_file():
         return {"exists": False, "current": 0, "target": target_version(), "pending": []}

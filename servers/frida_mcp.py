@@ -15,27 +15,35 @@ import signal
 import stat
 import sys
 import threading
-from typing import Annotated, Any, Dict, List, Optional, Tuple
-
-from pydantic import Field
-from pydantic.fields import FieldInfo
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import Field
+from pydantic.fields import FieldInfo
 
 # Where a spawned or attached target may live: the confinement W1-2 built for fuzz triage (the
 # project workspace, ReTrace's external_roots or REFORGE_TARGET_ROOTS; native executables only;
 # no interpreters or launchers), reused rather than copied so the two cannot drift apart.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fuzz_mcp import (  # noqa: E402
-    check_args_template, confine_binary, confine_binary_stat, expected_sha256, file_key,
-    hash_regular_file, host_record, macho_signature, run_file_digest, run_identity_refusal,
-    unchanged)
-from _contract import NAME_CAP, local_path_problem, one_line  # noqa: E402
 import _out  # noqa: E402
+from _contract import NAME_CAP, local_path_problem, one_line  # noqa: E402
+from fuzz_mcp import (  # noqa: E402
+    check_args_template,
+    confine_binary,
+    confine_binary_stat,
+    expected_sha256,
+    file_key,
+    hash_regular_file,
+    host_record,
+    macho_signature,
+    run_file_digest,
+    run_identity_refusal,
+    unchanged,
+)
 
 
-def _readiness() -> "str | None":
+def _readiness() -> str | None:
     """Said once, at start, in the MCP `instructions`: whether frida is importable here. ReTrace's
     host reads only the `retrace-readiness:` line (mcp_host.readiness_gap) and reports the server
     as degraded; finding the module does not import it, so start-up stays fast."""
@@ -79,7 +87,7 @@ PRESET_CLASSES = ("exec", "load", "file", "file_manage", "temp_file", "mem_copy"
 #: one event. A spelling the platform lacks (open64 on Windows) is reported as not traced.
 _NOT_PRESET = frozenset({"LdrLoadDll", "IPersistStreamInit", "BinaryFormatter", "ReadObject"})
 
-SINK_PRESETS: Dict[str, List[str]] = {
+SINK_PRESETS: dict[str, list[str]] = {
     klass: [api for api in _catalogue.CAT.exports(klass) if api not in _NOT_PRESET]
     for klass in PRESET_CLASSES if klass in _catalogue.CAT.CLASSES}
 
@@ -89,7 +97,7 @@ def _per_api_cap(max_events: int) -> int:
     return max(100, max_events // 4)
 
 # String-typed argument indices per API, so the agent knows what to dereference.
-STR_ARGS: Dict[str, Dict[int, str]] = {
+STR_ARGS: dict[str, dict[int, str]] = {
     "CreateProcessA": {0: "ansi", 1: "ansi"}, "CreateProcessW": {0: "utf16", 1: "utf16"},
     "WinExec": {0: "ansi"}, "system": {0: "ansi"}, "_wsystem": {0: "utf16"},
     "ShellExecuteA": {2: "ansi", 3: "ansi"}, "ShellExecuteW": {2: "utf16", 3: "utf16"},
@@ -123,7 +131,7 @@ STR_ARGS: Dict[str, Dict[int, str]] = {
 }
 
 #: Arguments that hold a secret (a password): never read as a string, whatever STR_ARGS says.
-SECRET_ARGS: Dict[str, frozenset] = {
+SECRET_ARGS: dict[str, frozenset] = {
     "LogonUserA": frozenset({2}), "LogonUserW": frozenset({2}),
     "CreateProcessWithLogonW": frozenset({2}),
 }
@@ -261,7 +269,7 @@ AGENT_JS = AGENT_JS.replace("%MODULES_MAX%", str(MODULES_LISTED_MAX))
 _one_line = one_line
 
 
-def _subject(ident: Dict[str, Any]) -> str:
+def _subject(ident: dict[str, Any]) -> str:
     """What ran, in the title: the verified image's name, never what the model typed."""
     name = os.path.basename(str(ident.get("path") or "")) or str(ident.get("name") or "?")
     if ident.get("mode") == "attach":
@@ -291,7 +299,7 @@ def _frida():
                       "elevated processes.")
 
 
-def _build_hooks(apis: List[str], groups: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+def _build_hooks(apis: list[str], groups: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """One hook per API (Frida searches every module for it). `groups`: api -> preset class, for
     folding a nested call of the same class into the call it is part of (trace_sinks only)."""
     hooks = []
@@ -303,7 +311,7 @@ def _build_hooks(apis: List[str], groups: Optional[Dict[str, str]] = None) -> Li
     return hooks
 
 
-def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str, Any]:
+def spawn_argv(target: str, args: str = "") -> tuple[list[str] | None, str, Any]:
     """(argv, "", file key of the checked stat) for a target Frida may spawn, else
     (None, why, None).
 
@@ -330,7 +338,7 @@ def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str, A
     return [real] + [a for a in (args or "").split() if a], "", file_key(checked)
 
 
-def _enumerate(frida) -> List[Any]:
+def _enumerate(frida) -> list[Any]:
     """The process list with each process's executable path and start time. "metadata" has
     both; "full" also renders icons, which is slow while a spawned target sits suspended."""
     try:
@@ -339,7 +347,7 @@ def _enumerate(frida) -> List[Any]:
         return list(frida.enumerate_processes())
 
 
-def _image_of(frida, pid: int) -> Tuple[str, str]:
+def _image_of(frida, pid: int) -> tuple[str, str]:
     """(executable path, start time) frida reports for `pid`; ("", "") when it is not listed.
     The start time is "" on a frida that does not report one."""
     try:
@@ -358,7 +366,7 @@ def _image_of(frida, pid: int) -> Tuple[str, str]:
 _PROC_EXE = "/proc/{pid}/exe"
 
 
-def _proc_exe_is(pid: int, key) -> Optional[bool]:
+def _proc_exe_is(pid: int, key) -> bool | None:
     """Whether the kernel's own record of `pid`'s executable is the checked file (device and
     inode); None when the platform has no such record or it cannot be read."""
     try:
@@ -377,7 +385,7 @@ def _sha256(path: str, key=None) -> str:
     return digest
 
 
-def _identity(mode: str, path: str, key, pid: int, name: str = "") -> Tuple[Dict[str, Any], str]:
+def _identity(mode: str, path: str, key, pid: int, name: str = "") -> tuple[dict[str, Any], str]:
     """What was instrumented, from the file this server verified: ({mode, path, name, pid,
     sha256, device, inode, signing}, "") or ({}, why). The hash is taken after the checks and the
     file is re-checked after hashing, so the hash is of the verified file."""
@@ -387,7 +395,7 @@ def _identity(mode: str, path: str, key, pid: int, name: str = "") -> Tuple[Dict
         return {}, f"cannot read {path} to hash it: {e}"
     if not unchanged(path, key):
         return {}, f"{path} changed while it was being hashed."
-    ident: Dict[str, Any] = {"mode": mode, "path": path, "name": name or os.path.basename(path),
+    ident: dict[str, Any] = {"mode": mode, "path": path, "name": name or os.path.basename(path),
                              "pid": int(pid), "sha256": digest,
                              "device": key[0], "inode": key[1]}
     signature = macho_signature(path)
@@ -441,7 +449,7 @@ def _spawned_is_target(frida, pid: int, real: str, key) -> str:
     return ""
 
 
-def _attach_candidate(frida, target: str) -> Tuple[Optional[Tuple[int, str, str, Any, str]], str]:
+def _attach_candidate(frida, target: str) -> tuple[tuple[int, str, str, Any, str] | None, str]:
     """((pid, image, start time, image file key, name), "") for a running process Frida may
     attach to, else (None, why).
 
@@ -522,7 +530,7 @@ def _detach(session) -> None:
 #: PIDs this server spawned and has not killed yet, with the frida module that can kill them. If
 #: the server itself is stopped mid-trace (the host closes it, SIGTERM), they are killed on the
 #: way out rather than left suspended or running uninstrumented.
-_SPAWNED: Dict[int, Any] = {}
+_SPAWNED: dict[int, Any] = {}
 #: Re-entrant: the SIGTERM handler runs on the main thread, which may be inside `_track` or
 #: `_kill` at that moment; a plain Lock would deadlock the shutdown. The handler itself takes no
 #: lock at all (`kill_spawned` copies the dict, an atomic operation under the GIL).
@@ -580,7 +588,7 @@ def install_signal_handlers() -> None:
 
 
 def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
-                duration: int) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], str]:
+                duration: int) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
     """Spawn (or attach to) a confined target, re-check it, run the script for `duration`,
     detach: (result, identity of what was instrumented, ""), or (None, {}, why). A spawned
     process is killed whatever happens."""
@@ -635,13 +643,13 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
                                                          bool(result.get("modules_whole")))}, ""
 
 
-def _loaded_module_paths(script) -> Tuple[Optional[List[str]], bool]:
+def _loaded_module_paths(script) -> tuple[list[str] | None, bool]:
     """(the file paths of the modules loaded in the instrumented process, whether the list is
     whole), from the agent's `modules` export, waited for at most MODULES_RPC_TIMEOUT seconds:
     the target process answers it. (None, False) when this frida cannot call it (no RPC, an
     older agent, a fake); (None, False) too when it does not answer in time (a thread is left
     behind on the call, as frida offers no cancellation)."""
-    box: Dict[str, Any] = {}
+    box: dict[str, Any] = {}
 
     def call() -> None:
         try:
@@ -660,7 +668,7 @@ def _loaded_module_paths(script) -> Tuple[Optional[List[str]], bool]:
     return listed[:MODULES_LISTED_MAX], len(listed) < MODULES_LISTED_MAX
 
 
-def _target_modules(paths: Optional[List[str]], whole: bool = True) -> Dict[str, Any]:
+def _target_modules(paths: list[str] | None, whole: bool = True) -> dict[str, Any]:
     """Whether the project's target is among the loaded modules, by SHA-256: `{"modules":
     {"target_sha256", "loaded", "listed", "checked"}}`, or {} when it cannot be told (no module
     list, no host record naming the target, a target that cannot be hashed).
@@ -725,9 +733,9 @@ def _target_modules(paths: Optional[List[str]], whole: bool = True) -> Dict[str,
                         "checked": "all" if complete else "partial"}}
 
 
-def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[str, Any]:
-    events: List[Dict[str, Any]] = []
-    meta: List[Dict[str, Any]] = []
+def _collect(session, script_src: str, duration: int, resume_fn=None) -> dict[str, Any]:
+    events: list[dict[str, Any]] = []
+    meta: list[dict[str, Any]] = []
     done = threading.Event()
 
     def on_message(message, data):
@@ -758,12 +766,12 @@ def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[st
     return {"events": events, "meta": meta, "modules": modules, "modules_whole": whole}
 
 
-def _limits(meta: List[Dict[str, Any]], events: List[Dict[str, Any]],
-            notes: Optional[List[str]] = None) -> List[str]:
+def _limits(meta: list[dict[str, Any]], events: list[dict[str, Any]],
+            notes: list[str] | None = None) -> list[str]:
     """What the trace did not record, said: the event budget, the per-API caps, the folded
     nested calls, and the caller's notes (classes a group name stands for but no preset hooks)."""
     out = list(notes or [])
-    used: Dict[str, int] = {}
+    used: dict[str, int] = {}
     for e in events:
         used[str(e.get("api", "?"))] = used.get(str(e.get("api", "?")), 0) + 1
     top = ", ".join(f"{_one_line(a)} {n}" for a, n in sorted(used.items(), key=lambda kv: -kv[1])[:5])
@@ -789,10 +797,10 @@ _IDENTITY_KEYS = ("mode", "pid", "sha256", "device", "inode")
 _IMAGE_CAP = 1024
 
 
-def _identity_line(ident: Dict[str, Any]) -> str:
+def _identity_line(ident: dict[str, Any]) -> str:
     """`instrumented: {json}`, at most a few hundred characters: the verified image's SHA-256,
     device, inode, pid and mode, and the module check (`_target_modules`), nothing else."""
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for key in _IDENTITY_KEYS:
         value = ident.get(key)
         if key in ("pid", "device", "inode") and isinstance(value, int) \
@@ -811,10 +819,10 @@ def _identity_line(ident: Dict[str, Any]) -> str:
     return "instrumented: " + json.dumps(out, ensure_ascii=True, sort_keys=True)
 
 
-def _image_line(ident: Dict[str, Any]) -> str:
+def _image_line(ident: dict[str, Any]) -> str:
     """`image: {json}`: the verified image's name and path and the signing identity it carries
     (unverified), each one line and capped. For the reader; ReTrace reads only line 1."""
-    shown: Dict[str, Any] = {
+    shown: dict[str, Any] = {
         "name": _one_line(ident.get("name") or "", NAME_CAP),
         "path": _one_line(ident.get("path") or "", _IMAGE_CAP)}
     signing = ident.get("signing")
@@ -825,8 +833,8 @@ def _image_line(ident: Dict[str, Any]) -> str:
     return "image: " + json.dumps(shown, ensure_ascii=False, sort_keys=True)
 
 
-def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] = None,
-            notes: Optional[List[str]] = None, hint: str = "") -> str:
+def _format(result: dict[str, Any], title: str, ident: dict[str, Any] | None = None,
+            notes: list[str] | None = None, hint: str = "") -> str:
     """The trace as text. With an identity, line 1 is `instrumented: {json}` (`_identity_line`:
     the SHA-256, device, inode, pid and mode of the image this server verified and ran, and
     whether the project's target is among its loaded modules), line 2 the title and line 3
@@ -860,7 +868,7 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
         lines += _not_hooked(absent)
         return "\n".join(lines)
 
-    by_api: Dict[str, List[dict]] = {}
+    by_api: dict[str, list[dict]] = {}
     for e in events:
         by_api.setdefault(str(e.get("api", "?")), []).append(e)
 
@@ -898,7 +906,7 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
     return _out.cap("\n".join(lines), CAP, hint) if hint else _cap("\n".join(lines))
 
 
-def _not_hooked(absent: List[str]) -> List[str]:
+def _not_hooked(absent: list[str]) -> list[str]:
     """The APIs no loaded module exported when the hooks went in: NOT traced, which is not the
     same as not called. Usual for the other platform's spellings (`_popen` on Linux, `popen` on
     Windows); for a DLL the target loads later, trace again once it is loaded."""
@@ -1016,7 +1024,7 @@ def trace_sinks(target: str = Field(
     if not cats:
         raise ToolError("No trace preset in categories: name at least one, e.g. "
                         "categories='exec,load'. list_sink_presets shows them all.")
-    groups: Dict[str, str] = {}
+    groups: dict[str, str] = {}
     for c in cats:
         for api in SINK_PRESETS[c]:
             groups.setdefault(api, c)
@@ -1101,9 +1109,9 @@ def list_sink_presets() -> str:
     return _cap("\n".join(lines))
 
 
-def _presets_of_aliases() -> Dict[str, List[str]]:
+def _presets_of_aliases() -> dict[str, list[str]]:
     """The older group names with the preset classes each one hooks (those with none left out)."""
-    out: Dict[str, List[str]] = {}
+    out: dict[str, list[str]] = {}
     for alias, classes in _catalogue.CAT.ALIASES.items():
         hooked = [c for c in classes if c in SINK_PRESETS]
         if hooked:

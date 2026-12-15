@@ -2,8 +2,11 @@
 import asyncio
 import tempfile
 
-from reforge import (evidence_graph as eg, graph_diff as gd,
-                     sbom_sarif as ss, job_manager as jm, evidence)
+from reforge import evidence
+from reforge import evidence_graph as eg
+from reforge import graph_diff as gd
+from reforge import job_manager as jm
+from reforge import sbom_sarif as ss
 
 
 # --------------------------- graph diff ------------------------------------

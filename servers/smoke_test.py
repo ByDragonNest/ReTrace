@@ -22,7 +22,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from typing import List, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -39,12 +38,12 @@ OPTIONAL_DEPS = {
 }
 
 
-def _servers() -> List[str]:
+def _servers() -> list[str]:
     return sorted(f for f in os.listdir(HERE)
                   if f.endswith(".py") and f not in SKIP)
 
 
-def _try_import(fname: str) -> Tuple[str, str]:
+def _try_import(fname: str) -> tuple[str, str]:
     """Returns (status, detail). Status: OK | OPTIONAL | FAIL."""
     mod = fname[:-3]
     code = (

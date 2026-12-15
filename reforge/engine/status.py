@@ -17,7 +17,7 @@ Mandatory rules (from the spec):
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 OBSERVATION = "OBSERVATION"
 INDICATOR = "INDICATOR"
@@ -27,7 +27,7 @@ CONFIRMED_STATIC = "CONFIRMED_STATIC"
 CONFIRMED_DYNAMIC = "CONFIRMED_DYNAMIC"
 REJECTED = "REJECTED"
 
-ORDER: List[str] = [
+ORDER: list[str] = [
     OBSERVATION, INDICATOR, HYPOTHESIS, PROBABLE, CONFIRMED_STATIC, CONFIRMED_DYNAMIC,
 ]
 _RANK = {s: i for i, s in enumerate(ORDER)}
@@ -61,13 +61,13 @@ def is_confirmed(status: Any) -> bool:
 
 
 # --------------------------------------------------------------------------- evidence gating
-def _ev(f: Dict[str, Any]) -> Dict[str, Any]:
+def _ev(f: dict[str, Any]) -> dict[str, Any]:
     """Evidence bundle for a finding, defaulting to an empty structure. Callers set the flags
     from real observations (Ghidra xrefs, x64dbg traces, fingerprints, ...)."""
     return f.get("evidence_bundle") or {}
 
 
-def max_attainable(f: Dict[str, Any]) -> Tuple[str, List[str]]:
+def max_attainable(f: dict[str, Any]) -> tuple[str, list[str]]:
     """Return (max_status, reasons). Pure function of the finding's evidence bundle.
 
     The bundle keys (all optional, all booleans/ints unless noted):
@@ -119,7 +119,7 @@ def max_attainable(f: Dict[str, Any]) -> Tuple[str, List[str]]:
     return INDICATOR, ["insufficient evidence: default to INDICATOR"]
 
 
-def resolve(f: Dict[str, Any], proposed: Any = None) -> Dict[str, Any]:
+def resolve(f: dict[str, Any], proposed: Any = None) -> dict[str, Any]:
     """Determine the finding's effective status, capping any proposal at the attainable ceiling.
 
     `proposed` may come from a heuristic or an LLM. It is honoured only if it does NOT exceed the
@@ -140,7 +140,7 @@ def resolve(f: Dict[str, Any], proposed: Any = None) -> Dict[str, Any]:
     return {"status": want_norm, "capped": False, "ceiling": ceiling, "reasons": reasons}
 
 
-def apply(f: Dict[str, Any], proposed: Any = None) -> Dict[str, Any]:
+def apply(f: dict[str, Any], proposed: Any = None) -> dict[str, Any]:
     """Mutate `f` in place: set f['status'] to the resolved value, record the gating trace."""
     r = resolve(f, proposed)
     f["status"] = r["status"]

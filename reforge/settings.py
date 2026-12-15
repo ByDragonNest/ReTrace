@@ -27,16 +27,15 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Literal
 
-from pydantic import (BaseModel, ConfigDict, Field, ValidationInfo, field_validator,
-                      model_validator)
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 log = logging.getLogger("reforge.settings")
 
 SETTINGS_FILENAME = "settings.json"
 
-Provider = Literal["auto", "anthropic", "local", "none"]
+Provider = Literal["auto", "anthropic", "openrouter", "local", "none"]
 SafetyMode = Literal["safe", "assisted", "autonomous"]
 Profile = Literal["workstation", "team"]
 
@@ -46,7 +45,7 @@ Profile = Literal["workstation", "team"]
 NEVER_MIGRATED = frozenset({
     "safety_mode", "allow_outside_workspace", "auth_required", "auth_trust_localhost",
     "operating_profile", "unmanifested_risk_floor", "cors_allow_origins", "external_roots",
-    "approval_timeout_minutes",
+    "approval_timeout_minutes", "allowed_hosts", "openrouter_data_policy", "allow_unbounded_runs",
 })
 
 # The value a SECURITY setting takes when its configured value cannot be read (W25-3, R2-18). The
@@ -57,7 +56,7 @@ NEVER_MIGRATED = frozenset({
 # code to a cloud provider. So an unreadable security setting falls back to its most restrictive
 # value, after the lower configuration layer has been tried (`validate_per_field`). Every other
 # setting keeps the per-field fallback to its default.
-FAIL_CLOSED_VALUES: Dict[str, Any] = {
+FAIL_CLOSED_VALUES: dict[str, Any] = {
     "deployment_profile": "team",
     "operating_profile": "local_only",
     "safety_mode": "safe",
@@ -71,10 +70,14 @@ FAIL_CLOSED_VALUES: Dict[str, Any] = {
     # open for hours can be approved long after anyone remembers why the model asked.
     "approval_timeout_minutes": 5,
     "cors_allow_origins": [],
+    "allowed_hosts": [],
     "external_roots": [],
     # A mistyped provider must not become `auto`, which picks the cloud provider when a key is
     # set: no model at all until it is corrected (deterministic analysis still runs).
     "llm_provider": "none",
+    # An unreadable OpenRouter data policy is the strictest one: zero-data-retention endpoints of
+    # providers that do not collect data.
+    "openrouter_data_policy": "zdr",
     # Identity: an unreadable audience is empty, and an empty audience refuses every bearer token
     # outside the workstation profile (`identity_providers.validate_bearer`); an unreadable roles
     # claim reads no roles rather than the conventional `roles` claim nobody configured.
@@ -131,7 +134,7 @@ class Settings(BaseModel):
     llm_provider: Provider = "auto"
     anthropic_model: str = "claude-sonnet-4-5"
     local_base_url: str = "http://127.0.0.1:11434/v1"
-    local_model_hosts: List[str] = Field(
+    local_model_hosts: list[str] = Field(
         default_factory=list,
         description="Hosts, besides loopback, that count as LOCAL for the local model provider: "
                     "host names or IP addresses matched literally (never resolved), or CIDR "
@@ -158,6 +161,41 @@ class Settings(BaseModel):
     local_max_tools: int = Field(6, ge=1)
     local_temperature: float = Field(0.2, ge=0.0, le=2.0)
     local_keep_alive: str = "30m"
+    openrouter_model: str = Field(
+        "anthropic/claude-sonnet-4.5", min_length=1, max_length=200,
+        description="The model OpenRouter is asked for, as OpenRouter names it (`author/slug`, "
+                    "e.g. `anthropic/claude-sonnet-4.5`, `qwen/qwen3-30b-a3b`). Used when "
+                    "llm_provider is `openrouter`. The API key is a secret: it lives in the "
+                    "secrets store or OPENROUTER_API_KEY, never in this file.")
+    openrouter_data_policy: Literal["zdr", "deny_data_collection", "account_default"] = Field(
+        "zdr",
+        description="Which OpenRouter providers may serve a request. `zdr` (default, the "
+                    "strictest documented option): only Zero Data Retention endpoints of "
+                    "providers that do not collect user data (`provider.zdr: true`, "
+                    "`provider.data_collection: \"deny\"`). `deny_data_collection`: providers "
+                    "that do not collect data. `account_default`: nothing is sent and the "
+                    "OpenRouter account's privacy settings decide. Fewer models are available "
+                    "under `zdr`; relax it only for models no ZDR endpoint serves. A safety "
+                    "setting: never migrated, and a partly unreadable configuration cannot relax "
+                    "it.")
+    openrouter_context_tokens: int = Field(
+        32_000, ge=4096,
+        description="Context window assumed for the OpenRouter model, in tokens, until "
+                    "OpenRouter's own endpoint list for the model has been read (it is read with "
+                    "the price, when a spend ceiling is set, and then its smallest "
+                    "context_length is used). Conservative by default: an OpenRouter id can name "
+                    "a model that serves far less than a frontier model's 200k, and a request "
+                    "past the window fails.")
+    prompt_profile: Literal["auto", "full", "compact"] = Field(
+        "auto",
+        description="Which prompt and tool menu the model gets. `full`: the complete system "
+                    "prompt and every loaded tool, for frontier models. `compact`: the short "
+                    "prompt, the capped tool menu (local_max_tools) and the small-model loop "
+                    "guards, for 20-30B models. `auto`: compact for the `local` provider, full for "
+                    "`anthropic` and `openrouter`. A small model reached through OpenRouter "
+                    "wants `compact`; a large model on a lab GPU box wants `full`. Egress and "
+                    "the Ollama-specific behaviour follow the provider and its endpoint, never "
+                    "this setting.")
 
     # ---- generation ------------------------------------------------------------------------
     max_tokens: int = Field(4096, ge=256)
@@ -174,7 +212,38 @@ class Settings(BaseModel):
                     "because a local model is slow in ways a cloud one is not: the first call "
                     "loads weights from disk, and replies are not streamed, so a 2,000-token answer "
                     "at 20 tok/s is 100 s of wall clock before anything comes back.")
-    max_agent_steps: int = Field(40, ge=1)
+    max_agent_steps: int = Field(
+        40, ge=0,
+        description="Model steps one agent turn may take (single mode, and the team lead). 0 means "
+                    "no limit: the run continues until the model stops, the analyst stops it, "
+                    "or another guard ends it: max_run_minutes, the spend ceiling "
+                    "project_budget_usd, repeat_call_limit, and loop_stall_limit (which, without "
+                    "a step limit, counts only steps that add evidence or a finding as progress). "
+                    "The context window does not end a run: older results are shortened instead. "
+                    "0 rather than null so the value stays an integer in the settings file, the "
+                    "environment (REFORGE_MAX_AGENT_STEPS=0) and the API.")
+    max_run_minutes: int = Field(
+        240, ge=0,
+        description="Wall-clock minutes one analysis turn may run, team roles included, whatever "
+                    "the step limits: the backstop that ends a run nothing else ends. 0 means no "
+                    "time limit, and is kept only with a spend ceiling (project_budget_usd) or "
+                    "allow_unbounded_runs; otherwise the default applies, with a warning. On a "
+                    "`team` install a run without a step limit keeps a time limit unless a "
+                    "spend ceiling is set.")
+    allow_unbounded_runs: bool = Field(
+        False,
+        description="Lets max_run_minutes=0 stand without a spend ceiling, on a workstation: an "
+                    "analyst who watches the run and pays for it. Ignored on `team`. A safety "
+                    "setting: never migrated.")
+    team_role_max_steps: int | None = Field(
+        None, ge=0,
+        description="Model steps EVERY team role may take for one delegated task, when set. "
+                    "Unset (null, the default): each role keeps its own limit, the max_steps in "
+                    "its roles/*.md front matter (25 when it has none), capped by "
+                    "max_agent_steps as before. Set, it overrides the front matter: every "
+                    "shipped role declares max_steps, so a setting the front matter could "
+                    "override would change nothing. 0 means no limit, with the same guards as "
+                    "max_agent_steps. Through the API, -1 puts it back to unset.")
     repeat_call_limit: int = Field(3, ge=1)
     loop_stall_limit: int = Field(3, ge=1)
     tool_result_max_chars: int = Field(
@@ -188,7 +257,7 @@ class Settings(BaseModel):
                     "to it: once a long investigation passes half of it, older tool results are "
                     "shortened to stubs that keep their evidence ids. A local model's figure is "
                     "local_num_ctx, or what the server reports it serves.")
-    preload_queries: List[str] = Field(default_factory=lambda: [
+    preload_queries: list[str] = Field(default_factory=lambda: [
         "decompile function", "list functions", "cross references xref",
         "list imports", "strings"])
     cost_aware_tool_loading: bool = True
@@ -307,7 +376,7 @@ class Settings(BaseModel):
     oidc_roles_claim: str = Field(
         "roles", description="Claim holding the caller's groups; dotted for nested, e.g. "
                              "`realm_access.roles` on Keycloak.")
-    oidc_role_map: Dict[str, str] = Field(
+    oidc_role_map: dict[str, str] = Field(
         default_factory=dict,
         description="Maps provider group names onto ReTrace roles, e.g. "
                     "{\"sec-team\": \"security_manager\"}. An unmapped group grants nothing: "
@@ -329,11 +398,24 @@ class Settings(BaseModel):
                     "An unreadable value falls back to 30, the shortest window.")
 
     # ---- browser-facing request policy -----------------------------------------------------
-    cors_allow_origins: List[str] = Field(
+    cors_allow_origins: list[str] = Field(
         default_factory=list,
         description="Extra origins allowed to call the API from a browser. Empty - the default - "
                     "means same-origin only, which is what a bundled SPA needs. Only set this when "
                     "the UI is genuinely served from another origin.")
+    allowed_hosts: list[str] = Field(
+        default_factory=list,
+        description="Extra names the browser may use to reach ReTrace (the HTTP Host header), "
+                    "for a reverse proxy or a tunnel: `retrace.example.com`, or `name:port` to "
+                    "allow one port only. Every other Host is refused (421), which is what stops "
+                    "a DNS-rebinding page from reading the API through the browser. Always "
+                    "allowed without listing them: 127.0.0.1, [::1] and localhost (with the "
+                    "served port, or none), the configured `host` unless it is 0.0.0.0 or ::, "
+                    "the address a connection was accepted on, and the hosts of "
+                    "`cors_allow_origins`. List a loopback name on another port here too (an SSH "
+                    "or Docker forward: `localhost:9000`). Loopback trust "
+                    "(`auth_trust_localhost`) applies only to a loopback Host (127.0.0.1, [::1], "
+                    "localhost), never to any other name listed here.")
     rate_limit_per_minute: int = Field(
         600, ge=0,
         description="Per-client API requests per minute; 0 disables it. The SPA is chatty (polling "
@@ -346,7 +428,7 @@ class Settings(BaseModel):
         description="FAIL-CLOSED DEFAULT. When off, only the workspace and `external_roots` are "
                     "reachable. Turning it on falls back to a deny-list of sensitive locations, "
                     "which is structurally incomplete - prefer naming the roots you need.")
-    external_roots: List[str] = Field(
+    external_roots: list[str] = Field(
         default_factory=list,
         description="Absolute directories, besides the workspace, whose files may be analyzed.\n\n"
                     "This is the allow-list that replaces the deny-list. A deny-list at a security "
@@ -538,7 +620,7 @@ class Settings(BaseModel):
 
     @field_validator("local_model_hosts", mode="before")
     @classmethod
-    def _hosts_shape(cls, v: Any) -> List[str]:
+    def _hosts_shape(cls, v: Any) -> list[str]:
         """Normalised, never raised: a raise here makes `load()` fall back to the defaults, and
         one bad entry would turn a `local_only` install into `frontier`. Unusable entries are
         dropped (`load()` notes them; a runtime change logs them)."""
@@ -579,16 +661,18 @@ class Settings(BaseModel):
         return ""
 
     @model_validator(mode="after")
-    def _harden_for_profile(self) -> "Settings":
+    def _harden_for_profile(self) -> Settings:
         """A non-workstation profile can only tighten the posture, never relax it.
 
         Enforced in the model rather than at the call sites so there is exactly one place where
         'is this allowed in this profile' is decided, and it cannot be bypassed by setting a
-        field afterwards (validate_assignment re-runs this).
+        field afterwards (validate_assignment re-runs this). Any profile: a run without a time
+        limit needs a spend ceiling or the opt-in (`_bound_runs`).
         """
+        self._bound_runs()
         if self.deployment_profile == "workstation":
             return self
-        forced: List[str] = []
+        forced: list[str] = []
         if not self.auth_required:
             object.__setattr__(self, "auth_required", True)
             forced.append("auth_required=True")
@@ -604,6 +688,9 @@ class Settings(BaseModel):
         if self.allow_unisolated_execution:
             object.__setattr__(self, "allow_unisolated_execution", False)
             forced.append("allow_unisolated_execution=False")
+        if self.allow_unbounded_runs:
+            object.__setattr__(self, "allow_unbounded_runs", False)
+            forced.append("allow_unbounded_runs=False")
         broad = broad_model_hosts(self.local_model_hosts)
         if broad:
             # A /8 or a public range turns "declared lab host" into "most of the network": on a
@@ -619,6 +706,16 @@ class Settings(BaseModel):
         if forced and not _QUIET.get():
             log.warning("deployment_profile=%s overrode: %s",
                         self.deployment_profile, ", ".join(forced))
+        unbounded = [f for f in ("max_agent_steps", "team_role_max_steps") if getattr(self, f) == 0]
+        if unbounded and not _QUIET.get():
+            # Allowed on a shared install too, but said: a run with no step limit is ended only
+            # by the model, the analyst, the loop guards and the spend ceiling.
+            log.warning("deployment_profile=%s with no step limit (%s=0): runs continue until the "
+                        "model stops, the analyst stops them or a guard ends them (time limit: "
+                        "%s)%s", self.deployment_profile, ", ".join(unbounded),
+                        f"{self.max_run_minutes} minutes" if self.max_run_minutes else "none",
+                        "" if self.project_budget_usd > 0 else
+                        "; no spend ceiling is set (project_budget_usd), set one")
         return self
 
     # -------------------------------------------------------------------------- derived
@@ -630,19 +727,50 @@ class Settings(BaseModel):
     def effective_log_level(self) -> str:
         return "DEBUG" if self.verbose else self.log_level
 
-    def resolve_provider(self, has_anthropic_key: bool) -> str:
-        """'auto' resolves against what is actually configured; everything else is taken as-is."""
+    def resolve_provider(self, has_anthropic_key: bool, has_openrouter_key: bool = False) -> str:
+        """'auto' resolves against what is actually configured; everything else is taken as-is.
+
+        A provider key is something the operator set; `local_base_url` always has its default.
+        So a key decides first: Anthropic's (the precedence it has always had), then
+        OpenRouter's, never OpenRouter without its key; then the local endpoint."""
         if self.llm_provider != "auto":
             return self.llm_provider
+        # `has_openrouter_key` is the key in ReTrace's secrets store (set through Settings), not
+        # an OPENROUTER_API_KEY that happens to be in the environment: a variable exported for
+        # another tool must not send this install's requests to OpenRouter (config.py).
         if has_anthropic_key:
             return "anthropic"
+        if has_openrouter_key:
+            return "openrouter"
         if self.local_base_url:
             return "local"
         return "none"
 
+    def _bound_runs(self) -> None:
+        """No time limit (max_run_minutes=0) needs a spend ceiling or, on a workstation, the
+        analyst's opt-in (allow_unbounded_runs); without one the default time limit stands. On
+        `team` the opt-in does not count: a run there keeps a time limit or a spend ceiling."""
+        if self.max_run_minutes or self.project_budget_usd > 0:
+            return
+        team = self.deployment_profile != "workstation"
+        if self.allow_unbounded_runs and not team:
+            return
+        default = type(self).model_fields["max_run_minutes"].default
+        object.__setattr__(self, "max_run_minutes", default)
+        if not _QUIET.get():
+            log.warning("max_run_minutes=0 needs a spend ceiling (project_budget_usd)%s; the "
+                        "time limit stays at %d minutes",
+                        "" if team else " or allow_unbounded_runs", default)
+
+    def prompt_profile_for(self, provider: str) -> str:
+        """`full` or `compact` for `provider`, from `prompt_profile`."""
+        if self.prompt_profile in ("full", "compact"):
+            return self.prompt_profile
+        return "compact" if provider == "local" else "full"
+
     # -------------------------------------------------------------------------- persistence
-    def save(self, state_root: Path, changes: Dict[str, Any] | None = None,
-             environ: Dict[str, str] | None = None) -> Path:
+    def save(self, state_root: Path, changes: dict[str, Any] | None = None,
+             environ: dict[str, str] | None = None) -> Path:
         """Write to STATE_ROOT/settings.json. Never touches the source tree.
 
         Writes what the operator set, not every field. It used to dump the whole effective
@@ -686,15 +814,15 @@ class Settings(BaseModel):
             raise
         return path
 
-    def _minimal_file(self, existing: Dict[str, Any],
-                      environ: Dict[str, str] | None) -> Dict[str, Any]:
+    def _minimal_file(self, existing: dict[str, Any],
+                      environ: dict[str, str] | None) -> dict[str, Any]:
         """The settings file content that, under the current environment, gives this object:
         the file as it is, plus the keys in which this object differs from what it gives now,
         minus those the rest of that write produces anyway."""
         env_values, _problems = env_overrides(environ)
         target = self.model_dump(mode="json")
 
-        def simulate(file_values: Dict[str, Any]) -> Dict[str, Any]:
+        def simulate(file_values: dict[str, Any]) -> dict[str, Any]:
             token = _QUIET.set(True)
             try:
                 s, _n, _d = resolve_layers({}, file_values, env_values, [], environ=environ,
@@ -721,7 +849,7 @@ class Settings(BaseModel):
 
 
 # Set while `save` simulates a load, so the simulation does not repeat the profile warnings.
-_QUIET: "contextvars.ContextVar[bool]" = contextvars.ContextVar("reforge_settings_quiet",
+_QUIET: contextvars.ContextVar[bool] = contextvars.ContextVar("reforge_settings_quiet",
                                                                 default=False)
 
 
@@ -816,7 +944,7 @@ BROAD_V4_PREFIX = 16
 BROAD_V6_PREFIX = 48
 
 
-def broad_model_hosts(hosts: Any) -> List[str]:
+def broad_model_hosts(hosts: Any) -> list[str]:
     """The `local_model_hosts` network entries that are too broad to vouch for (see above).
     Single hosts and addresses are never broad."""
     import ipaddress
@@ -837,7 +965,7 @@ def broad_model_hosts(hosts: Any) -> List[str]:
     return out
 
 
-def normalise_model_hosts(values: Any) -> Tuple[List[str], List[str]]:
+def normalise_model_hosts(values: Any) -> tuple[list[str], list[str]]:
     """(kept, dropped) for a `local_model_hosts` value: a list, a JSON array or a comma list."""
     if isinstance(values, str):
         text = values.strip()
@@ -848,8 +976,8 @@ def normalise_model_hosts(values: Any) -> Tuple[List[str], List[str]]:
                 return [], [values]
         else:
             values = [p for p in text.split(",")]
-    kept: List[str] = []
-    dropped: List[str] = []
+    kept: list[str] = []
+    dropped: list[str] = []
     for raw in values or []:
         if not str(raw or "").strip():
             continue
@@ -888,7 +1016,7 @@ def _coerce(field: str, raw: str) -> Any:
         return int(raw)
     if annotation is float:
         return float(raw)
-    if annotation == List[str]:
+    if annotation == list[str]:
         text = raw.strip()
         if text.startswith("["):
             # A JSON array, as `retrace config show` prints it.
@@ -903,11 +1031,11 @@ def _coerce(field: str, raw: str) -> Any:
     return raw
 
 
-def env_overrides(environ: Dict[str, str] | None = None) -> Tuple[Dict[str, Any], List[str]]:
+def env_overrides(environ: dict[str, str] | None = None) -> tuple[dict[str, Any], list[str]]:
     """Collect REFORGE_<FIELD> overrides. Returns (values, problems); never raises."""
     env = dict(os.environ if environ is None else environ)
-    out: Dict[str, Any] = {}
-    problems: List[str] = []
+    out: dict[str, Any] = {}
+    problems: list[str] = []
     for field in Settings.model_fields:
         key = f"REFORGE_{field.upper()}"
         if key in env:
@@ -925,7 +1053,7 @@ def env_overrides(environ: Dict[str, str] | None = None) -> Tuple[Dict[str, Any]
 
 
 # ------------------------------------------------------------------------------ legacy layer
-def read_legacy_block(config_path: Path) -> Dict[str, Any]:
+def read_legacy_block(config_path: Path) -> dict[str, Any]:
     """Parse the literals in the USER SETTINGS block of a legacy reforge/config.py.
 
     Uses `ast` on the source text - the file is never imported or executed, and only plain
@@ -953,7 +1081,7 @@ def read_legacy_block(config_path: Path) -> Dict[str, Any]:
         "WORKSPACE_DIR_SETTING": "workspace_dir",
         "KNOWLEDGE_DIR_SETTING": "knowledge_dir",
     })
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for node in tree.body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
             continue
@@ -972,7 +1100,7 @@ def read_legacy_block(config_path: Path) -> Dict[str, Any]:
 
 # ------------------------------------------------------------------------------ loader
 def load(state_root: Path, legacy_config: Path | None = None,
-         environ: Dict[str, str] | None = None) -> Tuple[Settings, List[str]]:
+         environ: dict[str, str] | None = None) -> tuple[Settings, list[str]]:
     """Build the effective Settings from all layers. Returns (settings, notes)."""
     settings, notes, _dropped = load_report(state_root, legacy_config=legacy_config,
                                             environ=environ)
@@ -980,16 +1108,16 @@ def load(state_root: Path, legacy_config: Path | None = None,
 
 
 def load_report(state_root: Path, legacy_config: Path | None = None,
-                environ: Dict[str, str] | None = None) -> Tuple[Settings, List[str], List[str]]:
+                environ: dict[str, str] | None = None) -> tuple[Settings, list[str], list[str]]:
     """`load`, plus the configured keys that could not be read (`validate_per_field`). `config`
     uses it to know that a configured spend ceiling was lost.
 
     Raises `SettingsFileUnreadable` (a `SystemExit`) when the settings file exists and is not a
     readable JSON object: ReTrace refuses to start rather than run on a configuration nobody chose
     (owner decision Q4)."""
-    notes: List[str] = []
-    legacy_values: Dict[str, Any] = {}
-    file_values: Dict[str, Any] = {}
+    notes: list[str] = []
+    legacy_values: dict[str, Any] = {}
+    file_values: dict[str, Any] = {}
 
     settings_file = Path(state_root) / SETTINGS_FILENAME
     present = settings_file_present(settings_file)
@@ -1018,10 +1146,10 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
     return resolve_layers(legacy_values, file_values, env_values, notes, environ=environ)
 
 
-def resolve_layers(legacy_values: Dict[str, Any], file_values: Dict[str, Any],
-                   env_values: Dict[str, Any], notes: List[str], *,
-                   environ: Dict[str, str] | None = None,
-                   quiet: bool = False) -> Tuple[Settings, List[str], List[str]]:
+def resolve_layers(legacy_values: dict[str, Any], file_values: dict[str, Any],
+                   env_values: dict[str, Any], notes: list[str], *,
+                   environ: dict[str, str] | None = None,
+                   quiet: bool = False) -> tuple[Settings, list[str], list[str]]:
     """The effective Settings from the three configuration layers, lowest first. Returns
     (settings, notes, dropped keys). `quiet` keeps warnings off the log (a simulation by `save`).
     """
@@ -1040,9 +1168,9 @@ def resolve_layers(legacy_values: Dict[str, Any], file_values: Dict[str, Any],
     layers = [("the legacy USER SETTINGS block", legacy_values),
               ("the settings file", file_values),
               ("the environment", env_values)]
-    values: Dict[str, Any] = {}
-    source: Dict[str, str] = {}
-    fallbacks: Dict[str, List[Tuple[str, Any]]] = {}
+    values: dict[str, Any] = {}
+    source: dict[str, str] = {}
+    fallbacks: dict[str, list[tuple[str, Any]]] = {}
     for layer_name, layer in layers:
         for key, value in layer.items():
             if key not in known:
@@ -1105,7 +1233,7 @@ def settings_file_present(path: Path) -> bool:
     return True
 
 
-def read_settings_file(path: Path) -> Dict[str, Any]:
+def read_settings_file(path: Path) -> dict[str, Any]:
     """The settings file as a dict, or `SettingsFileUnreadable` naming the file and where the
     parser stopped. The reason carries the position and the parser's own message, never the
     file's content (it can hold a URL with credentials in it)."""
@@ -1133,7 +1261,7 @@ def read_settings_file(path: Path) -> Dict[str, Any]:
     return parsed
 
 
-def budget_unreadable_message(dropped: List[str]) -> str:
+def budget_unreadable_message(dropped: list[str]) -> str:
     """The operator-facing reason every non-own-compute call is refused, when a configured
     `project_budget_usd` could not be read (`load_report`'s dropped keys); "" otherwise."""
     dropped = list(dropped or [])
@@ -1148,6 +1276,8 @@ def budget_unreadable_message(dropped: List[str]) -> str:
 _SAFETY_RANK = {"safe": 0, "assisted": 1, "autonomous": 2}
 # What may leave the machine: higher is more permissive.
 _EGRESS_RANK = {"offline_deterministic": 0, "local_only": 1, "hybrid": 2, "frontier": 3}
+# Who may serve an OpenRouter request: higher lets more providers keep or collect the data.
+_DATA_POLICY_RANK = {"zdr": 0, "deny_data_collection": 1, "account_default": 2}
 # The floor for an unmanifested tool: LOWER is more permissive (fewer calls ask).
 _RISK_RANK = {"safe_read": 0, "sensitive_read": 1, "network": 2, "dynamic_execution": 3,
               "write_or_patch": 4}
@@ -1162,6 +1292,8 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
         # Against the shipped default (`frontier`, the most permissive) no valid value relaxes,
         # so this cannot fire today; it is here so a stricter default would be protected too.
         return _EGRESS_RANK.get(str(value), 99) > _EGRESS_RANK.get(str(default), 0)
+    if field == "openrouter_data_policy":
+        return _DATA_POLICY_RANK.get(str(value), 99) > _DATA_POLICY_RANK.get(str(default), 0)
     if field == "unmanifested_risk_floor":
         return _RISK_RANK.get(str(value), -1) < _RISK_RANK.get(str(default), 99)
     if field == "approval_timeout_minutes":
@@ -1170,11 +1302,11 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
             return float(value) > float(default)
         except (TypeError, ValueError):
             return True
-    if field in ("allow_outside_workspace", "auth_trust_localhost"):
+    if field in ("allow_outside_workspace", "auth_trust_localhost", "allow_unbounded_runs"):
         return bool(value) and not bool(default)
     if field == "auth_required":
         return not bool(value) and bool(default)
-    if field in ("cors_allow_origins", "external_roots"):
+    if field in ("cors_allow_origins", "external_roots", "allowed_hosts"):
         # An origin allowed to call the API, or a directory opened to analysis, that the default
         # does not already allow.
         if not isinstance(value, (list, tuple)):
@@ -1204,10 +1336,10 @@ def fail_closed_settings() -> Settings:
     return Settings(**copy.deepcopy(FAIL_CLOSED_VALUES))
 
 
-def validate_per_field(values: Dict[str, Any], notes: List[str], *,
-                       fallbacks: Dict[str, List[Tuple[str, Any]]] | None = None,
-                       already_dropped: List[str] | None = None,
-                       quiet: bool = False) -> Tuple[Settings, List[str]]:
+def validate_per_field(values: dict[str, Any], notes: list[str], *,
+                       fallbacks: dict[str, list[tuple[str, Any]]] | None = None,
+                       already_dropped: list[str] | None = None,
+                       quiet: bool = False) -> tuple[Settings, list[str]]:
     """Validate `values`, replacing only the keys that fail and keeping the rest: one unreadable
     field must not reset the deployment profile, the operating profile, the declared model hosts
     or the spend ceiling to the workstation defaults.
@@ -1231,7 +1363,7 @@ def validate_per_field(values: Dict[str, Any], notes: List[str], *,
 
     values = dict(values)
     pending = {k: list(v) for k, v in (fallbacks or {}).items() if k not in FAIL_CLOSED_VALUES}
-    dropped: List[str] = []
+    dropped: list[str] = []
     restricted: set = set()
     bound = len(values) + sum(len(v) for v in pending.values()) + 2 * len(FAIL_CLOSED_VALUES) + 2
     for _attempt in range(bound):

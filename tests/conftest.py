@@ -29,6 +29,7 @@ os.environ.setdefault("REFORGE_FINDING_AUTHORITY", "deterministic")
 import json as _json
 import sys as _sys
 from pathlib import Path as _Path
+
 _ROOT = _Path(__file__).resolve().parent.parent
 # This checkout's `reforge`, first: an editable install of another checkout (the main tree, when
 # the suite runs in a git worktree) would otherwise answer `import reforge` under plain `pytest`.
@@ -49,6 +50,7 @@ for _cat in (_ROOT / "mcp.servers.json", _ROOT / "reforge" / "mcp.servers.defaul
 # a test that loads servers/retrace_mcp.py finds one whatever ran before it. Tests of the token
 # itself point RETRACE_HARNESS_TOKEN_FILE or REFORGE_STATE_DIR elsewhere.
 import secrets as _secrets
+
 _harness_token = _Path(os.environ["REFORGE_STATE_DIR"]) / ".reforge_harness_token"
 if not _harness_token.exists():
     try:
@@ -57,3 +59,18 @@ if not _harness_token.exists():
             _fh.write(_secrets.token_urlsafe(32) + "\n")
     except OSError:
         pass
+
+
+# Starlette's TestClient sends `Host: testserver`, a name ReTrace's Host allowlist refuses in
+# production (server._HostAllowlist, the DNS-rebinding control). The suite allows that one name
+# through the test seam `server._TESTCLIENT_HOSTS`, never through a setting; the allowlist's own
+# tests use other names (tests/test_host_allowlist.py).
+import pytest as _pytest
+
+
+@_pytest.fixture(scope="session", autouse=True)
+def _testclient_host_allowed():
+    from reforge import server as _server
+
+    _server._TESTCLIENT_HOSTS = frozenset({"testserver"})
+    yield

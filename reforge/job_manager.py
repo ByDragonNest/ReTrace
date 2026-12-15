@@ -13,8 +13,9 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any
 
 # Job lifecycle states.
 QUEUED = "queued"
@@ -32,11 +33,11 @@ _ALLOWED = {
     CANCELLED: set(),
 }
 
-JobHandler = Callable[..., Awaitable[Dict[str, Any]]]
+JobHandler = Callable[..., Awaitable[dict[str, Any]]]
 
 
 class Job:
-    def __init__(self, kind: str, payload: Dict[str, Any], tool: str = ""):
+    def __init__(self, kind: str, payload: dict[str, Any], tool: str = ""):
         # Set first so they exist even if __init__ is extended later; the ephemeral workspace and
         # whether its deletion was verified are part of the job's record, not incidental.
         self.workspace: str = ""
@@ -47,12 +48,12 @@ class Job:
         self.input = payload or {}
         self.status = QUEUED
         self.output: Any = None
-        self.error: Optional[str] = None
-        self.evidence_ids: List[str] = []
+        self.error: str | None = None
+        self.evidence_ids: list[str] = []
         self.created = time.time()
-        self.started: Optional[float] = None
-        self.finished: Optional[float] = None
-        self._task: Optional[asyncio.Task] = None
+        self.started: float | None = None
+        self.finished: float | None = None
+        self._task: asyncio.Task | None = None
 
     @property
     def project_id(self) -> str:
@@ -65,7 +66,7 @@ class Job:
         return str(inp.get("session_id") or inp.get("project_id") or "")
 
     @property
-    def duration(self) -> Optional[float]:
+    def duration(self) -> float | None:
         if self.started and self.finished:
             return round(self.finished - self.started, 3)
         return None
@@ -76,7 +77,7 @@ class Job:
             return True
         return False
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         # `workspace_deleted` is persisted so an operator can audit, after the fact, that a job's
         # scratch space was actually removed.
         return {
@@ -91,7 +92,7 @@ class Job:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "Job":
+    def from_dict(cls, d: dict[str, Any]) -> "Job":
         j = cls(d.get("kind", "?"), d.get("input", {}), d.get("tool", ""))
         j.id = d.get("id", j.id)
         j.workspace_deleted = bool(d.get("workspace_deleted", False))
@@ -108,16 +109,17 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, persist_dir: Optional[str] = None):
-        self._jobs: Dict[str, Job] = {}
-        self._handlers: Dict[str, JobHandler] = {}
-        self.persist_dir: Optional[Path] = Path(persist_dir) if persist_dir else None
+    def __init__(self, persist_dir: str | None = None):
+        self._jobs: dict[str, Job] = {}
+        self._handlers: dict[str, JobHandler] = {}
+        self.persist_dir: Path | None = Path(persist_dir) if persist_dir else None
         if self.persist_dir:
             self.persist_dir.mkdir(parents=True, exist_ok=True)
 
     def set_persist_dir(self, path: str) -> None:
-        self.persist_dir = Path(path)
-        self.persist_dir.mkdir(parents=True, exist_ok=True)
+        from . import state_perms
+
+        self.persist_dir = state_perms.private_dir(Path(path))            # 0700
 
     def _save(self, job: Job) -> None:
         if not self.persist_dir:
@@ -128,8 +130,11 @@ class JobManager:
             return
         try:
             p = self.persist_dir / f"{job.id}.json"
+            from . import state_perms
+
             tmp = p.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(job.to_dict(), indent=2, default=str), encoding="utf-8")
+            state_perms.write_private_text(                                # 0600
+                tmp, json.dumps(job.to_dict(), indent=2, default=str))
             import os
             os.replace(tmp, p)
         except Exception:
@@ -157,10 +162,10 @@ class JobManager:
     def register(self, kind: str, handler: JobHandler) -> None:
         self._handlers[kind] = handler
 
-    def get(self, job_id: str) -> Optional[Job]:
+    def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
 
-    def list(self, visible: Optional[Callable[["Job"], bool]] = None) -> List[Dict[str, Any]]:
+    def list(self, visible: Callable[["Job"], bool] | None = None) -> list[dict[str, Any]]:
         """Every job, newest first, or only those `visible(job)` accepts.
 
         The API passes a project-membership predicate: a job's input and output are its project's
@@ -192,7 +197,7 @@ class JobManager:
             n += 1
         return n
 
-    def submit(self, kind: str, payload: Optional[Dict[str, Any]] = None,
+    def submit(self, kind: str, payload: dict[str, Any] | None = None,
                tool: str = "") -> Job:
         """Create and start a job. Fails immediately when no handler is registered."""
         job = Job(kind, payload or {}, tool)

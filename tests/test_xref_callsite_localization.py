@@ -13,7 +13,9 @@ import time
 
 import pytest
 
-from reforge import evidence, source_to_sink as s2s, xref_enrich as xe
+from reforge import evidence
+from reforge import source_to_sink as s2s
+from reforge import xref_enrich as xe
 
 
 # --------------------------------------------------------------------------- stubs

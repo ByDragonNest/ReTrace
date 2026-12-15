@@ -17,7 +17,7 @@ Standard library only, like `_contract`: a server that imports this stays as sta
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Optional, Sequence
+from collections.abc import Iterable, Sequence
 
 __all__ = ["MARKER", "more", "page", "cap", "past_the_end", "names_pattern"]
 
@@ -25,7 +25,7 @@ __all__ = ["MARKER", "more", "page", "cap", "past_the_end", "names_pattern"]
 MARKER = "…(truncated: "
 
 
-def more(start: int, shown: int, total: Optional[int], unit: str = "items",
+def more(start: int, shown: int, total: int | None, unit: str = "items",
          call: str = "call again") -> str:
     """The marker after `shown` items read from offset `start`. `total` None: the source did not
     say how many there are (a 1.x Ghidra plugin page), so the marker says there may be more.
@@ -51,7 +51,7 @@ def past_the_end(offset: int, total: int, unit: str = "items") -> str:
 
 
 def page(items: Sequence[str], offset: int, limit: int, unit: str = "items",
-         max_chars: int = 0) -> List[str]:
+         max_chars: int = 0) -> list[str]:
     """`items[offset:offset+limit]`, then the marker when items are left after them, or a note
     when the offset is past the end. `items` is the whole list: the total is known.
     `max_chars`: the page also stops before its items reach that many characters (one item at

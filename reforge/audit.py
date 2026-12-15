@@ -24,8 +24,9 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any
 
 log = logging.getLogger("reforge.audit")
 
@@ -34,14 +35,13 @@ _lock = threading.Lock()
 
 
 def _log_path() -> Path:
-    from . import config
+    from . import config, state_perms
 
-    directory = Path(config.STATE_ROOT) / "audit"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = state_perms.private_dir(Path(config.STATE_ROOT) / "audit")
     return directory / "audit.jsonl"
 
 
-def _entry_hash(entry: Dict[str, Any]) -> str:
+def _entry_hash(entry: dict[str, Any]) -> str:
     """Hash over the entry WITHOUT its own hash field, with keys sorted so it is reproducible."""
     body = {k: v for k, v in entry.items() if k != "hash"}
     return hashlib.sha256(
@@ -66,8 +66,8 @@ def _last_hash(path: Path) -> str:
     return GENESIS
 
 
-def record(action: str, *, principal: Optional[Any] = None, project_id: str = "",
-           outcome: str = "ok", **detail: Any) -> Dict[str, Any]:
+def record(action: str, *, principal: Any | None = None, project_id: str = "",
+           outcome: str = "ok", **detail: Any) -> dict[str, Any]:
     """Append one entry. Never raises: an audit failure must not take down the action it records.
 
     It is logged at ERROR instead, because an audit trail that silently stopped being written is
@@ -88,7 +88,9 @@ def record(action: str, *, principal: Optional[Any] = None, project_id: str = ""
         with _lock:
             entry["prev"] = _last_hash(path)
             entry["hash"] = _entry_hash(entry)
-            with open(path, "a", encoding="utf-8") as fh:
+            from . import state_perms
+
+            with state_perms.open_private_append(path) as fh:     # 0600
                 fh.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -98,9 +100,9 @@ def record(action: str, *, principal: Optional[Any] = None, project_id: str = ""
     return entry
 
 
-def read(limit: int = 200, action: str = "", project_id: str = "") -> List[Dict[str, Any]]:
+def read(limit: int = 200, action: str = "", project_id: str = "") -> list[dict[str, Any]]:
     """Most recent entries first. Filtering is exact-match, not a query language."""
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for entry in reversed(list(_iter_entries())):
         if action and entry.get("action") != action:
             continue
@@ -112,7 +114,7 @@ def read(limit: int = 200, action: str = "", project_id: str = "") -> List[Dict[
     return out
 
 
-def _iter_entries() -> Iterator[Dict[str, Any]]:
+def _iter_entries() -> Iterator[dict[str, Any]]:
     path = _log_path()
     if not path.is_file():
         return
@@ -127,7 +129,7 @@ def _iter_entries() -> Iterator[Dict[str, Any]]:
                 continue
 
 
-def verify() -> Dict[str, Any]:
+def verify() -> dict[str, Any]:
     """Walk the chain and report the first break. Tamper-EVIDENT, not tamper-proof."""
     previous = GENESIS
     count = 0

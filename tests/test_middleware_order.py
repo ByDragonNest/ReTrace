@@ -21,6 +21,7 @@ from reforge.server import app
 #: Outermost first. Starlette puts the last registered middleware at `user_middleware[0]` and
 #: wraps the router in reverse, so this list is the order a request passes through.
 _EXPECTED = [
+    "_HostAllowlist",
     "_VersionPrefix",
     "_SecurityHeaders",
     "_observe",
@@ -77,6 +78,7 @@ def door(tmp_path, monkeypatch):
     """A client factory on the workstation profile with authentication required and loopback NOT
     trusted, so a request with no credential is refused 401."""
     from fastapi.testclient import TestClient
+
     from reforge import server
 
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)

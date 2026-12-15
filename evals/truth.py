@@ -22,8 +22,9 @@ whose location does not resolve is never a true positive, so a vague location ca
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any
 
 _CWE = re.compile(r"CWE[-_ ]?(\d{1,5})", re.I)
 _BARE = re.compile(r"^\s*(\d{1,5})\s*$")
@@ -37,9 +38,9 @@ STATUS_ORDER = ["OBSERVATION", "INDICATOR", "HYPOTHESIS", "PROBABLE", "CONFIRMED
 SEVERITY_ORDER = ["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
 
-def cwe_ids(value: Any) -> Set[str]:
+def cwe_ids(value: Any) -> set[str]:
     """`{"CWE-121", ...}` from a string, a list, or "CWE-120/121"-style text."""
-    out: Set[str] = set()
+    out: set[str] = set()
     items: Iterable[Any] = value if isinstance(value, (list, tuple, set)) else [value]
     for item in items:
         text = str(item or "")
@@ -55,18 +56,18 @@ def cwe_ids(value: Any) -> Set[str]:
     return out
 
 
-def addresses(text: str) -> List[int]:
+def addresses(text: str) -> list[int]:
     return [int(m.group(1), 16) for m in _HEX.finditer(str(text or ""))]
 
 
 @dataclass
 class Where:
-    functions: List[str] = field(default_factory=list)
-    rva: List[Tuple[int, int]] = field(default_factory=list)
-    location_contains: List[str] = field(default_factory=list)
+    functions: list[str] = field(default_factory=list)
+    rva: list[tuple[int, int]] = field(default_factory=list)
+    location_contains: list[str] = field(default_factory=list)
 
     @classmethod
-    def parse(cls, raw: Optional[Dict[str, Any]]) -> "Where":
+    def parse(cls, raw: dict[str, Any] | None) -> Where:
         raw = raw or {}
         ranges = raw.get("rva") or []
         if ranges and not isinstance(ranges[0], (list, tuple)):
@@ -97,34 +98,34 @@ def _int(v: Any) -> int:
 class Item:
     id: str
     title: str
-    cwe: Set[str]
+    cwe: set[str]
     where: Where
     status: str = "HYPOTHESIS"
     severity: str = "MEDIUM"
     cvss: str = ""
     required: bool = True
-    proved_by: List[str] = field(default_factory=list)
+    proved_by: list[str] = field(default_factory=list)
     note: str = ""
     #: The CWE the item is (one id, inside `cwe`); `cwe` stays the accepted set for matching.
     primary_cwe: str = ""
 
-    def cwe_match(self, finding_cwes: Set[str]) -> bool:
+    def cwe_match(self, finding_cwes: set[str]) -> bool:
         return (not self.cwe) or bool(self.cwe & finding_cwes)
 
 
 @dataclass
 class Truth:
-    known: List[Item]
-    decoys: List[Item]
-    symbols: List[str] = field(default_factory=list)
-    address_ranges: List[Tuple[int, int]] = field(default_factory=list)
+    known: list[Item]
+    decoys: list[Item]
+    symbols: list[str] = field(default_factory=list)
+    address_ranges: list[tuple[int, int]] = field(default_factory=list)
 
     @classmethod
-    def parse(cls, raw: Optional[Dict[str, Any]]) -> "Truth":
+    def parse(cls, raw: dict[str, Any] | None) -> Truth:
         raw = raw or {}
         target = raw.get("target") or {}
 
-        def items(key: str, default_required: bool) -> List[Item]:
+        def items(key: str, default_required: bool) -> list[Item]:
             out = []
             for i, r in enumerate(raw.get(key) or []):
                 status = str(r.get("status") or ("REJECTED" if key == "decoys" else "HYPOTHESIS"))
@@ -151,10 +152,10 @@ class Truth:
                    address_ranges=[(_int(lo), _int(hi)) for lo, hi in ranges])
 
     @property
-    def required(self) -> List[Item]:
+    def required(self) -> list[Item]:
         return [k for k in self.known if k.required]
 
-    def classify(self, finding: Dict[str, Any]) -> Dict[str, Any]:
+    def classify(self, finding: dict[str, Any]) -> dict[str, Any]:
         """{"label": "known"|"decoy"|"unlabelled", "item": id|None, "note": str}.
 
         Known wins over decoy when both match (a truth file should not let that happen).
@@ -173,7 +174,7 @@ class Truth:
                                 f"in its accepted set {sorted(item.cwe)}"}
         return {"label": "unlabelled", "item": None, "note": ""}
 
-    def location_resolves(self, location: str) -> Optional[bool]:
+    def location_resolves(self, location: str) -> bool | None:
         """None when the truth lists no symbols or ranges (cannot tell); else whether the
         location names a known symbol or an address inside the target."""
         if not self.symbols and not self.address_ranges:
@@ -183,7 +184,7 @@ class Truth:
             return True
         return any(lo <= a <= hi for a in addresses(location) for lo, hi in self.address_ranges)
 
-    def item(self, item_id: str) -> Optional[Item]:
+    def item(self, item_id: str) -> Item | None:
         return next((i for i in self.known + self.decoys if i.id == item_id), None)
 
 

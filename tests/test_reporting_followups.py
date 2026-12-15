@@ -24,13 +24,21 @@ import re
 
 import jsonschema
 import pytest
+from test_sarif_cyclonedx_validity import _errors, _format_checker, _load  # noqa: E402
 
-from reforge import (assessment, config, evidence, raw_export, readiness, report_docx,
-                     report_pt, sbom_sarif, team)
+from reforge import (
+    assessment,
+    config,
+    evidence,
+    raw_export,
+    readiness,
+    report_docx,
+    report_pt,
+    sbom_sarif,
+    team,
+)
 from reforge.engine import intake
 from reforge.session import AGENT_RUNS_KEPT, Session
-
-from test_sarif_cyclonedx_validity import _errors, _format_checker, _load  # noqa: E402
 
 
 @pytest.fixture(params=["deterministic", "llm"])
@@ -398,6 +406,7 @@ def test_a_scripted_single_agent_turn_records_its_tools_and_the_unanswered_check
     check nobody answers; the report states both limits."""
     from test_agent_paths_and_approvals import Host, Registry, Scripted, _real_approvals
     from test_agent_paths_and_approvals import _session as _approval_session
+
     from reforge import agent
     from reforge.llm import ToolCall
 

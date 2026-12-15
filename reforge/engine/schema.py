@@ -25,10 +25,12 @@ CVSS RULES
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any
 
-from . import cvss, status as st
 from .. import evidence as _ev
+from . import cvss
+from . import status as st
 
 # Severity bands -> a *range*, never a single invented number.
 BANDS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
@@ -57,13 +59,13 @@ def norm_band(v: Any, default: str = "INFO") -> str:
     return t if t in _BAND_RANGE else default
 
 
-def valid_metrics(raw: Any) -> Dict[str, str]:
+def valid_metrics(raw: Any) -> dict[str, str]:
     """The base metrics of a `{metric: value}` dict whose value `engine.cvss.check` accepts.
 
     A metric named twice ("AV" and "av") with different values is ambiguous and left out, as
     is anything that is not a base metric or not a valid value for it.
     """
-    out: Dict[str, str] = {}
+    out: dict[str, str] = {}
     ambiguous = set()
     for k, v in (raw.items() if isinstance(raw, dict) else ()):
         # ASCII only: "ſ".upper() is "S", so a look-alike key must not become a metric name.
@@ -80,8 +82,8 @@ def valid_metrics(raw: Any) -> Dict[str, str]:
     return {m: v for m, v in out.items() if m not in ambiguous}
 
 
-def justified_cvss(f: Dict[str, Any],
-                   known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+def justified_cvss(f: dict[str, Any],
+                   known: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Build a CVSS vector using ONLY metrics justified by tool evidence ReTrace holds (ADR 0007
     rule 7).
 
@@ -117,9 +119,9 @@ def justified_cvss(f: Dict[str, Any],
                  if isinstance(justification, dict) else {})
     cited = {str(r) for r in (f.get("evidence_refs") or [])}
     records = known or {}
-    kept: Dict[str, str] = {}
-    refs: Dict[str, str] = {}
-    missing: List[str] = []
+    kept: dict[str, str] = {}
+    refs: dict[str, str] = {}
+    missing: list[str] = []
     for m in _CVSS_METRICS:
         ref = by_metric.get(m, "")
         rec = records.get(ref) if ref in cited else None
@@ -140,7 +142,7 @@ def justified_cvss(f: Dict[str, Any],
             "note": "fully justified"}
 
 
-def remediation_priority(f: Dict[str, Any]) -> str:
+def remediation_priority(f: dict[str, Any]) -> str:
     """P1..P4 from confirmed_severity and confidence. Hypotheses get at best P3 (validation-first)."""
     from .. import severity as _sev
     conf_sev = f.get("confirmed_severity")
@@ -159,8 +161,8 @@ def remediation_priority(f: Dict[str, Any]) -> str:
     return "P3" if pot in ("CRITICAL", "HIGH") else "P4"
 
 
-def enrich_risk(f: Dict[str, Any],
-                known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+def enrich_risk(f: dict[str, Any],
+                known: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Populate the separated risk fields deterministically. Mutates and returns f.
 
     `known` is the project's evidence as `{id: record}`; `justified_cvss` needs it to tell a
@@ -197,7 +199,7 @@ def _band_rank(b: str) -> int:
     return BANDS.index(norm_band(b))
 
 
-def overall_risk(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
+def overall_risk(findings: list[dict[str, Any]]) -> dict[str, Any]:
     """Two independent risk values (prompt §13).
 
     overall_confirmed_risk           : depends ONLY on unique CONFIRMED_STATIC/DYNAMIC findings.

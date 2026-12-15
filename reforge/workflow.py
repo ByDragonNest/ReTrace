@@ -5,8 +5,7 @@ suggestions. Completion is judged **deterministically** from the session state (
 static baseline) — not by the LLM. The current phase is the first not-yet-complete phase, unless the
 analyst pins one manually (session.phase). This guides the agent and is shown in the UI.
 """
-from typing import Any, Dict, List, Optional
-
+from typing import Any
 
 _SINK_TYPES = {"mem_copy", "format", "unbounded", "exec", "load", "alloc_int", "file"}
 
@@ -27,8 +26,8 @@ def s_components(ev_sources, tool_names) -> bool:
 _NOT_VULN_TYPES = (None, "hardening", "third_party_component", "dll_search_order")
 
 
-def snapshot(session, rv: Optional[Dict[str, Any]] = None,
-             blocking: Optional[int] = None) -> Dict[str, Any]:
+def snapshot(session, rv: dict[str, Any] | None = None,
+             blocking: int | None = None) -> dict[str, Any]:
     """The facts the phases are judged on. The judgements about findings (candidates, confirmed,
     still to settle) are read from the report view (`report_pt.report_view`) and the readiness
     list built on it, not from stored statuses (W3-4, R1-22): under deterministic authority a
@@ -109,7 +108,7 @@ def snapshot(session, rv: Optional[Dict[str, Any]] = None,
 
 # Each phase: key, title, objective, tools (search queries / tool hints), evidence, next_steps,
 # and `done(s)` predicate over the snapshot.
-PHASES: List[Dict[str, Any]] = [
+PHASES: list[dict[str, Any]] = [
     {"key": "triage", "title": "Triage",
      "objective": "Identify format, architecture, hashes, entropy and set the static baseline.",
      "tools": ["automatic static analysis", "file/headers"],
@@ -163,7 +162,7 @@ PHASES: List[Dict[str, Any]] = [
 _KEYS = [p["key"] for p in PHASES]
 
 
-def _auto_index(s: Dict[str, Any]) -> int:
+def _auto_index(s: dict[str, Any]) -> int:
     for i, p in enumerate(PHASES):
         if not p["done"](s):
             return i
@@ -184,8 +183,8 @@ def set_phase(session, key: str) -> bool:
     return False
 
 
-def guidance(session, rv: Optional[Dict[str, Any]] = None,
-             blocking: Optional[int] = None) -> Dict[str, Any]:
+def guidance(session, rv: dict[str, Any] | None = None,
+             blocking: int | None = None) -> dict[str, Any]:
     """The current phase and every phase's state. `rv` and `blocking`: the project's report
     view and readiness count when the caller already holds them (the assessment), so they are
     not computed twice."""

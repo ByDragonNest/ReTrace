@@ -5,14 +5,16 @@ a repeatable procedure: the tools/steps to run, the recommended order, the safet
 the expected outputs, the minimum validation criteria, the system prompt and whether it requires
 dynamic actions.
 
-PyYAML is preferred but optional: without it, `.json` playbooks still load and a minimal parser
-is attempted for `.yaml`. No hard dependency.
+PyYAML is a core dependency (pyproject.toml); `.json` playbooks load through it, or as JSON when
+YAML cannot read them.
 """
 import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
+
+import yaml
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent / "playbooks"
 log = logging.getLogger("reforge.playbook")
@@ -29,85 +31,20 @@ VALID_MODULES = {
 }
 
 
-def _load_yaml(text: str) -> Dict[str, Any]:
+def _load_yaml(text: str) -> dict[str, Any]:
+    """A playbook file's content. PyYAML is a core dependency (pyproject.toml), so there is no
+    hand-written fallback parser: one used to half-read malformed YAML into a playbook."""
     try:
-        import yaml  # type: ignore
         return yaml.safe_load(text) or {}
-    except Exception:
-        # Minimal fallback: try JSON (some playbooks may be .json).
+    except yaml.YAMLError as exc:
+        # A `.json` playbook that YAML 1.1 cannot read (a tab, a `\/` escape) is still JSON.
         try:
-            return json.loads(text)
-        except Exception:
-            return _load_yaml_minimal(text)
+            return json.loads(text) or {}
+        except ValueError:
+            raise exc from None
 
 
-def _scalar(value: str) -> Any:
-    value = value.strip()
-    if not value:
-        return ""
-    if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
-        return value[1:-1]
-    if value.lower() in {"true", "false"}:
-        return value.lower() == "true"
-    if value.startswith("[") and value.endswith("]"):
-        inner = value[1:-1].strip()
-        if not inner:
-            return []
-        return [_scalar(x.strip()) for x in inner.split(",")]
-    return value
-
-
-def _load_yaml_minimal(text: str) -> Dict[str, Any]:
-    """Small YAML subset used by bundled playbooks when PyYAML is unavailable."""
-    data: Dict[str, Any] = {}
-    active_key: Optional[str] = None
-    multiline_key: Optional[str] = None
-    multiline: List[str] = []
-
-    def flush_multiline() -> None:
-        nonlocal multiline_key, multiline
-        if multiline_key:
-            data[multiline_key] = " ".join(x.strip() for x in multiline).strip()
-            multiline_key = None
-            multiline = []
-
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        line = raw.strip()
-        if multiline_key and indent > 0:
-            multiline.append(line)
-            continue
-        flush_multiline()
-        if indent == 0 and ":" in line:
-            key, value = line.split(":", 1)
-            key = key.strip()
-            value = value.strip()
-            active_key = key
-            if value in {">", "|"}:
-                multiline_key = key
-                multiline = []
-            elif value:
-                data[key] = _scalar(value)
-            else:
-                data[key] = {}
-            continue
-        if active_key and indent > 0 and line.startswith("- "):
-            if not isinstance(data.get(active_key), list):
-                data[active_key] = []
-            data[active_key].append(_scalar(line[2:]))
-            continue
-        if active_key and indent > 0 and ":" in line:
-            if not isinstance(data.get(active_key), dict):
-                data[active_key] = {}
-            key, value = line.split(":", 1)
-            data[active_key][key.strip()] = _scalar(value.strip())
-    flush_multiline()
-    return data
-
-
-def _validate(pb: Dict[str, Any], source: str) -> List[str]:
+def _validate(pb: dict[str, Any], source: str) -> list[str]:
     errs = []
     for f in REQUIRED_FIELDS:
         if not pb.get(f):
@@ -128,7 +65,7 @@ def _validate(pb: Dict[str, Any], source: str) -> List[str]:
     return errs
 
 
-def load_all(directory: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+def load_all(directory: Path | None = None) -> dict[str, dict[str, Any]]:
     """Load every valid playbook (bundled + custom). Returns {id: playbook}.
 
     Playbooks in `playbooks/custom/` are marked `_custom=True`. A custom playbook can NEVER take
@@ -137,8 +74,8 @@ def load_all(directory: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     so letting anyone with `project:write` replace a bundled one install-wide was an injection
     channel into every other analyst's work.
     """
-    out: Dict[str, Dict[str, Any]] = {}
-    errors: List[str] = []
+    out: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
     dirs = [Path(directory)] if directory else [PLAYBOOK_DIR, CUSTOM_DIR]
     bundled: set = set()
     for d in dirs:
@@ -179,11 +116,11 @@ class PlaybookIdTaken(ValueError):
     """A custom playbook asked for the id of a bundled one."""
 
 
-def get(playbook_id: str) -> Optional[Dict[str, Any]]:
+def get(playbook_id: str) -> dict[str, Any] | None:
     return load_all().get(playbook_id)
 
 
-def list_summaries() -> List[Dict[str, Any]]:
+def list_summaries() -> list[dict[str, Any]]:
     """Lightweight summary for the UI (without the full system prompt)."""
     out = []
     for pid, pb in load_all().items():
@@ -203,7 +140,7 @@ def list_summaries() -> List[Dict[str, Any]]:
     return out
 
 
-def for_module(module: str) -> List[Dict[str, Any]]:
+def for_module(module: str) -> list[dict[str, Any]]:
     """Playbook attached to a given UI module (data-driven via each playbook's `modules` field)."""
     module = (module or "").strip().lower()
     return [s for s in list_summaries() if module in (s.get("modules") or [])]
@@ -218,7 +155,7 @@ def _slugify(text: str) -> str:
     return s[:48] or "playbook"
 
 
-def validate_payload(pb: Dict[str, Any]) -> List[str]:
+def validate_payload(pb: dict[str, Any]) -> list[str]:
     """Validate a user-submitted custom playbook before saving (UI editor / API)."""
     errs = _validate(pb, "custom")
     pid = pb.get("id", "")
@@ -229,7 +166,7 @@ def validate_payload(pb: Dict[str, Any]) -> List[str]:
     return errs
 
 
-def save_custom(pb: Dict[str, Any]) -> Dict[str, Any]:
+def save_custom(pb: dict[str, Any]) -> dict[str, Any]:
     """Persist a custom playbook to playbooks/custom/<id>.yaml. Returns the stored record.
 
     Bundled playbooks are never overwritten, and never shadowed: a custom playbook may not take a
@@ -271,24 +208,6 @@ def delete_custom(playbook_id: str) -> bool:
     return False
 
 
-def _dump_yaml(pb: Dict[str, Any]) -> str:
-    """Serialize a playbook to YAML (PyYAML if present, else a deterministic minimal writer)."""
-    try:
-        import yaml  # type: ignore
-        return yaml.safe_dump(pb, allow_unicode=True, sort_keys=False)
-    except Exception:
-        lines: List[str] = []
-        for k, v in pb.items():
-            if isinstance(v, list):
-                lines.append(f"{k}:")
-                for item in v:
-                    lines.append(f"  - {json.dumps(item, ensure_ascii=False)}")
-            elif isinstance(v, dict):
-                lines.append(f"{k}:")
-                for ik, iv in v.items():
-                    lines.append(f"  {ik}: {json.dumps(iv, ensure_ascii=False)}")
-            elif isinstance(v, bool):
-                lines.append(f"{k}: {'true' if v else 'false'}")
-            else:
-                lines.append(f"{k}: {json.dumps(v, ensure_ascii=False)}")
-        return "\n".join(lines) + "\n"
+def _dump_yaml(pb: dict[str, Any]) -> str:
+    """Serialize a playbook to YAML."""
+    return yaml.safe_dump(pb, allow_unicode=True, sort_keys=False)

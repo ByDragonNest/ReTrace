@@ -36,8 +36,8 @@ SOURCE = SCRIPT.read_text(encoding="utf-8")
 # --------------------------------------------------------------------------- the no-index rule
 def test_verification_forbids_the_package_index():
     """The whole point. A verifier that allows a download proves nothing about the bundle."""
-    import inspect
     import importlib.util as _ilu
+    import inspect
 
     spec = _ilu.spec_from_file_location("b", SCRIPT)
     module = _ilu.module_from_spec(spec)

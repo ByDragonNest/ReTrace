@@ -41,6 +41,12 @@ Blocking:
 
   Refuted hypotheses and observations block only through a pending model proposal.
 
+  Project level, one blocker: ``not_examined``: a target is set and nothing examined its code
+  (`report_pt.not_assessed`: no code-level tool ran, no model investigated, no analyst's,
+  external agent's or runtime analyzer's finding). Only the offline static pass read the file,
+  so the report's risk reads NOT ASSESSED; delivering it as an assessment would present a
+  header scan as one. It blocks with or without findings.
+
   Not blocking, on purpose: a confirmed finding the engine agrees with and no analyst reviewed
   (in practice, an analyzer's confirmation or one backed by a runtime record ReTrace observed).
   The model owns judgement and ReTrace owns provenance (ADR 0007); requiring a person on every
@@ -88,18 +94,20 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 #: Which part of the case file answers each blocking reason (the SPA scrolls there): "review" is
 #: the top (status, engine review, decision and dispute), "verdict" the engine's reasons.
 _FOCUS = {"unjudged": "review", "contested": "verdict", "dispute": "review",
           "no_evidence": "evidence", "no_location": "location"}
 #: Blocking reasons, in the order a row lists them.
-BLOCKING_KINDS = ("contested", "dispute", "unjudged", "no_evidence", "no_location")
+BLOCKING_KINDS = ("not_examined", "contested", "dispute", "unjudged", "no_evidence",
+                  "no_location")
 ADVISORY_KINDS = ("decided_over_engine", "unreviewed", "capped", "no_confirmed",
                   "coverage_limit", "scope_limit", "truncated", "hardening")
 #: Each reason's name as every surface prints it (the SPA's rows, the warnings' `msg`).
-LABEL = {"contested": "Contested", "dispute": "Model proposal", "unjudged": "Not judged",
+LABEL = {"not_examined": "Not examined",
+         "contested": "Contested", "dispute": "Model proposal", "unjudged": "Not judged",
          "no_evidence": "No evidence", "no_location": "No location",
          "decided_over_engine": "Decided over the engine", "unreviewed": "Not reviewed",
          "capped": "Status lowered", "no_confirmed": "Nothing confirmed",
@@ -117,7 +125,7 @@ def _known_ids(session) -> set:
             if isinstance(e, dict) and e.get("id")}
 
 
-def _has_evidence(f: Dict[str, Any], known: set) -> bool:
+def _has_evidence(f: dict[str, Any], known: set) -> bool:
     """Whether ReTrace can stand behind the finding's evidence (see the module docstring)."""
     from .engine import intake as _intake
     if any(str(r) in known for r in (f.get("evidence_refs") or [])):
@@ -128,7 +136,7 @@ def _has_evidence(f: Dict[str, Any], known: set) -> bool:
     return False
 
 
-def _engine_status(f: Dict[str, Any]) -> str:
+def _engine_status(f: dict[str, Any]) -> str:
     from .engine import status as _st
     dr = f.get("deterministic_review")
     return _st.normalize(dr.get("status")) if isinstance(dr, dict) and dr.get("status") else ""
@@ -144,7 +152,7 @@ def _objection(status: str, engine: str) -> str:
             "file names it).")
 
 
-def _dispute_text(d: Dict[str, Any]) -> str:
+def _dispute_text(d: dict[str, Any]) -> str:
     """The proposed change in ReTrace's words: statuses and bands only, never the reason."""
     from .engine import status as _st
     parts = []
@@ -159,7 +167,7 @@ def _dispute_text(d: Dict[str, Any]) -> str:
     return " and ".join(parts) or "a change"
 
 
-def _capped_text(f: Dict[str, Any], status: str) -> str:
+def _capped_text(f: dict[str, Any], status: str) -> str:
     """The "Status lowered" advice: the status claimed, the one printed, and why in one line."""
     from .engine import status as _st
     raw = f.get("declared_at_admission") or f.get("declared_status")
@@ -181,14 +189,16 @@ _NO_LOCATION_MSG = ("{} without a precise location (function or address). The lo
                     "records where it is, or reject the finding.")
 
 
-def _reasons(f: Dict[str, Any], bucket: str, known: set) -> Dict[str, List[Dict[str, str]]]:
+def _reasons(f: dict[str, Any], bucket: str, known: set) -> dict[str, list[dict[str, str]]]:
     """The blocking and advisory reasons of one report entry."""
     from . import findings as fx
-    from .engine import adapter as _adapter, intake as _intake, status as _st
+    from .engine import adapter as _adapter
+    from .engine import intake as _intake
+    from .engine import status as _st
     from .report_pt import _band, _origin_label
 
-    blocking: List[Dict[str, str]] = []
-    advisory: List[Dict[str, str]] = []
+    blocking: list[dict[str, str]] = []
+    advisory: list[dict[str, str]] = []
 
     def block(kind: str, message: str) -> None:
         blocking.append({"kind": kind, "label": LABEL[kind], "message": message})
@@ -233,7 +243,7 @@ def _reasons(f: Dict[str, Any], bucket: str, known: set) -> Dict[str, List[Dict[
     return {"blocking": blocking, "advisory": advisory}
 
 
-def _open_ref(session, rv: Dict[str, Any], f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _open_ref(session, rv: dict[str, Any], f: dict[str, Any]) -> dict[str, Any] | None:
     """The stored finding behind a report entry, as the case file finds it (id, title,
     location), or None when it cannot be named.
 
@@ -254,8 +264,8 @@ def _open_ref(session, rv: Dict[str, Any], f: Dict[str, Any]) -> Optional[Dict[s
             "location": str(rec.get("location") or "")}
 
 
-def _item(session, rv: Dict[str, Any], f: Dict[str, Any], bucket: str,
-          reasons: Dict[str, List[Dict[str, str]]]) -> Dict[str, Any]:
+def _item(session, rv: dict[str, Any], f: dict[str, Any], bucket: str,
+          reasons: dict[str, list[dict[str, str]]]) -> dict[str, Any]:
     from .engine import status as _st
     from .report_pt import _band
     first = (reasons["blocking"] or [{}])[0].get("kind", "")
@@ -273,19 +283,33 @@ def _item(session, rv: Dict[str, Any], f: Dict[str, Any], bucket: str,
     }
 
 
-def _project_item(kind: str, message: str) -> Dict[str, Any]:
+def _project_item(kind: str, message: str, blocking: bool = False) -> dict[str, Any]:
+    reason = [{"kind": kind, "label": LABEL[kind], "message": message}]
     return {"finding_id": None, "title": "", "severity": "", "status": "", "bucket": "",
-            "section": "", "reasons": [],
-            "advice": [{"kind": kind, "label": LABEL[kind], "message": message}],
-            "focus": "", "open": None}
+            "section": "", "reasons": reason if blocking else [],
+            "advice": [] if blocking else reason, "focus": "", "open": None}
 
 
-def _finding_part(session, rv: Dict[str, Any]) -> Dict[str, Any]:
+def not_examined_message(session) -> str:
+    """The ``not_examined`` blocker, in ReTrace's fixed words and a count (no sink name: the
+    names are the target's, and the report and the Overview list them)."""
+    from . import report_pt as rp
+    n = len(rp._sink_names(session))
+    sinks = (f" {_plural(n, 'dangerous sink', 'dangerous sinks')} from the import table "
+             f"{'was' if n == 1 else 'were'} not traced." if n else "")
+    return ("No code of this target was examined: no code-level tool (decompiler, "
+            "cross-references, debugger, reachability, data flow) ran and no AI model "
+            "investigated it, so the report's risk reads NOT ASSESSED." + sinks
+            + " Examine the code before delivery: decompile and trace the sinks in Ghidra, run "
+            "the agent with a model, or attach a debugger.")
+
+
+def _finding_part(session, rv: dict[str, Any]) -> dict[str, Any]:
     """The per-entry half of `compute`: the blocked and advised entries, in report order."""
     known = _known_ids(session)
-    blocking: List[Dict[str, Any]] = []
-    advisory: List[Dict[str, Any]] = []
-    by_kind: Dict[str, int] = {}
+    blocking: list[dict[str, Any]] = []
+    advisory: list[dict[str, Any]] = []
+    by_kind: dict[str, int] = {}
     for bucket in ("confirmed", "unconfirmed", "refuted", "observations"):
         for f in rv.get(bucket) or []:
             reasons = _reasons(f, bucket, known)
@@ -332,8 +356,8 @@ def scope_message(session, cov: Any = _READ) -> str:
                 "Read Appendix C of the report before delivery.")
     if not rp.scope_limited(cov):
         return ""
-    parts: List[str] = []
-    advice: List[str] = []
+    parts: list[str] = []
+    advice: list[str] = []
     if cov.get("team_mode"):
         n = len(cov.get("roles_not_run") or [])
         if n:
@@ -386,11 +410,11 @@ def scope_message(session, cov: Any = _READ) -> str:
 # --------------------------------------------------------------------------- the memo
 #: Projects whose report view is kept (least recently used first out).
 MEMO_MAX = 16
-_MEMO: "OrderedDict[str, Tuple[tuple, Dict[str, Any], Dict[str, Any]]]" = OrderedDict()
+_MEMO: OrderedDict[str, tuple[tuple, dict[str, Any], dict[str, Any]]] = OrderedDict()
 _MEMO_LOCK = threading.Lock()
 
 
-def _redaction_inputs() -> Tuple[str, str]:
+def _redaction_inputs() -> tuple[str, str]:
     """The settings the view's text depends on beyond the project: a digest of the secrets
     `redact.redact` masks by value wherever they appear (`redact._known_secrets`: the API keys
     and the access token set in Settings), so a key set or changed after the view was built is
@@ -400,6 +424,7 @@ def _redaction_inputs() -> Tuple[str, str]:
     cannot go stale. Neither value is kept in the key: the secrets as a SHA-256 digest, the name
     as one too."""
     import hashlib
+
     from . import config, redact
     try:
         secrets = sorted(str(v) for v in redact._known_secrets())
@@ -427,7 +452,7 @@ def view_key(session) -> tuple:
     Not in the key, on purpose: the analysis coverage (investigation log, run records, role
     reports). The view does not read it; `compute` reads it on every call (`scope_message`), so
     the scope advice is never served from the memo."""
-    from .report_pt import _authority
+    from .report_pt import _authority, not_assessed
     prof = getattr(session, "target_profile", None) or {}
     evidence = getattr(session, "evidence", None) or []
     last = evidence[-1] if evidence and isinstance(evidence[-1], dict) else {}
@@ -444,10 +469,13 @@ def view_key(session) -> tuple:
             getattr(session, "static_stopped", None),
             len(getattr(session, "static_imports", None) or ()), surface_n,
             len(getattr(session, "artifacts", None) or ()),
-            len(evidence), last.get("id"), findings)
+            len(evidence), last.get("id"), findings,
+            # Flips once, when the first code-level call runs (`report_pt.not_assessed`): the
+            # view's risk reads NOT ASSESSED until then.
+            not_assessed(session))
 
 
-def _memo(session) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _memo(session) -> tuple[dict[str, Any], dict[str, Any]]:
     """(report view, finding part) of `session`, from the memo when its key still matches."""
     pid = str(getattr(session, "id", "") or "")
     key = view_key(session)
@@ -468,7 +496,7 @@ def _memo(session) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return rv, part
 
 
-def view(session) -> Dict[str, Any]:
+def view(session) -> dict[str, Any]:
     """The report view of `session`, memoised (`view_key`). SHARED and READ-ONLY: a caller
     that changes a finding of it, or swaps it into a session to render, must call
     `report_pt.report_view` for a copy of its own."""
@@ -492,7 +520,7 @@ def forget(pid: str) -> None:
     report_pt.forget_coverage(pid)
 
 
-def blocking_count(session, rv: Optional[Dict[str, Any]] = None) -> int:
+def blocking_count(session, rv: dict[str, Any] | None = None) -> int:
     """Findings that block delivery: `compute(...)["counts"]["blocking"]`, without the
     project-level items."""
     part = _finding_part(session, rv) if rv is not None else _memo(session)[1]
@@ -500,8 +528,8 @@ def blocking_count(session, rv: Optional[Dict[str, Any]] = None) -> int:
 
 
 # --------------------------------------------------------------------------- the list
-def compute(session, rv: Optional[Dict[str, Any]] = None,
-            coverage: Any = _READ) -> Dict[str, Any]:
+def compute(session, rv: dict[str, Any] | None = None,
+            coverage: Any = _READ) -> dict[str, Any]:
     """Readiness for delivery of one project, from its report view (`rv`; read through the memo
     when not given). `coverage`, when given, is `report_pt.analysis_coverage(session)` already
     read by the caller (None: it could not be read); else it is read here. The scope advice is
@@ -510,11 +538,14 @@ def compute(session, rv: Optional[Dict[str, Any]] = None,
     on every call, so a denied check, a server that went offline or a check that ran since
     changes the list at once, with the report view still read from the memo. Returns:
 
-      state       "empty" (no finding recorded), "blocked" or "ready"
-      counts      {"blocking": findings with at least one blocking reason,
+      state       "blocked" (a blocking item), "empty" (no finding recorded) or "ready"
+      counts      {"blocking": blocking items: findings with at least one blocking reason,
+                   and the project-level blocker (`not_examined`), counted apart in
+                   "project_blocking",
                    "advisory": advisory items, "by_kind": {kind: n}, "findings": confirmed
                    vulnerabilities and unconfirmed leads considered, "hardening": n}
-      blocking    one item per blocked finding, in report order (confirmed first)
+      blocking    the project-level blocker first (no finding id), then one item per
+                  blocked finding, in report order (confirmed first)
       advisory    one item per finding with advice only, then the project-level items
       authority   the finding authority the view was computed under
     """
@@ -527,7 +558,11 @@ def compute(session, rv: Optional[Dict[str, Any]] = None,
     advisory = list(part["advisory"])
     by_kind = dict(part["by_kind"])
     counts = rv.get("counts") or {}
-    project: List[Dict[str, Any]] = []
+    project: list[dict[str, Any]] = []
+    if rv.get("not_assessed"):
+        item = _project_item("not_examined", not_examined_message(session), blocking=True)
+        blocking.insert(0, item)
+        by_kind["not_examined"] = by_kind.get("not_examined", 0) + 1
     if not rv.get("confirmed") and rv.get("unconfirmed"):
         project.append(_project_item("no_confirmed", "No confirmed vulnerability: the report "
                                      "will contain unconfirmed leads and observations only."))
@@ -553,10 +588,13 @@ def compute(session, rv: Optional[Dict[str, Any]] = None,
         by_kind[kind] = by_kind.get(kind, 0) + 1
     advisory += project
     total = len(rv.get("findings") or [])
-    state = "empty" if not total else ("blocked" if blocking else "ready")
+    # A project-level blocker blocks an empty project too: "no findings" is not "empty" when
+    # nothing examined the code.
+    state = "blocked" if blocking else ("empty" if not total else "ready")
     return {
         "state": state,
         "counts": {"blocking": len(blocking), "advisory": len(advisory), "by_kind": by_kind,
+                   "project_blocking": sum(1 for i in blocking if not i["finding_id"]),
                    "findings": len((rv.get("confirmed") or []) + (rv.get("unconfirmed") or [])),
                    "hardening": hardening},
         "blocking": blocking,
@@ -565,20 +603,20 @@ def compute(session, rv: Optional[Dict[str, Any]] = None,
     }
 
 
-def summary(r: Dict[str, Any]) -> Dict[str, Any]:
+def summary(r: dict[str, Any]) -> dict[str, Any]:
     """The counts alone (the Overview tile and the job output), without the item lists."""
     return {"state": r["state"], "counts": dict(r["counts"]), "authority": r["authority"]}
 
 
-def warnings(r: Dict[str, Any]) -> List[Dict[str, Any]]:
+def warnings(r: dict[str, Any]) -> list[dict[str, Any]]:
     """The readiness list in the older `{level, msg}` shape of `findings.validate`, for the
     callers that print warnings (`POST /api/report/{id}`, `GET /api/report/{id}/validate`, the
     report-generation job): every line a Reports row shows. `level` is "block" for a blocking
     reason and "info" for advice (a blocked finding's advice included); `finding_id` names the
     report entry (None for a project-level item)."""
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
 
-    def add(level: str, item: Dict[str, Any], reason: Dict[str, str]) -> None:
+    def add(level: str, item: dict[str, Any], reason: dict[str, str]) -> None:
         out.append({"level": level, "kind": reason["kind"], "finding_id": item["finding_id"],
                     "title": item["title"], "msg": f"{reason['label']}: {reason['message']}"})
 

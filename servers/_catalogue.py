@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from collections.abc import Iterable
+from typing import Any, NamedTuple
 
 # Standard library only, and no sys.path change of its own: the servers put servers/ on the path
 # before importing this, and evals/corpus.py loads it by file to render the bridge's answers.
@@ -29,7 +30,7 @@ class _Entry(NamedTuple):
     role: str
     cwe: str
     engine: bool
-    exports: Tuple[str, ...]
+    exports: tuple[str, ...]
 
 
 class _ClassInfo(NamedTuple):
@@ -41,7 +42,7 @@ class _ClassInfo(NamedTuple):
 
 #: The fallback: a few of the engine's sinks per class, and the commonest input sources. Not a
 #: second catalogue: it exists so a server copied away from `reforge` says what it could not check.
-_FALLBACK_TABLE: Dict[str, Tuple[str, str, str, str]] = {
+_FALLBACK_TABLE: dict[str, tuple[str, str, str, str]] = {
     # class: (role, cwe, label, spellings)
     "mem_copy": ("sink", "CWE-120", "Copy into a buffer with no size check.",
                  "strcpy strcat sprintf memcpy lstrcpy[AW]"),
@@ -63,7 +64,7 @@ _SPELLING = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[(AW|A|W)\])?")
 class _Fallback:
     """The subset of `reforge.sinks`' interface the servers use, over `_FALLBACK_TABLE`."""
 
-    ALIASES: Dict[str, Tuple[str, ...]] = {
+    ALIASES: dict[str, tuple[str, ...]] = {
         "memory_copy": ("mem_copy", "unbounded"), "format_string": ("format",),
         "command_exec": ("exec",), "library_load": ("load",), "file_ops": ("file",),
         "network": ("socket",),
@@ -73,8 +74,8 @@ class _Fallback:
     ROLES = ("sink", "privilege", "source")
 
     def __init__(self) -> None:
-        self.CLASSES: Dict[str, _ClassInfo] = {}
-        self.CATALOGUE: Dict[str, _Entry] = {}
+        self.CLASSES: dict[str, _ClassInfo] = {}
+        self.CATALOGUE: dict[str, _Entry] = {}
         for klass, (role, cwe, label, spellings) in _FALLBACK_TABLE.items():
             self.CLASSES[klass] = _ClassInfo(role, cwe, label, True)
             for token in spellings.split():
@@ -87,7 +88,7 @@ class _Fallback:
                                              (old.exports if old else ()) + exports)
         self.CATALOGUE_VERSION = f"fallback-{len(self.CATALOGUE)}"
 
-    def lookup(self, sym: str) -> Optional[_Entry]:
+    def lookup(self, sym: str) -> _Entry | None:
         if not isinstance(sym, str):
             return None
         s = sym.strip().rsplit("::", 1)[-1].lstrip("_")
@@ -101,23 +102,23 @@ class _Fallback:
             hit = self.CATALOGUE.get(s[:-1])
         return hit
 
-    def entries(self, *, roles: Iterable[str] = ROLES, klass: Optional[str] = None,
-                engine: Optional[bool] = None) -> List[_Entry]:
+    def entries(self, *, roles: Iterable[str] = ROLES, klass: str | None = None,
+                engine: bool | None = None) -> list[_Entry]:
         wanted = set(roles)
         return [e for _k, e in sorted(self.CATALOGUE.items())
                 if e.role in wanted and (klass is None or e.klass == klass)
                 and (engine is None or e.engine == engine)]
 
-    def exports(self, klass: str) -> List[str]:
-        out: List[str] = []
+    def exports(self, klass: str) -> list[str]:
+        out: list[str] = []
         for e in self.CATALOGUE.values():
             if e.klass == klass:
                 out.extend(x for x in e.exports if x not in out)
         return out
 
-    def resolve_classes(self, names: Iterable[str]) -> Tuple[List[str], List[str]]:
-        classes: List[str] = []
-        unknown: List[str] = []
+    def resolve_classes(self, names: Iterable[str]) -> tuple[list[str], list[str]]:
+        classes: list[str] = []
+        unknown: list[str] = []
         for raw in names:
             name = str(raw).strip()
             if not name:
@@ -136,7 +137,7 @@ class _Fallback:
         return f"{entry.klass}, {entry.cwe}"
 
 
-def _load() -> Tuple[Any, str]:
+def _load() -> tuple[Any, str]:
     try:
         from _reforge_locator import ensure_reforge
 
@@ -166,7 +167,7 @@ CAT, DEGRADED = _load()
 ENGINE_SINKS_IN_FULL_CATALOGUE = 64
 
 
-def checked_sinks() -> List[Any]:
+def checked_sinks() -> list[Any]:
     """The sink and privilege entries a server checks."""
     return CAT.entries(roles=("sink", "privilege"))
 
@@ -217,8 +218,8 @@ PRESENCE_NOTE = ("An import is not a finding: a sink is a lead once an argument 
                  "input source; 'context, not a lead' marks APIs the engine raises no lead on.")
 
 
-def dangerous_import_lines(imports: List[str], scan_limit: int,
-                           more: Optional[bool] = None) -> List[str]:
+def dangerous_import_lines(imports: list[str], scan_limit: int,
+                           more: bool | None = None) -> list[str]:
     """The Ghidra bridge's find_dangerous_imports answer for the plugin's `name -> address`
     import lines: sinks and privilege operations in listing order, each tagged with its class
     (and CWE for the engine's sinks), then the input sources, then what was checked. `more`: the
@@ -228,8 +229,8 @@ def dangerous_import_lines(imports: List[str], scan_limit: int,
     if more is None:
         more = len(imports) > scan_limit
     imports = list(imports)[:scan_limit]
-    sinks: List[str] = []
-    sources: List[str] = []
+    sinks: list[str] = []
+    sources: list[str] = []
     for line in imports:
         name = str(line).split(" -> ", 1)[0].strip()
         hit = CAT.lookup(name)

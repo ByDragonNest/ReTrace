@@ -42,7 +42,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 import yaml
 
@@ -65,7 +65,7 @@ GENERATED = ("# GENERATED: `description` and `schema` are what the server advert
              "`python3 -m evals.catalog_sync` after a change;\n# never edit them here.\n")
 
 
-_MODULES: Dict[str, Any] = {}
+_MODULES: dict[str, Any] = {}
 
 
 def _server_module(server: str):
@@ -80,7 +80,7 @@ def _server_module(server: str):
     return _MODULES[server]
 
 
-def host_entry(server: str, catalogue: Path = HOST_CATALOGUE) -> Dict[str, Any]:
+def host_entry(server: str, catalogue: Path = HOST_CATALOGUE) -> dict[str, Any]:
     """The shipped catalogue's entry for `server`: what `MCPHost` passes as `server_meta`."""
     raw = json.loads(catalogue.read_text(encoding="utf-8"))
     entry = (raw.get("mcpServers", raw) or {}).get(server)
@@ -90,7 +90,7 @@ def host_entry(server: str, catalogue: Path = HOST_CATALOGUE) -> Dict[str, Any]:
 
 
 def host_meta(server: str, tool: str | None = None,
-              catalogue: Path = HOST_CATALOGUE) -> Dict[str, Any]:
+              catalogue: Path = HOST_CATALOGUE) -> dict[str, Any]:
     """{"tags", "cost", "risk_class", "server_tags"} as `MCPHost` gives them to `tool` of `server`
     (`ToolInfo` built from `mcp_host.tool_meta`): the tool's manifest tags and cost where declared,
     the server's otherwise; `risk_class` (the catalogue hint) and `server_tags` are always the
@@ -104,7 +104,7 @@ def host_meta(server: str, tool: str | None = None,
             "server_tags": list(info.server_tags)}
 
 
-def advertised(server: str) -> Dict[str, Tuple[str, Dict[str, Any]]]:
+def advertised(server: str) -> dict[str, tuple[str, dict[str, Any]]]:
     """{tool: (description, input schema)} as the bundled server lists them to an MCP client."""
     tools = asyncio.run(_server_module(server).mcp.list_tools())
     return {t.name: (t.description or "", dict(t.inputSchema or {})) for t in tools}
@@ -152,7 +152,7 @@ def render(path: Path) -> str:
     live = advertised(server)
     server_meta = host_meta(server)
     hint, server_tags = server_meta["risk_class"], server_meta["server_tags"]
-    tools: List[Dict[str, Any]] = []
+    tools: list[dict[str, Any]] = []
     for entry in raw.get("tools") or []:
         name = entry["name"]
         if name not in live:
@@ -174,7 +174,7 @@ def render(path: Path) -> str:
     return rendered
 
 
-def stale(directory: Path | None = None, write: bool = False) -> List[str]:
+def stale(directory: Path | None = None, write: bool = False) -> list[str]:
     """Catalogue files whose text differs from what `render` makes; rewritten when `write`.
     `directory` defaults to CATALOG_DIR, read at call time."""
     out = []
@@ -187,7 +187,7 @@ def stale(directory: Path | None = None, write: bool = False) -> List[str]:
     return out
 
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m evals.catalog_sync", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="report drift, write nothing")

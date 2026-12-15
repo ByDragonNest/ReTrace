@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, FrozenSet, Optional
+from typing import Any
 
 
 class Role(str, Enum):
@@ -67,7 +67,7 @@ class Permission(str, Enum):
     USER_MANAGE = "user:manage"
 
 
-_READ_ONLY: FrozenSet[Permission] = frozenset({
+_READ_ONLY: frozenset[Permission] = frozenset({
     Permission.PROJECT_READ,
     Permission.SETTINGS_READ,
 })
@@ -75,14 +75,14 @@ _READ_ONLY: FrozenSet[Permission] = frozenset({
 #: Reviewer: can read everything in a project and make review decisions, but cannot run analysis
 #: or change the target. Someone signing off on a finding should not also be able to re-run the
 #: analysis that produced it.
-_REVIEWER: FrozenSet[Permission] = _READ_ONLY | frozenset({
+_REVIEWER: frozenset[Permission] = _READ_ONLY | frozenset({
     Permission.FINDING_REVIEW,
     Permission.REPORT_EXPORT,
 })
 
 #: Analyst: the working role. Runs analysis, uploads samples, records findings, exports reports.
 #: Notably NOT: raw export (the unredacted dump), settings, or user management.
-_ANALYST: FrozenSet[Permission] = _READ_ONLY | frozenset({
+_ANALYST: frozenset[Permission] = _READ_ONLY | frozenset({
     Permission.PROJECT_CREATE,
     Permission.PROJECT_WRITE,
     Permission.ANALYSIS_RUN,
@@ -98,7 +98,7 @@ _ANALYST: FrozenSet[Permission] = _READ_ONLY | frozenset({
 #: Still not settings or user management - running an engagement and administering the platform
 #: are different jobs, and the person doing the first should not be able to turn off the controls
 #: on the second.
-_SECURITY_MANAGER: FrozenSet[Permission] = _ANALYST | frozenset({
+_SECURITY_MANAGER: frozenset[Permission] = _ANALYST | frozenset({
     Permission.FINDING_REVIEW,
     Permission.PROJECT_DELETE,
     Permission.PROJECT_SHARE,
@@ -106,9 +106,9 @@ _SECURITY_MANAGER: FrozenSet[Permission] = _ANALYST | frozenset({
     Permission.AUDIT_READ,
 })
 
-_ADMINISTRATOR: FrozenSet[Permission] = frozenset(Permission)
+_ADMINISTRATOR: frozenset[Permission] = frozenset(Permission)
 
-ROLE_PERMISSIONS: Dict[Role, FrozenSet[Permission]] = {
+ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
     Role.READ_ONLY: _READ_ONLY,
     Role.REVIEWER: _REVIEWER,
     Role.ANALYST: _ANALYST,
@@ -127,32 +127,32 @@ class Principal:
     subject: str
     display_name: str = ""
     email: str = ""
-    roles: FrozenSet[Role] = field(default_factory=frozenset)
+    roles: frozenset[Role] = field(default_factory=frozenset)
     #: Per-project role overrides: {project_id: Role}. A grant here is additive to the global role
     #: and cannot take away a permission the global role confers.
-    project_roles: Dict[str, Role] = field(default_factory=dict)
+    project_roles: dict[str, Role] = field(default_factory=dict)
     is_local_operator: bool = False
     auth_method: str = "none"
     #: Permissions held outright, not through a role: the harness token's fixed set. Kept out of
     #: `Role` on purpose, so no identity-provider group can ever be mapped onto it.
-    grants: FrozenSet[Permission] = field(default_factory=frozenset)
+    grants: frozenset[Permission] = field(default_factory=frozenset)
     #: Permissions this credential does not carry even though a role grants them. The loopback
     #: caller is the local operator without `SESSION_ONLY` (settings, approvals, finding review,
     #: project deletion, the raw export): those need the analyst's signed-in session or token
     #: (owner decision Q1). Applied last, project roles included.
-    withheld: FrozenSet[Permission] = field(default_factory=frozenset)
+    withheld: frozenset[Permission] = field(default_factory=frozenset)
     #: Whose projects this principal works on. The harness is its own subject in the audit trail
     #: but sees the projects the local operator owns, since it works them on the operator's behalf.
     acts_for: str = ""
 
     # ---------------------------------------------------------------- permissions
-    def global_permissions(self) -> FrozenSet[Permission]:
-        out: FrozenSet[Permission] = frozenset(self.grants)
+    def global_permissions(self) -> frozenset[Permission]:
+        out: frozenset[Permission] = frozenset(self.grants)
         for role in self.roles:
             out = out | ROLE_PERMISSIONS.get(role, frozenset())
         return out - self.withheld
 
-    def permissions_for(self, project_id: Optional[str] = None) -> FrozenSet[Permission]:
+    def permissions_for(self, project_id: str | None = None) -> frozenset[Permission]:
         out = self.global_permissions()
         if project_id:
             role = self.project_roles.get(project_id)
@@ -169,13 +169,13 @@ class Principal:
         """The harness token's principal (whose every response passes the egress gate)."""
         return self.auth_method == HARNESS_AUTH_METHOD and self.subject == HARNESS_SUBJECT
 
-    def can(self, permission: Permission, project_id: Optional[str] = None) -> bool:
+    def can(self, permission: Permission, project_id: str | None = None) -> bool:
         return permission in self.permissions_for(project_id)
 
     def is_anonymous(self) -> bool:
         return not self.subject
 
-    def describe(self) -> Dict[str, Any]:
+    def describe(self) -> dict[str, Any]:
         """For the audit log and /api/whoami. Never includes a credential."""
         out = {
             "subject": self.subject,
@@ -194,7 +194,7 @@ class AccessDenied(PermissionError):
     """A principal lacks a permission. Carries enough to audit the refusal, never the credential."""
 
     def __init__(self, principal: Principal, permission: Permission,
-                 project_id: Optional[str] = None):
+                 project_id: str | None = None):
         target = f" on project {project_id}" if project_id else ""
         super().__init__(f"{principal.subject or 'anonymous'} lacks {permission.value}{target}")
         self.principal = principal
@@ -203,7 +203,7 @@ class AccessDenied(PermissionError):
 
 
 def require(principal: Principal, permission: Permission,
-            project_id: Optional[str] = None) -> None:
+            project_id: str | None = None) -> None:
     """Raise AccessDenied unless `principal` holds `permission`."""
     if not principal.can(permission, project_id):
         raise AccessDenied(principal, permission, project_id)
@@ -241,7 +241,7 @@ ANONYMOUS = Principal(subject="", display_name="anonymous", roles=frozenset(), a
 #: only propose. It is the "mark this as a false positive" act ADR 0007 defends against. Reached by
 #: loopback trust alone, any local process (an agent harness running without its token, a tool
 #: the target started) could sign one as the analyst, so it needs the session like an approval.
-SESSION_ONLY: FrozenSet[Permission] = frozenset({
+SESSION_ONLY: frozenset[Permission] = frozenset({
     Permission.SETTINGS_WRITE,
     Permission.APPROVAL_GRANT,
     Permission.PROJECT_DELETE,
@@ -289,7 +289,7 @@ HARNESS_AUTH_METHOD = "harness_token"
 #: the bridge's own write (posted evidence, a data flow, the workflow phase, the meta-tools), split
 #: from `analysis:run` so the harness cannot choose the target, run an analysis or a chat turn,
 #: change the mode, upload, export, read the settings or the audit trail, or grant an approval.
-HARNESS_PERMISSIONS: FrozenSet[Permission] = frozenset({
+HARNESS_PERMISSIONS: frozenset[Permission] = frozenset({
     Permission.PROJECT_READ,
     Permission.FINDING_WRITE,
     Permission.EGRESS_DECLARE,
@@ -308,7 +308,7 @@ HARNESS = Principal(
 )
 
 
-def parse_roles(values: Any) -> FrozenSet[Role]:
+def parse_roles(values: Any) -> frozenset[Role]:
     """Map arbitrary claim values onto known roles. Unknown values are ignored, never guessed."""
     if isinstance(values, str):
         values = [values]

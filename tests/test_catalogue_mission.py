@@ -22,13 +22,12 @@ import threading
 from pathlib import Path
 
 import pytest
+from test_local_tool_exposure import _Host, _Model, _no_static, _run, local  # noqa: F401
 
 from reforge import agent, config, mcp_host, mcp_manifest, policy, team
 from reforge.llm import ToolCall
 from reforge.session import Session
 from reforge.tool_registry import ToolRegistry
-
-from test_local_tool_exposure import _Host, _Model, _no_static, _run, local  # noqa: F401
 
 ROOT = Path(__file__).resolve().parent.parent
 SHIPPED = Path(agent.__file__).resolve().parent / "mcp.servers.default.json"

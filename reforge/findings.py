@@ -3,7 +3,7 @@
 No LLM involved: status normalization, a confidence score derived from evidence signals, and a set
 of pre-export validation warnings so weak findings are never silently promoted.
 """
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # Structured status lattice. Legacy values are mapped onto it.
 LATTICE = ["observation", "lead", "hypothesis", "needs_review",
@@ -24,13 +24,13 @@ _CONFIRMED = {"confirmed_static", "confirmed_dynamic"}
 _TENTATIVE = {"hypothesis", "lead", "needs_review"}
 
 
-def normalize_status(status: Optional[str]) -> str:
+def normalize_status(status: str | None) -> str:
     # Every caller passes `finding.get("status")`, which is None on a finding that has not
     # been given one yet; the body always tolerated that, the annotation did not say so.
     return _LEGACY.get((status or "").strip().lower(), "hypothesis")
 
 
-def _ev_text(f: Dict[str, Any]) -> str:
+def _ev_text(f: dict[str, Any]) -> str:
     """Evidence as a flat string. `evidence` may be a list (heuristic/static findings) or a string."""
     ev = f.get("evidence")
     if isinstance(ev, (list, tuple)):
@@ -38,7 +38,7 @@ def _ev_text(f: Dict[str, Any]) -> str:
     return str(ev or "")
 
 
-def category(finding: Dict[str, Any]) -> str:
+def category(finding: dict[str, Any]) -> str:
     """confirmed | tentative | observation | rejected — drives report grouping."""
     st = normalize_status(finding.get("status"))
     if st == "rejected":
@@ -52,13 +52,13 @@ def category(finding: Dict[str, Any]) -> str:
     return "tentative"
 
 
-def _has_precise_location(f: Dict[str, Any]) -> bool:
+def _has_precise_location(f: dict[str, Any]) -> bool:
     loc = (f.get("location") or "").lower()
     return bool(loc) and ("0x" in loc or "@" in loc or any(c.isdigit() for c in loc)
                           or "fun_" in loc or "sub_" in loc)
 
 
-def sources(f: Dict[str, Any]) -> List[str]:
+def sources(f: dict[str, Any]) -> list[str]:
     out = set()
     if f.get("evidence_source"):
         out.add(str(f["evidence_source"]).strip().lower())
@@ -73,7 +73,7 @@ def sources(f: Dict[str, Any]) -> List[str]:
     return sorted(out)
 
 
-def confidence(f: Dict[str, Any]) -> float:
+def confidence(f: dict[str, Any]) -> float:
     st = normalize_status(f.get("status"))
     c = _BASE_CONF.get(st, 0.3)
     ev = _ev_text(f) or str(f.get("description") or "")
@@ -104,7 +104,7 @@ def confidence_pct(v, default: float = 0.0) -> int:
     return _sev.confidence_pct(v, default)
 
 
-def missing_validation(f: Dict[str, Any]) -> List[str]:
+def missing_validation(f: dict[str, Any]) -> list[str]:
     st = normalize_status(f.get("status"))
     miss = []
     sev = (f.get("severity") or "INFO").upper()
@@ -120,7 +120,7 @@ def missing_validation(f: Dict[str, Any]) -> List[str]:
     return miss
 
 
-def enrich(f: Dict[str, Any]) -> Dict[str, Any]:
+def enrich(f: dict[str, Any]) -> dict[str, Any]:
     """Attach deterministic confidence + structured status if not already set. Mutates and returns f."""
     f["status_norm"] = normalize_status(f.get("status"))
     if f.get("confidence") in (None, ""):
@@ -129,12 +129,12 @@ def enrich(f: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # --------------------------- report validation (2.5) ---------------------------
-def validate(session) -> List[Dict[str, Any]]:
+def validate(session) -> list[dict[str, Any]]:
     """Return pre-export warnings. Each: {level: 'warn'|'info', msg, kind}, plus `count` on the
     ``unvalidated`` one. `msg` is the analyst's wording (it may say what to do); a client
     deliverable prints its own wording by `kind` (`report_pt._client_warning`)."""
     F = session.findings or []
-    warns: List[Dict[str, Any]] = []
+    warns: list[dict[str, Any]] = []
     confirmed = [f for f in F if category(f) == "confirmed"]
     # A hypothesis an analyst has decided (accepted as it stands, W3-2) is judged, not
     # unvalidated: it is not counted as one to "confirm or reject".

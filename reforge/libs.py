@@ -28,8 +28,9 @@ import json
 import os
 import re
 from array import array
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any
 
 # (display name, compiled byte-regex with a version group, lookup name for sbom's cve_lookup)
 _PATTERNS = [
@@ -117,10 +118,10 @@ class _WideChunk(bytes):
         return self.offsets[i] + 2 * (pos - self.starts[i])
 
 
-def _wide_chunks(data: bytes, notes: List[str]) -> Iterator[bytes]:
+def _wide_chunks(data: bytes, notes: list[str]) -> Iterator[bytes]:
     """UTF-16LE printable runs of `data`, narrowed to ASCII and joined into ~WIDE_CHUNK chunks.
     Each chunk is a `_WideChunk`: a position in it maps back to a file offset."""
-    buf: List[bytes] = []
+    buf: list[bytes] = []
     # Compact (8 bytes a piece): an adversarial file holds millions of short runs.
     starts, offsets = array("q"), array("q")
 
@@ -157,7 +158,7 @@ def _wide_chunks(data: bytes, notes: List[str]) -> Iterator[bytes]:
         yield chunk()
 
 
-def scan(data: bytes) -> Dict[str, Any]:
+def scan(data: bytes) -> dict[str, Any]:
     """Detected components plus whether a bound cut the result short.
 
     Returns {"components": [{library, version, keyword, offset, encoding, match, context}],
@@ -166,9 +167,9 @@ def scan(data: bytes) -> Dict[str, Any]:
     its first UTF-16LE character when `encoding` is "utf-16le"), `match` the banner and `context`
     the banner with up to 20 printable bytes on each side."""
     seen = set()
-    per_library: Dict[str, int] = {}
-    out: List[Dict[str, Any]] = []
-    notes: List[str] = []
+    per_library: dict[str, int] = {}
+    out: list[dict[str, Any]] = []
+    notes: list[str] = []
     capped: set = set()
 
     def feed(blob: bytes, locate: Callable[[int], int], encoding: str) -> bool:
@@ -211,12 +212,12 @@ def scan(data: bytes) -> Dict[str, Any]:
     return {"components": out, "truncated": bool(notes), "notes": notes}
 
 
-def fingerprint(data: bytes) -> List[Dict[str, Any]]:
+def fingerprint(data: bytes) -> list[dict[str, Any]]:
     """Return detected components: [{library, version, keyword}], deduped and bounded (`scan`)."""
     return scan(data)["components"]
 
 
-def scan_file(path: str, limit: int = MAX_READ_BYTES) -> Dict[str, Any]:
+def scan_file(path: str, limit: int = MAX_READ_BYTES) -> dict[str, Any]:
     """`scan` on the first `limit` bytes of `path`; never reads more than limit + 1 bytes.
     Raises OSError when the file cannot be read."""
     # The file's own size first: `read(limit)` reserves all of `limit` (200 MB) before it
@@ -245,14 +246,14 @@ def scan_file(path: str, limit: int = MAX_READ_BYTES) -> Dict[str, Any]:
     return res
 
 
-def _banner_location(c: Dict[str, Any]) -> str:
+def _banner_location(c: dict[str, Any]) -> str:
     if c.get("offset") is None:
         return "embedded version strings"
     wide = " (UTF-16LE)" if c.get("encoding") == "utf-16le" else ""
     return f"embedded version banner{wide}, file offset 0x{c['offset']:X}"
 
 
-def _banner_evidence(c: Dict[str, Any]) -> str:
+def _banner_evidence(c: dict[str, Any]) -> str:
     """What was read and where: the banner, its file offset and 40 bytes of context."""
     if c.get("offset") is None:
         return f"Version banner found in the binary: {c['library']} {c['version']}."
@@ -269,7 +270,7 @@ _VERSION = re.compile(r"(\d{1,9}(?:\.\d{1,9}){0,7})([a-z]{0,3})(?:p(\d{1,6}))?$"
 STALE_AFTER_DAYS = 180
 
 
-def version_key(version: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, str]]]:
+def version_key(version: str) -> tuple[tuple[int, ...], tuple[int, str]] | None:
     """An orderable key for the version strings the banners carry: numeric parts, then an
     OpenSSL-style letter suffix ordered by length and then alphabetically (1.0.2k < 1.0.2zd).
     None when the string is not of that shape (it is then never matched): at most eight
@@ -287,7 +288,7 @@ def version_key(version: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, str]
 
 
 @functools.lru_cache(maxsize=1)
-def lifecycle_table() -> Dict[str, Any]:
+def lifecycle_table() -> dict[str, Any]:
     """The dated fixed-in / end-of-life table shipped with the package. A missing or unreadable
     table is an empty one with an `error`: every component is then `known: False` and the
     audit says why, instead of the static baseline failing."""
@@ -304,14 +305,14 @@ def lifecycle_table() -> Dict[str, Any]:
                          f"({type(exc).__name__}): no end-of-life or fixed-in verdict was made"}
 
 
-def _in_range(key, rng: Dict[str, str]) -> bool:
+def _in_range(key, rng: dict[str, str]) -> bool:
     lo = version_key(rng["introduced"]) if rng.get("introduced") else None
     hi = version_key(rng["fixed"])
     return hi is not None and (lo is None or lo <= key) and key < hi
 
 
-def lifecycle(keyword: str, version: str, table: Optional[Dict[str, Any]] = None,
-              today: Optional[datetime.date] = None) -> Dict[str, Any]:
+def lifecycle(keyword: str, version: str, table: dict[str, Any] | None = None,
+              today: datetime.date | None = None) -> dict[str, Any]:
     """What the table says about one component version: {known, table_date, age_days, stale,
     branch, eol, end_of_life, advisories: [{id, summary, fixed}]}. `end_of_life` is judged
     against the table's date, not today's, so a verdict does not change between two runs of one
@@ -321,7 +322,7 @@ def lifecycle(keyword: str, version: str, table: Optional[Dict[str, Any]] = None
     entry = (table.get("components") or {}).get(keyword)
     key = version_key(version)
     age = table_age_days(today, table) if date else None
-    out: Dict[str, Any] = {"known": bool(entry) and key is not None, "table_date": date,
+    out: dict[str, Any] = {"known": bool(entry) and key is not None, "table_date": date,
                            "age_days": age, "stale": age is not None and age > STALE_AFTER_DAYS,
                            "branch": "", "eol": "", "end_of_life": False, "advisories": []}
     if not out["known"]:
@@ -345,8 +346,8 @@ def lifecycle(keyword: str, version: str, table: Optional[Dict[str, Any]] = None
     return out
 
 
-def table_age_days(today: Optional[datetime.date] = None,
-                   table: Optional[Dict[str, Any]] = None) -> Optional[int]:
+def table_age_days(today: datetime.date | None = None,
+                   table: dict[str, Any] | None = None) -> int | None:
     """Days from the table's date to `today` (the clock when not given); None without a date."""
     try:
         date = datetime.date.fromisoformat((table or lifecycle_table())["table_date"])
@@ -360,13 +361,13 @@ def _today() -> datetime.date:
     return datetime.date.today()
 
 
-def stale_note(table_date: str, age_days: Optional[int]) -> str:
+def stale_note(table_date: str, age_days: int | None) -> str:
     return (f"ReTrace's offline component table is dated {table_date}, {age_days} days old: "
             "re-check its end-of-life and fixed-in verdicts against the upstream sources it "
             "lists, and update the table.")
 
 
-def _lifecycle_note(c: Dict[str, Any], life: Dict[str, Any]) -> str:
+def _lifecycle_note(c: dict[str, Any], life: dict[str, Any]) -> str:
     parts = []
     if life["end_of_life"]:
         parts.append(f"the {c['library']} {life['branch']} branch reached end of life on "
@@ -382,7 +383,7 @@ def _lifecycle_note(c: Dict[str, Any], life: Dict[str, Any]) -> str:
     return text
 
 
-def audit(path: str) -> Dict[str, Any]:
+def audit(path: str) -> dict[str, Any]:
     """Offline component identification for the static baseline. Each component is an inventory
     lead (LOW, CWE-1395); one the lifecycle table shows end-of-life or below a fixed-in version
     is a MEDIUM HYPOTHESIS naming those advisories."""
@@ -462,7 +463,7 @@ def audit(path: str) -> Dict[str, Any]:
     return res
 
 
-def render(res: Dict[str, Any]) -> str:
+def render(res: dict[str, Any]) -> str:
     if "error" in res:
         return f"Library fingerprint: {res['error']}"
     comps = res.get("components", [])

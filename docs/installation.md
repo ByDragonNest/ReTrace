@@ -11,7 +11,7 @@ There is no third profile. ReTrace is a tool for a single analyst and small team
 
 | | |
 |---|---|
-| Python | 3.10 or later (CI covers 3.10 and 3.12 on Linux, 3.12 on Windows) |
+| Python | 3.10 or later (CI covers 3.10 and 3.12 on Linux; the Windows CI job is suspended since 2026-10-14, see `.github/workflows/ci.yml`) |
 | OS | Linux, macOS or Windows. PE analysis, x64dbg, Procmon and Frida are Windows-first |
 | Disk | the install is a few MB; plan for uploaded samples — the default project quota is 20 GiB |
 | Network | **none required.** No telemetry, no licence check, no outbound call unless you enable one |
@@ -24,8 +24,11 @@ pip install retrace                                     # or: pip install ./retr
 retrace
 ```
 
-The wheel is self-contained: it carries the web UI, the prompts, the playbooks and a default MCP
-catalogue, and runs from any working directory.
+The wheel is self-contained: it carries the web UI, the prompts, the playbooks, a default MCP
+catalogue and the bundled MCP servers that catalogue points at (installed as `servers/` next to
+the `reforge` package), and runs from any working directory. The servers' own optional
+dependencies are not in the wheel: `pip install -r requirements-servers.txt` from a source
+checkout, or install the ones you need by hand.
 
 From a source checkout:
 
@@ -44,7 +47,10 @@ of them, with that one feature unavailable:
 | `reports` | DOCX and PDF export |
 | `knowledge` | PDF ingestion for `consult_methodology` |
 | `neo4j` | optional Neo4j mirror of the Evidence Graph |
-| `servers` | optional dependencies of the bundled MCP servers |
+| `oidc` | OIDC bearer-token validation (identity on a shared install) |
+
+The bundled MCP servers' optional dependencies are not an extra: they are listed in
+`requirements-servers.txt`.
 
 `angr` (for the reachability server) goes in its own virtualenv — see `requirements-angr.txt`.
 It is ~1 GB with tightly pinned transitive dependencies and will fight anything it shares an
@@ -53,20 +59,51 @@ environment with.
 ## Where state lives
 
 Everything mutable — project database, projects, sessions, jobs, uploaded samples, the settings
-file, the secrets store and derived caches — lives under `REFORGE_STATE_DIR`. It defaults to the
-current directory, which is fine for a quick try and wrong for anything you intend to upgrade:
+file, the secrets store and derived caches — lives in the state directory, chosen in this order:
+
+1. `REFORGE_STATE_DIR`, when it is set;
+2. the source checkout itself, when ReTrace runs from one (a folder holding `pyproject.toml` and
+   `reforge/`), so an existing checkout keeps its data where it is;
+3. otherwise (an installed package) a per-user folder: `~/Library/Application Support/ReTrace` on
+   macOS, `%LOCALAPPDATA%\ReTrace` on Windows, `$XDG_DATA_HOME/retrace` (or
+   `~/.local/share/retrace`) elsewhere. The external harness's MCP server
+   (`servers/retrace_mcp.py`) follows the same rule to find its token.
+
+`retrace check` prints the one in use. To choose it yourself:
 
 ```bash
 export REFORGE_STATE_DIR=~/.local/share/retrace     # Windows: %LOCALAPPDATA%\ReTrace
 retrace
 ```
 
+A folder ReTrace creates for this is marked with a `.retrace-state` file. Folders ReTrace creates
+there are 0700, and the database (with its `-wal`/`-shm` files and `reforge.db.backup-*` copies),
+the audit trail and the project, job and session records are 0600, whatever the umask. At start,
+in a state directory that is evidently ReTrace's (it carries `.retrace-state` or a `reforge.db`,
+and is not your home folder), ReTrace narrows to owner-only any of its own files and folders an
+earlier version left readable by others. It also narrows the default `workspace/` folder, but not
+the samples in it, and logs once. Links are never followed, and nothing else in the folder is
+touched.
+
+**Upgrading an installed package from a version that kept state beside the code:** ReTrace no
+longer reads state from the installation folder (site-packages). If it finds `reforge.db`,
+`projects/` or similar entries there, it logs `STATE NOT IN USE` at start with both paths. Stop
+ReTrace, move those entries into the state directory it names, and start again; or set
+`REFORGE_STATE_DIR` to the old folder to keep using it. Nothing is moved automatically.
+
+**Code folders.** At start ReTrace checks that no other account can change its code: every folder
+and file in `reforge/` and `servers/`, and the folders above them. If something there is writable
+by others and no folder above it keeps other accounts out (as a 0700 home subfolder does), a
+workstation logs a SECURITY warning and the `team` profile refuses to start.
+
 ```
 $REFORGE_STATE_DIR/
 ├── settings.json            # typed settings (the Settings UI writes here)
 ├── .reforge_secrets.json    # access token + provider keys, chmod 600
 ├── .reforge_harness_token   # the external harness's token (retrace_mcp), chmod 600
-├── reforge.db               # project database
+├── .retrace-state           # marks a state folder ReTrace created
+├── reforge.db               # project database, 0600
+├── audit/audit.jsonl        # audit trail, 0600
 ├── projects/ sessions/ jobs/
 ├── workspace/<project>/artifacts/   # uploaded samples, 0600, never executable
 └── cache/                   # derived indexes, safe to delete
@@ -316,6 +353,8 @@ shipped default and never the value of a lower layer:
 | `allow_outside_workspace` / `allow_unisolated_execution` | `false` / `false` |
 | `approval_timeout_minutes` | `5` |
 | `cors_allow_origins` / `external_roots` | none |
+| `allowed_hosts` | none |
+| `openrouter_data_policy` | `zdr` |
 | `llm_provider` | `none` (no model; deterministic analysis still runs) |
 | `oidc_audience` / `oidc_roles_claim` / `oidc_role_map` / `oidc_default_role` | empty: bearer tokens are refused until the audience is set |
 | `oidc_jwks_ttl_s` | `30` (a withdrawn signing key is trusted for the shortest time) |
@@ -332,6 +371,18 @@ retired profile name `enterprise` is read as `team`.
 `team`, which has no local operator: every API call answers 401 and the log names the field. Fix
 the value in `settings.json` (or the `REFORGE_DEPLOYMENT_PROFILE` variable) and restart, or run
 `retrace config set deployment_profile workstation`, which writes only that key.
+
+## Host names
+
+ReTrace answers only requests whose `Host` names it: `127.0.0.1`, `[::1]` and `localhost` on its
+port (or with no port), the configured `host` unless it is `0.0.0.0` or `::`, the IP address a
+connection arrived on, the hosts of `cors_allow_origins`, and the names in `allowed_hosts`.
+Anything else gets 421; this is what stops a DNS-rebinding web page from reading the API through
+your browser. Behind a reverse proxy or a tunnel, add its name:
+`retrace config set allowed_hosts '["retrace.example.com"]'` (`name:port` allows one port only).
+An SSH or Docker forward to another local port is listed the same way: `localhost:9000`. Loopback
+trust (`auth_trust_localhost`) applies only to a loopback `Host` (127.0.0.1, [::1], localhost),
+never to any other listed name.
 
 ## Shared install (the `team` profile)
 
@@ -687,6 +738,59 @@ value that is not a list is ignored with a warning. Scope: `findings_review` sho
 finding's title and location in the project (redacted, as untrusted data) to the role that has
 it, whatever the role's `servers` or `artifacts` scope; give it only to roles meant to see all
 findings.
+
+## OpenRouter (many models through one cloud API)
+
+OpenRouter is a cloud provider: every request leaves this machine. It is classified, redacted,
+recorded in the egress ledger, and refused under `local_only` and `offline_deterministic`. Under
+`hybrid` a cloud model sees metadata and findings only: decompilations, disassembly, strings
+dumps and raw bytes stay local, and the tools that produce them are not offered to it.
+
+1. Put the key in Settings → OpenRouter (it is saved to the secrets store, never to
+   `settings.json`). An `OPENROUTER_API_KEY` in the environment is used only when
+   `llm_provider = "openrouter"` is set explicitly: `auto` never picks OpenRouter from a key it
+   merely finds in the environment.
+2. Set `llm_provider = "openrouter"` (or leave `auto`: it picks Anthropic when its key is set,
+   then OpenRouter when its key is in the secrets store, then the local endpoint). The provider
+   `auto` resolved to is logged at start.
+3. Set `openrouter_model` to the model as OpenRouter names it, `author/slug`
+   (`anthropic/claude-sonnet-4.5`, `qwen/qwen3-30b-a3b`).
+
+Data handling: `openrouter_data_policy = "zdr"` (default) routes only to zero-data-retention
+endpoints of providers that do not collect data. `deny_data_collection` allows any provider that
+does not collect data; `account_default` sends no preference and lets your OpenRouter account's
+privacy settings decide. Relaxing it counts as a security relaxation. Some models have no ZDR
+endpoint: OpenRouter then answers "not found", and ReTrace says so.
+
+Cost: each call records the exact cost OpenRouter reports. With a spend ceiling
+(`project_budget_usd`) set, ReTrace first reads the model's published prices from OpenRouter
+(once an hour; the request carries only the model id and your key), bounds each call by the
+highest of them, and asks OpenRouter never to route above that price (`max_price`). A model it
+cannot price is refused while a ceiling is set.
+
+Context window: `openrouter_context_tokens` (default 32000) sizes the context ReTrace shapes the
+history to. When the model's endpoints have been read (with a spend ceiling set), the smallest
+published context length is used instead.
+
+Prompt size: `prompt_profile = "auto"` gives cloud providers the full prompt and tool menu. For a
+20-30B model reached through OpenRouter, set `prompt_profile = "compact"` (the short prompt and
+the capped tool menu the local provider uses).
+
+No attribution headers are sent: OpenRouter's `HTTP-Referer` would publish an app page with
+ReTrace's usage in its public rankings.
+
+## Run limits
+
+- `max_agent_steps` (default 40) caps the steps of a single-agent run; `0` removes the cap.
+- `team_role_max_steps` overrides every team role's own `max_steps`; `0` removes the cap, unset
+  keeps each role's value.
+- `max_run_minutes` (default 240) bounds a run in wall-clock time, lead and roles together,
+  whatever the step limit. `0` removes it only with a spend ceiling set or with
+  `allow_unbounded_runs = true` (settings file or environment only; never on the `team` profile).
+
+With no step limit, a run continues until the model stops, the time limit or the spend ceiling is
+reached, a run makes no progress (no new evidence or finding) for `loop_stall_limit` steps, or you
+stop it. The context window does not end a run: older steps are shortened instead.
 
 ## Spend ceiling
 

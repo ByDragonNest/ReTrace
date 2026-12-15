@@ -4,7 +4,6 @@ reuses reforge.bindiff. Compares two binary versions across security-relevant di
 import os
 import sys
 
-
 # Make sibling modules importable regardless of the CWD used to spawn this process.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -14,10 +13,9 @@ _REFORGE_ROOT, _TRIED = ensure_reforge()
 
 from typing import Any
 
+from _contract import one_line
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-
-from _contract import one_line
 
 try:
     from reforge.bindiff import diff, render

@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import pytest
 
-from reforge import config, model_gateway as mg
+from reforge import config
+from reforge import model_gateway as mg
 from reforge.model_gateway import DataClass, EgressDenied, Profile
 
 
@@ -227,7 +228,9 @@ def test_every_remote_provider_declares_itself():
         if not (inspect.isclass(obj) and issubclass(obj, llm.BaseLLM) and obj is not llm.BaseLLM):
             continue
         assert isinstance(obj.is_remote, bool), name
-        if obj.provider_name in ("anthropic", "openai"):
+        # Every provider the gateway names as a cloud service (anthropic, openai, openrouter).
+        if obj.provider_name in ("anthropic", "openai", "openrouter") or mg.is_remote(
+                obj.provider_name):
             assert obj.is_remote is True, f"{name} is a cloud provider but is_remote is False"
         else:
             assert obj.is_remote is False, f"{name} claims to be remote without naming a provider"
@@ -262,6 +265,7 @@ def test_provider_clients_carry_an_explicit_timeout_and_retry_budget():
     """A provider that stops answering must fail the turn, not hang it for the SDK's 10-minute
     default. Both clients are built with the configured ceiling."""
     import pytest as _pytest
+
     from reforge import config, llm
     from reforge.settings import Settings
 

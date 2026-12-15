@@ -98,12 +98,13 @@ import re
 import struct
 import threading
 from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Any
 
-from . import cvss
 from .. import evidence as _ev
 from .. import sinks as _catalogue
+from . import cvss
 
 ADDRESS_IN_IMAGE = "address_in_image"
 FUNCTION_KNOWN = "function_known"
@@ -191,26 +192,26 @@ class ImageMap:
     fmt: str                               # "PE" | "ELF"
     base: int                              # preferred image base (PE) / lowest LOAD vaddr (ELF)
     size: int                              # SizeOfImage (PE) / LOAD span (ELF)
-    regions: Tuple[Region, ...]
+    regions: tuple[Region, ...]
     file_size: int = 0
     bits: int = 64
     relocatable: bool = False              # PE DYNAMICBASE or relocations; ELF ET_DYN
     elf_dyn: bool = False
     library: bool = False                  # PE DLL; ELF shared object without PT_INTERP
     managed: bool = False                  # .NET: the import table does not show what it calls
-    exports: FrozenSet[str] = frozenset()
-    symbols: FrozenSet[str] = frozenset()  # ELF defined function/object symbols
-    imports: FrozenSet[str] = frozenset()
+    exports: frozenset[str] = frozenset()
+    symbols: frozenset[str] = frozenset()  # ELF defined function/object symbols
+    imports: frozenset[str] = frozenset()
     #: "A::B" (and every suffix) of each Itanium/MSVC/Rust-legacy mangled name.
-    demangled: FrozenSet[str] = frozenset()
+    demangled: frozenset[str] = frozenset()
     #: False when the demangled index was cut at MAX_DEMANGLED / MAX_DEMANGLED_CHARS: a name not
     #: in it may still be a symbol of the target (unknown, not absent).
     demangled_complete: bool = True
     #: True only when an ELF `.symtab` was read completely: then a name absent from it is absent.
     symbols_complete: bool = False
     rust_v0: bool = False                  # `_R` names: not demangled, never ruled out
-    import_dlls: FrozenSet[str] = frozenset()
-    ordinal_dlls: FrozenSet[str] = frozenset()   # DLLs imported by ordinal only (names unknown)
+    import_dlls: frozenset[str] = frozenset()
+    ordinal_dlls: frozenset[str] = frozenset()   # DLLs imported by ordinal only (names unknown)
     #: PE AddressOfEntryPoint (an RVA); 0 when unknown or not a PE.
     entry_rva: int = 0
 
@@ -234,7 +235,7 @@ def _name(raw: bytes) -> str:
         .decode("ascii") or "(unnamed)"
 
 
-def _demangled_parts(sym: str) -> List[str]:
+def _demangled_parts(sym: str) -> list[str]:
     """The name parts of an Itanium (`_ZN7Session5closeEv`, Rust legacy too) or MSVC
     (`?close@Session@@QAEXXZ`) mangled name; [] for anything else. Linear and bounded."""
     if sym.startswith("_Z"):
@@ -263,10 +264,10 @@ def _demangled_parts(sym: str) -> List[str]:
     return []
 
 
-def _demangle_index(names: Iterable[str]) -> Tuple[FrozenSet[str], bool]:
+def _demangle_index(names: Iterable[str]) -> tuple[frozenset[str], bool]:
     """(index, complete): "A::B" and every suffix of each mangled name, at most MAX_DEMANGLED
     entries and MAX_DEMANGLED_CHARS characters; `complete` is False when a bound cut it."""
-    out: Set[str] = set()
+    out: set[str] = set()
     chars = 0
     for sym in names:
         parts = _demangled_parts(sym)
@@ -284,7 +285,7 @@ def _demangle_index(names: Iterable[str]) -> Tuple[FrozenSet[str], bool]:
     return frozenset(out), True
 
 
-def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
+def _pe_map(buf: bytes, file_size: int, complete: bool) -> ImageMap | None:
     import pefile
 
     pe = pefile.PE(data=buf, fast_load=True)
@@ -304,9 +305,9 @@ def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
             raw = int(s.PointerToRawData)
             regions.append(Region(_name(s.Name)[:16], start, start + vsize, exe,
                                   raw, raw + int(s.SizeOfRawData)))
-        imports: Set[str] = set()
-        dlls: Set[str] = set()
-        ordinal: Set[str] = set()
+        imports: set[str] = set()
+        dlls: set[str] = set()
+        ordinal: set[str] = set()
         for attr in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
             for entry in getattr(pe, attr, []) or []:
                 dll = _name(getattr(entry, "dll", b"") or b"").lower()
@@ -320,7 +321,7 @@ def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
                             imports.add(_name(imp.name))
                     else:
                         ordinal.add(dll)
-        exports: Set[str] = set()
+        exports: set[str] = set()
         exp = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
         for sym in (getattr(exp, "symbols", None) or [])[:MAX_SYMBOLS]:
             if sym.name:
@@ -346,7 +347,7 @@ def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
         pe.close()
 
 
-def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
+def _elf_map(buf: bytes, file_size: int, complete: bool) -> ImageMap | None:
     """Program headers, section headers and symbol tables of an ELF, with every count bounded.
     `complete` is False when only the first MAX_IMAGE_READ bytes were read."""
     if len(buf) < 52 or buf[4] not in (1, 2) or buf[5] not in (1, 2):
@@ -354,7 +355,7 @@ def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
     is64 = buf[4] == 2
     en = "<" if buf[5] == 1 else ">"
 
-    def u(fmt: str, off: int) -> Tuple[int, ...]:
+    def u(fmt: str, off: int) -> tuple[int, ...]:
         return struct.unpack_from(en + fmt, buf, off)
 
     e_type = u("H", 16)[0]
@@ -365,7 +366,7 @@ def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
         phoff, shoff = u("II", 28)
         phentsize, phnum, shentsize, shnum, shstrndx = u("HHHHH", 42)
 
-    segments: List[Region] = []
+    segments: list[Region] = []
     interp = False
     if phoff and phentsize >= (56 if is64 else 32):
         for i in range(min(phnum, MAX_SECTIONS)):
@@ -383,10 +384,10 @@ def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
                                        p_vaddr + p_memsz, bool(p_flags & 1),
                                        p_off, p_off + p_filesz, "segment"))
 
-    sections: List[Region] = []
-    symbols: Set[str] = set()
-    imports: Set[str] = set()
-    sh: List[Tuple[int, ...]] = []
+    sections: list[Region] = []
+    symbols: set[str] = set()
+    imports: set[str] = set()
+    sh: list[tuple[int, ...]] = []
     # The section table is read completely or not trusted for absence: a table beyond the caps,
     # extended numbering (e_shnum 0) or a header past the end of the file leaves it incomplete.
     table_whole = complete
@@ -404,7 +405,7 @@ def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
     if sh:
         strtab = sh[shstrndx] if shstrndx < len(sh) else None
 
-        def sname(table: Optional[Tuple[int, ...]], idx: int) -> str:
+        def sname(table: tuple[int, ...] | None, idx: int) -> str:
             if table is None:
                 return ""
             start = table[4] + idx
@@ -422,7 +423,7 @@ def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
                                        0 if nobits else s_off, 0 if nobits else s_off + s_size))
         named = 0
         entries = 0
-        seen_tables: Set[Tuple[int, int]] = set()
+        seen_tables: set[tuple[int, int]] = set()
         symtab_seen = False
         symtab_ok = True
         for hdr in sh:
@@ -480,7 +481,7 @@ def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
                     symbols_complete=symtab_whole, rust_v0=rust_v0)
 
 
-def parse_image(buf: bytes, file_size: Optional[int] = None) -> Optional[ImageMap]:
+def parse_image(buf: bytes, file_size: int | None = None) -> ImageMap | None:
     """The image map of PE or ELF bytes, or None when it is neither or unreadable."""
     size = len(buf) if file_size is None else file_size
     complete = len(buf) >= size
@@ -500,12 +501,12 @@ _CACHE_LOCK = threading.RLock()
 
 #: (path, size, mtime) -> (image map, projects that read it). Bounded by count and by the
 #: estimated bytes of the maps (`_IMAGE_COST`, `_IMAGE_CACHE_BYTES`).
-_IMAGE_CACHE: "OrderedDict[Any, Tuple[Optional[ImageMap], Set[str]]]" = OrderedDict()
+_IMAGE_CACHE: OrderedDict[Any, tuple[ImageMap | None, set[str]]] = OrderedDict()
 _IMAGE_CACHE_MAX = 8
-_IMAGE_COST: Dict[Any, int] = {}
+_IMAGE_COST: dict[Any, int] = {}
 
 
-def _map_cost(img: Optional[ImageMap]) -> int:
+def _map_cost(img: ImageMap | None) -> int:
     """An estimate of the bytes an image map holds: its names (a str object is about 50 bytes
     plus its characters, a set slot about 40 more) and its regions."""
     if img is None:
@@ -515,8 +516,8 @@ def _map_cost(img: Optional[ImageMap]) -> int:
             + sum(90 * len(group) + sum(len(n) for n in group) for group in names))
 
 
-def _image_put(key: Any, value: Tuple[Optional[ImageMap], Set[str]]
-               ) -> Tuple[Optional[ImageMap], Set[str]]:
+def _image_put(key: Any, value: tuple[ImageMap | None, set[str]]
+               ) -> tuple[ImageMap | None, set[str]]:
     """`_cache_put` for the image cache: evict the oldest maps while there are more than
     _IMAGE_CACHE_MAX or their estimated bytes exceed _IMAGE_CACHE_BYTES (the newest one is
     kept even when it alone exceeds the budget: it is the one being used)."""
@@ -534,7 +535,7 @@ def _image_put(key: Any, value: Tuple[Optional[ImageMap], Set[str]]
         return value
 
 
-def _cache_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
+def _cache_get(cache: OrderedDict[Any, Any], key: Any) -> Any:
     with _CACHE_LOCK:
         hit = cache.get(key)
         if hit is not None:
@@ -542,7 +543,7 @@ def _cache_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
         return hit
 
 
-def _cache_put(cache: "OrderedDict[Any, Any]", key: Any, value: Any, limit: int) -> Any:
+def _cache_put(cache: OrderedDict[Any, Any], key: Any, value: Any, limit: int) -> Any:
     """Store `value` (or keep the one another thread stored first) and evict the oldest."""
     with _CACHE_LOCK:
         if key in cache:
@@ -554,7 +555,7 @@ def _cache_put(cache: "OrderedDict[Any, Any]", key: Any, value: Any, limit: int)
         return value
 
 
-def _read_map(path: str, size: int) -> Optional[ImageMap]:
+def _read_map(path: str, size: int) -> ImageMap | None:
     try:
         with open(path, "rb") as fh:
             # A bounded read, not an mmap: a target truncated while it is parsed would raise
@@ -565,7 +566,7 @@ def _read_map(path: str, size: int) -> Optional[ImageMap]:
     return parse_image(data, size)
 
 
-def image_map(path: Optional[str], project: str = "") -> Optional[ImageMap]:
+def image_map(path: str | None, project: str = "") -> ImageMap | None:
     """The target's image map, cached per (path, size, mtime). Never executes anything."""
     if not path:
         return None
@@ -585,7 +586,7 @@ def image_map(path: Optional[str], project: str = "") -> Optional[ImageMap]:
     return hit[0]
 
 
-def clear_cache(project: Optional[str] = None) -> None:
+def clear_cache(project: str | None = None) -> None:
     """Forget what was parsed for `project` (a deleted project): its target's image map, its
     records' facts, its xref answers and import facts. Everything when `project` is None."""
     global _record_cache_bytes
@@ -613,19 +614,19 @@ def clear_cache(project: Optional[str] = None) -> None:
 @dataclass(frozen=True)
 class ImportInfo:
     """What the import names say, computed once per import set (not once per finding)."""
-    classes: Mapping[str, FrozenSet[str]]          # import -> sink classes (and "source")
-    network: Optional[str]                         # one network input import, or None
+    classes: Mapping[str, frozenset[str]]          # import -> sink classes (and "source")
+    network: str | None                         # one network input import, or None
     dynamic_resolution: bool
     dynamic_crt: bool
     sources: Mapping[str, str]
 
 
 #: (project, import set) -> ImportInfo. Bounded.
-_IMPORT_CACHE: "OrderedDict[Any, ImportInfo]" = OrderedDict()
+_IMPORT_CACHE: OrderedDict[Any, ImportInfo] = OrderedDict()
 _IMPORT_CACHE_MAX = 8
 
 
-def _import_info(imports: FrozenSet[str], project: str = "") -> ImportInfo:
+def _import_info(imports: frozenset[str], project: str = "") -> ImportInfo:
     key = (project, imports)
     hit = _cache_get(_IMPORT_CACHE, key)
     if hit is None:
@@ -633,10 +634,10 @@ def _import_info(imports: FrozenSet[str], project: str = "") -> ImportInfo:
     return hit
 
 
-def _compute_import_info(imports: FrozenSet[str]) -> ImportInfo:
+def _compute_import_info(imports: frozenset[str]) -> ImportInfo:
     from .. import sinks as _sinks
 
-    classes: Dict[str, FrozenSet[str]] = {}
+    classes: dict[str, frozenset[str]] = {}
     network = None
     dyn = crt = False
     for imp in sorted(imports):
@@ -662,14 +663,14 @@ _FAT_MAGIC = b"\xca\xfe\xba\xbe"
 _FAT_MAX_ARCHS = 8
 
 
-def _macho_type(head: bytes) -> Optional[int]:
+def _macho_type(head: bytes) -> int | None:
     order = _MACHO_MAGIC.get(head[:4])
     if order is None or len(head) < 16:
         return None
     return struct.unpack_from(order + "I", head, 12)[0]
 
 
-def macho_kind(path: Optional[str]) -> Optional[str]:
+def macho_kind(path: str | None) -> str | None:
     """"library" (dylib, bundle), "executable" or "other" for a Mach-O file at `path` (a fat
     file: its first slice); None when it is not a Mach-O file this can read. Opened without
     following a final link, a regular file only, its header read and nothing else."""
@@ -698,7 +699,7 @@ def macho_kind(path: Optional[str]) -> Optional[str]:
             else "executable" if kind == _MH_EXECUTE else "other")
 
 
-def macho_library(path: Optional[str]) -> Optional[bool]:
+def macho_library(path: str | None) -> bool | None:
     """Whether the Mach-O file at `path` is a dylib or a bundle; False for an executable; None
     when it is neither or not a Mach-O file."""
     kind = macho_kind(path)
@@ -720,22 +721,22 @@ class Context:
     upload (stored as `A-<hex>.<ext>`), the name it was uploaded with. Only a match counts
     (`runtime_relevant`); another name proves nothing.
     """
-    image: Optional[ImageMap] = None
-    imports: FrozenSet[str] = frozenset()
+    image: ImageMap | None = None
+    imports: frozenset[str] = frozenset()
     sources: Mapping[str, str] = field(default_factory=dict)
     target_name: str = ""
-    read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None
+    read_raw: Callable[[Mapping[str, Any]], str | None] | None = None
     #: The project id the caches tag entries with (dropped when the project is deleted).
     project: str = ""
-    target_aliases: FrozenSet[str] = frozenset()
+    target_aliases: frozenset[str] = frozenset()
     #: The target file, its SHA-256 as the static baseline recorded it (`target_profile`) and
     #: the file version (device, inode, size, mtime, ctime) that hash was taken of.
     target_path: str = ""
     target_sha256: str = ""
-    target_version: Optional[Tuple[int, ...]] = None
-    _raw: Dict[Any, Optional[str]] = field(default_factory=dict, repr=False)
-    _subjects: Dict[Any, Dict[str, Any]] = field(default_factory=dict, repr=False)
-    _digest: Optional[str] = field(default=None, repr=False)
+    target_version: tuple[int, ...] | None = None
+    _raw: dict[Any, str | None] = field(default_factory=dict, repr=False)
+    _subjects: dict[Any, dict[str, Any]] = field(default_factory=dict, repr=False)
+    _digest: str | None = field(default=None, repr=False)
 
     def target_digest(self) -> str:
         """The SHA-256 (lower-case hex) of the target file as it is NOW, or "" when unknown.
@@ -759,7 +760,7 @@ class Context:
                 self._digest = digest
         return self._digest
 
-    def target_library(self) -> Optional[bool]:
+    def target_library(self) -> bool | None:
         """Whether the target is a library: True for a PE DLL, an ELF shared object without an
         interpreter, a Mach-O dylib or bundle; False for a PE or Mach-O executable and an ELF
         ET_EXEC; None when not known, an ELF ET_DYN with an interpreter included (a PIE
@@ -779,7 +780,7 @@ class Context:
     def info(self) -> ImportInfo:
         return _import_info(self.imports, self.project)
 
-    def full_text(self, rec: Mapping[str, Any]) -> Optional[str]:
+    def full_text(self, rec: Mapping[str, Any]) -> str | None:
         """The record's full output through `read_raw`, memoised; None when unavailable."""
         if self.read_raw is None:
             return None
@@ -799,12 +800,12 @@ def _basename(path: Any) -> str:
     return text.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1][:MAX_STORED_NAME].lower()
 
 
-def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap] = None,
-                  imports: Iterable[str] = (), attack_surface: Optional[Mapping[str, Any]] = None,
-                  read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None,
+def build_context(*, target_path: str | None = None, image: ImageMap | None = None,
+                  imports: Iterable[str] = (), attack_surface: Mapping[str, Any] | None = None,
+                  read_raw: Callable[[Mapping[str, Any]], str | None] | None = None,
                   project: str = "", target_aliases: Iterable[str] = (),
                   target_sha256: str = "",
-                  target_version: Optional[Tuple[int, ...]] = None) -> Context:
+                  target_version: tuple[int, ...] | None = None) -> Context:
     """A Context from a target path (parsed and cached) and what the session already knows.
     `target_aliases`: other names the target ran under (an upload's original name);
     `target_sha256`: the target's SHA-256 the static baseline recorded, with `target_version`,
@@ -832,10 +833,10 @@ def context_for_session(session: Any) -> Context:
     reader = None
     sid = getattr(session, "id", None)
     if sid:
-        def reader(rec: Mapping[str, Any], _sid: str = str(sid)) -> Optional[str]:
+        def reader(rec: Mapping[str, Any], _sid: str = str(sid)) -> str | None:
             return _read_raw_ref(_sid, rec)
     target = getattr(session, "target_path", None)
-    aliases: List[str] = []
+    aliases: list[str] = []
     for art in getattr(session, "artifacts", None) or []:
         # An uploaded target is stored under a generated name; the name it was uploaded with is
         # the one it most likely ran under.
@@ -876,7 +877,7 @@ def prewarm(session: Any, refs: Iterable[Any]) -> None:
         pass
 
 
-def _read_raw_ref(sid: str, rec: Mapping[str, Any]) -> Optional[str]:
+def _read_raw_ref(sid: str, rec: Mapping[str, Any]) -> str | None:
     """A record's full output from the project's evidence directory, at most MAX_TEXT + 1
     characters. Only a file inside `<project>/evidence/` is read."""
     ref = rec.get("raw_ref")
@@ -888,18 +889,18 @@ def _read_raw_ref(sid: str, rec: Mapping[str, Any]) -> Optional[str]:
         path = os.path.realpath(ref)
         if os.path.dirname(path) != root or not os.path.isfile(path):
             return None
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read(MAX_TEXT + 1)
     except Exception:  # noqa: BLE001 - an unreadable record is "unknown"
         return None
 
 
 # --------------------------------------------------------------------------- small helpers
-def _result(check: str, ok: Optional[bool], detail: str, reason_: str = "") -> Dict[str, Any]:
+def _result(check: str, ok: bool | None, detail: str, reason_: str = "") -> dict[str, Any]:
     detail = " ".join(str(detail).split())
     if len(detail) > MAX_DETAIL:
         detail = detail[:MAX_DETAIL - 1].rstrip() + "…"
-    out: Dict[str, Any] = {"check": check, "ok": ok, "detail": detail}
+    out: dict[str, Any] = {"check": check, "ok": ok, "detail": detail}
     if ok is False:
         # Fixed wording and numbers ReTrace formatted: what reasons and cap notes carry.
         out["reason"] = f"grounding {check} failed: {reason_ or 'see the grounding detail'}"
@@ -931,7 +932,7 @@ def _host_cited_count(finding: Mapping[str, Any], known: Mapping[str, Mapping[st
 
 
 def _host_cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
-                ) -> List[Tuple[str, Mapping[str, Any]]]:
+                ) -> list[tuple[str, Mapping[str, Any]]]:
     """Cited tool records ReTrace's own host produced: the only ones that ground a claim. At
     most MAX_CITED are read per finding."""
     return [(r, rec) for r, rec in _cited(finding, known)
@@ -939,7 +940,7 @@ def _host_cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any
 
 
 def _cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
-           ) -> List[Tuple[str, Mapping[str, Any]]]:
+           ) -> list[tuple[str, Mapping[str, Any]]]:
     out = []
     for ref in finding.get("evidence_refs") or []:
         rec = known.get(str(ref))
@@ -961,9 +962,9 @@ _LABEL_RE = re.compile(r"(?<![0-9A-Za-z_])(?:FUN|sub|DAT|PTR|LAB|UNK)_([0-9a-fA-
                        r"(?![0-9A-Za-z_])")
 
 
-def _words_of(text: str) -> FrozenSet[str]:
+def _words_of(text: str) -> frozenset[str]:
     """Identifiers of a text, lower-cased, with their `::` and `.` components."""
-    out: Set[str] = set()
+    out: set[str] = set()
     for m in _IDENT_RE.finditer(text):
         w = m.group(0).lower()
         out.add(w)
@@ -974,20 +975,20 @@ def _words_of(text: str) -> FrozenSet[str]:
 
 @dataclass(frozen=True)
 class RecordFacts:
-    words: FrozenSet[str]
-    hexes: FrozenSet[int]
+    words: frozenset[str]
+    hexes: frozenset[int]
     complete: bool
 
 
 #: (content key) -> RecordFacts, across contexts. Bounded; evidence records are immutable.
-_RECORD_CACHE: "OrderedDict[Any, Tuple[RecordFacts, int]]" = OrderedDict()
+_RECORD_CACHE: OrderedDict[Any, tuple[RecordFacts, int]] = OrderedDict()
 _RECORD_CACHE_MAX = 32
 #: Characters of record text behind the cached facts, in all (the facts take a few times that).
 _RECORD_CACHE_BYTES = 16 * 1024 * 1024
 _record_cache_bytes = 0
 
 
-def _record_text(rec: Mapping[str, Any], ctx: Context) -> Tuple[str, bool]:
+def _record_text(rec: Mapping[str, Any], ctx: Context) -> tuple[str, bool]:
     """(text, complete) of a record: summary, location and excerpt, or the full output when the
     excerpt is truncated and `ctx.read_raw` can supply it."""
     loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
@@ -1056,26 +1057,26 @@ _NOT_FUNCTIONS = frozenset({"at", "in", "call", "calls", "function", "func", "ad
 @dataclass
 class Claims:
     #: (value, kind, needs_code, text): kind is "va", "rva" or "offset".
-    addresses: List[Tuple[int, str, bool, str]] = field(default_factory=list)
+    addresses: list[tuple[int, str, bool, str]] = field(default_factory=list)
     #: (name, address) of FUN_/sub_ tokens.
-    coded: List[Tuple[str, int]] = field(default_factory=list)
-    named: List[str] = field(default_factory=list)
+    coded: list[tuple[str, int]] = field(default_factory=list)
+    named: list[str] = field(default_factory=list)
     #: Names written before "@ 0x..": a label for that address, code or data alike
     #: (`parse_header @ 0x401234`, `g_key @ 0x140002000`). Used to match, never failed on.
-    labels: List[str] = field(default_factory=list)
+    labels: list[str] = field(default_factory=list)
     #: Module file names the location names (`vuln.dll`, `target.exe`).
-    modules: List[str] = field(default_factory=list)
+    modules: list[str] = field(default_factory=list)
     #: `module.ext+0xNN` of a module that is not the target: not an address of the target.
-    foreign: List[str] = field(default_factory=list)
+    foreign: list[str] = field(default_factory=list)
     #: address text -> the module it is attached to (`0x.. in vuln.dll`, `vuln.dll!0x..`).
-    attached: Dict[str, str] = field(default_factory=dict)
+    attached: dict[str, str] = field(default_factory=dict)
 
-    def names(self) -> List[str]:
+    def names(self) -> list[str]:
         return self.named + [n for n in self.labels if n not in self.named]
 
 
 def location_claims(location: Any, target_name: str = "",
-                    known_names: FrozenSet[str] = frozenset()) -> Claims:
+                    known_names: frozenset[str] = frozenset()) -> Claims:
     """The addresses and functions a location names, read with bounded regexes and string
     operations (linear in the location's length; the location is capped at admission).
     `known_names` are the target's symbols: a dotted word that is one of them (a Go
@@ -1083,8 +1084,8 @@ def location_claims(location: Any, target_name: str = "",
     loc = str(location or "")[:2000]
     target = (target_name or "").lower()
     out = Claims()
-    spans: List[Tuple[int, int]] = []
-    module_spans: List[Tuple[int, int]] = []
+    spans: list[tuple[int, int]] = []
+    module_spans: list[tuple[int, int]] = []
     for m in _MODULE_RE.finditer(loc):
         if len(out.modules) < MAX_CLAIMS and m.group(1) not in out.modules:
             out.modules.append(m.group(1))
@@ -1163,12 +1164,12 @@ def location_claims(location: Any, target_name: str = "",
 class Hit:
     name: str                  # the section (or segment) that names the address
     va: int                    # preferred-base virtual address
-    executable: Optional[bool]  # None: the section and its segment disagree
+    executable: bool | None  # None: the section and its segment disagree
     how: str = ""
     weak: bool = False         # only a file-offset reading of a bare number
 
 
-def _narrowest(regions: Iterable[Region], va: int) -> Optional[Region]:
+def _narrowest(regions: Iterable[Region], va: int) -> Region | None:
     best = None
     for r in regions:
         if r.start <= va < r.end and (best is None or r.end - r.start < best.end - best.start):
@@ -1176,7 +1177,7 @@ def _narrowest(regions: Iterable[Region], va: int) -> Optional[Region]:
     return best
 
 
-def locate(img: ImageMap, va: int) -> Optional[Tuple[str, Optional[bool]]]:
+def locate(img: ImageMap, va: int) -> tuple[str, bool | None] | None:
     """(name, executable) of a preferred-base address, or None outside the image.
 
     PE: the section, whose characteristics the loader applies. ELF: the PT_LOAD segment decides
@@ -1197,7 +1198,7 @@ def locate(img: ImageMap, va: int) -> Optional[Tuple[str, Optional[bool]]]:
     return sec.name, (seg.executable if sec.executable == seg.executable else None)
 
 
-def _raw_to_va(img: ImageMap, off: int) -> Optional[int]:
+def _raw_to_va(img: ImageMap, off: int) -> int | None:
     for r in img.regions:
         if r.raw_end > r.raw_start and r.raw_start <= off < r.raw_end:
             return r.start + (off - r.raw_start)
@@ -1205,14 +1206,14 @@ def _raw_to_va(img: ImageMap, off: int) -> Optional[int]:
 
 
 def readings(img: ImageMap, value: int, kind: str = "va",
-             bases: Iterable[Tuple[int, str]] = (), *, coded: bool = False) -> List[Hit]:
+             bases: Iterable[tuple[int, str]] = (), *, coded: bool = False) -> list[Hit]:
     """Every plausible reading of an address in the image, strongest first.
 
     A preferred-base VA that maps is authoritative on a PE (at or above the image base) and on a
     fixed-address ELF. Otherwise each of these is a reading: Ghidra's default PIE base (first for
     a `FUN_` name), the vaddr itself, a runtime base from a cited module list, an RVA (PE), and,
     for a bare small number, a file offset (weak: never enough to call the address grounded)."""
-    def hit(va: int, how: str = "", weak: bool = False) -> Optional[Hit]:
+    def hit(va: int, how: str = "", weak: bool = False) -> Hit | None:
         where = locate(img, va)
         return Hit(where[0], va, where[1], how, weak) if where else None
 
@@ -1226,7 +1227,7 @@ def readings(img: ImageMap, value: int, kind: str = "va",
     direct = hit(value)
     if direct and (img.fmt == "PE" and value >= img.base or img.fmt == "ELF" and not img.elf_dyn):
         return [direct]
-    out: List[Hit] = []
+    out: list[Hit] = []
     pie = img.fmt == "ELF" and img.elf_dyn and img.base == 0
     ghidra = [hit(value - gb, f"Ghidra's default PIE base {_hexs(gb)}")
               for gb in _GHIDRA_PIE_BASES if pie and value >= gb]
@@ -1247,7 +1248,7 @@ def readings(img: ImageMap, value: int, kind: str = "va",
         h = hit(va, "file offset", weak=True) if va is not None else None
         if h:
             out.append(h)
-    uniq: Dict[Tuple[str, int], Hit] = {}
+    uniq: dict[tuple[str, int], Hit] = {}
     for h in out:
         uniq.setdefault((h.name, h.va), h)
     return list(uniq.values())
@@ -1257,10 +1258,10 @@ def readings(img: ImageMap, value: int, kind: str = "va",
 class Verdict:
     """How a set of readings answers "is this address in the image (and code)"."""
     state: str                 # "in" | "out" | "weak" | "ambiguous" | "not_code"
-    hit: Optional[Hit] = None
+    hit: Hit | None = None
 
 
-def judge(hits: List[Hit], needs_code: bool) -> Verdict:
+def judge(hits: list[Hit], needs_code: bool) -> Verdict:
     strong = [h for h in hits if not h.weak]
     if not strong:
         return Verdict("weak", hits[0]) if hits else Verdict("out")
@@ -1286,9 +1287,9 @@ _KV_RE = re.compile(r'\s*"(name|base|path)"\s*:\s*"([^"\n]{0,600})"')
 _SUMMARY_RE = re.compile(r"\s*(\S{1,260})\s+base=(0x[0-9a-fA-F]{1,16})(?![0-9A-Za-z])")
 
 
-def _module_bases(text: str, want: str) -> List[int]:
-    bases: List[int] = []
-    cur: Dict[str, str] = {}
+def _module_bases(text: str, want: str) -> list[int]:
+    bases: list[int] = []
+    cur: dict[str, str] = {}
 
     def flush() -> None:
         name = cur.get("name", "").lower()
@@ -1316,15 +1317,15 @@ def _module_bases(text: str, want: str) -> List[int]:
 
 
 def runtime_bases(known: Mapping[str, Mapping[str, Any]], refs: Iterable[str],
-                  target_name: str, ctx: Optional[Context] = None
-                  ) -> Tuple[List[Tuple[int, str]], bool]:
+                  target_name: str, ctx: Context | None = None
+                  ) -> tuple[list[tuple[int, str]], bool]:
     """((runtime base, evidence id) list, ambiguous) from cited host x64dbg `GetModuleList`
     records. A module counts when its name, or its path's last component, is the target's file
     name (case-insensitive). Two different bases for the target are ambiguous: none is used."""
     want = (target_name or "").lower()
     if not want:
         return [], False
-    out: List[Tuple[int, str]] = []
+    out: list[tuple[int, str]] = []
     for ref in refs:
         rec = known.get(str(ref))
         if (not isinstance(rec, Mapping) or not _ev.is_host_produced(rec)
@@ -1347,7 +1348,7 @@ def _runtime_cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, 
 
 # --------------------------------------------------------------------------- 1. address_in_image
 def check_address_in_image(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                           ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
+                           ctx: Context, claims: Claims | None = None) -> dict[str, Any]:
     claims = claims or location_claims(finding.get("location"), ctx.target_name)
     if not claims.addresses:
         if claims.foreign:
@@ -1365,8 +1366,8 @@ def check_address_in_image(finding: Mapping[str, Any], known: Mapping[str, Mappi
     refs = [str(r) for r in finding.get("evidence_refs") or []]
     bases, ambiguous_base = runtime_bases(known, refs, ctx.target_name, ctx)
     target = (ctx.target_name or "").lower()
-    seen: List[str] = []
-    unknown: List[str] = []
+    seen: list[str] = []
+    unknown: list[str] = []
     for value, kind, needs_code, text in claims.addresses:
         verdict = judge(readings(img, value, kind, bases), needs_code)
         if verdict.state == "out":
@@ -1432,7 +1433,7 @@ def _outside_unknown(finding: Mapping[str, Any], known: Mapping[str, Mapping[str
 class XrefAnswer:
     ref: str
     symbol: str
-    sites: List[Dict[str, str]]
+    sites: list[dict[str, str]]
     complete: bool
     why_incomplete: str = ""
 
@@ -1445,12 +1446,12 @@ def _xref_tool(rec: Mapping[str, Any]) -> bool:
 
 
 #: (record content) -> parsed answer, across admissions and projects (content-addressed).
-_XREF_CACHE: "OrderedDict[Any, Tuple[List[Dict[str, str]], bool, str]]" = OrderedDict()
+_XREF_CACHE: OrderedDict[Any, tuple[list[dict[str, str]], bool, str]] = OrderedDict()
 _XREF_CACHE_MAX = 1024
 
 
 def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
-                  ) -> Tuple[List[Dict[str, str]], bool, str]:
+                  ) -> tuple[list[dict[str, str]], bool, str]:
     from .. import xref_enrich as _xe
 
     key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")), sym,
@@ -1464,7 +1465,7 @@ def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
         full = ctx.full_text(rec)
         if full is not None and len(full) <= MAX_TEXT:
             body, read_whole = full, True
-    sites: List[Dict[str, str]] = []
+    sites: list[dict[str, str]] = []
     other = 0
     lines = body.splitlines()
     for line in lines:
@@ -1497,7 +1498,7 @@ def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
 
 
 def xref_answers(known: Mapping[str, Mapping[str, Any]], ctx: Context,
-                 symbols: Optional[Iterable[str]] = None) -> List[XrefAnswer]:
+                 symbols: Iterable[str] | None = None) -> list[XrefAnswer]:
     """The host-produced Ghidra xref answers in the project (the xref job's and the model's own
     calls) for the canonical sinks in `symbols` (all when None), parsed with the job's own line
     reader and cached by record content: an admission reads only the answers about the sinks the
@@ -1505,7 +1506,7 @@ def xref_answers(known: Mapping[str, Mapping[str, Any]], ctx: Context,
     did not fill a page, and has no reference to the sink other than calls and the sink's own
     thunk (a pointer taken or a data read may hide calls)."""
     wanted = None if symbols is None else set(symbols)
-    out: List[XrefAnswer] = []
+    out: list[XrefAnswer] = []
     for ref, rec in known.items():
         if (not isinstance(rec, Mapping) or not _ev.is_host_produced(rec)
                 or _ev.server_of(rec) != "ghidra" or not _xref_tool(rec)):
@@ -1524,10 +1525,10 @@ def _canon(sym: str) -> str:
     return _xe.canonical(sym)
 
 
-def _claimed_addresses(img: Optional[ImageMap], claims: Claims,
-                       bases: List[Tuple[int, str]]) -> Set[int]:
+def _claimed_addresses(img: ImageMap | None, claims: Claims,
+                       bases: list[tuple[int, str]]) -> set[int]:
     """Claimed addresses as written and as preferred-base VAs (every strong reading)."""
-    out: Set[int] = set()
+    out: set[int] = set()
     for value, kind, _c, _t in claims.addresses:
         out.add(value)
         if img is not None:
@@ -1540,8 +1541,8 @@ def _claimed_addresses(img: Optional[ImageMap], claims: Claims,
 
 
 def check_callsite_located(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                           ctx: Context, claims: Optional[Claims] = None,
-                           answers: Optional[List[XrefAnswer]] = None) -> Dict[str, Any]:
+                           ctx: Context, claims: Claims | None = None,
+                           answers: list[XrefAnswer] | None = None) -> dict[str, Any]:
     claims = claims or location_claims(finding.get("location"), ctx.target_name)
     if not (claims.addresses or claims.coded or claims.names()):
         return _result(CALLSITE_LOCATED, None,
@@ -1605,8 +1606,8 @@ def _symbol_hit(name: str, img: ImageMap) -> str:
 
 
 def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                         ctx: Context, claims: Optional[Claims] = None,
-                         answers: Optional[List[XrefAnswer]] = None) -> Dict[str, Any]:
+                         ctx: Context, claims: Claims | None = None,
+                         answers: list[XrefAnswer] | None = None) -> dict[str, Any]:
     claims = claims or location_claims(finding.get("location"), ctx.target_name)
     if not (claims.coded or claims.named):
         return _result(FUNCTION_KNOWN, None, "not applicable: the location names no function")
@@ -1619,7 +1620,7 @@ def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping
         answers = xref_answers(known, ctx, {_canon(s) for s in named_sinks(finding)})
     located = {s.get("function", "").lower(): a.ref for a in answers for s in a.sites
                if s.get("function")}
-    cited_words: Dict[str, str] = {}
+    cited_words: dict[str, str] = {}
     # Host records beyond MAX_CITED are not read, so a name may be in them: unknown, not absent.
     unread = _host_cited_count(finding, known) > MAX_CITED
     for ref, rec in _host_cited(finding, known):          # host records only (ADR 0007)
@@ -1629,8 +1630,8 @@ def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping
             cited_words.setdefault(w, ref)
     refs = [str(r) for r in finding.get("evidence_refs") or []]
     bases = runtime_bases(known, refs, ctx.target_name, ctx)[0] if img else []
-    good: List[str] = []
-    unknown_coded: List[str] = []
+    good: list[str] = []
+    unknown_coded: list[str] = []
     for name, value in claims.coded:
         if img is not None:
             verdict = judge(readings(img, value, "va", bases, coded=True), True)
@@ -1656,7 +1657,7 @@ def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping
     grounded_address = bool(good) or any(
         judge(readings(img, v, k, bases), c).state == "in"
         for v, k, c, _t in claims.addresses) if img is not None else bool(good)
-    unknown: List[str] = []
+    unknown: list[str] = []
     for name in claims.named:
         low = name.lower()
         last = re.split(r"::|\.", low)[-1]
@@ -1710,7 +1711,7 @@ def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping
 # --------------------------------------------------------------------------- 3. tool output
 def check_evidence_is_tool_output(finding: Mapping[str, Any],
                                   known: Mapping[str, Mapping[str, Any]], ctx: Context,
-                                  status: str = "") -> Dict[str, Any]:
+                                  status: str = "") -> dict[str, Any]:
     from . import status as st
 
     cited = _cited(finding, known)
@@ -1741,14 +1742,14 @@ def check_evidence_is_tool_output(finding: Mapping[str, Any],
 
 
 # --------------------------------------------------------------------------- 4. relevance
-def _claim_forms(img: Optional[ImageMap], claims: Claims, bases: List[Tuple[int, str]]
-                 ) -> Tuple[Set[int], Set[int]]:
+def _claim_forms(img: ImageMap | None, claims: Claims, bases: list[tuple[int, str]]
+                 ) -> tuple[set[int], set[int]]:
     """(forms, preferred): every form a claimed address (or a FUN_/sub_ entry) can take in a
     record - as written, its preferred-base VA, its RVA, its runtime (rebased) address and its
     address at Ghidra's default PIE base - and the preferred-base VAs alone. A record's values
     are then looked up in this set (no per-value resolution)."""
-    forms: Set[int] = set()
-    preferred: Set[int] = set()
+    forms: set[int] = set()
+    preferred: set[int] = set()
 
     def add_forms(value: int, kind: str = "va", coded: bool = False) -> None:
         forms.add(value)
@@ -1771,7 +1772,7 @@ def _claim_forms(img: Optional[ImageMap], claims: Claims, bases: List[Tuple[int,
 
 
 def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                            ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
+                            ctx: Context, claims: Claims | None = None) -> dict[str, Any]:
     claims = claims or location_claims(finding.get("location"), ctx.target_name)
     if not (claims.addresses or claims.coded or claims.names()):
         return _result(EVIDENCE_RELEVANT, None,
@@ -1789,10 +1790,10 @@ def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapp
     want_names.update({re.split(r"::|\.", n.lower())[-1]: n for n in claims.names()})
     # canonical sink -> the name as the finding wrote it (for the detail)
     sinks = {_canon(s): s for s in named_sinks(finding)}
-    unread: List[str] = []
+    unread: list[str] = []
     if _host_cited_count(finding, known) > MAX_CITED:
         unread.append(f"the host records past the first {MAX_CITED}")
-    decompiled: List[str] = []
+    decompiled: list[str] = []
     for ref, rec in tools:
         facts = record_facts(rec, ctx)
         hits = sorted(set(want_names) & facts.words)
@@ -1867,7 +1868,7 @@ _GENERIC_FUNCTIONS = frozenset({"main", "wmain", "winmain", "wwinmain", "dllmain
                                 "DllMainCRTStartup".lower(), "__libc_start_main"})
 
 
-def _subject(rec: Mapping[str, Any], ctx: Context) -> Dict[str, Any]:
+def _subject(rec: Mapping[str, Any], ctx: Context) -> dict[str, Any]:
     """`evidence.runtime_subject` of a record, memoised per Context (the computed subject, not
     the raw text). A truncated record is read through `read_raw`, at most MAX_TEXT characters;
     one that cannot be read whole is parsed from its excerpt."""
@@ -1875,7 +1876,7 @@ def _subject(rec: Mapping[str, Any], ctx: Context) -> Dict[str, Any]:
     hit = ctx._subjects.get(key)
     if hit is not None:
         return hit
-    raw: Optional[str] = None
+    raw: str | None = None
     if rec.get("truncated") and ctx.read_raw is not None:
         try:
             full = ctx.read_raw(rec)
@@ -1903,7 +1904,7 @@ def _without_exe(name: str) -> str:
     return name[:-4] if name.endswith(_EXE_EXTENSIONS) else name
 
 
-def _same_program(name: str, aliases: FrozenSet[str]) -> bool:
+def _same_program(name: str, aliases: frozenset[str]) -> bool:
     """Whether a process or binary name is named like one of the target's names: equal, or equal
     once an executable extension (.exe/.com/.scr) is dropped from ONE side (`app` and `app.exe`,
     `Vendor.Agent` and `Vendor.Agent.exe`). Never two different extensions (`setup.exe` and
@@ -1918,7 +1919,7 @@ def _same_program(name: str, aliases: FrozenSet[str]) -> bool:
     return False
 
 
-def identity_match(rec: Mapping[str, Any], ctx: Optional[Context]) -> Optional[bool]:
+def identity_match(rec: Mapping[str, Any], ctx: Context | None) -> bool | None:
     """`evidence.identity_matches` of a record against the Context's target: True when the
     image the tool verified (or, for a library, a loaded module it lists) has the target's
     SHA-256, False when it is another program's, None when unknown. The target is hashed only
@@ -1929,7 +1930,7 @@ def identity_match(rec: Mapping[str, Any], ctx: Optional[Context]) -> Optional[b
                                 macho=ctx.target_is_macho())
 
 
-def _process_tie(rec: Mapping[str, Any], ctx: Context) -> Optional[str]:
+def _process_tie(rec: Mapping[str, Any], ctx: Context) -> str | None:
     """How a host runtime record observed the target's own process, or None. A triage report is
     runtime proof only when its binary is the project's target (`evidence._triage_ok`). An
     identity the tool verified (P1-1) ties by hash, before any name is read."""
@@ -1944,7 +1945,7 @@ def _process_tie(rec: Mapping[str, Any], ctx: Context) -> Optional[str]:
 
 
 def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                           ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
+                           ctx: Context, claims: Claims | None = None) -> dict[str, Any]:
     """Whether a cited runtime record is about the claim (R1-01). Advice only: never `False`.
 
     `ok: True` (tied) when a cited host runtime record observed a process named like the target
@@ -1999,8 +2000,8 @@ def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mappi
     want_names = {w for w in want_names if w not in _GENERIC_FUNCTIONS and w not in imports
                   and not sink_classes(w)}
     sinks = {_canon(s): s for s in named_sinks(finding)}
-    tied: List[str] = []
-    unknown: List[str] = []
+    tied: list[str] = []
+    unknown: list[str] = []
     for ref, rec in host:
         if identity_match(rec, ctx) is False:
             # Another program, by the hash of the image the tool verified: no name, API or
@@ -2092,7 +2093,7 @@ class CallsiteBinding:
                 f"{self.modules_ref} and read from {self.stack_ref}")
 
 
-def _x64dbg_doc(rec: Mapping[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:
+def _x64dbg_doc(rec: Mapping[str, Any], ctx: Context) -> dict[str, Any] | None:
     """The JSON object a host x64dbg record's FULL output holds, or None (not JSON, cut short
     and not readable whole)."""
     body = str(rec.get("raw_excerpt") or "")
@@ -2104,15 +2105,15 @@ def _x64dbg_doc(rec: Mapping[str, Any], ctx: Context) -> Optional[Dict[str, Any]
     return _ev._as_json(body.strip())
 
 
-def _api_stops(cited: List[Tuple[str, Mapping[str, Any]]], ctx: Context,
-               sinks: FrozenSet[str], runtime_refs: FrozenSet[str]
-               ) -> List[Tuple[str, str, int, int, str]]:
+def _api_stops(cited: list[tuple[str, Mapping[str, Any]]], ctx: Context,
+               sinks: frozenset[str], runtime_refs: frozenset[str]
+               ) -> list[tuple[str, str, int, int, str]]:
     """(ref, sink, stop address, stack pointer, module) of every cited host stop on one of
     `sinks`: a BreakAtApiAndInspect that hit (the runtime flag) at the very address the debugger
     resolved for the API, with the stack pointer it read there. `module` is the DLL the API was
     resolved in (the `module!api` of the answer), lower case, with `.dll` when it has no
     extension."""
-    out: List[Tuple[str, str, int, int, str]] = []
+    out: list[tuple[str, str, int, int, str]] = []
     for ref, rec in cited:
         if (ref not in runtime_refs or _ev.server_of(rec) != "x64dbg"
                 or _ev.tool_of(rec) not in _API_STOP_TOOLS or not _ev.is_runtime_record(rec)):
@@ -2153,7 +2154,7 @@ def _imported_from(module: str, img: ImageMap) -> bool:
                                                       for d in dlls))
 
 
-def _first_frame(rec: Mapping[str, Any], ctx: Context) -> Optional[Tuple[int, int, int]]:
+def _first_frame(rec: Mapping[str, Any], ctx: Context) -> tuple[int, int, int] | None:
     """(addr, from, to) of a GetCallStack answer's FIRST entry, the innermost frame (x64dbg's
     meaning, `servers/x64dbg.py`: `addr` the stack slot of the return address, `from` inside the
     callee, `to` the return address in the caller), or None."""
@@ -2166,8 +2167,8 @@ def _first_frame(rec: Mapping[str, Any], ctx: Context) -> Optional[Tuple[int, in
     return None if any(v is None for v in values) else values   # type: ignore[return-value]
 
 
-def _target_runtime_bases(cited: List[Tuple[str, Mapping[str, Any]]], ctx: Context,
-                          img: Optional[ImageMap] = None) -> Tuple[List[Tuple[int, str]], int]:
+def _target_runtime_bases(cited: list[tuple[str, Mapping[str, Any]]], ctx: Context,
+                          img: ImageMap | None = None) -> tuple[list[tuple[int, str]], int]:
     """((base, ref) of the target's module in the cited host x64dbg GetModuleList answers, the
     number of modules named like the target but laid out otherwise). x64dbg does not say which
     image it debugs, so the name rule applies (ADR 0007, batch 18): a module whose name or
@@ -2175,7 +2176,7 @@ def _target_runtime_bases(cited: List[Tuple[str, Mapping[str, Any]]], ctx: Conte
     module whose `size` is not the image's SizeOfImage, or whose `entry - base` is not its
     AddressOfEntryPoint, is another build of that name (when the answer gives them; an
     unreadable value counts as a mismatch)."""
-    out: List[Tuple[int, str]] = []
+    out: list[tuple[int, str]] = []
     other_layout = 0
     for ref, rec in cited:
         if _ev.server_of(rec) != "x64dbg" or _ev.tool_of(rec) != "GetModuleList":
@@ -2213,11 +2214,11 @@ def _same_layout(module: Mapping[str, Any], base: int, img: ImageMap) -> bool:
 
 #: (project, record hash, raw ref, truncated, reader) -> the call sites of a decompile_callers
 #: answer, so one answer is parsed once however many stops and frames are bound.
-_CALLERS_CACHE: "OrderedDict[Any, List[Dict[str, str]]]" = OrderedDict()
+_CALLERS_CACHE: OrderedDict[Any, list[dict[str, str]]] = OrderedDict()
 _CALLERS_CACHE_MAX = 1024
 
 
-def _callers_sites(rec: Mapping[str, Any], ctx: Context) -> List[Dict[str, str]]:
+def _callers_sites(rec: Mapping[str, Any], ctx: Context) -> list[dict[str, str]]:
     key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")),
            ctx.read_raw is not None)
     hit = _cache_get(_CALLERS_CACHE, key) if rec.get("hash") else None
@@ -2227,7 +2228,7 @@ def _callers_sites(rec: Mapping[str, Any], ctx: Context) -> List[Dict[str, str]]
     return _cache_put(_CALLERS_CACHE, key, out, _CALLERS_CACHE_MAX) if rec.get("hash") else out
 
 
-def _parse_callers(rec: Mapping[str, Any], ctx: Context) -> List[Dict[str, str]]:
+def _parse_callers(rec: Mapping[str, Any], ctx: Context) -> list[dict[str, str]]:
     """The call sites of a host `decompile_callers` answer: its `## Caller <name> (call site
     <addr>)` headings OUTSIDE every code fence. Only the bridge writes there: each caller's code
     sits in a fence longer than any backtick run inside it, so a heading the target's code holds
@@ -2240,7 +2241,7 @@ def _parse_callers(rec: Mapping[str, Any], ctx: Context) -> List[Dict[str, str]]
         full = ctx.full_text(rec)
         if full is not None:
             body = full[:MAX_TEXT]
-    sites: List[Dict[str, str]] = []
+    sites: list[dict[str, str]] = []
     fence = ""
     for line in body.split("\n"):
         line = line.rstrip("\r")
@@ -2261,14 +2262,14 @@ def _parse_callers(rec: Mapping[str, Any], ctx: Context) -> List[Dict[str, str]]
 
 
 def _sink_sites(known: Mapping[str, Mapping[str, Any]], ctx: Context, sink: str
-                ) -> List[Tuple[str, Dict[str, str]]]:
+                ) -> list[tuple[str, dict[str, str]]]:
     """(ref, site) of every call site of `sink` in the project's host Ghidra answers: the xref
     tools (`get_function_xrefs`, a CALL type only: a jump is a tail call, which leaves no return
     frame) and `decompile_callers`. The answer must be about the sink itself (its argument, the
     record's `function`, is the sink's name), not a variant (`strcpy_s`) of it."""
     from .. import xref_enrich as _xe
 
-    out: List[Tuple[str, Dict[str, str]]] = []
+    out: list[tuple[str, dict[str, str]]] = []
     for ans in xref_answers(known, ctx, {_canon(sink)}):
         if _xe.bare(ans.symbol) != sink:
             continue
@@ -2285,9 +2286,9 @@ def _sink_sites(known: Mapping[str, Mapping[str, Any]], ctx: Context, sink: str
 
 
 def bind_runtime_callsite(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                          ctx: Optional[Context], sinks: Iterable[str],
+                          ctx: Context | None, sinks: Iterable[str],
                           runtime_refs: Iterable[str]
-                          ) -> Tuple[Optional[CallsiteBinding], str]:
+                          ) -> tuple[CallsiteBinding | None, str]:
     """Bind a cited host stop on one of `sinks` to the call site the finding claims, or say why
     it cannot be bound. Returns (binding, "") or (None, why); `why` is "" when the finding cites
     no host stop on those sinks at all (nothing to explain).
@@ -2361,7 +2362,7 @@ def bind_runtime_callsite(finding: Mapping[str, Any], known: Mapping[str, Mappin
         if n.lower() not in imports and not sink_classes(n) and n.lower() not in wanted}
     claimed_addrs = _claimed_addresses(img, claims, [(base, mref)])
     why = ""
-    sites_of: Dict[str, List[Tuple[str, Dict[str, str]]]] = {}
+    sites_of: dict[str, list[tuple[str, dict[str, str]]]] = {}
     for (stop_ref, sink, _stop, _csp, _mod), stack_ref, (_slot, _frm, ret) in bound:
         if not base <= ret < base + img.size:
             why = (f"not bound: the first frame of {stack_ref} returns to {_hexs(ret)}, outside "
@@ -2374,8 +2375,8 @@ def bind_runtime_callsite(finding: Mapping[str, Any], known: Mapping[str, Mappin
             why = (f"not bound: the return address {_hexs(ret)} rebased to {_hexs(va)} is not in "
                    "executable code")
             continue
-        near: Dict[int, List[Tuple[str, str]]] = {}
-        every: Set[int] = set()
+        near: dict[int, list[tuple[str, str]]] = {}
+        every: set[int] = set()
         if sink not in sites_of:
             sites_of[sink] = _sink_sites(known, ctx, sink)        # once per sink, not per pair
         for xref, site in sites_of[sink]:
@@ -2452,7 +2453,7 @@ _DYNAMIC_CRT = frozenset({"malloc", "free", "memset", "memcpy", "strlen", "exit"
                           "getmainargs", "cexit", "libc_start_main", "crt_atexit"})
 
 _MEMORY_CWES = frozenset({119, 120, 121, 122, 787})
-_RULES: Dict[int, Tuple[str, FrozenSet[str], str]] = {
+_RULES: dict[int, tuple[str, frozenset[str], str]] = {
     # cwe: (family label, sink classes that fit, rule for absence)
     **{c: ("memory-corruption", frozenset({"mem_copy", "unbounded", "format", "alloc_int",
                                            "source"}), "unknown") for c in _MEMORY_CWES},
@@ -2465,7 +2466,7 @@ _RULES: Dict[int, Tuple[str, FrozenSet[str], str]] = {
 }
 
 
-def _bare_variants(sym: str) -> Set[str]:
+def _bare_variants(sym: str) -> set[str]:
     s = str(sym or "").strip().lower().lstrip("_")
     if s.startswith("imp_"):
         s = s[4:].lstrip("_")
@@ -2481,12 +2482,12 @@ def _bare_variants(sym: str) -> Set[str]:
 
 
 @functools.lru_cache(maxsize=65536)
-def sink_classes(sym: str) -> FrozenSet[str]:
+def sink_classes(sym: str) -> frozenset[str]:
     """The sink classes a symbol belongs to (sinks.py classes, plus `format` for the whole
     printf family and `source` for input sources)."""
     from .. import sinks as _sinks
 
-    out: Set[str] = set()
+    out: set[str] = set()
     klass = _sinks.match(sym, _sinks.SINKS)
     if klass:
         out.add(klass)
@@ -2506,7 +2507,7 @@ def _is_sinkish(sym: str) -> bool:
     return bool(sink_classes(sym) - {"source"})
 
 
-def _finding_words(finding: Mapping[str, Any], fields: Tuple[str, ...]) -> List[str]:
+def _finding_words(finding: Mapping[str, Any], fields: tuple[str, ...]) -> list[str]:
     parts = []
     for key in fields:
         value = finding.get(key)
@@ -2514,7 +2515,7 @@ def _finding_words(finding: Mapping[str, Any], fields: Tuple[str, ...]) -> List[
             value = " ".join(str(v) for v in value)
         parts.append(str(value or ""))
     text = " ".join(parts)[:MAX_FINDING_TEXT]
-    out: List[str] = []
+    out: list[str] = []
     for m in _IDENT_RE.finditer(text):
         w = m.group(0)
         for p in ([w] + re.split(r"::|\.", w) if ("::" in w or "." in w) else [w]):
@@ -2524,11 +2525,11 @@ def _finding_words(finding: Mapping[str, Any], fields: Tuple[str, ...]) -> List[
 
 
 def named_sinks(finding: Mapping[str, Any],
-                fields: Tuple[str, ...] = ("title", "location", "evidence"),
-                sources: bool = False) -> List[str]:
+                fields: tuple[str, ...] = ("title", "location", "evidence"),
+                sources: bool = False) -> list[str]:
     """Sink symbols (and, with `sources`, input sources) the finding names in its title,
     location or evidence text."""
-    out: List[str] = []
+    out: list[str] = []
     for w in dict.fromkeys(_finding_words(finding, fields)):
         if _is_sinkish(w) or (sources and "source" in sink_classes(w)):
             out.append(w)
@@ -2537,9 +2538,9 @@ def named_sinks(finding: Mapping[str, Any],
     return out
 
 
-def _cwe_ids(value: Any) -> List[int]:
+def _cwe_ids(value: Any) -> list[int]:
     items = value if isinstance(value, (list, tuple)) else [value]
-    out: List[int] = []
+    out: list[int] = []
     for item in items:
         for m in re.finditer(r"CWE-(\d{1,5})(?!\d)", str(item or "")[:500], re.I):
             n = int(m.group(1))
@@ -2550,7 +2551,7 @@ def _cwe_ids(value: Any) -> List[int]:
 
 # --------------------------------------------------------------------------- 6. CVSS
 def _network_evidence(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                      ctx: Context) -> Optional[str]:
+                      ctx: Context) -> str | None:
     for sym, desc in (ctx.sources or {}).items():
         if "network" in str(desc).lower():
             return f"network source {_q(sym)} ({_q(desc)})"
@@ -2563,7 +2564,7 @@ def _network_evidence(finding: Mapping[str, Any], known: Mapping[str, Mapping[st
 
 
 def check_cvss_consistent(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                          ctx: Context) -> Dict[str, Any]:
+                          ctx: Context) -> dict[str, Any]:
     from .. import severity as _sev
 
     text = (finding.get("llm_cvss_vector") or finding.get("stated_cvss_vector")
@@ -2618,7 +2619,7 @@ def check_cvss_consistent(finding: Mapping[str, Any], known: Mapping[str, Mappin
 
 # --------------------------------------------------------------------------- 7. CWE to sink
 def check_cwe_matches_sink(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                           ctx: Context) -> Dict[str, Any]:
+                           ctx: Context) -> dict[str, Any]:
     ids = [c for c in _cwe_ids(finding.get("cwe")) if c in _RULES]
     if not ids:
         return _result(CWE_MATCHES_SINK, None, "not applicable: no CWE with a sink rule")
@@ -2626,7 +2627,7 @@ def check_cwe_matches_sink(finding: Mapping[str, Any], known: Mapping[str, Mappi
     named_loc = named_sinks(finding, ("location",))
     info = ctx.info
     img = ctx.image
-    verdicts: List[Dict[str, Any]] = []
+    verdicts: list[dict[str, Any]] = []
     for cwe in ids:
         label, fits, absence = _RULES[cwe]
         fitting = [s for s in named_all if sink_classes(s) & fits]
@@ -2683,8 +2684,8 @@ def check_cwe_matches_sink(finding: Mapping[str, Any], known: Mapping[str, Mappi
 
 
 # --------------------------------------------------------------------------- the review
-def review(finding: Mapping[str, Any], known: Optional[Mapping[str, Mapping[str, Any]]],
-           ctx: Optional[Context], *, status: str = "") -> List[Dict[str, Any]]:
+def review(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]] | None,
+           ctx: Context | None, *, status: str = "") -> list[dict[str, Any]]:
     """Every check, in CHECKS order, for one finding. `status` is the status the finding
     declares (the review runs before the gate rewrites it). Never raises: a check that fails
     unexpectedly reports itself as unverifiable."""
@@ -2692,8 +2693,8 @@ def review(finding: Mapping[str, Any], known: Optional[Mapping[str, Mapping[str,
     ctx = ctx or Context()
     claims = location_claims(finding.get("location"), ctx.target_name,
                              ctx.image.symbols if ctx.image is not None else frozenset())
-    answers: Optional[List[XrefAnswer]] = None
-    out: List[Dict[str, Any]] = []
+    answers: list[XrefAnswer] | None = None
+    out: list[dict[str, Any]] = []
     for name in CHECKS:
         try:
             if name in (CALLSITE_LOCATED, FUNCTION_KNOWN) and answers is None:
@@ -2721,7 +2722,7 @@ def review(finding: Mapping[str, Any], known: Optional[Mapping[str, Mapping[str,
     return out
 
 
-def failed(checks: Optional[Iterable[Mapping[str, Any]]]) -> List[Mapping[str, Any]]:
+def failed(checks: Iterable[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
     return [c for c in checks or [] if isinstance(c, Mapping) and c.get("ok") is False]
 
 
@@ -2734,7 +2735,7 @@ def reason(check: Mapping[str, Any]) -> str:
     return f"grounding {check.get('check')} failed"
 
 
-def caps(checks: Optional[Iterable[Mapping[str, Any]]]) -> bool:
+def caps(checks: Iterable[Mapping[str, Any]] | None) -> bool:
     """True when a failed check caps the status under deterministic authority."""
     return any(c.get("check") in CAPPING for c in failed(checks))
 

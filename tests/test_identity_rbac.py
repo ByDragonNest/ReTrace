@@ -6,15 +6,21 @@ modify, export or delete every project of every customer, and nothing recorded w
 """
 from __future__ import annotations
 
-import os
-import tempfile
-
 import pytest
 
 from reforge import audit, config
-from reforge.identity import (ANONYMOUS, LOCAL_OPERATOR, AccessDenied, Permission, Principal,
-                              Role, ROLE_PERMISSIONS, parse_roles, require)
 from reforge import identity_providers as idp
+from reforge.identity import (
+    ANONYMOUS,
+    LOCAL_OPERATOR,
+    ROLE_PERMISSIONS,
+    AccessDenied,
+    Permission,
+    Principal,
+    Role,
+    parse_roles,
+    require,
+)
 from reforge.session import Session, can_access
 
 
@@ -338,6 +344,7 @@ def test_the_audit_records_the_action_not_the_customer_content(audit_dir):
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)

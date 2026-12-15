@@ -22,19 +22,18 @@ import sys
 import tempfile
 import threading
 import time
-from collections import Counter, defaultdict, deque
-from typing import Annotated, Any, Dict, List, Optional, Tuple
+from collections import Counter, defaultdict
+from typing import Annotated, Any
 
 from pydantic import Field
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _toolpath import resolve as _resolve_tool, refusals as _tool_refusals
-from _toolpath import too_broad as _shared_too_broad
-from _contract import (NAME_CAP, ToolError, offload, one_line, refuse_network_path,
-                       target_block)
 import _out
-
+from _contract import NAME_CAP, ToolError, offload, one_line, refuse_network_path, target_block
+from _toolpath import refusals as _tool_refusals
+from _toolpath import resolve as _resolve_tool
+from _toolpath import too_broad as _shared_too_broad
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("fuzz")
@@ -57,7 +56,7 @@ def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
 
 
-def _tool_roots() -> List[str]:
+def _tool_roots() -> list[str]:
     """The folders a tool must not come from beside the environment's (`_toolpath.tool_roots`):
     this server's target roots, which hold the uploaded targets and their outputs. Not the ones
     `target_roots` rejects as too broad (a $HOME root must not refuse ~/tools/afl-fuzz);
@@ -68,7 +67,7 @@ def _tool_roots() -> List[str]:
         return []
 
 
-def _tool(name: str) -> Optional[str]:
+def _tool(name: str) -> str | None:
     """The external tool `name` (gdb, cdb, afl-fuzz, ...), resolved by `_toolpath` with its
     refusals (never from inside the target roots, a world-writable folder, or an empty or
     relative PATH entry), or None."""
@@ -159,7 +158,7 @@ class _Capture:
             del self.tail[:cut]
             self.dropped += cut
 
-    def take(self) -> Tuple[bytearray, bytearray, int]:
+    def take(self) -> tuple[bytearray, bytearray, int]:
         """(head, tail, bytes dropped between them), as read so far. The buffers are handed
         over, not copied (a reader still running, abandoned, starts new ones)."""
         with self.lock:
@@ -214,7 +213,7 @@ def _captured_text(head: bytearray, tail: bytearray, dropped: int) -> str:
             + tail.decode("utf-8", "replace"))
 
 
-def _await_exit(proc: "subprocess.Popen", timeout: float) -> bool:
+def _await_exit(proc: subprocess.Popen, timeout: float) -> bool:
     """Whether the run's leader exited within `timeout` seconds. On POSIX it is NOT reaped
     (waitid WNOWAIT): its pid, which is also its process group's id, stays reserved until
     `_end_run` has signalled the group, so a reused pid is never signalled."""
@@ -239,7 +238,7 @@ def _await_exit(proc: "subprocess.Popen", timeout: float) -> bool:
         pause = min(pause * 2, 0.02)
 
 
-def _end_run(proc: "subprocess.Popen") -> None:
+def _end_run(proc: subprocess.Popen) -> None:
     """Kill what is left of the run, then reap the leader. POSIX: SIGKILL to the whole process
     group (the target, gdb's inferior, anything they forked that stayed in the group) while the
     leader is still unreaped, then wait. Windows: kill the started process if it still runs."""
@@ -259,7 +258,7 @@ def _end_run(proc: "subprocess.Popen") -> None:
         pass                                     # unkillable (uninterruptible I/O): not waited
 
 
-def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None) -> Dict[str, Any]:
+def _run(cmd: list[str], timeout: int = 120, stdin_data: bytes | None = None) -> dict[str, Any]:
     """Start `cmd`, wait at most `timeout` seconds, kill what is left of it, and return
     {"ok", "out", "err", "rc"} or {"ok": False, "err": why[, "timeout": True]}, plus "dropped"
     (output bytes not kept: past CAPTURE_HEAD_BYTES + CAPTURE_TAIL_BYTES of a stream) and
@@ -271,8 +270,8 @@ def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None)
     run is a new session (`start_new_session`), and its whole process group is killed when it
     ends or times out (`_end_run`): a process it forked cannot keep the pipes, two threads and
     two descriptors per run alive, or outlive the run, unless it left the group itself."""
-    streams: List[_Capture] = []
-    pipes: List[Tuple[int, int]] = []
+    streams: list[_Capture] = []
+    pipes: list[tuple[int, int]] = []
     try:
         for _ in range(2):
             pipes.append(os.pipe())
@@ -293,12 +292,12 @@ def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None)
     writers = [w for _r, w in pipes]
     # Without input bytes the child's stdin is the null device, never the server's own: on stdio
     # transport that is the host's JSON-RPC stream, which a target (or gdb) could read from.
-    options: Dict[str, Any] = {
+    options: dict[str, Any] = {
         "stdin": subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
         "stdout": writers[0], "stderr": writers[1]}
     if _GROUPS:
         options["start_new_session"] = True
-    result: Dict[str, Any]
+    result: dict[str, Any]
     proc = None
     try:
         try:
@@ -374,7 +373,7 @@ def host_launched() -> bool:
     return HOST_ROOTS_ENV in os.environ
 
 
-def host_record() -> Optional[Dict[str, Any]]:
+def host_record() -> dict[str, Any] | None:
     """The host's record for the call being served (its `_meta`), or None: no request in progress
     (a direct Python call), or a client that sent none. Only ReTrace's host sends one; a tool
     argument cannot stand in for it."""
@@ -389,7 +388,7 @@ def host_record() -> Optional[Dict[str, Any]]:
     return record if isinstance(record, dict) else None
 
 
-def _retrace_roots() -> List[str]:
+def _retrace_roots() -> list[str]:
     """ReTrace's project workspace and its configured `external_roots`, when reforge is importable.
 
     The server also runs standalone (from Claude Code, say), where reforge may be absent; the
@@ -529,8 +528,8 @@ def target_roots(include_rejected: bool = False):
         raw = [p.strip() for p in os.environ.get(TARGET_ROOTS_ENV, "").split(os.pathsep)]
         sources = [os.path.expanduser(p) for p in raw if p] + _retrace_roots()
     ws = _workspace()
-    out: List[str] = []
-    rejected: List[str] = []
+    out: list[str] = []
+    rejected: list[str] = []
     for entry in sources:
         if not os.path.isabs(entry):
             continue
@@ -605,7 +604,7 @@ def _other_project(real: str, what: str) -> str:
             "artifacts). Nothing was run.")
 
 
-def confine_path(path: str, what: str, purpose: str = "triage") -> Tuple[Optional[str], str]:
+def confine_path(path: str, what: str, purpose: str = "triage") -> tuple[str | None, str]:
     """(resolved path, "") when `path` is inside a target root, else (None, why). The path need
     not exist yet (an output folder); links in the existing part are resolved first."""
     if not path:
@@ -677,14 +676,14 @@ _SCRIPT_EXT = {".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", "
                ".hta", ".msc", ".sh", ".py", ".pl", ".rb", ".lnk", ".url"}
 
 
-def confine_binary(binary: str, purpose: str = "triage") -> Tuple[Optional[str], str]:
+def confine_binary(binary: str, purpose: str = "triage") -> tuple[str | None, str]:
     """(resolved path, "") when `binary` may be executed, else (None, why and what to do).
     See `confine_binary_stat`."""
     real, refused, _st = confine_binary_stat(binary, purpose)
     return real, refused
 
 
-def run_file_digest(real: str, key) -> Tuple[str, str]:
+def run_file_digest(real: str, key) -> tuple[str, str]:
     """(SHA-256, "") of the checked run file when the call needs it (host-launched, or a record
     of the file was sent), ("", "") when it does not, ("", why) when it cannot be read as the
     checked file. Read through one descriptor (`hash_regular_file`: no final link followed, no
@@ -702,7 +701,7 @@ def run_file_digest(real: str, key) -> Tuple[str, str]:
 
 
 def confine_binary_stat(binary: str, purpose: str = "triage"
-                        ) -> Tuple[Optional[str], str, Optional[os.stat_result]]:
+                        ) -> tuple[str | None, str, os.stat_result | None]:
     """(resolved path, "", the stat the checks were made on) when `binary` may be executed, else
     (None, why and what to do, None). A caller that runs the file later compares `file_key` of
     that stat with the file at run time, so the file checked is the file run.
@@ -755,7 +754,7 @@ def _hash_open(fh) -> str:
     return h.hexdigest()
 
 
-def hash_regular_file(path: str, key=None) -> Tuple[str, str]:
+def hash_regular_file(path: str, key=None) -> tuple[str, str]:
     """(sha256, "") of the regular file at `path`, read through one descriptor (no final link
     followed, no FIFO blocking) whose stat equals `key` (when given) before the hash and is
     unchanged after it; else ("", why)."""
@@ -784,7 +783,7 @@ def _open_binary(path: str):
 
 
 def _judge_open_binary(binary: str, real: str, fh, point: str
-                       ) -> Tuple[str, Optional[os.stat_result]]:
+                       ) -> tuple[str, os.stat_result | None]:
     """("", fstat) when the open file may run, else (why, None)."""
     st = os.fstat(fh.fileno())
     if not stat.S_ISREG(st.st_mode):
@@ -814,13 +813,13 @@ def _judge_open_binary(binary: str, real: str, fh, point: str
     return "", st
 
 
-def file_key(st: os.stat_result) -> Tuple[int, int, int, int, int]:
+def file_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
     """(device, inode, size, mtime, ctime) of a stat: a replaced file has another inode, a file
     rewritten in place another size, mtime or ctime (ctime cannot be set back by the writer)."""
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def unchanged(path: str, key: Optional[Tuple[int, int, int, int, int]]) -> bool:
+def unchanged(path: str, key: tuple[int, int, int, int, int] | None) -> bool:
     """Whether `path` is still the file `key` was taken from."""
     if key is None or not path:
         return False
@@ -857,7 +856,7 @@ class _MachOProblem(Exception):
     """A Mach-O whose slices or signature cannot be read: refused, never taken as unsigned."""
 
 
-def _macho_slices(fh, size: int) -> List[Tuple[int, int]]:
+def _macho_slices(fh, size: int) -> list[tuple[int, int]]:
     """(offset, size) of each Mach-O image in a thin or fat file; [] when it is neither. Raises
     _MachOProblem for a fat header this parser cannot account for in full."""
     fh.seek(0)
@@ -891,7 +890,7 @@ def _macho_slices(fh, size: int) -> List[Tuple[int, int]]:
     return []
 
 
-def _slice_signature(fh, base: int, size: int) -> Dict[str, Any]:
+def _slice_signature(fh, base: int, size: int) -> dict[str, Any]:
     """{signed, cputype, platform, identifier, team_id} of one Mach-O image. Raises
     _MachOProblem when its load commands or its signature do not parse."""
     fh.seek(base)
@@ -933,7 +932,7 @@ def _slice_signature(fh, base: int, size: int) -> Dict[str, Any]:
     return {"signed": False, "cputype": cputype, "platform": 0, "identifier": "", "team_id": ""}
 
 
-def _parse_superblob(blob: bytes) -> Optional[Dict[str, Any]]:
+def _parse_superblob(blob: bytes) -> dict[str, Any] | None:
     def u32(off: int) -> int:
         return int.from_bytes(blob[off:off + 4], "big") if off + 4 <= len(blob) else -1
 
@@ -965,7 +964,7 @@ def _cstr(data: bytes, offset: int) -> str:
     return data[offset:end if end > 0 else offset + 256].decode("ascii", "replace")
 
 
-def macho_check(fh, size: int) -> Tuple[Optional[Dict[str, Any]], str]:
+def macho_check(fh, size: int) -> tuple[dict[str, Any] | None, str]:
     """(signature, "") of an open Mach-O file, read in-process (nothing is executed, not even
     codesign); (None, "") for a file that is not Mach-O or carries no signature; (None, why) for
     one that must be refused because it cannot be judged: slices or a signature that do not
@@ -974,7 +973,7 @@ def macho_check(fh, size: int) -> Tuple[Optional[Dict[str, Any]], str]:
     binaries), "identifier", "team_id"}; a platform slice wins over the others."""
     try:
         slices = _macho_slices(fh, size)
-        found: Optional[Dict[str, Any]] = None
+        found: dict[str, Any] | None = None
         for base, _length in slices:
             sig = _slice_signature(fh, base, size)
             if not sig["signed"]:
@@ -994,7 +993,7 @@ def macho_check(fh, size: int) -> Tuple[Optional[Dict[str, Any]], str]:
     return {k: found[k] for k in ("platform", "identifier", "team_id")}, ""
 
 
-def macho_signature(path: str) -> Optional[Dict[str, Any]]:
+def macho_signature(path: str) -> dict[str, Any] | None:
     """The embedded code signature of a Mach-O file (see `macho_check`), or None for a file that
     is not Mach-O, is unsigned, or cannot be judged."""
     try:
@@ -1051,14 +1050,14 @@ _EXTRA_BIN_GLOBS = [
 ]
 #: (resolved path, size, mtime_ns) -> SHA-256 of an interpreter. An interpreter is hashed once per
 #: version on disk, and only when a candidate has its exact size.
-_INTERPRETER_SHA: Dict[Tuple[str, int, int], str] = {}
+_INTERPRETER_SHA: dict[tuple[str, int, int], str] = {}
 #: The last folder listing and when it was made: frida_list_processes confines every process it
 #: sees, and one listing serves them all.
-_INTERPRETER_LIST: List[Any] = [0.0, {}]
+_INTERPRETER_LIST: list[Any] = [0.0, {}]
 _INTERPRETER_LIST_TTL = 10.0
 
 
-def _interpreters_by_size() -> Dict[int, List[Tuple[str, int]]]:
+def _interpreters_by_size() -> dict[int, list[tuple[str, int]]]:
     """size -> [(resolved path, mtime_ns)] of every interpreter or launcher (by `_INTERPRETER`
     name) found on PATH, in the usual system folders, and the interpreter running this server.
     Listing a folder and stat-ing the few matching names is cheap; nothing is hashed here."""
@@ -1070,7 +1069,7 @@ def _interpreters_by_size() -> Dict[int, List[Tuple[str, int]]]:
     return listing
 
 
-def _list_interpreters() -> Dict[int, List[Tuple[str, int]]]:
+def _list_interpreters() -> dict[int, list[tuple[str, int]]]:
     import glob
 
     extra = [d for pattern in _EXTRA_BIN_GLOBS for d in sorted(glob.glob(pattern))[:16]]
@@ -1089,7 +1088,7 @@ def _list_interpreters() -> Dict[int, List[Tuple[str, int]]]:
                 paths.extend(e.path for e in entries if _INTERPRETER.fullmatch(e.name.lower()))
         except OSError:
             continue
-    out: Dict[int, List[Tuple[str, int]]] = defaultdict(list)
+    out: dict[int, list[tuple[str, int]]] = defaultdict(list)
     seen = set()
     for p in paths:
         real = _real(p)
@@ -1196,7 +1195,7 @@ ASAN_CLASSES = {
 }
 
 
-def _classify_output(text: str) -> Dict[str, Any]:
+def _classify_output(text: str) -> dict[str, Any]:
     """Classify a crash from sanitizer / debugger output."""
     low = text.lower()
     for marker, (sev, cwe, desc) in ASAN_CLASSES.items():
@@ -1238,7 +1237,7 @@ def _classify_output(text: str) -> Dict[str, Any]:
 def _stack_hash(text: str, frames: int = 5) -> str:
     """Dedup key from the top N stack frames, normalised to drop addresses and offsets.
     Two crashes with the same top frames are almost always the same bug."""
-    found: List[str] = []
+    found: list[str] = []
     for line in text.splitlines():
         m = re.search(r"#\d+\s+0x[0-9a-f]+\s+in\s+([^\s(]+)", line)          # ASAN / gdb
         if not m:
@@ -1291,7 +1290,7 @@ class _LinkOnPath(OSError):
     """A folder on the way to a confined folder is a link (or became one after the check)."""
 
 
-def _walk_start(real: str) -> Tuple[str, List[str]]:
+def _walk_start(real: str) -> tuple[str, list[str]]:
     """Where `_open_confined_dir` starts and the names it then descends through: the deepest
     target root that holds `real` by spelling (its own ancestors are the operator's, and
     `confine_path` resolved it), else the file-system root."""
@@ -1373,9 +1372,9 @@ class _Folder:
 
     def __init__(self, real: str, shown: str, what: str, create: bool = False):
         self.real, self.shown, self.what, self.create = real, shown, what, create
-        self.fd: Optional[int] = None
+        self.fd: int | None = None
 
-    def __enter__(self) -> "_Folder":
+    def __enter__(self) -> _Folder:
         """Opens the folder by descriptor through `_open_confined_dir` (POSIX): one folder at a
         time from its root, never through a link, so the descriptor is the confined folder even
         when a parent folder is swapped for a link after `confine_path`. `create` makes the
@@ -1409,7 +1408,7 @@ class _Folder:
             os.close(self.fd)
             self.fd = None
 
-    def identity(self) -> Tuple[int, int]:
+    def identity(self) -> tuple[int, int]:
         st = os.fstat(self.fd) if self.fd is not None else os.stat(self.real)
         return st.st_dev, st.st_ino
 
@@ -1434,7 +1433,7 @@ class _Folder:
 
 
 def _corpus_file(folder: _Folder, name: str, budget: int
-                 ) -> Tuple[int, str, Optional[str], Tuple[int, int]]:
+                 ) -> tuple[int, str, str | None, tuple[int, int]]:
     """(size, first four bytes as hex, SHA-256 or None, (device, inode)) of one corpus file, read
     through one descriptor that refuses a link. The hash is None when the file does not fit in
     `budget` bytes. Raises _LinkedFile for a file with other names (a hard link), OSError for a
@@ -1471,7 +1470,7 @@ def _confine_folder(path: str, what: str) -> str:
     return real
 
 
-def _scan_corpus(folder: _Folder, max_size: int = 0) -> Dict[str, Any]:
+def _scan_corpus(folder: _Folder, max_size: int = 0) -> dict[str, Any]:
     """One bounded pass over the corpus folder's own entries (`_confine_folder` first).
 
     Returns {"files": [(name, size, magic, sha256 or None, (device, inode))], "links",
@@ -1480,7 +1479,7 @@ def _scan_corpus(folder: _Folder, max_size: int = 0) -> Dict[str, Any]:
     read; subfolders are not walked; a file that is not regular when opened is skipped. Files
     above `max_size` bytes (when set) are measured, not hashed: they are being dropped anyway,
     and need not spend the hashing budget."""
-    out: Dict[str, Any] = {"files": [], "links": 0, "subdirs": 0, "special": 0,
+    out: dict[str, Any] = {"files": [], "links": 0, "subdirs": 0, "special": 0,
                            "unreadable": 0, "truncated": False, "unhashed": 0,
                            "unhashed_bytes": 0}
     budget = CORPUS_MAX_HASH_BYTES
@@ -1519,7 +1518,7 @@ def _scan_corpus(folder: _Folder, max_size: int = 0) -> Dict[str, Any]:
     return out
 
 
-def _scan_notes(scan: Dict[str, Any]) -> List[str]:
+def _scan_notes(scan: dict[str, Any]) -> list[str]:
     """What a scan skipped or left out, said aloud."""
     skipped = []
     if scan["links"]:
@@ -1545,7 +1544,7 @@ def _scan_notes(scan: Dict[str, Any]) -> List[str]:
     return notes
 
 
-def _failures(verb: str, failed: List[Tuple[str, str]]) -> List[str]:
+def _failures(verb: str, failed: list[tuple[str, str]]) -> list[str]:
     """The files an apply step could not handle, said aloud (the first few by name)."""
     if not failed:
         return []
@@ -1574,7 +1573,7 @@ def corpus_stats(corpus_dir: str) -> str:
     if not files:
         return "\n".join([f"# Corpus: {one_line(corpus_dir)}", "Empty corpus: no regular files."]
                          + notes)
-    hashes: Dict[str, List[str]] = defaultdict(list)
+    hashes: dict[str, list[str]] = defaultdict(list)
     magics: Counter[str] = Counter()
     for name, _size, magic, digest, _ident in files:
         magics[magic] += 1
@@ -1605,7 +1604,7 @@ def corpus_stats(corpus_dir: str) -> str:
     return _cap("\n".join(lines))
 
 
-def _copy_corpus_file(src: _Folder, dst: _Folder, name: str, ident: Tuple[int, int],
+def _copy_corpus_file(src: _Folder, dst: _Folder, name: str, ident: tuple[int, int],
                       allowance: int) -> int:
     """Copy one corpus file's contents into the output folder; returns the bytes copied. Raises
     OSError (with the reason) instead of writing when anything is off.
@@ -1672,7 +1671,7 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
     with _Folder(real, corpus_dir, "corpus folder") as folder:
         scan = _scan_corpus(folder, max_size)
         idents = {f[0]: f[4] for f in scan["files"]}
-        groups: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+        groups: dict[str, list[tuple[str, int]]] = defaultdict(list)
         oversized, kept_unhashed = [], []
         for name, size, _magic, digest, _ident in scan["files"]:
             if max_size and size > max_size:
@@ -1696,7 +1695,7 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
                          "Re-run with dry_run=false to apply.")
             return _cap("\n".join(lines))
 
-        failed: List[Tuple[str, str]] = []
+        failed: list[tuple[str, str]] = []
         if output_dir:
             # Made (when missing) and opened one folder at a time, never through a link
             # (`_open_confined_dir`): a parent swapped for a link since `confine_path` is
@@ -1745,7 +1744,7 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
 TRIAGE_TAIL_CHARS = 3000
 
 
-def _capture_notes(r: Dict[str, Any]) -> List[str]:
+def _capture_notes(r: dict[str, Any]) -> list[str]:
     """What `_run` did not keep of a run's output, said by the server (outside the fence)."""
     notes = []
     dropped = int(r.get("dropped") or 0)
@@ -1916,12 +1915,12 @@ DEDUP_MAX_FILE_BYTES = 32 * 1024 * 1024
 DEDUP_MAX_READ_BYTES = 1024 * 1024 * 1024
 
 
-def _crash_names(folder: _Folder) -> Dict[str, Any]:
+def _crash_names(folder: _Folder) -> dict[str, Any]:
     """One bounded pass over the crashes folder's own entries (at most CORPUS_MAX_ENTRIES):
     {"names": sorted regular-file names, "links", "subdirs", "special", "truncated"}. Names
     starting with "README" or "." (AFL++'s README.txt, editor files) are not crash files.
     Symbolic links and junctions are counted, never followed; subfolders are not walked."""
-    out: Dict[str, Any] = {"names": [], "links": 0, "subdirs": 0, "special": 0,
+    out: dict[str, Any] = {"names": [], "links": 0, "subdirs": 0, "special": 0,
                            "truncated": False}
     try:
         with folder.entries() as entries:
@@ -1990,7 +1989,7 @@ def _stage_failure(e: OSError, path: str) -> str:
     return f"could not be copied for the target: {e.strerror or e}"
 
 
-def _read_one_crash(shown: str, real: str) -> Tuple[str, bytes]:
+def _read_one_crash(shown: str, real: str) -> tuple[str, bytes]:
     """(file name, bytes) of the one crash file triage_crash replays; `real` is what
     `confine_path` accepted for `shown`. Read as dedup_crashes reads each file (`_read_crash`):
     the folder walked by descriptor from its root (`_Folder`), the file opened relative to it
@@ -2009,7 +2008,7 @@ def _read_one_crash(shown: str, real: str) -> Tuple[str, bytes]:
     # trailing dots spell one file two ways.
     lexical = os.path.join(parent, name)
     try:
-        lst: Optional[os.stat_result] = os.lstat(lexical)
+        lst: os.stat_result | None = os.lstat(lexical)
     except OSError:
         lst = None                               # missing: said below, inside the roots
     if lst is not None and (_is_link_stat(lst) or not _same_file(lst, real)):
@@ -2106,10 +2105,10 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     stdin_mode = args_template.strip() == "-"
     gdb = None if IS_WIN else _tool("gdb")
 
-    groups: Dict[str, Dict[str, Any]] = {}
+    groups: dict[str, dict[str, Any]] = {}
     unclassified = replayed = read_bytes = dropped = held = 0
     skipped_links = 0
-    failed: List[Tuple[str, str]] = []
+    failed: list[tuple[str, str]] = []
     stopped = ""
     # The crashes folder is held open by descriptor and walked name by name from its root
     # (`_Folder`), as the corpus tools do: a link on its path, or a crash file that is a link,
@@ -2233,8 +2232,8 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     return _cap("\n".join(lines))
 
 
-def _dedup_notes(listing: Dict[str, Any], linked: int,
-                 failed: List[Tuple[str, str]]) -> List[str]:
+def _dedup_notes(listing: dict[str, Any], linked: int,
+                 failed: list[tuple[str, str]]) -> list[str]:
     """What dedup_crashes skipped, said aloud."""
     skipped = []
     links = listing["links"] + linked
@@ -2328,14 +2327,14 @@ STAGE_PREFIXES = ("retrace-triage-", "retrace-dedup-")
 STALE_STAGE_SECONDS = 3600
 
 
-def sweep_stale_copies(max_age: int = STALE_STAGE_SECONDS) -> List[str]:
+def sweep_stale_copies(max_age: int = STALE_STAGE_SECONDS) -> list[str]:
     """Remove this account's private crash copies left behind in the temporary folder: a
     `retrace-triage-*` or `retrace-dedup-*` folder (a real folder, not a link) older than
     `max_age` seconds, owned by this account (POSIX; on Windows the temporary folder is the
     account's own). A server killed mid-run, or a Windows target that kept its input open
     (`ignore_cleanup_errors`), leaves one. Called once at server start; returns what it
     removed. Links inside are removed, never followed (`shutil.rmtree`)."""
-    removed: List[str] = []
+    removed: list[str] = []
     base = tempfile.gettempdir()
     cutoff = time.time() - max_age
     try:

@@ -12,10 +12,10 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import auth, policy, redact, workspace, config        # noqa: E402
-from reforge.workspace import UnsafePathError                       # noqa: E402
-from reforge.mcp_host import MCPHost, ToolInfo                       # noqa: E402
-from reforge.session import Session                                 # noqa: E402
+from reforge import auth, config, policy, redact, workspace  # noqa: E402
+from reforge.mcp_host import MCPHost, ToolInfo  # noqa: E402
+from reforge.session import Session  # noqa: E402
+from reforge.workspace import UnsafePathError  # noqa: E402
 
 
 # ----------------------- 0.1 auth -----------------------
@@ -261,7 +261,7 @@ if __name__ == "__main__":
 
 
 # ----------------------- Phase 2: findings semantics + report validation -----------------------
-from reforge import findings as fx                                  # noqa: E402
+from reforge import findings as fx  # noqa: E402
 
 
 def test_status_normalization_and_category():
@@ -298,7 +298,7 @@ def test_validate_flags_unvalidated_and_missing_location():
 
 
 # ----------------------- Phase 1.2: evidence objects -----------------------
-from reforge import evidence as ev                                  # noqa: E402
+from reforge import evidence as ev  # noqa: E402
 
 
 def test_add_evidence_assigns_ids_and_dedups():
@@ -334,7 +334,7 @@ def test_report_includes_evidence_section():
 
 
 # ----------------------- Phase 2.2: workflow engine -----------------------
-from reforge import workflow as wf                                  # noqa: E402
+from reforge import workflow as wf  # noqa: E402
 
 
 def test_workflow_starts_at_triage():
@@ -392,7 +392,6 @@ def test_session_persists_static_data(tmp_path, monkeypatch):
 
 
 # ----------------------- Phase 2.1: hybrid tool retrieval -----------------------
-from reforge.mcp_host import MCPHost, ToolInfo
 from reforge.tool_registry import ToolRegistry
 
 
@@ -511,7 +510,7 @@ def test_pt_template_is_blank():
 
 def test_pt_docx_generation():
     pytest.importorskip("docx", reason="python-docx is an optional dependency")
-    from reforge import report_pt, report_docx
+    from reforge import report_docx, report_pt
     s = Session("p", "demo"); s.target_profile = {"file": "demo.exe"}
     s.add_finding({"title": "X", "severity": "HIGH", "status": "CONFIRMED", "cwe": "CWE-78",
                    "location": "0x1000"})
@@ -524,6 +523,7 @@ def test_pt_docx_generation():
 # ----------------------- dynamic analysis: wait for reload -----------------------
 def test_wait_for_reload_pauses_turn():
     import asyncio
+
     from reforge import agent
     from reforge.llm import ToolCall
     s = Session("t", "x")
@@ -539,9 +539,9 @@ def test_wait_for_reload_pauses_turn():
 
 def test_wait_for_reload_tool_registered():
     from reforge import agent
+    from reforge.mcp_host import MCPHost
     from reforge.session import Session as _S
     from reforge.tool_registry import ToolRegistry
-    from reforge.mcp_host import MCPHost
     s = _S("t", "x")
     reg = ToolRegistry.__new__(ToolRegistry); reg.host = MCPHost({}); reg.rebuild()
     # A cloud model gets every meta tool; a local one gets it in dynamic mode (W2-6: meta tools

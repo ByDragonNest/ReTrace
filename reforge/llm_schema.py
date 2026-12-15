@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Optional, Type, TypeVar
+from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -48,7 +48,7 @@ class StructuredOutputError(RuntimeError):
         self.raw = (raw or "")[:2000]
 
 
-def schema_prompt(model: Type[BaseModel]) -> str:
+def schema_prompt(model: type[BaseModel]) -> str:
     """The instruction fragment describing the required shape.
 
     The JSON Schema is given verbatim rather than described in prose: it is unambiguous, and it is
@@ -62,7 +62,7 @@ def schema_prompt(model: Type[BaseModel]) -> str:
     )
 
 
-def validate(model: Type[T], payload: Any) -> T:
+def validate(model: type[T], payload: Any) -> T:
     """Validate a parsed payload. Raises ValidationError; does not coerce a wrong shape."""
     if not isinstance(payload, dict):
         raise ValidationError.from_exception_data(
@@ -71,10 +71,10 @@ def validate(model: Type[T], payload: Any) -> T:
     return model.model_validate(payload)
 
 
-async def structured(client: Any, model: Type[T], *, system: str, user: str,
+async def structured(client: Any, model: type[T], *, system: str, user: str,
                      max_attempts: int = DEFAULT_MAX_ATTEMPTS,
                      prompt_version: str = "",
-                     cache: Optional[Any] = None,
+                     cache: Any | None = None,
                      provider: str = "", model_name: str = "") -> T:
     """Ask the model for an object of type `model`. Raises StructuredOutputError on failure.
 
@@ -147,7 +147,7 @@ def _short(exc: ValidationError, limit: int = 400) -> str:
     return text[:limit]
 
 
-def _schema_version(model: Type[BaseModel]) -> str:
+def _schema_version(model: type[BaseModel]) -> str:
     import hashlib
 
     blob = json.dumps(model.model_json_schema(), sort_keys=True)

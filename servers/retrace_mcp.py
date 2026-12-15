@@ -64,7 +64,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Literal
 from urllib.parse import quote
 
 import requests
@@ -118,12 +118,14 @@ HARNESS_HEADER = "X-Retrace-Harness"
 
 def _token_file() -> str:
     """Where the harness token is read from: RETRACE_HARNESS_TOKEN_FILE, else ReTrace's state
-    directory: REFORGE_STATE_DIR, else the folder that contains the `reforge` package next to
-    this server (ReTrace's own default, `config.STATE_ROOT` = `config.ROOT`).
+    directory: REFORGE_STATE_DIR, else ReTrace's own default for the `reforge` package found
+    next to this server (`reforge.state_root.default_state_root`, the rule `config.STATE_ROOT`
+    uses: the source checkout, or the per-user data folder for an installed package).
 
     Found without importing `reforge.config`, which reads ReTrace's settings and secrets store
     (and creates the access token when there is none): finding the harness token must not touch
-    the analyst's credential. Redaction (`_gateway`) does import `reforge`, as before."""
+    the analyst's credential. `reforge.state_root` imports only the standard library.
+    Redaction (`_gateway`) does import `reforge`, as before."""
     env = os.environ.get(TOKEN_FILE_ENV, "").strip()
     if env:
         return os.path.expanduser(env)
@@ -138,7 +140,10 @@ def _token_file() -> str:
 
         root, _tried = ensure_reforge()
         if root:
-            return os.path.join(os.path.realpath(root), HARNESS_TOKEN_FILENAME)
+            from reforge.state_root import default_state_root
+
+            state_dir = default_state_root(None, os.path.realpath(root))
+            return os.path.join(os.path.realpath(str(state_dir)), HARNESS_TOKEN_FILENAME)
     except Exception:  # noqa: BLE001 - a broken locator must not take the server down
         pass
     return ""
@@ -168,7 +173,7 @@ def _harness_token() -> str:
     return tok
 
 
-def _headers() -> Dict[str, str]:
+def _headers() -> dict[str, str]:
     return {"Content-Type": "application/json", HARNESS_HEADER: "retrace_mcp",
             "X-Reforge-Token": _harness_token()}
 
@@ -189,8 +194,8 @@ def _pid(project: str) -> str:
     return quote(pid, safe="")
 
 
-def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
-          params: Optional[Dict[str, Any]] = None) -> Any:
+def _call(method: str, path: str, body: dict[str, Any] | None = None,
+          params: dict[str, Any] | None = None) -> Any:
     """ReTrace's answer. Raises ToolError when the call did not reach ReTrace (the message is
     this server's own) and ApiRefusal when ReTrace answered with an error."""
     # Second line of defence behind _pid: every path is built here from constants and ids, so a
@@ -268,7 +273,7 @@ def _gateway():
         return None
 
 
-def _ledger_project(kwargs: Dict[str, Any]) -> str:
+def _ledger_project(kwargs: dict[str, Any]) -> str:
     pid = kwargs.get("project") or os.environ.get("RETRACE_PROJECT", "")
     return pid if pid and _PROJECT_ID.fullmatch(pid) else ""
 
@@ -543,7 +548,7 @@ def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = ""
 @_served
 def retrace_add_finding(title: str, cwe: str, location: str, plain: str, description: str,
                         severity: str = "MEDIUM", status: str = "HYPOTHESIS",
-                        evidence_refs: List[str] | None = None, impact: str = "",
+                        evidence_refs: list[str] | None = None, impact: str = "",
                         recommendation: str = "", vuln_type: str = "", agent: str = "",
                         project: str = "") -> str:
     """Propose (or update - same title+location) a finding. ReTrace admits it with an `llm`
@@ -617,7 +622,7 @@ def retrace_source_to_sink(project: str = "") -> str:
 def retrace_record_dataflow(source: str, sink: str, function: str = "", callsite: str = "",
                             argument: str = "", validation_seen: bool = False,
                             confirmed_dynamic: bool = False,
-                            evidence_refs: List[str] | None = None, project: str = "") -> str:
+                            evidence_refs: list[str] | None = None, project: str = "") -> str:
     """Persist a source→sink chain you established with real evidence (xref + decompiled
     caller, or a runtime observation) into the Evidence Graph. Not for the mere presence of a sink."""
     args = {"source": source, "sink": sink, "function": function, "callsite": callsite,

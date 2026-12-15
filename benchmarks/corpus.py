@@ -12,28 +12,29 @@ Nothing here is a real program, nothing is executed, and no third-party sample i
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Set, Tuple
+from typing import Any
 
 from . import synth, traces
 
 # A fully hardened PE still legitimately reports these two: the fixture carries no LoadConfig
 # security cookie and no Authenticode signature, so "absent" is a correct reading of the bytes.
-PE_BASELINE: Set[str] = {"hardening/stack-canary-gs", "hardening/authenticode-signature"}
-PE_NO_MITIGATIONS: Set[str] = PE_BASELINE | {
+PE_BASELINE: set[str] = {"hardening/stack-canary-gs", "hardening/authenticode-signature"}
+PE_NO_MITIGATIONS: set[str] = PE_BASELINE | {
     "hardening/dep-nx", "hardening/aslr-dynamicbase",
     "hardening/control-flow-guard", "hardening/high-entropy-aslr-64-bit",
 }
-ELF_BASELINE: Set[str] = {"hardening/stack-canary", "hardening/fortify-source"}
-ELF_NO_MITIGATIONS: Set[str] = ELF_BASELINE | {
+ELF_BASELINE: set[str] = {"hardening/stack-canary", "hardening/fortify-source"}
+ELF_NO_MITIGATIONS: set[str] = ELF_BASELINE | {
     "hardening/nx-gnu-stack", "hardening/pie", "hardening/relro",
 }
 
 #: A hardened 32-bit image declares DEP, ASLR and CFG, and carries a LoadConfig with a /GS cookie
 #: and a SafeSEH table: what MSVC writes for x86 with its defaults. Only the signature is absent.
-PE32_BASELINE: Set[str] = {"hardening/authenticode-signature"}
-PE32_NO_MITIGATIONS: Set[str] = PE32_BASELINE | {
+PE32_BASELINE: set[str] = {"hardening/authenticode-signature"}
+PE32_NO_MITIGATIONS: set[str] = PE32_BASELINE | {
     "hardening/dep-nx", "hardening/aslr-dynamicbase", "hardening/stack-canary-gs",
     "hardening/control-flow-guard", "hardening/safeseh",
 }
@@ -75,7 +76,7 @@ _DRIVER_IMPORTS = ["IoCreateDevice", "IoCreateSymbolicLink", "IoDeleteDevice",
 #: A floor is set only where it is clear, for weak crypto and hardcoded secrets: below it the
 #: finding reads as "nothing to fix" (INFO) or, for RC4, as less than a broken confidentiality
 #: control. Hardening, component and packing keys have no floor; only their ceiling is graded.
-TRUTH: Dict[str, Tuple[Any, ...]] = {
+TRUTH: dict[str, tuple[Any, ...]] = {
     # A missing mitigation is a protection-mechanism failure, CWE-693, DEP/NX included: CWE-119
     # is the memory-corruption class the mitigation would blunt, not the weakness (ReTrace
     # reported DEP/NX and NX (GNU_STACK) as CWE-119 until W2-14).
@@ -157,18 +158,18 @@ class ChainExpectation:
 class Fixture:
     name: str
     build: Callable[[], bytes]
-    expected: Set[str]
+    expected: set[str]
     rationale: str
     pair: str = ""                      # vulnerable/patched partner, for delta reporting
-    tags: List[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
     chains: ChainExpectation = field(default_factory=ChainExpectation)
     #: Ground truth for call-site localisation: sink symbol -> [(call-site address, function)].
     #: The benchmark's stub-xref layer (`benchmarks/run.py`) answers xref queries from this, in
     #: Ghidra's own output format, plus decoy references that must NOT be located. A fixture that
     #: declares nothing must yield zero located rows.
-    callsites: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
+    callsites: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     #: Per-fixture severity ceilings that differ from `TRUTH` (key -> band).
-    expected_severity: Dict[str, str] = field(default_factory=dict)
+    expected_severity: dict[str, str] = field(default_factory=dict)
     #: The architecture the mitigation audit must label the image with (`hardening` profile
     #: `arch`, printed in the report's mitigations heading), from the machine field the fixture
     #: was built with. "" for an input that is not a parseable PE or ELF image: no label may be
@@ -180,7 +181,7 @@ class Fixture:
     #: The target process a Procmon fixture is scoped to (the project target's file name).
     scope: str = ""
 
-    def truth(self) -> Dict[str, Tuple[Any, ...]]:
+    def truth(self) -> dict[str, tuple[Any, ...]]:
         """`TRUTH` for this fixture's expected keys, with its own severity ceilings applied
         (the CWE and any floor are kept)."""
         out = {key: TRUTH[key] for key in self.expected if key in TRUTH}
@@ -212,7 +213,7 @@ def _elf(**kw) -> Callable[[], bytes]:
     return lambda: synth.build_elf(spec)
 
 
-def fixtures() -> List[Fixture]:
+def fixtures() -> list[Fixture]:
     return [
         # ---------------------------------------------------------------- PE mitigations
         Fixture(
@@ -861,12 +862,12 @@ def fixtures() -> List[Fixture]:
 
 
 # --------------------------------------------------------------------------- traces (W4-3)
-def _procmon(*groups: List["traces.Event"]) -> Callable[[], bytes]:
+def _procmon(*groups: list[traces.Event]) -> Callable[[], bytes]:
     events = [ev for group in groups for ev in group]
     return lambda: traces.procmon_xml(events)
 
 
-def _pcap(segments: List["traces.Segment"], **kw) -> Callable[[], bytes]:
+def _pcap(segments: list[traces.Segment], **kw) -> Callable[[], bytes]:
     return lambda: traces.pcap(segments, **kw)
 
 
@@ -880,7 +881,7 @@ _TLS = (203, 0, 113, 9)
 _TEMP_DLL = "C:\\Users\\v\\AppData\\Local\\Temp\\AppUpdate\\helper.dll"
 
 
-def trace_fixtures() -> List[Fixture]:
+def trace_fixtures() -> list[Fixture]:
     """Procmon and pcap fixtures, each rule with a positive and a near-miss. Ground truth is the
     vulnerability the trace shows for the TARGET, not every pattern a rule could match."""
     t = traces
@@ -1233,7 +1234,7 @@ def trace_fixtures() -> List[Fixture]:
     ]
 
 
-def pairs() -> Dict[str, str]:
+def pairs() -> dict[str, str]:
     """vulnerable -> patched, for the delta report."""
     out = {}
     for f in fixtures():

@@ -7,7 +7,8 @@ non-confirmed status and records why. These mirror the exact patterns the spec c
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, FrozenSet, Iterable, List
+from collections.abc import Iterable
+from typing import Any
 
 from . import status as st
 
@@ -55,7 +56,7 @@ RULES = [
 ]
 
 
-def _text(f: Dict[str, Any]) -> str:
+def _text(f: dict[str, Any]) -> str:
     ev = f.get("evidence")
     ev = " ".join(str(x) for x in ev) if isinstance(ev, (list, tuple)) else str(ev or "")
     return " ".join([str(f.get("title") or ""), str(f.get("description") or ""),
@@ -67,7 +68,7 @@ def _text(f: Dict[str, Any]) -> str:
 LIFTABLE = "overflow_from_strcpy_import"
 
 
-def would_fire(f: Dict[str, Any], name: str) -> FrozenSet[str]:
+def would_fire(f: dict[str, Any], name: str) -> frozenset[str]:
     """The words of `f` that trigger rule `name` (lower case), when the rule would fire on `f`
     (its trigger matches and its corroboration keys are not all set); otherwise empty."""
     rule = next((r for r in RULES if r[0] == name), None)
@@ -80,7 +81,7 @@ def would_fire(f: Dict[str, Any], name: str) -> FrozenSet[str]:
     return frozenset(m.group(0).lower() for m in trigger.finditer(_text(f)))
 
 
-def apply_rules(f: Dict[str, Any], lifted: Iterable[str] = ()) -> Dict[str, Any]:
+def apply_rules(f: dict[str, Any], lifted: Iterable[str] = ()) -> dict[str, Any]:
     """Cap `f` if any anti-FP rule fires. Mutates and returns f, recording fired rules.
 
     `lifted` names the rules not applied to THIS finding: only LIFTABLE counts, and only the
@@ -89,7 +90,7 @@ def apply_rules(f: Dict[str, Any], lifted: Iterable[str] = ()) -> Dict[str, Any]
     text = _text(f)
     bundle = f.get("evidence_bundle") or {}
     lift = {LIFTABLE} & set(lifted or ())
-    fired: List[str] = []
+    fired: list[str] = []
     for name, trigger, required, why in RULES:
         if not trigger.search(text):
             continue

@@ -307,6 +307,7 @@ def test_a_present_canary_is_a_heuristic_and_never_lowers_the_severity_alone():
 def test_an_elf_whose_canary_is_only_a_string_is_not_hardened():
     """poc_mitig: GNU_STACK non-executable, PIE, no RELRO, `__stack_chk_fail` only as text."""
     import struct
+
     from reforge import hardening
 
     hdr = bytearray(64)

@@ -19,7 +19,9 @@ import pytest
 from benchmarks import synth
 from reforge import evidence, severity
 from reforge import source_to_sink as s2s
-from reforge.engine import adapter, grounding as g, intake, status as st
+from reforge.engine import adapter, intake
+from reforge.engine import grounding as g
+from reforge.engine import status as st
 
 BASE = 0x140000000
 _CODE, _RDATA = 0x60000020, 0x40000040

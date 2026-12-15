@@ -607,9 +607,17 @@ def test_the_versioned_prefix_still_serves_and_labels_the_api(api):
 
 
 def test_the_version_rewrite_is_the_outermost_middleware():
-    """Order is the control: anything outside it decides on a path the router never sees."""
+    """Order is the control: anything outside it decides on a path the router never sees.
+
+    The one layer outside it is the Host allowlist (batch 20, DNS rebinding), which decides on
+    the Host header alone and never reads the path: it is pinned to that here."""
+    import inspect
+
     from reforge import server
-    assert app.user_middleware[0].cls is server._VersionPrefix
+    assert app.user_middleware[0].cls is server._HostAllowlist
+    assert app.user_middleware[1].cls is server._VersionPrefix
+    outer = inspect.getsource(server._HostAllowlist.__call__)
+    assert "path" not in outer and "raw_path" not in outer
 
 
 # --------------------------------------------------------------------------- owner decision Q1

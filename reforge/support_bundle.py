@@ -29,19 +29,19 @@ import platform
 import sys
 import time
 import zipfile
-from typing import Any, Dict, List
+from typing import Any
 
 #: Config keys whose value is never included, whatever it looks like.
 _NEVER_INCLUDE = {
-    "anthropic_api_key", "nvd_api_key", "neo4j_password", "auth_token", "local_api_key",
-    "oidc_audience",
+    "anthropic_api_key", "openrouter_api_key", "nvd_api_key", "neo4j_password", "auth_token",
+    "local_api_key", "oidc_audience",
 }
 _SECRET_SHAPED = ("key", "token", "secret", "password", "credential")
 #: Config keys whose value is a list of paths: a path names a client folder as often as not, so
 #: only the count is included.
 _PATHS_COUNTED = {"external_roots"}
 #: Host lists name machines on the client's or GPI's network: counted, never named.
-_HOSTS_COUNTED = {"local_model_hosts", "cors_allow_origins"}
+_HOSTS_COUNTED = {"local_model_hosts", "cors_allow_origins", "allowed_hosts"}
 
 
 def _host_digest(url: str) -> str:
@@ -63,7 +63,7 @@ def _host_digest(url: str) -> str:
     return f"{scheme}://«non-loopback host»" + (f":{port}" if port else "")
 
 
-def _safe_config() -> Dict[str, Any]:
+def _safe_config() -> dict[str, Any]:
     """The resolved settings, with every credential-shaped value masked or dropped."""
     from . import config
 
@@ -71,7 +71,7 @@ def _safe_config() -> Dict[str, Any]:
         values = config.SETTINGS.model_dump(mode="json")
     except Exception:
         values = {}
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for key, value in sorted(values.items()):
         low = key.lower()
         if low in _NEVER_INCLUDE:
@@ -95,6 +95,7 @@ def _safe_config() -> Dict[str, Any]:
         out[key] = value
     # Whether a credential exists is diagnostic; its value never is.
     out["_has_anthropic_key"] = bool(getattr(config, "ANTHROPIC_API_KEY", ""))
+    out["_has_openrouter_key"] = bool(getattr(config, "OPENROUTER_API_KEY", ""))
     out["_has_auth_token"] = bool(getattr(config, "AUTH_TOKEN", ""))
     return out
 
@@ -104,7 +105,7 @@ def _strip_userinfo(value: str) -> str:
     return re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1«userinfo»@", value)
 
 
-def _posture() -> Dict[str, Any]:
+def _posture() -> dict[str, Any]:
     from . import config, execution
 
     return {
@@ -122,7 +123,7 @@ def _posture() -> Dict[str, Any]:
     }
 
 
-def _servers() -> Dict[str, Any]:
+def _servers() -> dict[str, Any]:
     """Which MCP servers are configured and whether each has a manifest. No paths, no arguments:
     a command line can carry a sample path, and a sample path can carry a customer name."""
     from . import config, mcp_manifest
@@ -140,7 +141,7 @@ def _servers() -> Dict[str, Any]:
     }
 
 
-def _audit_integrity() -> Dict[str, Any]:
+def _audit_integrity() -> dict[str, Any]:
     """The chain's verdict and counts. Never the entries: they name projects."""
     from . import audit
 
@@ -150,7 +151,7 @@ def _audit_integrity() -> Dict[str, Any]:
         return {"ok": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _environment() -> Dict[str, Any]:
+def _environment() -> dict[str, Any]:
     from . import __version__
 
     return {
@@ -162,7 +163,7 @@ def _environment() -> Dict[str, Any]:
     }
 
 
-def _dependencies() -> Dict[str, str]:
+def _dependencies() -> dict[str, str]:
     """Installed versions of what we actually import. Half of all problems are a version."""
     import importlib.metadata as md
 
@@ -176,7 +177,7 @@ def _dependencies() -> Dict[str, str]:
     return out
 
 
-def build(recent_logs: List[str] | None = None) -> bytes:
+def build(recent_logs: list[str] | None = None) -> bytes:
     """The bundle, as zip bytes. Deterministic order so two bundles can be diffed."""
     from . import observability
 
@@ -213,7 +214,7 @@ def build(recent_logs: List[str] | None = None) -> bytes:
     return buffer.getvalue()
 
 
-def _project_identifiers() -> List[str]:
+def _project_identifiers() -> list[str]:
     """Project names and ids, collected only so they can be removed. Never written out."""
     try:
         from .session import SessionStore

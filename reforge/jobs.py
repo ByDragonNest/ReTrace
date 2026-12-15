@@ -6,7 +6,7 @@ manager so the latter stays dependency-free and testable on its own.
 Every handler receives `job` and the arguments passed to `submit(...)` (at least `session_id`),
 resolves the session through the store and returns a serialisable dict saved in `job.output`.
 """
-from typing import Any, Dict
+from typing import Any
 
 _registered = False
 
@@ -18,8 +18,9 @@ def ensure_registered(store, host, registry) -> None:
         return
     from .job_manager import manager
 
-    async def _static_analysis(job, session_id: str = "", **_) -> Dict[str, Any]:
+    async def _static_analysis(job, session_id: str = "", **_) -> dict[str, Any]:
         import asyncio
+
         from . import static_analysis
         s = store.get(session_id)
         if not s or not getattr(s, "target_path", None):
@@ -32,7 +33,7 @@ def ensure_registered(store, host, registry) -> None:
                 # A stopped pass: its 0 findings are "not analysed", not a clean file.
                 "stopped": static_analysis.stopped_note(res) or None}
 
-    async def _source_to_sink(job, session_id: str = "", **_) -> Dict[str, Any]:
+    async def _source_to_sink(job, session_id: str = "", **_) -> dict[str, Any]:
         from . import source_to_sink as s2s
         s = store.get(session_id)
         if not s:
@@ -40,15 +41,16 @@ def ensure_registered(store, host, registry) -> None:
         chains = s2s.from_session(s)
         return {"chains": chains, "count": len(chains)}
 
-    async def _report_generation(job, session_id: str = "", **_) -> Dict[str, Any]:
+    async def _report_generation(job, session_id: str = "", **_) -> dict[str, Any]:
         import asyncio
-        from . import report_pt, readiness
+
+        from . import readiness, report_pt
         s = store.get(session_id)
         if not s:
             raise ValueError("session not found")
         # The readiness the Reports view shows, from the report view (W3-4, R1-22): not
         # `findings.validate` over the stored statuses. The view this report was rendered from.
-        out: Dict[str, Any] = {}
+        out: dict[str, Any] = {}
         md = await report_pt.generate(s, out=out)
         s.report_generated = True
         s.persist()
@@ -57,14 +59,14 @@ def ensure_registered(store, host, registry) -> None:
         return {"length": len(md), "readiness": readiness.summary(ready),
                 "warnings": readiness.warnings(ready)}
 
-    async def _finding_validation(job, session_id: str = "", **_) -> Dict[str, Any]:
+    async def _finding_validation(job, session_id: str = "", **_) -> dict[str, Any]:
         from . import finding_validator as fv
         s = store.get(session_id)
         if not s:
             raise ValueError("session not found")
         return fv.validate_session(s)
 
-    async def _graph_sync(job, session_id: str = "", **_) -> Dict[str, Any]:
+    async def _graph_sync(job, session_id: str = "", **_) -> dict[str, Any]:
         from . import evidence_graph as eg
         s = store.get(session_id)
         if not s:
@@ -72,7 +74,7 @@ def ensure_registered(store, host, registry) -> None:
         g = eg.for_session(s)
         return g.sync_from_session(s)
 
-    async def _xref_enrich(job, session_id: str = "", **_) -> Dict[str, Any]:
+    async def _xref_enrich(job, session_id: str = "", **_) -> dict[str, Any]:
         from . import xref_enrich as xe
         s = store.get(session_id)
         if not s:

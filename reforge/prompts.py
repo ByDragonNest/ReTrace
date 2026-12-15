@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
@@ -56,10 +55,10 @@ def get(name: str) -> Prompt:
     return Prompt(name=name, text=text, version=_version_of(text))
 
 
-def available() -> List[str]:
+def available() -> list[str]:
     return sorted(p.stem for p in PROMPTS_DIR.glob("*.md"))
 
 
-def versions() -> Dict[str, str]:
+def versions() -> dict[str, str]:
     """Every shipped prompt and its version. Goes into the report's reproducibility section."""
     return {name: get(name).version for name in available()}

@@ -25,8 +25,8 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Callable, Dict, Iterator, Optional, Set, Tuple
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -180,7 +180,7 @@ def _login_mac(key: str, expires_ms: int, nonce: str) -> str:
     return hmac.new(key.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
 
 
-def prune_used(used: Dict[str, int], *, now: Optional[float] = None) -> None:
+def prune_used(used: dict[str, int], *, now: float | None = None) -> None:
     """Forget used codes that have expired (`used`: nonce -> expiry in ms)."""
     now_ms = _ms(now if now is not None else time.time())
     for nonce, expires in list(used.items()):
@@ -188,7 +188,7 @@ def prune_used(used: Dict[str, int], *, now: Optional[float] = None) -> None:
             used.pop(nonce, None)
 
 
-def ensure_capacity(used: Dict[str, int], *, now: Optional[float] = None) -> None:
+def ensure_capacity(used: dict[str, int], *, now: float | None = None) -> None:
     """Raise `SignInCodesExhausted` when no further code could be recorded as used."""
     prune_used(used, now=now)
     if len(used) >= MAX_USED_CODES:
@@ -197,7 +197,7 @@ def ensure_capacity(used: Dict[str, int], *, now: Optional[float] = None) -> Non
             "no more can be issued or redeemed until they expire")
 
 
-def mint_login_code(key: str, *, now: Optional[float] = None, ttl: int = LOGIN_TTL_S) -> str:
+def mint_login_code(key: str, *, now: float | None = None, ttl: int = LOGIN_TTL_S) -> str:
     """A one-time sign-in code: `<expiry ms>.<nonce>.<mac>`, keyed with the access token.
 
     Not the token, and not derivable into it: the nonce is 128 random bits (`secrets`) and the
@@ -224,9 +224,9 @@ def sign_in_url(code: str, host: str, port: int) -> str:
     return f"http://{host}:{int(port)}/?login={code}"
 
 
-def check_login_code(code: str, key: str, used: Dict[str, int], *,
-                     now: Optional[float] = None, ttl: int = LOGIN_TTL_S,
-                     not_before: Optional[float] = None) -> bool:
+def check_login_code(code: str, key: str, used: dict[str, int], *,
+                     now: float | None = None, ttl: int = LOGIN_TTL_S,
+                     not_before: float | None = None) -> bool:
     """True once for a valid, unexpired, unused code; records it in `used` (nonce -> expiry ms).
 
     The MAC is compared in constant time (`hmac.compare_digest`). The nonce is recorded before
@@ -282,7 +282,7 @@ _SECRETS_LOCK = threading.Lock()
 _generation = 0
 #: Every access token this process replaced, for the rest of its life: redaction keeps masking
 #: them (`redact._known_secrets`), since text written before the rotation can still hold one.
-REPLACED_TOKENS: Set[str] = set()
+REPLACED_TOKENS: set[str] = set()
 
 
 class RotationRefused(RuntimeError):
@@ -368,7 +368,7 @@ def _open_lock_file(directory) -> int:
 
 
 @contextmanager
-def secrets_lock(directory, *, timeout: Optional[float] = None) -> Iterator[None]:
+def secrets_lock(directory, *, timeout: float | None = None) -> Iterator[None]:
     """Hold the in-process secrets lock and, where `fcntl` exists, an exclusive `flock` on the
     store's lock file (`LOCK_FILENAME`, 0600, ours), so another ReTrace process writing the same
     store waits instead of interleaving. Never blocks without bound: both are tried for at most
@@ -408,7 +408,7 @@ def secrets_lock(directory, *, timeout: Optional[float] = None) -> Iterator[None
         _SECRETS_LOCK.release()
 
 
-def read_secrets_file(path, *, nofollow: bool = True) -> Optional[Dict[str, object]]:
+def read_secrets_file(path, *, nofollow: bool = True) -> dict[str, object] | None:
     """The secrets file at `path` as a dict; None when there is none (missing, or empty).
 
     Opened with `O_NOFOLLOW` (when `nofollow`) and checked with `fstat` on the open descriptor,
@@ -453,7 +453,7 @@ def read_secrets_file(path, *, nofollow: bool = True) -> Optional[Dict[str, obje
     return loaded
 
 
-def atomic_write_json(path, data: Dict[str, object]) -> None:
+def atomic_write_json(path, data: dict[str, object]) -> None:
     """Replace the file at `path` with `data` as JSON, atomically, mode 0600.
 
     A temporary file is created next to it (`O_EXCL`, `O_NOFOLLOW`, 0600, then `fchmod` 0600 on
@@ -534,7 +534,7 @@ def write_access_token(path, token: str, *, legacy=None) -> None:
         raise RotationRefused(str(exc)) from None
 
 
-def _legacy_with_token(legacy) -> Optional[Dict[str, object]]:
+def _legacy_with_token(legacy) -> dict[str, object] | None:
     """The legacy store's content when it still holds an access token, else None."""
     if legacy is None:
         return None
@@ -546,7 +546,7 @@ def _legacy_with_token(legacy) -> Optional[Dict[str, object]]:
     return content if content and TOKEN_KEY in content else None
 
 
-def _rotate_file_locked(env, report: Optional[Dict[str, object]]) -> Tuple[str, object]:
+def _rotate_file_locked(env, report: dict[str, object] | None) -> tuple[str, object]:
     import os
 
     from . import config
@@ -579,7 +579,7 @@ def _rotate_file_locked(env, report: Optional[Dict[str, object]]) -> Tuple[str, 
     return token, path
 
 
-def rotate_access_token(*, environ=None, report: Optional[Dict[str, object]] = None):
+def rotate_access_token(*, environ=None, report: dict[str, object] | None = None):
     """Replace the access token in the secrets store. Returns (new token, path written).
 
     The caller never prints the token: it names the path (`config.SECRETS_FILE`, key
@@ -612,9 +612,9 @@ def swap_token(new: str) -> None:
     _generation += 1
 
 
-def rotate_live(presented: str, recorded_generation: Optional[int], *, environ=None,
-                on_swap: Optional[Callable[[], object]] = None,
-                report: Optional[Dict[str, object]] = None):
+def rotate_live(presented: str, recorded_generation: int | None, *, environ=None,
+                on_swap: Callable[[], object] | None = None,
+                report: dict[str, object] | None = None):
     """Rotate in a running server, as one step under `secrets_lock`: check that the caller's
     token is still the one in force (`StaleCredential` otherwise, nothing written), write the
     store, swap the token in memory, then `on_swap()` (revoke sessions, forget used codes).

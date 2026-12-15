@@ -20,7 +20,7 @@ turns the queries into tools via the existing ToolRegistry.search().
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # Intent keys. Each maps to a focused set of retrieval queries for the registry.
 PROCMON_IMPORT = "procmon_import"
@@ -32,7 +32,7 @@ STRINGS_TRIAGE = "strings_triage"
 GENERAL = "general"
 
 # Retrieval queries per intent (fed to ToolRegistry.search). Deliberately small.
-_INTENT_QUERIES: Dict[str, List[str]] = {
+_INTENT_QUERIES: dict[str, list[str]] = {
     PROCMON_IMPORT:    ["procmon load xml", "procmon events", "procmon behavior"],
     DYNAMIC_ANALYSIS:  ["breakpoint", "registers memory", "step run", "call arguments", "debuggee state"],
     REPORT_GENERATION: [],   # report is deterministic; no MCP tools needed
@@ -81,7 +81,7 @@ _PATTERNS = [
 # tag (agent.resolve_mode_tools), never to whatever else happens to match the words. Priority
 # order: under a tight cap the first ones are the ones that stay.
 _DECOMPILE = ("decompile_function", "decompile function", "decompile")
-_MODE_TOOLS: Dict[str, List[tuple]] = {
+_MODE_TOOLS: dict[str, list[tuple]] = {
     "static": [_DECOMPILE,
                ("get_xrefs_to", "references to address xref", "xref"),
                ("list_imports", "list imports", "imports"),
@@ -106,18 +106,18 @@ _MODE_RISKS = {"static": ("safe_read",), "auto": ("safe_read",),
 # read whose name happens to match ("strings" inside `ReadStringSmart`, a live-process
 # disassembly) never takes one of a static preload's two slots, whatever the server is called.
 # Intents not listed preload any class the search offers.
-_INTENT_RISKS: Dict[str, tuple] = {
+_INTENT_RISKS: dict[str, tuple] = {
     STATIC_RE: _MODE_RISKS["static"],
     STRINGS_TRIAGE: _MODE_RISKS["static"],
 }
 
 
-def risk_classes_for(intent: str) -> Optional[tuple]:
+def risk_classes_for(intent: str) -> tuple | None:
     """The risk classes `intent`'s preload queries are limited to, or None for no limit."""
     return _INTENT_RISKS.get(intent)
 
 
-def for_mode(mode: Optional[str]) -> Dict[str, Any]:
+def for_mode(mode: str | None) -> dict[str, Any]:
     """The preload an analysis mode needs.
 
     {intent, tools: [(exact, query, tag)], risk_classes, queries, reason}. Unknown modes are
@@ -139,7 +139,7 @@ _ARTIFACT_INTENT = {
 }
 
 
-def detect(message: str, *, artifact_types: Optional[List[str]] = None) -> Dict[str, Any]:
+def detect(message: str, *, artifact_types: list[str] | None = None) -> dict[str, Any]:
     """Return {intent, queries, reason} for a user message + optional uploaded artifact types.
 
     Artifact types take precedence (a freshly uploaded Procmon XML is a strong signal), then

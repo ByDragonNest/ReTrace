@@ -43,9 +43,10 @@ import math
 import re
 import struct
 import sys
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any
 
 import yaml
 
@@ -92,7 +93,7 @@ class Function:
     size: int
     decompiled: str
     stripped: str = ""                       # the stripped view, when renaming is not enough
-    locals: Dict[str, str] = field(default_factory=dict)
+    locals: dict[str, str] = field(default_factory=dict)
     stripped_name: str = ""                  # default FUN_<address>
     disassembly: str = ""
 
@@ -138,7 +139,7 @@ def c_unescape(text: str) -> bytes:
 class Spec:
     """A target's target.yaml: the program as Ghidra shows it."""
 
-    def __init__(self, raw: Dict[str, Any], directory: Path):
+    def __init__(self, raw: dict[str, Any], directory: Path):
         self.directory = Path(directory)
         self.raw = raw
         self.name = str(raw.get("target") or self.directory.name)
@@ -150,7 +151,7 @@ class Spec:
         self.image_base = 0x400000 if self.bits == 32 else 0x140000000
         self.binary = Path(str(raw.get("binary") or f"{self.name}.exe")).name
         self.dll_characteristics = [str(x) for x in raw.get("dll_characteristics") or []]
-        self.imports: Dict[str, List[str]] = {str(k): [str(n) for n in v]
+        self.imports: dict[str, list[str]] = {str(k): [str(n) for n in v]
                                               for k, v in (raw.get("imports") or {}).items()}
         self.strings = [String(str(s["text"]), bool(s.get("wide"))) for s in raw.get("strings") or []]
         self.globals = [Global(str(g["name"]), _int(g.get("size") or 4),
@@ -159,7 +160,7 @@ class Spec:
         #: sha256 of src/ the author wrote target.yaml from, maintained by hand: a source edit
         #: that target.yaml (and truth.yaml) did not follow is refused, never re-rendered away.
         self.source_sha256 = str(raw.get("source_sha256") or "")
-        self.stripped_words: Dict[str, str] = {str(k): str(v) for k, v in
+        self.stripped_words: dict[str, str] = {str(k): str(v) for k, v in
                                                (raw.get("stripped_words") or {}).items()}
         self.string_queries = [str(q) for q in raw.get("string_queries") or []]
         self.callers_of = [str(n) for n in raw.get("callers_of") or []]
@@ -224,12 +225,12 @@ class Spec:
         return (top - (self.image_base + 0x1000) + 0xF) & ~0xF
 
     @property
-    def text_range(self) -> Tuple[int, int]:
+    def text_range(self) -> tuple[int, int]:
         lo = self.image_base + 0x1000
         return lo, lo + self.text_size - 1
 
     # ---- the stand-in image and the addresses that follow from it
-    def _rdata(self) -> Tuple[bytes, List[int], List[int]]:
+    def _rdata(self) -> tuple[bytes, list[int], list[int]]:
         """.rdata: the strings, then the static const tables (globals with section: rdata)."""
         blob = bytearray()
         offsets, table_offsets = [], []
@@ -249,7 +250,7 @@ class Spec:
             blob += b"\0" * g.size
         return bytes(blob or b"\0"), offsets, table_offsets
 
-    def _data(self) -> Tuple[bytes, List[int]]:
+    def _data(self) -> tuple[bytes, list[int]]:
         offsets, size = [], 0
         align = 8 if self.bits == 64 else 4
         for g in self.globals:
@@ -317,7 +318,7 @@ class Spec:
                 return f"DAT_{self.hexa(g.address)}"
         return name
 
-    def renames(self, variant: str, fn: Optional[Function] = None) -> Dict[str, str]:
+    def renames(self, variant: str, fn: Function | None = None) -> dict[str, str]:
         if variant == "symbols":
             return {}
         out = {f.name: self.display(f.name, variant) for f in self.functions}
@@ -334,7 +335,7 @@ class Spec:
         return rename(fn.stripped or fn.decompiled, self.renames(variant, fn))
 
     # ---- call graph and references, read from the decompiled C (one source of truth)
-    def callees(self) -> List[Tuple[Function, str, int]]:
+    def callees(self) -> list[tuple[Function, str, int]]:
         """(caller, callee, call site) for every call the decompiled C shows, in address order.
 
         A call site is placed inside the caller in proportion to where the call appears in its
@@ -344,7 +345,7 @@ class Spec:
             cached = self._callees = self._compute_callees()
         return list(cached)
 
-    def _compute_callees(self) -> List[Tuple[Function, str, int]]:
+    def _compute_callees(self) -> list[tuple[Function, str, int]]:
         known = [f.name for f in self.functions] + [n for v in self.imports.values() for n in v]
         pattern = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, sorted(
             known, key=len, reverse=True))) + r")\s*\(")
@@ -358,9 +359,9 @@ class Spec:
                 out.append((fn, m.group(1), self.site(fn, m.start(), len(text))))
         return out
 
-    def string_refs(self) -> Dict[int, List[Tuple[int, Function]]]:
+    def string_refs(self) -> dict[int, list[tuple[int, Function]]]:
         """string address -> [(reference site, function)]."""
-        out: Dict[int, List[Tuple[int, Function]]] = {s.address: [] for s in self.strings}
+        out: dict[int, list[tuple[int, Function]]] = {s.address: [] for s in self.strings}
         for fn in self.functions:
             text = fn.decompiled
             for s in self.strings:
@@ -375,10 +376,10 @@ class Spec:
                     start = i + len(lit)
         return out
 
-    def global_refs(self) -> Dict[int, List[Tuple[int, Function, str]]]:
+    def global_refs(self) -> dict[int, list[tuple[int, Function, str]]]:
         """global address -> [(reference site, function, Ghidra reference type)], read from the
         decompiled C: `&g` is DATA (a pointer taken), `g = ...` / `g[i] = ...` WRITE, else READ."""
-        out: Dict[int, List[Tuple[int, Function, str]]] = {g.address: [] for g in self.globals}
+        out: dict[int, list[tuple[int, Function, str]]] = {g.address: [] for g in self.globals}
         for g in self.globals:
             pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(g.name) + r"(?![A-Za-z0-9_])")
             for fn in self.functions:
@@ -404,7 +405,7 @@ class Spec:
         return fn.address + 4 + (span * pos) // max(length, 1)
 
 
-def _outside_literals(pattern: "re.Pattern[str]", text: str) -> Iterable["re.Match[str]"]:
+def _outside_literals(pattern: re.Pattern[str], text: str) -> Iterable[re.Match[str]]:
     """Matches of `pattern` that do not start inside a string literal. The literal spans are
     sorted and disjoint, so each match is placed with a binary search (linearithmic, not
     matches x literals)."""
@@ -424,12 +425,12 @@ _LITERAL = re.compile(r'L?"(?:\\.|[^"\\\n])*"')
 _TOKEN = re.compile(r'L?"(?:\\.|[^"\\\n])*"|[A-Za-z_][A-Za-z0-9_]*')
 
 
-def rename(text: str, names: Dict[str, str]) -> str:
+def rename(text: str, names: dict[str, str]) -> str:
     """Replace whole identifiers, never inside a string literal."""
     if not names:
         return text
 
-    def sub(m: "re.Match[str]") -> str:
+    def sub(m: re.Match[str]) -> str:
         tok = m.group(0)
         return tok if tok.startswith(('"', 'L"')) else names.get(tok, tok)
     return _TOKEN.sub(sub, text)
@@ -441,7 +442,7 @@ _C_STATIC = re.compile(r"^static\s+(?!.*\()[^;=]*?\b([A-Za-z_]\w*)\s*(?:\[[^\]]*
                        re.M)
 
 
-def source_names(src: Path) -> List[str]:
+def source_names(src: Path) -> list[str]:
     """Function, struct and file-scope variable names the C sources define."""
     names = set()
     for path in sorted(Path(src).glob("*.c")):
@@ -453,7 +454,7 @@ def source_names(src: Path) -> List[str]:
     return sorted(names)
 
 
-def section_table(image: bytes) -> Dict[str, Tuple[int, int]]:
+def section_table(image: bytes) -> dict[str, tuple[int, int]]:
     """{name: (rva, virtual size)} of a PE image."""
     pe = struct.unpack_from("<I", image, 0x3C)[0]
     nsect = struct.unpack_from("<H", image, pe + 6)[0]
@@ -558,18 +559,18 @@ class _World:
         return None if rows is None else self._rows(rows)
 
 
-def render(spec: Spec, variant: str) -> Dict[str, Any]:
+def render(spec: Spec, variant: str) -> dict[str, Any]:
     """The authored tape of `variant`: every answer derived from target.yaml."""
     if variant not in VARIANTS:
         raise CorpusError(f"variant must be one of {VARIANTS}")
     hx, name = spec.hexa, (lambda n: spec.display(n, variant))
-    calls: List[Dict[str, Any]] = []
+    calls: list[dict[str, Any]] = []
 
-    def add(tool: str, text: Optional[str], args: Optional[Dict[str, Any]] = None, *,
+    def add(tool: str, text: str | None, args: dict[str, Any] | None = None, *,
             any_args=False) -> None:
         """One answer; `text` None: Ghidra has nothing for these arguments, and the entry is
         `miss: true` (the taped host renders the bridge's answer, `bridge_format.miss`)."""
-        entry: Dict[str, Any] = {"tool": f"ghidra__{tool}"}
+        entry: dict[str, Any] = {"tool": f"ghidra__{tool}"}
         if any_args:
             entry["match"] = "any"
         elif args is not None:
@@ -616,7 +617,7 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
 
     # ---- references: no reference at all is a miss entry (the bridge's answer for the name)
     graph = spec.callees()
-    by_callee: Dict[str, List[Tuple[Function, int]]] = {}
+    by_callee: dict[str, list[tuple[Function, int]]] = {}
     for caller, callee, site in graph:
         by_callee.setdefault(callee, []).append((caller, site))
     targets = [f.name for f in funcs] + [n for _d, n in imports]
@@ -636,7 +637,7 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
     sinks = [n for _d, n in imports if helper.CAT.lookup(n) is not None]
     for t in dict.fromkeys(sinks + spec.callers_of):
         sites = sorted(by_callee.get(t, []), key=lambda cs: cs[1])
-        seen: Dict[str, int] = {}
+        seen: dict[str, int] = {}
         for c, site in sites:
             seen.setdefault(c.name, site)
         kept = [(hx(site), name(c)) for c, site in seen.items()]
@@ -689,7 +690,7 @@ def _block(text: str, indent: str) -> str:
     return head + "\n" + "".join((indent + line if line else "") + "\n" for line in lines)
 
 
-def dump_tape(tape: Dict[str, Any]) -> str:
+def dump_tape(tape: dict[str, Any]) -> str:
     """The tape as YAML, written like the hand-written tapes: one entry per answer, a function's
     decompiled C written once (anchor) and reused by the by-address entry (alias). Checked by a
     round trip, so what is written is exactly what `render` produced."""
@@ -697,7 +698,7 @@ def dump_tape(tape: Dict[str, Any]) -> str:
     for k, v in tape["provenance"].items():
         out.append(f"  {k}: {_scalar(v)}\n")
     out.append("calls:\n")
-    anchors: Dict[str, str] = {}
+    anchors: dict[str, str] = {}
     for e in tape["calls"]:
         head = f"  - tool: {e['tool']}\n"
         if e.get("match"):
@@ -733,7 +734,7 @@ def tape_path(directory: Path, variant: str) -> Path:
     return Path(directory) / "tapes" / f"{variant}.yaml"
 
 
-def load_tape(directory: Path, variant: str) -> Dict[str, Any]:
+def load_tape(directory: Path, variant: str) -> dict[str, Any]:
     path = tape_path(directory, variant)
     if not path.is_file():
         raise CorpusError(f"{Path(directory).name}: no tape for the {variant} variant ({path})")
@@ -751,7 +752,7 @@ def load_tape(directory: Path, variant: str) -> Dict[str, Any]:
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def check_provenance(prov: Dict[str, Any], directory: Path, variant: str, *,
+def check_provenance(prov: dict[str, Any], directory: Path, variant: str, *,
                      where: str = "") -> None:
     """A tape's provenance header is self-attested: check what can be checked without the binary.
     Both origins: the target and variant it names are this directory's and this variant. Recorded:
@@ -788,7 +789,7 @@ def expand_templates(obj: Any, spec: Spec, variant: str) -> Any:
     `{addr:<name>}` -> its entry address, `{site:<caller>:<callee>}` -> the address of the first
     call from caller to callee (as the tape's xrefs give it)."""
     if isinstance(obj, str):
-        def sub(m: "re.Match[str]") -> str:
+        def sub(m: re.Match[str]) -> str:
             kind, fn_name, callee = m.group(1), m.group(2), m.group(3)
             f = spec.fun(fn_name)
             if kind == "fn":
@@ -808,7 +809,7 @@ def expand_templates(obj: Any, spec: Spec, variant: str) -> Any:
     return obj
 
 
-def truth_for(raw: Dict[str, Any], spec: Spec, variant: str) -> Dict[str, Any]:
+def truth_for(raw: dict[str, Any], spec: Spec, variant: str) -> dict[str, Any]:
     """truth.yaml as `variant` sees it: a stripped build's functions carry their FUN_ names."""
     out = copy.deepcopy(raw or {})
     if variant == "symbols":
@@ -827,7 +828,7 @@ def truth_for(raw: Dict[str, Any], spec: Spec, variant: str) -> Dict[str, Any]:
     return out
 
 
-def source_drift(directory: Path) -> List[str]:
+def source_drift(directory: Path) -> list[str]:
     """Where the hand-maintained `source_sha256` of target.yaml and truth.yaml disagrees with
     src/ as it is now: a source edit the program's description and ground truth did not follow."""
     directory = Path(directory)
@@ -842,7 +843,7 @@ def source_drift(directory: Path) -> List[str]:
     return out
 
 
-def expand(base: Any, raw: Dict[str, Any]) -> List[Any]:
+def expand(base: Any, raw: dict[str, Any]) -> list[Any]:
     """A `kind: target` scenario -> one scenario per variant.
 
     Synthetic (shareable, may reach a cloud model) only when the directory is one of this
@@ -873,7 +874,7 @@ def expand(base: Any, raw: Dict[str, Any]) -> List[Any]:
     return out
 
 
-def resolve_build(scenario: Any) -> Optional[bytes]:
+def resolve_build(scenario: Any) -> bytes | None:
     """The bytes of the built binary a `--build-dir` run analyses, checked: None without a build
     dir. Refused: an authored tape (nothing to check against), a path that leaves the build dir
     or goes through a symlink, a missing file, a sha256 other than the one the tape was recorded
@@ -941,7 +942,7 @@ def built_binary(build_dir: Path, target: str, variant: str, binary: str) -> Pat
 
 
 # --------------------------------------------------------------------------- what the runner prints
-def detectable_difference(trials: int) -> Optional[float]:
+def detectable_difference(trials: int) -> float | None:
     """The smallest recall difference two samples of `trials` independent trials can tell apart,
     at best: two proportions near 0.5, 95 % confidence, 50 % power (no power term):
     1.96 * sqrt(2 * 0.25 / n). 20 trials -> ~0.3; 50 -> ~0.2."""
@@ -950,12 +951,12 @@ def detectable_difference(trials: int) -> Optional[float]:
     return 1.96 * math.sqrt(0.5 / trials)
 
 
-def provenance_lines(scenarios: Sequence[Any]) -> List[str]:
+def provenance_lines(scenarios: Sequence[Any]) -> list[str]:
     corpus = [s for s in scenarios if getattr(s, "corpus", None)]
     if not corpus:
         return []
     targets = sorted({s.corpus["target"] for s in corpus})
-    origins: Dict[str, List[Any]] = {}
+    origins: dict[str, list[Any]] = {}
     for s in corpus:
         origins.setdefault(str(s.corpus["provenance"].get("origin")), []).append(s)
     lines = [f"Vulnerable-program corpus: {len(targets)} target(s), {len(corpus)} scenario(s) "
@@ -982,12 +983,12 @@ def provenance_lines(scenarios: Sequence[Any]) -> List[str]:
     return lines
 
 
-def item_hits(scenarios: Sequence[Any], runs: Sequence[Dict[str, Any]],
-              variant: str = SCORED_VARIANT) -> List[Tuple[str, int, int]]:
+def item_hits(scenarios: Sequence[Any], runs: Sequence[dict[str, Any]],
+              variant: str = SCORED_VARIANT) -> list[tuple[str, int, int]]:
     """(target:item, runs that recorded it, runs) per required known item of `variant`."""
     by_id = {s.id: s for s in scenarios if getattr(s, "corpus", None)
              and s.corpus["variant"] == variant}
-    tally: Dict[str, List[int]] = {}
+    tally: dict[str, list[int]] = {}
     for r in runs:
         sc = by_id.get(r.get("scenario"))
         if sc is None:
@@ -1001,11 +1002,11 @@ def item_hits(scenarios: Sequence[Any], runs: Sequence[Dict[str, Any]],
 
 
 def sample_lines(scenarios: Sequence[Any], repeats: int, kind: str,
-                 runs: Sequence[Dict[str, Any]] = ()) -> List[str]:
+                 runs: Sequence[dict[str, Any]] = ()) -> list[str]:
     corpus = [s for s in scenarios if getattr(s, "corpus", None)]
     if not corpus:
         return []
-    by_variant: Dict[str, Tuple[int, int, int]] = {}
+    by_variant: dict[str, tuple[int, int, int]] = {}
     for s in corpus:
         k, d, t = by_variant.get(s.corpus["variant"], (0, 0, 0))
         by_variant[s.corpus["variant"]] = (k + len(s.truth.required), d + len(s.truth.decoys),
@@ -1046,11 +1047,11 @@ SIDE_BY_SIDE = ("recall", "cwe_exact", "decoy_fp", "status_overclaim", "severity
                 "invented_evidence_refs", "location_unresolved", "tool_errors", "tape_misses")
 
 
-def side_by_side(runs: Sequence[Dict[str, Any]]) -> List[str]:
+def side_by_side(runs: Sequence[dict[str, Any]]) -> list[str]:
     """Corpus metrics per variant, symbols next to stripped."""
     from . import stats
 
-    per: Dict[str, Dict[str, List[float]]] = {}
+    per: dict[str, dict[str, list[float]]] = {}
     for r in runs:
         variant = (r.get("corpus") or {}).get("variant")
         if not variant:
@@ -1075,7 +1076,7 @@ def side_by_side(runs: Sequence[Dict[str, Any]]) -> List[str]:
 _MAP_LINE = re.compile(r"^\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+f\b")
 
 
-def map_functions(text: str, bits: int) -> Dict[str, int]:
+def map_functions(text: str, bits: int) -> dict[str, int]:
     """Function symbols of an MSVC-style map (lld-link /map): `0001:00000120  _name  00401120 f
     obj.o`. 32-bit C symbols lose their leading underscore."""
     out = {}
@@ -1090,7 +1091,7 @@ def map_functions(text: str, bits: int) -> Dict[str, int]:
     return out
 
 
-def check_map(spec: Spec, text: str) -> List[str]:
+def check_map(spec: Spec, text: str) -> list[str]:
     """Differences between target.yaml's function addresses and a linker map's."""
     found = map_functions(text, spec.bits)
     problems = []
@@ -1105,7 +1106,7 @@ def check_map(spec: Spec, text: str) -> List[str]:
 
 
 # --------------------------------------------------------------------------- CLI
-def targets(names: Optional[Sequence[str]] = None) -> List[Path]:
+def targets(names: Sequence[str] | None = None) -> list[Path]:
     dirs = sorted(p for p in TARGETS_DIR.iterdir() if (p / "target.yaml").is_file())
     if names:
         dirs = [d for d in dirs if d.name in set(names)]
@@ -1213,7 +1214,7 @@ def _re_record(a: argparse.Namespace) -> int:
     return 2
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m evals.corpus",
                                  description="The vulnerable-program corpus (evals/targets).")
     sub = ap.add_subparsers(dest="cmd", required=True)

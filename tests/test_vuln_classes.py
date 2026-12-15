@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 
 try:
-    import tomllib                      # 3.11+
+    import tomllib  # 3.11+
 except ModuleNotFoundError:          # 3.10: the backport, in the dev extra
     import tomli as tomllib  # type: ignore[no-redef]
 
@@ -427,8 +427,8 @@ def _client_check(eid, **extra):
 
 
 def _scored(f):
-    from reforge.engine import adapter
     from reforge import report_pt
+    from reforge.engine import adapter
     return adapter.review(f), report_pt.cvss_assessment(f)
 
 
@@ -678,6 +678,7 @@ def test_a_rebuilt_index_removes_the_stale_ones(tmp_path):
 
 def test_the_knowledge_base_is_built_once_and_never_by_a_status_probe(monkeypatch, tmp_path):
     import threading
+
     from reforge import server
     monkeypatch.setattr(config, "KNOWLEDGE_DIR", tmp_path / "nothing-here")
     monkeypatch.setattr(knowledge, "_KB", None)

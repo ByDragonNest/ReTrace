@@ -34,7 +34,7 @@ printed as plain text.
 import bisect
 import io
 import re
-from typing import List, NamedTuple, Optional, Tuple
+from typing import NamedTuple
 
 _PRINT_CSS = """
 @page { size: A4; margin: 1.9cm; }
@@ -207,7 +207,7 @@ def escape_inline_html(text: str, keep_lead_lt: bool = False, from_line: int = 0
     text = text or ""
     if "<" not in text and "&" not in text:
         return text
-    skip: List[Tuple[int, int]] = []
+    skip: list[tuple[int, int]] = []
     if "``" not in text and "\\`" not in text:
         for para in _PARAGRAPH.finditer(text):
             skip += [m.span() for m in CODE_RE.finditer(text, para.start(), para.end())]
@@ -218,7 +218,7 @@ def escape_inline_html(text: str, keep_lead_lt: bool = False, from_line: int = 0
             if i >= from_line:
                 leads.add(at + len(line) - len(line.lstrip(" \t")))
             at += len(line) + 1
-    out: List[str] = []
+    out: list[str] = []
     pos, k = 0, 0
     for m in _HTML_CH.finditer(text):
         while k < len(skip) and skip[k][1] <= m.start():
@@ -419,7 +419,7 @@ def is_table_start(lines, i) -> bool:
             and bool(_SEP_ROW.match(lines[i + 1].strip())))
 
 
-def split_row(text: str) -> List[str]:
+def split_row(text: str) -> list[str]:
     """A table row's cells: split on every `|` with no backslash before it, each cell stripped
     and its `\\|` read back as `|`."""
     inner = (text or "").strip()[1:-1]
@@ -442,7 +442,7 @@ def fit_row(cells, width: int):
     return cells + [""] * (width - len(cells))
 
 
-def lead_unescape(line: str) -> "Tuple[str, str] | None":
+def lead_unescape(line: str) -> "tuple[str, str] | None":
     """For a line that starts with a backslash escape (`lead_escape`): (the literal prefix, the
     rest to read inline); otherwise None. A run of backslashes reads as CommonMark does: each
     pair is one backslash, and an odd one escapes the character after it."""
@@ -469,14 +469,14 @@ class Token(NamedTuple):
     bold: bool = False
     italic: bool = False
     code: bool = False
-    href: Optional[str] = None      # validated, unescaped: an http(s) URL or "#slug"
+    href: str | None = None      # validated, unescaped: an http(s) URL or "#slug"
     link: int = -1                  # which link the run belongs to (adjacent links stay apart)
 
 
 _CWE_LINK = re.compile(r"CWE-(\d{1,5})")
 
 
-def _link_target(url: str) -> Optional[str]:
+def _link_target(url: str) -> str | None:
     if url.startswith("#"):
         return url if _FRAGMENT_OK.fullmatch(url) else None
     return url if safe_href(url) is not None else None
@@ -555,7 +555,7 @@ def _emphasis_pairs(masked: str) -> dict:
     return pairs
 
 
-def inline_tokens(text: str) -> List[Token]:
+def inline_tokens(text: str) -> list[Token]:
     """`text` (one line) as tokens: code spans first (their content is literal), links between
     them, then bold and italic found with both masked, so `**\\`strcpy\\`**` is bold code (review
     C4). A refused link stays as its literal text, URL included; a link whose text is not its
@@ -567,8 +567,8 @@ def inline_tokens(text: str) -> List[Token]:
 
 
 def _inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
-                   _href: Optional[str] = None, _link: int = -1,
-                   _counter: Optional[list] = None) -> List[Token]:
+                   _href: str | None = None, _link: int = -1,
+                   _counter: list | None = None) -> list[Token]:
     """`inline_tokens` before the escapes are read; the recursion for a link's text."""
     text = text or ""
     counter = _counter if _counter is not None else [0]
@@ -585,11 +585,11 @@ def _inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
         masked[a:b] = "x" * (b - a)
     pairs = _emphasis_pairs("".join(masked))
     atom_at = {a[0]: a for a in atoms}
-    out: List[Token] = []
+    out: list[Token] = []
     bold = italic = False
     pos = 0
 
-    def add(chunk: str, code: bool = False, href: Optional[str] = _href, link: int = _link):
+    def add(chunk: str, code: bool = False, href: str | None = _href, link: int = _link):
         if chunk:
             out.append(Token(chunk, _bold or bold, _italic or italic, code, href, link))
 
@@ -640,7 +640,7 @@ def _inline_html(text: str, display: dict = DISPLAY) -> str:
     """One line of inline Markdown as HTML. Adjacent tokens share their <a>, <strong> and <em>,
     nested in that order. `display` is applied to the text once it is parsed (`PDF_DISPLAY` for
     the PDF)."""
-    html: List[str] = []
+    html: list[str] = []
     link, bold, italic = -1, False, False
 
     def close(to_link: bool, to_bold: bool) -> None:
@@ -699,10 +699,10 @@ def md_to_html_fragment(src: str, display: dict = DISPLAY) -> str:
     of the parsed text for the output's font (`PDF_DISPLAY` for the PDF)."""
     lines = _SURROGATES.sub("\ufffd", _CONTROLS.sub("", src or "")).split("\n")
     closers = fence_closers(lines)
-    blocks: List[object] = []       # HTML strings, and [level, inner HTML, plain text] headings
-    para: List[str] = []
-    items: List[str] = []           # the open list, as one string so a nested list stays inside
-    depth: List[int] = []           # its item's <li>; the indentation of each open level
+    blocks: list[object] = []       # HTML strings, and [level, inner HTML, plain text] headings
+    para: list[str] = []
+    items: list[str] = []           # the open list, as one string so a nested list stays inside
+    depth: list[int] = []           # its item's <li>; the indentation of each open level
 
     def flush_p() -> None:
         if para:
@@ -732,7 +732,7 @@ def md_to_html_fragment(src: str, display: dict = DISPLAY) -> str:
         items.append("<li>" + _inline_html(content, display))
 
     toc_line = _first_link_line(lines)
-    heading_line: List[int] = []
+    heading_line: list[int] = []
     i = 0
     while i < len(lines):
         line = lines[i].rstrip("\r")
@@ -812,7 +812,7 @@ def md_to_html_fragment(src: str, display: dict = DISPLAY) -> str:
             cand = f"{base}-{suffix[base]}"
         taken.add(cand)
         ids[k] = cand
-    out: List[str] = []
+    out: list[str] = []
     k = 0
     for b in blocks:
         if isinstance(b, list):
@@ -835,7 +835,7 @@ def pdf_html(md: str, title: str = "ReTrace Report") -> str:
     return to_html(md, title, display=PDF_DISPLAY)
 
 
-def to_pdf(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
+def to_pdf(md: str, title: str = "ReTrace Report") -> tuple[bytes, str]:
     try:
         from xhtml2pdf import pisa
     except ImportError:

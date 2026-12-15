@@ -25,7 +25,8 @@ from __future__ import annotations
 import bisect
 import re
 from collections import Counter, defaultdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 #: DLLs never looked up on the search path: the loader takes a DLL whose name has a section in
 #: the \KnownDlls object directory (\KnownDlls32 for a WOW64 process) from there, before the
@@ -125,11 +126,11 @@ def md_cell(text: Any) -> str:
     return out
 
 
-def dll_imports(pe) -> List[Dict[str, Any]]:
+def dll_imports(pe) -> list[dict[str, Any]]:
     """The DLLs a parsed `pefile.PE` imports: [{dll, kind, offset, class}], `kind` "import" or
     "delay-import", `offset` the file offset of its descriptor (None when pefile cannot place
     it). The caller parses the IMPORT and DELAY_IMPORT directories (or the whole image)."""
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for attr, kind in (("DIRECTORY_ENTRY_IMPORT", "import"),
                        ("DIRECTORY_ENTRY_DELAY_IMPORT", "delay-import")):
         for entry in getattr(pe, attr, []) or []:
@@ -137,7 +138,7 @@ def dll_imports(pe) -> List[Dict[str, Any]]:
             if not dll:
                 continue
             try:
-                offset: Optional[int] = entry.struct.get_file_offset()
+                offset: int | None = entry.struct.get_file_offset()
             except Exception:  # noqa: BLE001
                 offset = None
             out.append({"dll": dll, "kind": kind, "offset": offset, "class": classify(dll)})
@@ -153,7 +154,7 @@ def _parsed(data: bytes, pe, directories: Sequence[str]):
     return pe
 
 
-def load_surface(data: bytes, pe=None) -> Dict[str, Any]:
+def load_surface(data: bytes, pe=None) -> dict[str, Any]:
     """The load surface of a PE image: {applicable, skipped, imports, candidates}.
 
     `candidates` are the imports looked up in the application directory first. `skipped` says
@@ -191,13 +192,13 @@ def load_surface(data: bytes, pe=None) -> Dict[str, Any]:
             "candidates": [i for i in imports if i["class"] == SEARCH_ORDER]}
 
 
-def _cite(imp: Dict[str, Any]) -> str:
+def _cite(imp: dict[str, Any]) -> str:
     where = (f" descriptor at file offset 0x{imp['offset']:X}" if imp.get("offset") is not None
              else " descriptor")
     return f"{imp['dll']} ({imp['kind']}{where})"
 
 
-def findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
+def findings(surface: dict[str, Any]) -> list[dict[str, Any]]:
     """At most one INFO indicator (CWE-427) naming every candidate and its descriptor."""
     cands = surface.get("candidates") or []
     if not cands:
@@ -249,7 +250,7 @@ def findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
     }]
 
 
-def render(surface: Dict[str, Any]) -> str:
+def render(surface: dict[str, Any]) -> str:
     """The load-surface section of the static report."""
     if not surface.get("applicable"):
         reason = surface.get("skipped") or "not assessed"
@@ -298,7 +299,7 @@ _MODRM_CMP = frozenset(p[1] for p in CMP_PREFIXES if len(p) == 2 and p[0] == 0x8
 assert all(len(p) == 1 or p[0] == 0x81 for p in CMP_PREFIXES)
 
 
-def decode_ioctl(code: int) -> Dict[str, Any]:
+def decode_ioctl(code: int) -> dict[str, Any]:
     """The four fields of an IOCTL code, with their names."""
     device_type = (code >> 16) & 0xFFFF
     access = (code >> 14) & 0x3
@@ -416,7 +417,7 @@ class _Ranges:
 
 
 def code_sections(pe, budget: int = MAX_SCAN_BYTES
-                  ) -> Tuple[List[Tuple[str, bytes, int]], List[str]]:
+                  ) -> tuple[list[tuple[str, bytes, int]], list[str]]:
     """([(name, bytes, RVA)], coverage gaps) of a parsed PE's code sections, each file byte at
     most once (sections whose raw data overlaps are cut to the part not yet taken) and at most
     `budget` bytes in all."""
@@ -426,7 +427,7 @@ def code_sections(pe, budget: int = MAX_SCAN_BYTES
     # found by bisection. Splitting each section against every earlier range in turn was cubic
     # in the section count: 2,047 overlapping code sections of a 1 MB driver took 28 s (P2-4).
     taken = _Ranges()
-    out: List[Tuple[str, bytes, int]] = []
+    out: list[tuple[str, bytes, int]] = []
     total, cut, overlapped = 0, 0, 0
     for sec in pe.sections:
         name = one_line(sec.Name.rstrip(b"\x00").decode("utf-8", "replace"))[:16]
@@ -462,13 +463,13 @@ def code_sections(pe, budget: int = MAX_SCAN_BYTES
     return out, gaps
 
 
-def executable_sections(pe) -> List[Tuple[str, bytes, int]]:
+def executable_sections(pe) -> list[tuple[str, bytes, int]]:
     """[(name, bytes, RVA)] of a parsed PE's code sections (`code_sections`, bounded)."""
     return code_sections(pe)[0]
 
 
-def extract_ioctls(sections: Iterable[Tuple[str, bytes, int]], strict: bool = True
-                   ) -> Dict[str, Any]:
+def extract_ioctls(sections: Iterable[tuple[str, bytes, int]], strict: bool = True
+                   ) -> dict[str, Any]:
     """Recover candidate IOCTL codes from a driver's code sections ([(name, bytes, RVA)]).
 
     Signals combined, because a lone dword is noise:
@@ -484,9 +485,9 @@ def extract_ioctls(sections: Iterable[Tuple[str, bytes, int]], strict: bool = Tr
     """
     cmp_hits: Counter = Counter()
     branch_hits: Counter = Counter()
-    first_cmp: Dict[int, Tuple[int, str]] = {}
-    first_branch: Dict[int, Tuple[int, str]] = {}
-    gaps: List[str] = []
+    first_cmp: dict[int, tuple[int, str]] = {}
+    first_branch: dict[int, tuple[int, str]] = {}
+    gaps: list[str] = []
     sites = 0
     for name, data, va in sections:
         for m in _CMP_SITE.finditer(data):
@@ -580,7 +581,7 @@ _KMDF_LOADER = "wdfldr.sys"
 _PROBES = ("ProbeForRead", "ProbeForWrite")
 
 
-def dispatch_codes(ioctls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def dispatch_codes(ioctls: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """The codes the engine believes a dispatch routine handles: compared and branched on, a
     vendor function code (0x800 to 0xFBF), a DeviceType other than 0xFFFF, not a lookalike
     (printable tag, magic), and a sibling of the same shape under that DeviceType within
@@ -592,7 +593,7 @@ def dispatch_codes(ioctls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
               and d.get("rva") is not None and not lookalike(d["code"])]
     if len(shaped) > MAX_DISPATCH_CODES:
         return []
-    by_type: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    by_type: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for d in shaped:
         by_type[d["device_type"]].append(d)
     keep = set()
@@ -605,7 +606,7 @@ def dispatch_codes(ioctls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [d for d in shaped if id(d) in keep]
 
 
-def ioctl_surface(data: bytes, pe=None) -> Dict[str, Any]:
+def ioctl_surface(data: bytes, pe=None) -> dict[str, Any]:
     """The IOCTL surface of a kernel driver: {applicable, skipped, ioctls, dispatch, imports,
     coverage_gaps}.
 
@@ -627,7 +628,7 @@ def ioctl_surface(data: bytes, pe=None) -> Dict[str, Any]:
         return {**empty, "skipped": f"not a parseable PE image ({type(exc).__name__})"}
     if getattr(pe.OPTIONAL_HEADER, "Subsystem", 0) != SUBSYSTEM_NATIVE:
         return {**empty, "skipped": "not a kernel-mode image"}
-    dlls: Dict[str, List[str]] = {}
+    dlls: dict[str, list[str]] = {}
     for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
         dll = (entry.dll or b"").decode("utf-8", "ignore").lower()
         dlls.setdefault(dll, []).extend(
@@ -651,9 +652,9 @@ def ioctl_surface(data: bytes, pe=None) -> Dict[str, Any]:
             "imports": kernel, "coverage_gaps": gaps}
 
 
-def ioctl_findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
+def ioctl_findings(surface: dict[str, Any]) -> list[dict[str, Any]]:
     """One HYPOTHESIS (CWE-781) per METHOD_NEITHER code of the dispatch, with its RVA."""
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     dispatch = surface.get("dispatch") or []
     imports = set(surface.get("imports") or [])
     probes = [p for p in _PROBES if p in imports]
@@ -706,7 +707,7 @@ def ioctl_findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def render_ioctls(surface: Dict[str, Any]) -> str:
+def render_ioctls(surface: dict[str, Any]) -> str:
     """The IOCTL-surface section of the static report (drivers only)."""
     if not surface.get("applicable"):
         return f"## Kernel IOCTL surface\n\nNot assessed: {surface.get('skipped')}."

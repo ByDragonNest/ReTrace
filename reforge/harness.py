@@ -33,7 +33,7 @@ import re
 import secrets
 import stat
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 #: The ledger entry's actor: `model_gateway.record` passes the `principal` of a decision's extra
 #: to the audit trail, which records its description (subject `harness`).
@@ -52,7 +52,7 @@ TOKEN_ENV = "REFORGE_HARNESS_TOKEN"
 CLIENT_HEADER = "X-Retrace-Harness"
 _MIN_LEN = 32
 
-_cache: Dict[str, Any] = {"key": None, "token": ""}
+_cache: dict[str, Any] = {"key": None, "token": ""}
 
 
 def token_path() -> Path:
@@ -213,7 +213,7 @@ def higher(a: str, b: str) -> str:
 #: bulk extraction; the content rules still apply. A route that is not here is REFUSED to the
 #: harness: a new route must be classed before the harness can read it (a test keeps every
 #: route the harness's permissions reach in this table).
-ROUTE_CLASSES: Dict[Tuple[str, str], Tuple[str, bool]] = {
+ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     # project metadata and ReTrace's own catalogue
     ("GET", "/api/projects"): (METADATA, True),
     ("GET", "/api/projects/{pid}/usage"): (METADATA, True),
@@ -286,7 +286,7 @@ STREAMING = frozenset({("GET", "/api/stream/{session_id}")})
 _WRITES = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def route_class(method: str, template: str, query=None) -> Optional[Tuple[str, bool]]:
+def route_class(method: str, template: str, query=None) -> tuple[str, bool] | None:
     """(least class, known shape) for an answer on this route, or None: not served."""
     key = (method.upper(), template)
     if key == ("GET", "/api/projects/{pid}/evidence") and (query or {}).get("view") == "summary":
@@ -310,7 +310,7 @@ def _odd_key(key: str) -> bool:
     return any(ch in key for ch in "\"'\\`") or any(ord(ch) < 32 for ch in key)
 
 
-def _redact_value(key: Optional[str], value: str, redact, mask: str) -> str:
+def _redact_value(key: str | None, value: str, redact, mask: str) -> str:
     """`value` redacted with its key as context. A secret is often recognisable only by the key
     it is filed under (`{"password": "Tr0ub4dor&3xyz"}`), so the pair is redacted as the JSON it
     is, and the whole value is masked when the pair cannot be read back."""
@@ -348,7 +348,7 @@ def _is_project_id(value: str) -> bool:
     return workspace.is_project_id(value)
 
 
-def redact_json(value: Any, redact, mask: str, key: Optional[str] = None) -> Tuple[Any, int]:
+def redact_json(value: Any, redact, mask: str, key: str | None = None) -> tuple[Any, int]:
     """`value` with every string redacted (outbound profile) in the context of the key it is
     filed under, and how many masks were added. The JSON stays valid.
 
@@ -408,7 +408,7 @@ def _record_refusal(cfg, purpose: str, payload_chars: int, reason: str, *, proje
 
 
 def release(method: str, template: str, status: int, body: bytes, content_type: str, *,
-            project: str, cfg, query=None) -> Tuple[bool, Any, str]:
+            project: str, cfg, query=None) -> tuple[bool, Any, str]:
     """(allowed, payload, reason) for one answer to the harness principal.
 
     `payload` is the redacted JSON when allowed. The decision is recorded in the egress ledger

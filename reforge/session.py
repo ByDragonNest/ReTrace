@@ -11,7 +11,7 @@ import stat
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from . import config
 from . import execution as _execution
@@ -30,7 +30,7 @@ def _open_dir_nofollow(folder: Path) -> int:
     return os.open(str(folder), os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
 
 
-def open_evidence_file(folder: Path, name: str) -> Optional[int]:
+def open_evidence_file(folder: Path, name: str) -> int | None:
     """A read-only fd of `folder/name`, or None when either is a link, the file is not a
     regular file, or it has another hard link (st_nlink != 1). The caller closes the fd."""
     try:
@@ -108,7 +108,7 @@ def clean_name(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     text = unicodedata.normalize("NFC", value.replace("\\", "/").rsplit("/", 1)[-1])
-    kept: List[str] = []
+    kept: list[str] = []
     marks = 0
     for ch in text:
         cat = unicodedata.category(ch)
@@ -133,7 +133,7 @@ AGENT_RUNS_KEPT = 200
 #: loop and nowhere else (W3-8). A context variable, not `session.active_role` alone: an HTTP
 #: request (the analyst's review, the external harness posting a finding) or a background job
 #: that emits while a role runs is not that role's work, and runs in a context of its own.
-ROLE_CONTEXT: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+ROLE_CONTEXT: "contextvars.ContextVar[str | None]" = contextvars.ContextVar(
     "reforge_role", default=None)
 #: The events a role's work produces, tagged with `role` while it runs (W3-8): the SPA files each
 #: tool card under the role that ran it. Every other event is as it was.
@@ -148,12 +148,12 @@ ROLE_TEXT_EVENTS = frozenset({"assistant_delta", "assistant_end"})
 #: reopens a project pairs the stream's replay with the card it already drew from the transcript
 #: instead of drawing that call a second time. A background job's events (`job`) are not tagged:
 #: the job is not the call it was started from.
-TOOL_CALL_CONTEXT: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+TOOL_CALL_CONTEXT: "contextvars.ContextVar[str | None]" = contextvars.ContextVar(
     "reforge_tool_call", default=None)
 TOOL_CALL_EVENTS = frozenset({"tool_call", "tool_result"})
 
 
-def running_role(session: Any) -> Optional[str]:
+def running_role(session: Any) -> str | None:
     """The name of the role whose loop is running in this task on `session`, or None (the
     single agent, the lead, or code outside the agent loop)."""
     name = ROLE_CONTEXT.get()
@@ -184,8 +184,8 @@ def _logged_args(args: Any, session: Any) -> Any:
         return _withheld(args)
 
 
-def _card_args(args: Any, session: Any, target_identity: Optional[Dict[str, Any]],
-               payload_keys: Optional[List[str]] = None) -> Any:
+def _card_args(args: Any, session: Any, target_identity: dict[str, Any] | None,
+               payload_keys: list[str] | None = None) -> Any:
     """An approval card's arguments (`agent.approval_card_args`). Withheld if it fails."""
     try:
         from .agent import approval_card_args
@@ -195,12 +195,12 @@ def _card_args(args: Any, session: Any, target_identity: Optional[Dict[str, Any]
 
 
 class Session:
-    def __init__(self, sid: Optional[str] = None, name: Optional[str] = None):
+    def __init__(self, sid: str | None = None, name: str | None = None):
         self.id = sid or uuid.uuid4().hex[:12]
         self.name = name
         self.created = time.time()
         self.updated = self.created
-        self.target_path: Optional[str] = None       # binary under audit (drives always-on static analysis)
+        self.target_path: str | None = None       # binary under audit (drives always-on static analysis)
         self.static_done = False                     # static analysis already run for this target
         # Why that pass did not complete (`static_analysis.analyze_bounded` stopped it, or it
         # failed), else None: its empty result is then "not analysed", never "nothing found".
@@ -208,112 +208,112 @@ class Session:
         # The application's name as the analyst knows it (W3-4): the original file name of an
         # uploaded target (stored under a generated `A-....bin` name), None for a local path,
         # whose own file name is the name. The report cover and the Overview print it.
-        self.target_name: Optional[str] = None
+        self.target_name: str | None = None
         # {stored upload name: original file name} for this project's uploads, so setting an
         # uploaded file as the target can recover its name (`upload_name_for`).
-        self.upload_names: Dict[str, str] = {}
+        self.upload_names: dict[str, str] = {}
         # {file,format,arch,size,md5,sha256,import_count,mitigations}
-        self.target_profile: Optional[Dict[str, Any]] = None
+        self.target_profile: dict[str, Any] | None = None
         self.mode = "auto"                           # analysis mode: auto | static | dynamic (prompt; static never runs the target)
-        self.phase: Optional[str] = None             # workflow phase manual override (None = auto)
+        self.phase: str | None = None             # workflow phase manual override (None = auto)
         self.report_generated = False       # set once a report has been produced
-        self.static_strings: List[str] = []
-        self.static_imports: List[str] = []
-        self.attack_surface: Dict[str, Any] = {}   # dangerous sinks + input sources — leads, not findings
+        self.static_strings: list[str] = []
+        self.static_imports: list[str] = []
+        self.attack_surface: dict[str, Any] = {}   # dangerous sinks + input sources — leads, not findings
         # High-signal strings: persisted category overrides {string: category}. These are applied
         # (the string is actually MOVED to the target group) by the local LLM reassignment flow and
         # survive reload / are honoured by every strings consumer, not just the live UI session.
-        self.string_overrides: Dict[str, str] = {}
-        self.messages: List[Dict[str, Any]] = []           # neutral message history
-        self.investigation_log: List[Dict[str, Any]] = []
-        self.findings: List[Dict[str, Any]] = []
-        self.evidence: List[Dict[str, Any]] = []           # evidence objects (E-0001…)
-        self.llm_usage: List[Dict[str, Any]] = []          # per-call token/cost estimates
-        self.artifacts: List[Dict[str, Any]] = []          # uploaded artifacts (A-xxxx) registry
+        self.string_overrides: dict[str, str] = {}
+        self.messages: list[dict[str, Any]] = []           # neutral message history
+        self.investigation_log: list[dict[str, Any]] = []
+        self.findings: list[dict[str, Any]] = []
+        self.evidence: list[dict[str, Any]] = []           # evidence objects (E-0001…)
+        self.llm_usage: list[dict[str, Any]] = []          # per-call token/cost estimates
+        self.artifacts: list[dict[str, Any]] = []          # uploaded artifacts (A-xxxx) registry
         # --- LLM-first and team mode ------------------------------------------------------------
         #: Deterministic analyzer output held for the model to review (finding_authority=llm). They
         #: become findings only when the model records them, or through the deterministic fallback.
-        self.leads: List[Dict[str, Any]] = []
-        self.agent_mode: Optional[str] = None               # None = settings default (single|team)
-        self.role_reports: List[Dict[str, Any]] = []        # what each delegated role handed back
+        self.leads: list[dict[str, Any]] = []
+        self.agent_mode: str | None = None               # None = settings default (single|team)
+        self.role_reports: list[dict[str, Any]] = []        # what each delegated role handed back
         #: One record per single-agent turn: when it started and the state of every catalogued
         #: MCP server then (`team.run_server_report`), so the report can state which tools a
         #: single-agent run did not have (`report_pt.analysis_coverage`). Team runs record theirs
         #: per role report.
-        self.agent_runs: List[Dict[str, Any]] = []
-        self.role_threads: Dict[str, List[Dict[str, Any]]] = {}   # paused role conversations
-        self.active_role: Optional[Dict[str, Any]] = None   # transient: role currently running
+        self.agent_runs: list[dict[str, Any]] = []
+        self.role_threads: dict[str, list[dict[str, Any]]] = {}   # paused role conversations
+        self.active_role: dict[str, Any] | None = None   # transient: role currently running
         self._ev_seq = 0
         self.loaded_tools: set = set()
         #: Load-or-use order of `loaded_tools`, oldest first. A local model's tool list is capped
         #: (`config.LOCAL_MAX_TOOLS`); the cap keeps the most recent, not the last alphabetically.
         #: A loaded tool missing from this list (set directly, or from an older project) counts
         #: as the oldest. Write through `note_tools` so the two stay in step.
-        self.loaded_order: List[str] = []
+        self.loaded_order: list[str] = []
         #: Transient, recomputed each turn (and per role): the tools the analysis mode needs
         #: (static: decompiler and xrefs; dynamic: debugger and decompiler), in priority order.
         #: The local cap keeps them ahead of anything older.
-        self.mode_tools: List[str] = []
+        self.mode_tools: list[str] = []
         #: Transient: what the latest search_tools call loaded. The local cap never drops it in
         #: the step that follows, because the model was just told it is callable.
-        self.last_search: List[str] = []
+        self.last_search: list[str] = []
         # Events. `events` is the backlog: what was emitted while no stream was attached (and what
         # tests read). Each attached stream gets its own queue through subscribe(), because one
         # shared queue has one consumer: with the project open in two tabs, each event went to
         # whichever tab's reader woke first, and the other tab sat on "Sending…" forever.
         self.events: asyncio.Queue = asyncio.Queue()
-        self._subscribers: List[asyncio.Queue] = []
-        self.pending: Dict[str, asyncio.Future] = {}
+        self._subscribers: list[asyncio.Queue] = []
+        self.pending: dict[str, asyncio.Future] = {}
         #: What each pending approval is for (tool, risk class), so a switch to static can deny
         #: the open cards of calls that would run the target (W2-16 R2).
-        self.pending_meta: Dict[str, Dict[str, str]] = {}
+        self.pending_meta: dict[str, dict[str, str]] = {}
         # --- decisions waiting for the analyst (W3-5); transient, never serialised -----------
         #: Each open approval as its card shows it (the `awaiting_approval` event's fields plus
         #: `requested_at`), keyed by id, so a tab that opens or reloads mid-turn can show the
         #: card again (`pending_view`). Dropped when the approval is answered, expires, or the
         #: turn is stopped; it cannot outlive the turn that waits on it.
-        self.pending_info: Dict[str, Dict[str, Any]] = {}
+        self.pending_info: dict[str, dict[str, Any]] = {}
         #: The pause for the operator (`wait_for_reload`) the last turn ended on, or None. Set when
         #: the pause is accepted, it outlives that turn on purpose: it is what the analyst has to
         #: act on. Cleared when the next turn starts (that turn is the resume) and on Stop.
-        self.pending_reload: Optional[Dict[str, Any]] = None
+        self.pending_reload: dict[str, Any] | None = None
         #: Transient, set while a role runs (`team.run_role`): the lead's brief, redacted and cut.
-        self.role_task: Optional[str] = None
+        self.role_task: str | None = None
         #: Transient (W3-8): the tool-log length when the running role started.
-        self._role_log_from: Optional[int] = None
+        self._role_log_from: int | None = None
         #: Transient, set while a turn runs (`agent.run_turn`): the message that started it, cut.
-        self.turn_request: Optional[str] = None
+        self.turn_request: str | None = None
         # --- ownership (slice P2-S1) -----------------------------------------------------
         # Who created the project, and who else may see it. Empty `owner` means a project from
         # before ownership existed: those stay visible to everyone who can read projects at all,
         # because retroactively locking an analyst out of their own work would be the wrong
         # failure. New projects always have an owner.
         self.owner: str = ""
-        self.members: Dict[str, str] = {}          # subject -> role name
+        self.members: dict[str, str] = {}          # subject -> role name
         #: Row version this instance last saw. None until it has been loaded or saved once, which
         #: is why a brand-new project does not collide with itself on its first write.
-        self._db_version: Optional[int] = None
+        self._db_version: int | None = None
         self.busy = False
-        self.task: Optional["asyncio.Task[Any]"] = None   # the running turn's Task (for Stop)
+        self.task: asyncio.Task[Any] | None = None   # the running turn's Task (for Stop)
         self.awaiting_reload = False           # dynamic analysis: paused waiting for binary reload
         # --- per-turn agent state. Declared here rather than grown onto the instance by the agent,
         # so the type checker can see them and a typo in `agent.py` is an error, not a new attribute.
-        self._call_counts: Dict[str, int] = {}     # identical-call counter (anti-loop), reset per turn
-        self._sent_tools: Optional[List[str]] = None   # tool names sent in the current step
+        self._call_counts: dict[str, int] = {}     # identical-call counter (anti-loop), reset per turn
+        self._sent_tools: list[str] | None = None   # tool names sent in the current step
         #: Meta tools a local model loaded by name with search_tools, per role ("" = no role).
-        self._meta_loaded: Dict[str, set] = {}
+        self._meta_loaded: dict[str, set] = {}
         # --- wait_for_reload (W2-12, agent.probe_debuggee); transient, reset every turn.
-        self._dbg_reading: Optional[Dict[str, Any]] = None   # the model's last debugger reading
+        self._dbg_reading: dict[str, Any] | None = None   # the model's last debugger reading
         self._reload_unconfirmed: int = 0          # unconfirmed exit claims refused this turn
         # --- context shaping (W2-8, reforge/llm_context.py); transient, never serialised.
-        self._ctx_budget: Optional[Any] = None     # this step's llm_context.Budget
+        self._ctx_budget: Any | None = None     # this step's llm_context.Budget
         #: Some tool output this agent's view did not show in full: read_evidence is offered.
         self._evidence_hidden: bool = False
         #: Per agent ("" or the role's name): (id of the message list, first message kept,
         #: context it was computed for). Where the view's cut was, so it moves in chunks.
-        self._view_floor: Dict[str, tuple] = {}
+        self._view_floor: dict[str, tuple] = {}
         #: {"key": "<provider>:<model>", "chars_per_token": rate} from a provider's own count.
-        self._ctx_calibration: Optional[Dict[str, Any]] = None
+        self._ctx_calibration: dict[str, Any] | None = None
 
     EVENT_BACKLOG_MAX = 5000      # emitted with no stream attached; oldest dropped beyond this
     EVENT_QUEUE_MAX = 2000        # per attached stream; a stalled tab loses old events, not new ones
@@ -344,10 +344,10 @@ class Session:
                     pass
             q.put_nowait(event)
 
-    def subscribe(self) -> "asyncio.Queue[Dict[str, Any]]":
+    def subscribe(self) -> "asyncio.Queue[dict[str, Any]]":
         """A queue that receives every event from now on. The first subscriber also gets the
         backlog, so a tab that opens mid-turn sees what the turn already said."""
-        q: "asyncio.Queue[Dict[str, Any]]" = asyncio.Queue(maxsize=self.EVENT_QUEUE_MAX)
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self.EVENT_QUEUE_MAX)
         if not self._subscribers:
             while not q.full():
                 try:
@@ -357,21 +357,21 @@ class Session:
         self._subscribers.append(q)
         return q
 
-    def unsubscribe(self, q: "asyncio.Queue[Dict[str, Any]]") -> None:
+    def unsubscribe(self, q: "asyncio.Queue[dict[str, Any]]") -> None:
         try:
             self._subscribers.remove(q)
         except ValueError:
             pass
 
-    async def request_approval(self, tool: str, args: Dict[str, Any], reason: str,
+    async def request_approval(self, tool: str, args: dict[str, Any], reason: str,
                                risk_class: str = "", consequence: str = "",
                                risk_level: str = "",
-                               provenance: Optional[Dict[str, Any]] = None,
+                               provenance: dict[str, Any] | None = None,
                                target_name: str = "",
-                               target_identity: Optional[Dict[str, Any]] = None,
-                               timeout: Optional[float] = None,
+                               target_identity: dict[str, Any] | None = None,
+                               timeout: float | None = None,
                                card_args: Any = None,
-                               payload_keys: Optional[List[str]] = None) -> Optional[bool]:
+                               payload_keys: list[str] | None = None) -> bool | None:
         """Pause the turn until the operator decides: True approved, False denied, None when
         nobody answered within `timeout` seconds (W25-4). `card_args`: the arguments as the card
         shows them, when the caller made that copy (`agent.approval_card_args`); otherwise it is
@@ -438,7 +438,7 @@ class Session:
             self.pending_meta.pop(approval_id, None)
             self.pending_info.pop(approval_id, None)
 
-    def requester(self) -> Dict[str, Any]:
+    def requester(self) -> dict[str, Any]:
         """Who is asking, for an approval card or a pause (W3-5): `role`, the running role's
         name (None for the single agent), and `role_task`, what it is working on: the lead
         model's brief for a role, the operator's own message for the single agent."""
@@ -447,7 +447,7 @@ class Session:
         task = self.role_task if name else self.turn_request
         return {"role": name, "role_task": (str(task)[:REQUEST_TEXT_MAX] if task else None)}
 
-    def pending_view(self) -> Dict[str, Any]:
+    def pending_view(self) -> dict[str, Any]:
         """The decisions waiting for the analyst (W3-5), newest first: the open approvals as
         their cards show them, with the time left recomputed now, and the pause the last turn
         ended on (or None). `as_of` is the server's clock when the list was read: an approval a
@@ -468,7 +468,7 @@ class Session:
                 "reload": dict(self.pending_reload) if self.pending_reload else None,
                 "as_of": now}
 
-    def clear_pending(self, *, pause: bool = False) -> List[str]:
+    def clear_pending(self, *, pause: bool = False) -> list[str]:
         """Stop (W3-5): withdraw every open approval, so a late click finds nothing to answer.
         Returns the withdrawn approval ids: only those still open, never one already answered
         whose waiter has not run yet. `pause`: also drop the pause the last turn ended on (only
@@ -484,7 +484,7 @@ class Session:
             self.pending_reload = None
         return withdrawn
 
-    def deny_pending(self, predicate) -> List[str]:
+    def deny_pending(self, predicate) -> list[str]:
         """Deny every open approval whose metadata satisfies `predicate`; returns their ids."""
         denied = []
         for approval_id, meta in list(self.pending_meta.items()):
@@ -502,10 +502,10 @@ class Session:
             return True
         return False
 
-    def log_tool(self, tool: str, args: Dict[str, Any], result: str,
-                 is_error: bool, approved: Optional[bool],
-                 duration_ms: Optional[float] = None, refused: Optional[str] = None,
-                 produced_by: Optional[str] = None, pasted: bool = False,
+    def log_tool(self, tool: str, args: dict[str, Any], result: str,
+                 is_error: bool, approved: bool | None,
+                 duration_ms: float | None = None, refused: str | None = None,
+                 produced_by: str | None = None, pasted: bool = False,
                  truncated: bool = False, redacted_args: Any = None) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
         an operator's approval), when the caller measured it. `refused` names the rule that
@@ -544,7 +544,7 @@ class Session:
                 pass
         self.investigation_log.append(entry)
 
-    def add_evidence(self, ev: Dict[str, Any], raw_full: Optional[str] = None,
+    def add_evidence(self, ev: dict[str, Any], raw_full: str | None = None,
                      store_over: int = 2000) -> str:
         """Store an evidence record, returning its stable ID. Dedups by content hash. Raw outputs
         longer than `store_over` characters are written under the project's workspace and
@@ -620,14 +620,18 @@ class Session:
         return eid
 
 
-    def note_agent_run(self, servers: List[Dict[str, Any]]) -> None:
+    def note_agent_run(self, servers: list[dict[str, Any]],
+                       step_limit: int | None = None) -> None:
         """Record the start of a single-agent turn and the state of each MCP server then
-        (`team.run_server_report`: server, state, tools, a fixed reason). Kept to the last
-        `AGENT_RUNS_KEPT`."""
+        (`team.run_server_report`: server, state, tools, a fixed reason), and the step limit the
+        run has when given (0: none). Kept to the last `AGENT_RUNS_KEPT`."""
         rows = [{"server": str(r.get("server") or ""), "state": str(r.get("state") or "unknown"),
                  "tools": int(r.get("tools") or 0), "reason": str(r.get("reason") or "")}
                 for r in servers or [] if isinstance(r, dict) and r.get("server")]
-        self.agent_runs.append({"ts": time.time(), "mode": "single", "servers": rows})
+        run: dict[str, Any] = {"ts": time.time(), "mode": "single", "servers": rows}
+        if step_limit is not None:
+            run["step_limit"] = max(0, int(step_limit))
+        self.agent_runs.append(run)
         del self.agent_runs[:-AGENT_RUNS_KEPT]
 
     def note_tools(self, qualifieds) -> None:
@@ -642,7 +646,7 @@ class Session:
             if q not in self.loaded_order:
                 self.loaded_order.append(q)
 
-    def add_llm_usage(self, entry: Dict[str, Any]) -> None:
+    def add_llm_usage(self, entry: dict[str, Any]) -> None:
         """Store a per-model-call usage/cost estimate for this investigation."""
         if entry:
             self.llm_usage.append(entry)
@@ -676,7 +680,7 @@ class Session:
             return None
         return Path(config.STATE_ROOT) / "usage" / f"{pid}.jsonl"
 
-    def journal_usage(self, op: str, row: Dict[str, Any]) -> None:
+    def journal_usage(self, op: str, row: dict[str, Any]) -> None:
         """Append one usage event (`open`, `settle`, `drop`) for the row's `call_id`. Never
         raises: accounting must not take a model call down."""
         if (not isinstance(row, dict) or not row.get("call_id")
@@ -690,7 +694,9 @@ class Session:
             path = self.usage_journal_path(self.id)
             if path is None or workspace.is_deleted(self.id):
                 return
-            path.parent.mkdir(parents=True, exist_ok=True)
+            from . import state_perms
+
+            state_perms.private_dir(path.parent)
             line = json.dumps({"op": op, "call_id": row["call_id"], "row": row},
                               ensure_ascii=False, default=str) + "\n"
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -705,13 +711,13 @@ class Session:
             logging.getLogger("reforge.session").warning(
                 "usage journal write failed for project %s (%s)", self.id, type(exc).__name__)
 
-    def _read_usage_journal(self) -> Dict[str, Optional[Dict[str, Any]]]:
+    def _read_usage_journal(self) -> dict[str, dict[str, Any] | None]:
         """The last event per call id, from the journal's tail (bounded): a row, or None for a
         drop. Lines that are torn, oversized or not an event are skipped."""
         import logging
 
         path = self.usage_journal_path(self.id)
-        latest: Dict[str, Optional[Dict[str, Any]]] = {}
+        latest: dict[str, dict[str, Any] | None] = {}
         if path is None or not path.is_file():
             return latest
         size = path.stat().st_size
@@ -781,14 +787,14 @@ class Session:
             changed += before - len(self.llm_usage)
         return changed
 
-    def usage_summary(self) -> Dict[str, Any]:
+    def usage_summary(self) -> dict[str, Any]:
         try:
             from .llm_cost import summarize
             return summarize(self.llm_usage)
         except Exception:
             return {"calls": len(getattr(self, "llm_usage", []) or [])}
 
-    def add_finding(self, finding: Dict[str, Any], *, origin: str = "human",
+    def add_finding(self, finding: dict[str, Any], *, origin: str = "human",
                     tool: str = "", tool_version: str = "") -> bool:
         """Admit a finding, or UPDATE an existing one with the same (title, location).
 
@@ -807,7 +813,7 @@ class Session:
         """
         return self.admit_finding(finding, origin=origin, tool=tool, tool_version=tool_version)[0]
 
-    def admit_finding(self, finding: Dict[str, Any], *, origin: str = "human",
+    def admit_finding(self, finding: dict[str, Any], *, origin: str = "human",
                       tool: str = "", tool_version: str = "") -> tuple:
         """`add_finding`, returning `(added, record)`: the stored record itself.
 
@@ -838,9 +844,9 @@ class Session:
         self.findings.append(admitted)
         return True, admitted
 
-    def review_finding(self, record: Dict[str, Any], *, decision: str, reason: str,
+    def review_finding(self, record: dict[str, Any], *, decision: str, reason: str,
                        reviewer: str = "", reviewer_name: str = "",
-                       evidence_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                       evidence_ids: list[str] | None = None) -> dict[str, Any]:
         """An analyst's decision on a stored finding (W3-2), written through admission
         (`intake.review_finding`, or `intake.uncite_evidence` / `recite_evidence` for `uncite` /
         `recite`). `record` is the
@@ -882,14 +888,14 @@ class Session:
             return None
 
     @staticmethod
-    def _finding_key(f: Dict[str, Any]) -> tuple:
+    def _finding_key(f: dict[str, Any]) -> tuple:
         # Normalised as intake stores them (one line, no control characters), so a candidate
         # whose title carries a newline updates the finding stored from it instead of adding a
         # second copy.
         from .engine.intake import _one_line
         return (_one_line(f.get("title") or "").lower(), _one_line(f.get("location") or "").lower())
 
-    def find_finding(self, title: str, location: str = "") -> Optional[Dict[str, Any]]:
+    def find_finding(self, title: str, location: str = "") -> dict[str, Any] | None:
         """The stored finding with this (title, location), as add_finding matches it."""
         key = self._finding_key({"title": title, "location": location})
         return next((f for f in self.findings if self._finding_key(f) == key), None)
@@ -904,7 +910,7 @@ class Session:
         while len(self.upload_names) > UPLOAD_NAMES_MAX:
             self.upload_names.pop(next(iter(self.upload_names)))
 
-    def upload_name_for(self, path: Any, uploads_dir: Any) -> Optional[str]:
+    def upload_name_for(self, path: Any, uploads_dir: Any) -> str | None:
         """The original name of `path` when it is one of this project's uploads (a file directly
         in `uploads_dir`), else None. One lookup for both ways in: a target uploaded through
         `/upload` (`upload_names`) and a file uploaded as an artifact (`artifacts`, whose record
@@ -925,7 +931,7 @@ class Session:
 
     SCHEMA = 1
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         self.updated = time.time()
         return {
             "schema": self.SCHEMA,
@@ -991,12 +997,15 @@ class Session:
         path = config.PROJECTS_DIR / f"{self.id}.json"
         # Atomic write: tmp file in the same dir, then os.replace (no partial/corrupt files).
         import os
+
+        from . import state_perms
+
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        state_perms.write_private_text(tmp, json.dumps(payload, indent=2, default=str))   # 0600
         os.replace(tmp, path)
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "Session":
+    def from_dict(cls, d: dict[str, Any]) -> "Session":
         s = cls(sid=d.get("id"), name=d.get("name"))
         s.created = d.get("created", s.created)
         s.updated = d.get("updated", s.created)
@@ -1104,7 +1113,7 @@ def can_access(principal, session) -> bool:
         return True
     return principal.can(Permission.PROJECT_DELETE) or principal.can(Permission.PROJECT_SHARE)
 
-def remove_project_files(pid: str) -> Dict[str, Any]:
+def remove_project_files(pid: str) -> dict[str, Any]:
     """Everything a deleted project keeps outside its database row, removed: run BEFORE the row.
 
     In order: the project is tombstoned (`workspace.mark_deleted`), so an upload, evidence write
@@ -1121,7 +1130,7 @@ def remove_project_files(pid: str) -> Dict[str, Any]:
     from . import workspace
     from .job_manager import manager as _jobs
 
-    out: Dict[str, Any] = {"jobs_removed": 0, "workspace_removed": False, "files_removed": 0,
+    out: dict[str, Any] = {"jobs_removed": 0, "workspace_removed": False, "files_removed": 0,
                            "bytes_removed": 0}
     if not workspace.is_project_id(pid):
         out["workspace_error"] = "not a project id; nothing removed"
@@ -1167,7 +1176,7 @@ def remove_project_mirror(pid: str) -> None:
 
 class SessionStore:
     def __init__(self):
-        self._sessions: Dict[str, Session] = {}
+        self._sessions: dict[str, Session] = {}
         try:
             from . import db
             db.init()
@@ -1185,7 +1194,7 @@ class SessionStore:
         except Exception:
             pass
 
-    def create(self, name: Optional[str] = None, owner: str = "") -> Session:
+    def create(self, name: str | None = None, owner: str = "") -> Session:
         s = Session(name=name)
         s.owner = owner or ""
         self._sessions[s.id] = s
@@ -1193,7 +1202,7 @@ class SessionStore:
             s.persist()
         return s
 
-    def list_projects_for(self, principal) -> List[Dict[str, Any]]:
+    def list_projects_for(self, principal) -> list[dict[str, Any]]:
         """`list_projects()` filtered to what `principal` may see.
 
         A query against the `owner` column (migration 1), not a scan that loads and parses every
@@ -1231,7 +1240,7 @@ class SessionStore:
                 out.append(row)
         return out
 
-    def get(self, sid: str) -> Optional[Session]:
+    def get(self, sid: str) -> Session | None:
         """The live project `sid`, or None.
 
         None for an id outside the project-id grammar (an id is never a path: an absolute path,
@@ -1253,7 +1262,7 @@ class SessionStore:
             return self._sessions[sid]
         return self.load(sid)
 
-    def load(self, sid: str) -> Optional[Session]:
+    def load(self, sid: str) -> Session | None:
         """Load from the database, else from the JSON mirror. Never a soft-deleted project.
 
         The stored id must be `sid`: a payload naming another id is refused, never cached or saved
@@ -1307,7 +1316,7 @@ class SessionStore:
             pass
         return s
 
-    def list_projects(self) -> List[Dict[str, Any]]:
+    def list_projects(self) -> list[dict[str, Any]]:
         try:
             from . import db
             # The database answers even when it answers "none": the mirrors were imported at
@@ -1332,7 +1341,7 @@ class SessionStore:
     def delete(self, sid: str) -> bool:
         return self.delete_with_report(sid)["deleted"]
 
-    def delete_with_report(self, sid: str) -> Dict[str, Any]:
+    def delete_with_report(self, sid: str) -> dict[str, Any]:
         """Hard-delete a project: its workspace directory, jobs and graph-DB nodes first, then its
         row (and, by cascade, its fingerprint key) and its JSON mirror. Returns what was removed,
         for the audit record.
@@ -1341,8 +1350,10 @@ class SessionStore:
         the client's binary and raw evidence must go with it, not only the database row. Nothing
         is removed for an id that is not a stored project, so a mistyped id can never remove a
         directory that is not a project's. When the files cannot be removed the project is kept
-        (``deleted: false``) and the deletion can be retried. The reversible path is the retention
-        sweep's soft delete (`db.sweep_expired`), which keeps everything for `db.restore_project`.
+        (``deleted: false``) and the deletion can be retried. When the files were removed but the
+        database row could not be deleted, the answer is ``deleted: false`` with a
+        ``database_error`` reason (logged); the project stays listed and a retry deletes it. The
+        reversible path is the retention sweep's soft delete (`db.sweep_expired`), which keeps everything for `db.restore_project`.
         """
         from . import db, workspace
 
@@ -1355,15 +1366,29 @@ class SessionStore:
             pass
         if not exists:
             return {"deleted": False}
-        report: Dict[str, Any] = remove_project_files(sid)
+        report: dict[str, Any] = remove_project_files(sid)
         if not report["workspace_removed"]:
             report["deleted"] = False
             return report
-        self._sessions.pop(sid, None)
         try:
             db.delete_project(sid)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - reported to the caller, never swallowed
+            # The files are gone but the row is not: answering `deleted: true` would leave the
+            # project's record (name, findings, evidence) in the database while the analyst was
+            # told it was erased. The project is kept, without its files, and the tombstone is
+            # lifted (like a failed file removal) so it can be opened and the deletion retried;
+            # a retry finds no files and deletes the row.
+            import logging
+
+            logging.getLogger("reforge.session").error(
+                "project %s: its files were removed but its database row could not be deleted "
+                "(%s: %s); the deletion can be retried", sid, type(exc).__name__, exc)
+            workspace.unmark_deleted(sid)
+            report["deleted"] = False
+            report["database_error"] = (f"the project's database record could not be deleted "
+                                        f"({type(exc).__name__}); retry the deletion")
+            return report
+        self._sessions.pop(sid, None)
         remove_project_mirror(sid)
         try:
             from .engine import grounding as _grounding

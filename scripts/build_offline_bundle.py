@@ -24,12 +24,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _run(cmd: List[str], **kw) -> subprocess.CompletedProcess:
+def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, text=True, **kw)
 
 

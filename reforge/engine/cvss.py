@@ -36,8 +36,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Tuple
+from typing import Any
 
 VERSION = "3.1"
 PREFIX = "CVSS:3.1/"
@@ -45,20 +46,20 @@ PREFIX = "CVSS:3.1/"
 MAX_LENGTH = 200
 
 #: The eight base metrics in the order §6 Table 15 prints them.
-BASE_METRICS: Tuple[str, ...] = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+BASE_METRICS: tuple[str, ...] = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
 
 #: Allowed values per base metric (§2, Table 15).
-BASE_VALUES: Dict[str, str] = {"AV": "NALP", "AC": "LH", "PR": "NLH", "UI": "NR", "S": "UC",
+BASE_VALUES: dict[str, str] = {"AV": "NALP", "AC": "LH", "PR": "NLH", "UI": "NR", "S": "UC",
                                "C": "HLN", "I": "HLN", "A": "HLN"}
 
 #: Temporal and environmental metrics (§3, §4, Table 15): validated, kept, never scored.
-OTHER_VALUES: Dict[str, str] = {
+OTHER_VALUES: dict[str, str] = {
     "E": "XUPFH", "RL": "XOTWU", "RC": "XURC",
     "CR": "XLMH", "IR": "XLMH", "AR": "XLMH",
     "MAV": "XNALP", "MAC": "XLH", "MPR": "XNLH", "MUI": "XNR", "MS": "XUC",
     "MC": "XNLH", "MI": "XNLH", "MA": "XNLH",
 }
-_OTHER_ORDER: Tuple[str, ...] = tuple(OTHER_VALUES)
+_OTHER_ORDER: tuple[str, ...] = tuple(OTHER_VALUES)
 
 # Table 16. PR depends on Scope: Low is 0.62 unchanged / 0.68 changed, High 0.27 / 0.5. (ADR 0006
 # records the time these were inverted and overscored every PR:L/S:U vector, 7.2 for 7.1.)
@@ -84,11 +85,11 @@ class Vector:
     """A parsed CVSS 3.1 vector. `base` holds the eight base metrics in spec order; `other`
     the temporal/environmental metrics that were present (validated, not scored)."""
 
-    base: Tuple[Tuple[str, str], ...]
-    other: Tuple[Tuple[str, str], ...] = ()
+    base: tuple[tuple[str, str], ...]
+    other: tuple[tuple[str, str], ...] = ()
 
     @property
-    def metrics(self) -> Dict[str, str]:
+    def metrics(self) -> dict[str, str]:
         return dict(self.base)
 
     def __getitem__(self, metric: str) -> str:
@@ -110,7 +111,7 @@ def check(metric: Any, value: Any) -> str:
 
 def _build(pairs) -> Vector:
     """Validate (metric, value) pairs; reject unknown, invalid, duplicate and missing metrics."""
-    seen: Dict[str, str] = {}
+    seen: dict[str, str] = {}
     for metric, value in pairs:
         m, v = metric.upper(), value.upper()
         allowed = BASE_VALUES.get(m) or OTHER_VALUES.get(m)

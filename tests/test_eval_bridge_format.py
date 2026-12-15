@@ -21,7 +21,8 @@ from pathlib import Path
 
 import pytest
 
-from evals import HARNESS_VERSION, adapters, bridge_format as bf, compare, harness, scenario
+from evals import HARNESS_VERSION, adapters, compare, harness, scenario
+from evals import bridge_format as bf
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVERS = ROOT / "servers"

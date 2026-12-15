@@ -9,7 +9,7 @@ original and rejects any forbidden mutation, keeping the deterministic value.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 from . import status as st
 
@@ -23,14 +23,14 @@ ALLOWED = frozenset(_ALLOWED)
 LOCKED = frozenset(_LOCKED)
 
 
-def sanitize_enrichment(original: Dict[str, Any], enriched: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+def sanitize_enrichment(original: dict[str, Any], enriched: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Merge only allowed descriptive changes from `enriched` into a copy of `original`.
 
     Returns (safe_finding, rejected_changes). Locked fields are restored from the original even if
     the LLM changed them.
     """
     out = dict(original)
-    rejected: List[str] = []
+    rejected: list[str] = []
     for k, v in (enriched or {}).items():
         if k in _ALLOWED:
             out[k] = v
@@ -51,7 +51,7 @@ def sanitize_enrichment(original: Dict[str, Any], enriched: Dict[str, Any]) -> T
     return out, rejected
 
 
-def enforce_conditional_language(f: Dict[str, Any]) -> Dict[str, Any]:
+def enforce_conditional_language(f: dict[str, Any]) -> dict[str, Any]:
     """For non-confirmed findings, ensure impact/description use conditional language."""
     if st.is_confirmed(f.get("status")):
         return f

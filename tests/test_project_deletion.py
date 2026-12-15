@@ -547,3 +547,40 @@ def test_with_the_source_tree_as_state_only_its_state_entries_are_refused(state,
     for denied in ("reforge.db", "projects/abc.json"):
         with pytest.raises(workspace.UnsafePathError):
             workspace.safe_resolve(str(state / denied))
+
+
+def test_a_database_failure_is_reported_not_hidden_and_the_deletion_can_be_retried(
+        api, state, monkeypatch, caplog):
+    """Batch 20 fix 4: `db.delete_project` failing used to be swallowed (`except: pass`) and the
+    answer was `deleted: true` while the row, with the project's findings, stayed in the
+    database. Now the answer is `deleted: false` with the reason, the failure is logged, the API
+    says so (500 `database_not_updated`), and a retry deletes the project."""
+    from reforge.server import store
+
+    pid = api.post("/api/projects", json={"name": "row-stays"}).json()["id"]
+    _populate(pid)
+    real = db.delete_project
+
+    def _locked(_pid):
+        raise db.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "delete_project", _locked)
+    with caplog.at_level(logging.ERROR, logger="reforge.session"):
+        r = api.delete(f"/api/projects/{pid}")
+    assert r.status_code == 500, r.text
+    error = r.json()["error"]
+    assert error["code"] == "database_not_updated"
+    assert error["context"] == {"deleted": False, "workspace_removed": True}
+    assert any(pid in rec.getMessage() and "OperationalError" in rec.getMessage()
+               for rec in caplog.records)
+    assert db.project_exists(pid), "the row is still there, and the answer says so"
+    assert pid in [p["id"] for p in api.get("/api/projects").json()["projects"]]
+
+    report = store.delete_with_report(pid)
+    assert report["deleted"] is False and "database record" in report["database_error"]
+
+    monkeypatch.setattr(db, "delete_project", real)
+    r = api.delete(f"/api/projects/{pid}")
+    assert r.status_code == 200 and r.json()["deleted"] is True, r.text
+    assert not db.project_exists(pid)
+    assert not (config.PROJECTS_DIR / f"{pid}.json").exists()

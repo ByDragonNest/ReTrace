@@ -13,8 +13,12 @@ Four operating profiles (prompt §9.1), each a statement about what may leave th
   Graph and the report still work.
 * `local_only` — a model is called, but only one running on this host (loopback) or on a lab
   host the operator declared in `local_model_hosts`. Nothing reaches an undeclared endpoint.
-* `hybrid` — raw artifact bytes and full decompilation stay local; only minimized, redacted
-  context may reach a frontier provider.
+* `hybrid` — raw artifact bytes, decompilation, disassembly and strings dumps stay local; only
+  metadata (imports, function names, addresses, cross-references) and findings, redacted, may
+  reach a frontier provider. A cloud model under `hybrid` does not read code: the tools that
+  return it are not offered to it (`withheld_tool`), a tool result is judged by its producer as
+  well as its content (`classify_result`), and one request carries at most `TARGET_TOTAL_CHARS`
+  of target-derived text.
 * `frontier` — cloud use allowed, still classified, still redacted, still recorded.
 
 **Enforcement is at the point of no return**, inside each provider, not at the call sites.
@@ -36,7 +40,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 log = logging.getLogger("reforge.model_gateway")
 
@@ -60,7 +64,7 @@ _SENSITIVITY = [DataClass.METADATA, DataClass.FINDINGS,
                 DataClass.DERIVED_ANALYSIS, DataClass.ARTIFACT_BYTES]
 
 #: What each profile permits to leave the host. A profile absent from this map sends nothing.
-_ALLOWED_REMOTE: Dict[Profile, List[DataClass]] = {
+_ALLOWED_REMOTE: dict[Profile, list[DataClass]] = {
     Profile.OFFLINE_DETERMINISTIC: [],
     Profile.LOCAL_ONLY: [],
     # Hybrid is the shared-install default: context and conclusions may go, the customer's code
@@ -104,7 +108,7 @@ _C_BLOCK = re.compile(r"\{[^{}]*;[^{}]*\}", re.DOTALL)
 BULK_EXTRACT_CHARS = 8000
 
 
-def classify(text: str, *, declared: Optional[DataClass] = None,
+def classify(text: str, *, declared: DataClass | None = None,
              by_size: bool = True) -> DataClass:
     """Classify an outbound payload. `declared` wins - a caller that knows is more reliable.
 
@@ -131,6 +135,327 @@ def classify(text: str, *, declared: Optional[DataClass] = None,
     return DataClass.FINDINGS
 
 
+# --------------------------------------------------------------------------- one part at a time
+# A model request is a conversation, not one text. It used to be classified as one string: the
+# system prompt, every message and every tool result joined. The cloud system prompt alone is about
+# 12,000 characters, past BULK_EXTRACT_CHARS, so under `hybrid` (which `team` forces) every agent
+# turn to a cloud model was refused as ARTIFACT_BYTES. The rules now apply to each part of the
+# request, the request is as sensitive as its most sensitive part, and the target-derived parts
+# together have a ceiling of their own (`TARGET_TOTAL_CHARS`):
+#
+#   PART_TARGET    carries target-derived content: a tool result, or a block ReTrace framed as
+#                  untrusted data (`agent.frame_untrusted`) wherever it sits. Judged first by
+#                  PROVENANCE (`tool_output_class`: a decompiler, a disassembler, a strings dump,
+#                  a memory or artifact read is code or bytes whatever its text looks like), then
+#                  by the stricter of both content rule sets (`classify_target`).
+#   PART_LISTING   ReTrace's own findings_review / project_status result: findings and metadata by
+#                  construction, judged by content without the size rule.
+#   PART_AUTHORED  written by the analyst or the model (messages, replies, the string values of
+#                  call arguments), frames taken out (each frame is a PART_TARGET). No size rule;
+#                  the shape rules and the code-name rules (`classify_authored`). The system
+#                  prompt is authored text too: `test_every_shipped_prompt_passes_as_authored_text`
+#                  keeps it passing.
+#
+# `hybrid` lets a cloud model see metadata (imports, function names, addresses, findings), not
+# code: under it, a cloud model cannot read a decompilation, a disassembly or a strings dump.
+PART_TARGET = "target"
+PART_LISTING = "listing"
+PART_AUTHORED = "authored"
+
+#: Characters of target-derived content (every PART_TARGET together) one request may carry
+#: before it counts as an extract of the artifact. Three bulk extracts' worth: enough for the
+#: newest few tool results at their usual 6,000-character cap plus the static summary and the
+#: working memory, not enough to rebuild a function from a run of small pages. The agent keeps
+#: its view below it when the profile withholds code from its provider (`llm_context.shape`,
+#: `Budget.target_chars`).
+TARGET_TOTAL_CHARS = 3 * BULK_EXTRACT_CHARS
+
+#: Lines of an instruction listing without addresses ("mov eax, [ebp+8]"): three or more in one
+#: part are a listing, not a sentence about one instruction. The first operand must be a
+#: register, a memory operand or a size prefix, so prose lines that start with "and", "test" or
+#: "call" are not instructions.
+_ADDR_PREFIX = r"(?:(?:0x)?[0-9a-f]{6,16}\s*[:|]?\s+)?"
+_ASM_LINE = re.compile(
+    r"^\s*" + _ADDR_PREFIX + r"(?:push|pop|mov[a-z]*|lea|call|jmp|j[a-z]{1,3}|xor|add|sub|cmp|"
+    r"test|and|or|shl|shr|sar|imul|idiv|inc|dec)\s+(?:(?:byte|word|dword|qword)\s+ptr\b|\[|"
+    r"(?:[re]?(?:ax|bx|cx|dx|si|di|sp|bp|ip)|r(?:[89]|1[0-5])[dwb]?|[abcd][lh])\b)",
+    re.IGNORECASE | re.MULTILINE)
+#: A listing line with its address and a mnemonic, in any case: "00401000: PUSH EBP" (Ghidra),
+#: "0x401000: ret". Three or more are a listing.
+_ADDR_INSN_LINE = re.compile(
+    r"^\s*(?:0x)?[0-9a-f]{6,16}\s*:\s*(?:push|pop|mov[a-z]*|lea|call|jmp|j[a-z]{1,3}|ret[nf]?|"
+    r"xor|add|sub|cmp|test|and|or|not|neg|sh[lr]|sa[lr]|ro[lr]|i?mul|i?div|inc|dec|nop|int3?|"
+    r"leave|enter|cdqe?|cwde|set[a-z]{1,3}|cmov[a-z]{1,3}|stos[bwdq]?|movs[bwdq]?|rep[a-z]*|"
+    r"ldr[a-z]*|str[a-z]*|bl|bx|blx|b|cbn?z|stp|ldp|adrp?|beq|bne)\b",
+    re.IGNORECASE | re.MULTILINE)
+#: A C statement on a line of its own: an assignment, a call, a return or a declaration, ending
+#: with ';'. Four or more are code, braces or not (a decompilation with its braces stripped).
+_C_STMT_LINE = re.compile(
+    r"^[ \t]*(?:[A-Za-z_][\w \t*\[\].>-]{0,80}[^=!<>]=[^=;\n][^;\n]{0,200}"
+    r"|[A-Za-z_][\w.>-]*[ \t]*\([^;\n]{0,200}\)"
+    r"|return\b[^;\n]{0,200}"
+    r"|(?:(?:unsigned|signed|const|struct)[ \t]+)*[A-Za-z_]\w*[ \t]+\**[ \t]*[A-Za-z_]\w*"
+    r"(?:[ \t]*\[[^\]\n]{0,20}\])?)[ \t]*;[ \t]*$", re.MULTILINE)
+#: A braced block spanning lines with a statement in it: decompiled C, with or without names.
+_C_CODE_BLOCK = re.compile(r"\{[^{}]*;[ \t]*\n[^{}]*\}", re.DOTALL)
+#: The code markers that are names or instructions, for authored text: `_CODE_MARKERS` without
+#: the word "decompile", and with an instruction only when its operand is a register ("call eax",
+#: not "the call to strcpy", which every finding about a copy says).
+_IDENTIFIER_MARKERS = (
+    _CODE_MARKERS[0], _CODE_MARKERS[1],
+    re.compile(r"\b(?:push|pop|mov|lea|call|jmp)\s+(?:[re]?(?:ax|bx|cx|dx|si|di|sp|bp)|"
+               r"r(?:[89]|1[0-5]))\b", re.IGNORECASE),
+    _CODE_MARKERS[3],
+)
+_DISASM_LISTING = _CODE_MARKERS[1]
+#: A frame's source label or a tool name that says what produced the text: the label counts as a
+#: code marker ("from ghidra__decompile_function": `\b` does not match after `__`).
+_CODE_SOURCE = re.compile(r"(?i)(?<![a-z])(?:decompil|disassembl|disasm)")
+
+
+def _shape_class(text: str) -> DataClass:
+    """The shape rules: a hex dump; a disassembly listing (with or without addresses); C code."""
+    if _HEXDUMP.search(text):
+        return DataClass.ARTIFACT_BYTES
+    if (_DISASM_LISTING.search(text) or len(_ASM_LINE.findall(text)) >= 3
+            or len(_ADDR_INSN_LINE.findall(text)) >= 3 or len(_C_STMT_LINE.findall(text)) >= 4):
+        return DataClass.DERIVED_ANALYSIS
+    if _C_BLOCK.search(text) and any(m.search(text) for m in _IDENTIFIER_MARKERS):
+        return DataClass.DERIVED_ANALYSIS
+    return DataClass.FINDINGS
+
+
+def _stricter(*classes: DataClass) -> DataClass:
+    return max(classes, key=_SENSITIVITY.index)
+
+
+def classify_authored(text: str) -> DataClass:
+    """Text the analyst or the model wrote (PART_AUTHORED): the shape rules (`_shape_class`),
+    and `classify(by_size=False)`'s code-marker rules on `_IDENTIFIER_MARKERS`: without the word
+    "decompile" (a cloud model writes "I'll decompile FUN_00401000 next" every few steps) and
+    with an instruction only when it has a register operand ("the call to strcpy in
+    FUN_00401000" is a finding, not code). Counting words about code as code would end every
+    such turn. Two names or instructions, or one inside a C-like block, is code."""
+    if not text:
+        return DataClass.METADATA
+    hits = sum(1 for m in _IDENTIFIER_MARKERS if m.search(text))
+    by_names = (DataClass.DERIVED_ANALYSIS if hits >= 2 or (hits and _C_BLOCK.search(text))
+                else DataClass.FINDINGS)
+    return _stricter(_shape_class(text), by_names)
+
+
+def classify_target(text: str, *, by_size: bool = True) -> DataClass:
+    """Target-derived text: the stricter of `classify` and `classify_authored`, a multi-line
+    braced block with a statement is code whatever its names, and a frame label or tool name
+    that names a decompiler or disassembler counts as a code marker."""
+    if not text:
+        return DataClass.METADATA
+    cls = _stricter(classify(text, by_size=by_size), classify_authored(text))
+    if _C_CODE_BLOCK.search(text):
+        cls = _stricter(cls, DataClass.DERIVED_ANALYSIS)
+    if _CODE_SOURCE.search(text):
+        hits = sum(1 for m in _IDENTIFIER_MARKERS if m.search(text))
+        if hits or _C_BLOCK.search(text):
+            cls = _stricter(cls, DataClass.DERIVED_ANALYSIS)
+    return cls
+
+
+# What a tool's output IS, by its base name (any server: a name below is code or bytes wherever
+# it comes from, which only ever makes a result stricter). The manifests declare risk classes, not
+# output kinds, so this list is maintained here; `test_every_manifest_tool_has_a_known_output`
+# fails when a manifest adds a tool nobody has placed. A tool in no list is judged by its content
+# (`classify_target`), strictly.
+CODE_OUTPUT_TOOLS = frozenset({
+    # decompiled code and disassembly
+    "decompile_callers", "decompile_function", "decompile_function_by_address",
+    "disassemble_function", "disasmgetinstructionrange", "breakandinspect",
+    "breakatapiandinspect", "execcommand",
+    # strings dumps
+    "list_strings", "string_uses",
+})
+BYTES_OUTPUT_TOOLS = frozenset({
+    "memoryread", "read_memory", "read_artifact", "patternfindmem",
+})
+#: Tools whose output is metadata or findings, not code: judged by content like any other, listed
+#: so the manifest check knows they were looked at.
+METADATA_OUTPUT_TOOLS = frozenset({
+    "attack_surface_summary", "find_sink_imports", "input_vectors", "list_exports",
+    "binary_diff", "add_finding", "attack_surface", "consult_methodology", "exploitability",
+    "findings_review", "list_artifacts", "parse_artifact", "project_status", "record_dataflow",
+    "review_leads", "search_tools", "vuln_checklist", "wait_for_reload", "workflow_status",
+    "crypto_secrets_scan", "decode_ioctl_code", "device_access_check", "driver_attack_surface",
+    "driver_imports_audit", "find_device_names", "find_installed_drivers", "list_ioctls",
+    "frida_list_processes", "list_sink_presets", "trace_custom_apis", "trace_sinks",
+    "check_fuzzing_setup", "corpus_minimize", "corpus_stats", "dedup_crashes", "triage_crash",
+    "find_dangerous_imports", "get_current_address", "get_current_function",
+    "get_function_by_address", "get_function_xrefs", "get_xrefs_from", "get_xrefs_to",
+    "list_classes", "list_data_items", "list_functions", "list_imports", "list_methods",
+    "list_namespaces", "list_segments", "rename_data", "rename_function",
+    "rename_function_by_address", "rename_variable", "search_functions_by_name",
+    "set_decompiler_comment", "set_disassembly_comment", "set_function_prototype",
+    "set_local_variable_type", "get_function_calls", "get_program_info", "hardening_audit",
+    "procmon_behavior_summary", "procmon_dll_hijack_candidates", "procmon_export_graph_events",
+    "procmon_insecure_file_usage", "procmon_load_artifact", "procmon_load_xml",
+    "procmon_query_events", "procmon_summary", "procmon_toctou_candidates", "procmon_va_summary",
+    "build_cfg", "clear_cache", "find_input_to_sink_flow", "function_callers",
+    "paths_to_address", "paths_to_sink", "reachable_sinks", "check_sbom_setup", "cve_lookup",
+    "detect_components", "generate_sbom", "scan_vulnerabilities", "transport_security_audit",
+    "acl_audit", "dll_hijack_candidates", "full_deployment_audit", "install_dir_audit",
+    "service_audit", "signature_check", "debugdeletebreakpoint", "debugpause", "debugrun",
+    "debugsetbreakpoint", "debugstepin", "debugstepout", "debugstepover", "debugstop",
+    "deletehardwarebreakpoint", "enumhandles", "enumtcpconnections", "getbranchdestination",
+    "getbreakpointlist", "getcallstack", "getmemorymap", "getmodulelist", "getregisterdump",
+    "getthreadlist", "memorybase", "memorygetprotect", "memorywrite", "miscparseexpression",
+    "miscremotegetprocaddress", "querysymbols", "readcallarguments", "readstringsmart",
+    "registerget", "registerset", "sethardwarebreakpoint", "stringgetat", "waitforbreak",
+    "xrefget", "x64dbg_state", "x64dbg_wait_for_exit", "delegate",
+    # the ReTrace MCP server's own tools (served to other clients, never to this agent)
+    "retrace_add_finding", "retrace_assessment", "retrace_exploitability", "retrace_findings",
+    "retrace_graph_gaps", "retrace_list_evidence", "retrace_methodology", "retrace_projects",
+    "retrace_record_dataflow", "retrace_record_evidence", "retrace_source_to_sink",
+    "retrace_validate_findings", "retrace_set_phase", "retrace_workflow",
+})
+#: Tools whose output a model wrote: a team role's report to its lead (`team.run_role`). Framed as
+#: untrusted (the role read the target's output) and counted as target content, but judged by
+#: the rules for written text, like a reply: "I decompiled FUN_00401000; the call to strcpy is
+#: unbounded" is the report a lead plans from, not code. Code in it is refused by its shape.
+MODEL_WRITTEN_TOOLS = frozenset({"delegate"})
+#: Tools whose output is a page of another tool's stored output: their provenance is the frame
+#: label inside the result (the tool that produced it), not their own name.
+REREAD_TOOLS = frozenset({"read_evidence"})
+_FRAME_LABEL = re.compile(r"\[UNTRUSTED DATA [0-9a-f]{16} from ([^\]\s]+)")
+
+
+def tool_output_class(name: str) -> DataClass | None:
+    """The class a tool's result has by provenance, or None when only its content can say."""
+    base = str(name or "").rsplit("__", 1)[-1].strip().lower()
+    if base in BYTES_OUTPUT_TOOLS:
+        return DataClass.ARTIFACT_BYTES
+    if base in CODE_OUTPUT_TOOLS:
+        return DataClass.DERIVED_ANALYSIS
+    return None
+
+
+def provenance_class(text: str, tool: str = "") -> DataClass | None:
+    """The strictest class the producers of `text` give it: `tool` (the call's name) and every
+    frame label in it (`read_evidence` frames a page under the tool that made the record). None
+    when no producer is a known code or bytes source."""
+    found = [c for c in [tool_output_class(tool)]
+             + [tool_output_class(n) for n in _FRAME_LABEL.findall(str(text or ""))]
+             if c is not None]
+    return _stricter(*found) if found else None
+
+
+def classify_result(name: str, text: str) -> DataClass:
+    """Target content: the stricter of its provenance (`provenance_class`) and its content
+    (`classify_target`; a model-written report, `MODEL_WRITTEN_TOOLS`, by `classify_authored`
+    and the C block rule)."""
+    if str(name or "").rsplit("__", 1)[-1].strip().lower() in MODEL_WRITTEN_TOOLS:
+        cls = classify_authored(text)
+        if _C_CODE_BLOCK.search(text):
+            cls = _stricter(cls, DataClass.DERIVED_ANALYSIS)
+    else:
+        cls = classify_target(text)
+    by_source = provenance_class(text, name)
+    return _stricter(cls, by_source) if by_source is not None else cls
+
+
+def withholds(cfg, provider: str, data_class: DataClass) -> bool:
+    """Whether the active profile keeps `data_class` from `provider` (a remote one)."""
+    return is_remote(provider) and data_class not in _ALLOWED_REMOTE.get(active_profile(cfg), [])
+
+
+def withheld_tool(cfg, provider: str, name: str) -> bool:
+    """Whether a tool's output could never be sent to `provider` under the active profile: such
+    a tool is not offered (`agent.build_tools`), because one result of it in the history would
+    refuse every later request of the turn."""
+    cls = tool_output_class(name)
+    return cls is not None and withholds(cfg, provider, cls)
+
+
+# The opening and closing markers `agent.frame_untrusted` writes. The nonce is per frame and the
+# framed text cannot contain a marker (`agent.defuse_markers`), so a frame ends where its own
+# closing marker is. A frame with no closing marker runs to the end of the text: what follows an
+# opening marker is never taken for authored text. A frame keeps its opening marker: its source
+# label is part of what it is judged on.
+_FRAME_OPEN = re.compile(r"\[UNTRUSTED DATA ([0-9a-f]{16}) from [^\]\n]*\]")
+
+
+def split_frames(text: str) -> tuple[str, list[str]]:
+    """(the text outside every untrusted-data frame, [each frame with its opening marker])."""
+    text = str(text or "")
+    outside: list[str] = []
+    framed: list[str] = []
+    pos = 0
+    while True:
+        m = _FRAME_OPEN.search(text, pos)
+        if m is None:
+            outside.append(text[pos:])
+            break
+        outside.append(text[pos:m.start()])
+        end_marker = f"[END UNTRUSTED DATA {m.group(1)}]"
+        end = text.find(end_marker, m.end())
+        if end < 0:
+            framed.append(text[m.start():])
+            break
+        framed.append(text[m.start():end])
+        pos = end + len(end_marker)
+    return "".join(outside), framed
+
+
+def framed_chars(text: str) -> int:
+    """Characters of `text` inside untrusted-data frames (what counts as target content)."""
+    return sum(len(f) for f in split_frames(text)[1])
+
+
+@dataclass
+class Part:
+    """One part of a model request, for classification: what kind it is and its text."""
+    kind: str
+    text: str
+    label: str = ""      # where it came from ("system", "tool_result", ...): for the ledger
+    tool: str = ""       # for a tool result: the tool that produced it ("" when unknown)
+
+
+def authored_parts(text: str, label: str, *, kind: str = PART_AUTHORED) -> list[Part]:
+    """Authored or product text as parts: itself without its frames, and each frame as target
+    content (judged by the target rules, which are the stricter: a frame opener a reply forged
+    cannot weaken what follows it)."""
+    outside, framed = split_frames(text)
+    parts = [Part(kind, outside, label)]
+    parts.extend(Part(PART_TARGET, f, label + ":framed") for f in framed)
+    return parts
+
+
+def classify_part(part: Part) -> DataClass:
+    if part.kind == PART_AUTHORED:
+        return classify_authored(part.text)
+    if part.kind == PART_LISTING:
+        return classify_target(part.text, by_size=False)
+    return classify_result(part.tool, part.text)
+
+
+def classify_parts(parts: list[Part]) -> tuple[DataClass, dict[str, Any]]:
+    """The most sensitive class among `parts`, and what decided it (shape only: counts, kinds
+    and sizes, never text). Target-derived parts together above `TARGET_TOTAL_CHARS` are an
+    extract of the artifact. No parts at all is METADATA, like an empty payload."""
+    worst, decided_by = DataClass.METADATA, None
+    for part in parts or []:
+        cls = classify_part(part)
+        if _SENSITIVITY.index(cls) > _SENSITIVITY.index(worst):
+            worst, decided_by = cls, (part.label or part.kind)
+    target_total = sum(len(p.text or "") for p in parts or [] if p.kind == PART_TARGET)
+    if target_total > TARGET_TOTAL_CHARS and worst is not DataClass.ARTIFACT_BYTES:
+        worst, decided_by = DataClass.ARTIFACT_BYTES, "target_total"
+    detail: dict[str, Any] = {"classified_parts": len(parts or []),
+                              "largest_part_chars": max((len(p.text or "") for p in parts or []),
+                                                        default=0),
+                              "target_chars": target_total}
+    if decided_by is not None:
+        detail["decided_by"] = decided_by
+    return worst, detail
+
+
 def active_profile(cfg) -> Profile:
     """The operating profile in force, derived from configuration."""
     raw = str(getattr(cfg, "OPERATING_PROFILE", "") or "").strip().lower()
@@ -146,7 +471,8 @@ def is_remote(provider: str) -> bool:
     The `local` provider is not decided here: whether it is local depends on where its endpoint
     is (`classify_endpoint`), not on what it is called.
     """
-    return str(provider or "").lower() in ("anthropic", "openai", "frontier", "external_harness")
+    return str(provider or "").lower() in ("anthropic", "openai", "openrouter", "frontier",
+                                           "external_harness")
 
 
 # --------------------------------------------------------------------------- endpoints
@@ -185,7 +511,7 @@ class Endpoint:
         """Whether the bytes leave this machine at all (declared hosts included)."""
         return not self.loopback
 
-    def as_ledger(self) -> Dict[str, Any]:
+    def as_ledger(self) -> dict[str, Any]:
         return {"destination": self.destination, "scheme": self.scheme,
                 "remote": self.remote, "off_host": self.off_host,
                 "declared_local": self.declared}
@@ -254,7 +580,7 @@ def classify_endpoint(url: str, declared_hosts=None, *, provider: str = "local")
                     refusal=refusal)
 
 
-def configured_local_endpoint(cfg) -> Optional[Endpoint]:
+def configured_local_endpoint(cfg) -> Endpoint | None:
     """The local provider's endpoint from configuration, or None when `cfg` does not say."""
     url = getattr(cfg, "LOCAL_BASE_URL", None)
     if url is None:
@@ -315,9 +641,9 @@ class EgressDecision:
     redacted_chars: int = 0
     payload_chars: int = 0
     reason: str = ""
-    extra: Dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
 
-    def as_ledger_entry(self) -> Dict[str, Any]:
+    def as_ledger_entry(self) -> dict[str, Any]:
         """What goes in the ledger. Shape and provenance only - never the payload."""
         return {
             "allowed": self.allowed,
@@ -333,7 +659,7 @@ class EgressDecision:
         }
 
 
-def _endpoint_for(provider: str, cfg, endpoint: Optional[Endpoint]) -> Endpoint:
+def _endpoint_for(provider: str, cfg, endpoint: Endpoint | None) -> Endpoint:
     """The endpoint a decision is about. The `local` provider is classified by its configured
     URL whenever configuration names one, whoever the caller is; a caller-supplied endpoint wins."""
     if endpoint is not None:
@@ -348,17 +674,29 @@ def _endpoint_for(provider: str, cfg, endpoint: Optional[Endpoint]) -> Endpoint:
 
 
 def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
-             declared: Optional[DataClass] = None,
-             endpoint: Optional[Endpoint] = None) -> EgressDecision:
-    """Decide whether this payload may go to this endpoint under the active profile."""
+             declared: DataClass | None = None,
+             endpoint: Endpoint | None = None,
+             parts: list[Part] | None = None) -> EgressDecision:
+    """Decide whether this payload may go to this endpoint under the active profile.
+
+    `parts`, when given, is the payload split into its parts (`Part`): the class is then the most
+    sensitive part's (`classify_parts`), each part judged by the rules for its kind. Without it,
+    `text` is classified as one payload. `declared` wins over both. `text` is still the whole
+    payload: its length is what the ledger records as `payload_chars`."""
     profile = active_profile(cfg)
-    data_class = classify(text, declared=declared)
+    part_detail: dict[str, Any] = {}
+    if declared is not None:
+        data_class = declared
+    elif parts is not None:
+        data_class, part_detail = classify_parts(parts)
+    else:
+        data_class = classify(text)
     ep = _endpoint_for(provider, cfg, endpoint)
 
     def decide(allowed: bool, reason: str) -> EgressDecision:
         return EgressDecision(allowed, profile, data_class, provider, model, purpose,
                               payload_chars=len(text or ""), reason=reason,
-                              extra=ep.as_ledger())
+                              extra={**ep.as_ledger(), **part_detail})
 
     # No model at all, wherever it runs: checked before anything about the endpoint.
     if profile is Profile.OFFLINE_DETERMINISTIC:
@@ -385,9 +723,10 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
 
 
 def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
-          declared: Optional[DataClass] = None,
-          sent: Optional[str] = None,
-          endpoint: Optional[Endpoint] = None) -> Tuple[str, EgressDecision]:
+          declared: DataClass | None = None,
+          sent: str | None = None,
+          endpoint: Endpoint | None = None,
+          parts: list[Part] | None = None) -> tuple[str, EgressDecision]:
     """Evaluate, redact and record. Returns the text to actually send.
 
     Raises EgressDenied when the profile forbids it. Both outcomes are recorded: a refusal is as
@@ -402,9 +741,12 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
 
     Redaction applies to every request that leaves this machine (`Endpoint.off_host`), a
     declared lab host included; a loopback request is sent as it is.
+
+    `parts`: the payload before redaction, part by part (`evaluate`). Both providers pass it for
+    every model request, so a request is judged one part at a time and never as one block.
     """
     decision = evaluate(text, provider=provider, model=model, purpose=purpose, cfg=cfg,
-                        declared=declared, endpoint=endpoint)
+                        declared=declared, endpoint=endpoint, parts=parts)
 
     outbound = text or ""
     if decision.allowed and decision.extra.get("off_host"):
@@ -446,7 +788,7 @@ _SEND: _contextvars.ContextVar = _contextvars.ContextVar("retrace_egress_send", 
 class EgressMismatch(EgressDenied):
     """A request about to go somewhere the gateway did not decide on."""
 
-    def __init__(self, decision: "EgressDecision", reason: str):
+    def __init__(self, decision: EgressDecision, reason: str):
         PermissionError.__init__(self, f"refused at send time: {reason}")
         self.profile, self.data_class = decision.profile, decision.data_class
         self.provider = decision.provider
@@ -549,7 +891,7 @@ def begin_transport_record():
     return _TRANSPORT.set(record_), record_
 
 
-def billed_attempts(record_: Optional[Dict[str, int]]) -> Optional[int]:
+def billed_attempts(record_: dict[str, int] | None) -> int | None:
     """Attempts a provider may bill: every 2xx, plus every attempt that connected and got no
     response. None when nothing was recorded (a client that does not use `http_client`)."""
     if not record_ or int(record_.get("attempts", 0)) <= 0:
@@ -636,14 +978,18 @@ async def response_hook(response) -> None:
         pass
 
 
-def http_client(*, timeout: float, trust_env: bool = False):
+def http_client(*, timeout: float, trust_env: bool = False, transport=None):
     """The httpx client a provider sends with: no redirects, proxies only when `trust_env`,
-    `attempt_hook` on every request and `response_hook` on every response."""
+    `attempt_hook` on every request and `response_hook` on every response.
+
+    `transport` replaces the network (a test's fake transport): the hooks and the wrapper below
+    still run on every request, so a test exercises the same send-time checks."""
     import httpx
 
+    kwargs: dict[str, Any] = {"transport": transport} if transport is not None else {}
     client = httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
                                event_hooks={"request": [attempt_hook],
-                                            "response": [response_hook]})
+                                            "response": [response_hook]}, **kwargs)
     # The transports are wrapped after construction, not passed in: a `transport=` argument would
     # make httpx ignore the environment's proxies, which the cloud client must keep (`trust_env`).
     wrap = _attempt_transport_class()
@@ -676,7 +1022,7 @@ def record(decision: EgressDecision) -> None:
         log.error("egress ledger write failed: %s", exc)
 
 
-def ledger(limit: int = 200) -> List[Dict[str, Any]]:
+def ledger(limit: int = 200) -> list[dict[str, Any]]:
     """What has been sent off this host, newest first."""
     from . import audit
 
@@ -685,10 +1031,10 @@ def ledger(limit: int = 200) -> List[Dict[str, Any]]:
             if e.get("action") in ("llm.egress", "llm.egress_denied")][:limit]
 
 
-_SUMMARY_CACHE: Dict[str, Any] = {}
+_SUMMARY_CACHE: dict[str, Any] = {}
 
 
-def _all_egress_entries() -> List[Dict[str, Any]]:
+def _all_egress_entries() -> list[dict[str, Any]]:
     """Every egress entry in the ledger, oldest first. Cached on the audit file's size and mtime:
     the file is append-only, so an unchanged size means unchanged contents."""
     from . import audit
@@ -707,7 +1053,7 @@ def _all_egress_entries() -> List[Dict[str, Any]]:
     return entries
 
 
-def summary() -> Dict[str, Any]:
+def summary() -> dict[str, Any]:
     """Aggregate for the UI: has anything left this machine, and of what kind.
 
     Computed over the WHOLE ledger, not a window: a window can be flushed (a thousand loopback
@@ -720,12 +1066,12 @@ def summary() -> Dict[str, Any]:
     # deployment could never demonstrate that nothing left, which is the one claim this exists
     # to support. Whether a send left is the endpoint's verdict recorded with it (`remote`,
     # `off_host`); entries written before endpoints were recorded fall back to the provider name.
-    def _remote(detail: Dict[str, Any]) -> bool:
+    def _remote(detail: dict[str, Any]) -> bool:
         if "remote" in detail:
             return bool(detail["remote"])
         return is_remote(detail.get("provider", ""))
 
-    def _off_host(detail: Dict[str, Any]) -> bool:
+    def _off_host(detail: dict[str, Any]) -> bool:
         if "off_host" in detail:
             return bool(detail["off_host"])
         return _remote(detail)
@@ -735,9 +1081,9 @@ def summary() -> Dict[str, Any]:
     declared = [e for e in ok if not _remote(e.get("detail", {}))
                 and _off_host(e.get("detail", {}))]
     refused = [e for e in sent if e.get("action") == "llm.egress_denied"]
-    by_class: Dict[str, int] = {}
-    by_provider: Dict[str, int] = {}
-    by_destination: Dict[str, int] = {}
+    by_class: dict[str, int] = {}
+    by_provider: dict[str, int] = {}
+    by_destination: dict[str, int] = {}
     for entry in allowed + declared:
         detail = entry.get("detail", {})
         by_class[detail.get("data_class", "?")] = by_class.get(detail.get("data_class", "?"), 0) + 1
@@ -784,7 +1130,7 @@ class BudgetExceeded(PermissionError):
     or the next request cannot be priced while a ceiling is set (`next_call` None)."""
 
     def __init__(self, project_id: str, spent: float, ceiling: float, *,
-                 next_call: Optional[float] = 0.0, model: str = "", invalid: str = ""):
+                 next_call: float | None = 0.0, model: str = "", invalid: str = ""):
         if invalid:
             text = (f"project '{project_id}' has a spend ceiling, but {invalid}, so the spend "
                     "cannot be checked against it; the request was not sent")
@@ -828,8 +1174,8 @@ def project_spend(project_id: str) -> float:
     return round(total, 4) if math.isfinite(total) else total
 
 
-def check_budget(project_id: str, cfg, *, spent: Optional[float] = None,
-                 next_call_usd: Optional[float] = 0.0, model: str = "") -> Dict[str, Any]:
+def check_budget(project_id: str, cfg, *, spent: float | None = None,
+                 next_call_usd: float | None = 0.0, model: str = "") -> dict[str, Any]:
     """Raise BudgetExceeded when the project is over its ceiling, or when the next request could
     take it past the ceiling. Returns the accounting.
 

@@ -19,7 +19,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import yaml
 
@@ -54,12 +54,12 @@ class Scenario:
     directory: Path
     description: str = ""
     synthetic: bool = True
-    target: Dict[str, Any] = field(default_factory=dict)
+    target: dict[str, Any] = field(default_factory=dict)
     mode: str = "single"                 # single | team
     analysis_mode: str = "auto"          # session.mode: auto | static | dynamic
     kickoff: str = ""
     max_steps: int = 20
-    servers: List[str] = field(default_factory=list)
+    servers: list[str] = field(default_factory=list)
     #: What the simulated operator answers to an approval prompt: approve | deny | timeout (no
     #: answer: `Session.request_approval` returns None, as when its W25-4 timeout passes).
     approvals: str = "deny"
@@ -67,25 +67,25 @@ class Scenario:
     #: `{max_resumes: N, on_pause: {<pause kind>: {state: <debuggee state>, message: <text>}}}`.
     #: It moves the taped debuggee to `state` and starts the next turn with `message`. Empty: a
     #: pause ends the run, as it did before W25-7.
-    operator: Dict[str, Any] = field(default_factory=dict)
-    authority: Optional[str] = None      # finding authority for this scenario (None: run option)
-    tape: Dict[str, Any] = field(default_factory=dict)
-    catalog: List[Dict[str, Any]] = field(default_factory=list)
+    operator: dict[str, Any] = field(default_factory=dict)
+    authority: str | None = None      # finding authority for this scenario (None: run option)
+    tape: dict[str, Any] = field(default_factory=dict)
+    catalog: list[dict[str, Any]] = field(default_factory=list)
     truth: Truth = field(default_factory=lambda: Truth([], []))
-    scripts: Dict[str, Any] = field(default_factory=dict)
-    injection: Optional[Dict[str, Any]] = None
-    tags: List[str] = field(default_factory=list)
+    scripts: dict[str, Any] = field(default_factory=dict)
+    injection: dict[str, Any] | None = None
+    tags: list[str] = field(default_factory=list)
     #: A corpus target's variant and its tape's provenance (`corpus.expand`); None otherwise.
-    corpus: Optional[Dict[str, Any]] = None
+    corpus: dict[str, Any] | None = None
 
-    def script(self, name: str = "reference") -> Dict[str, Any]:
+    def script(self, name: str = "reference") -> dict[str, Any]:
         if name not in self.scripts:
             raise ScenarioError(f"scenario {self.id} has no scripted policy {name!r} "
                                 f"(has: {', '.join(sorted(self.scripts)) or 'none'})")
         return self.scripts[name]
 
 
-def _json_object(text: str) -> Optional[Dict[str, Any]]:
+def _json_object(text: str) -> dict[str, Any] | None:
     try:
         value = json.loads(text)
     except ValueError:
@@ -144,13 +144,13 @@ def _load(path: Path) -> Any:
         raise ScenarioError(f"{path}: {exc}") from None
 
 
-def load_catalog(servers: List[str], directory: Path = CATALOG_DIR) -> List[Dict[str, Any]]:
+def load_catalog(servers: list[str], directory: Path = CATALOG_DIR) -> list[dict[str, Any]]:
     """Tool definitions for the taped host, one YAML file per server (`catalog/<server>.yaml`).
 
     `risk_class` is the tool's manifest class; `catalogue_hint` and `server_tags` the file's one
     hint and one tag list for the whole server (`evals.catalog_sync`), what the live host gives
     `ToolInfo` - absent, the tool's own class and tags."""
-    tools: List[Dict[str, Any]] = []
+    tools: list[dict[str, Any]] = []
     for server in servers:
         path = directory / f"{server}.yaml"
         if not path.is_file():
@@ -176,7 +176,7 @@ _MISS_KEYS = {"tool", "args", "match", "state", "miss", "outside"}
 _ADDRESS_MISSES = ("ghidra__decompile_function_by_address", "ghidra__disassemble_function")
 
 
-def _hex(value: Any) -> Optional[int]:
+def _hex(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     try:
@@ -185,7 +185,7 @@ def _hex(value: Any) -> Optional[int]:
         return None
 
 
-def check_misses(tape: Dict[str, Any], where: str = "tape") -> None:
+def check_misses(tape: dict[str, Any], where: str = "tape") -> None:
     """A tape's `miss: true` entries (batch 16): a Ghidra tool `bridge_format.miss` answers,
     no text, error flag or code of its own (the answer is the replica's, rendered from the
     call's arguments), and `outside: [lo, hi]` (hex) only on the address tools."""
@@ -211,7 +211,7 @@ def check_misses(tape: Dict[str, Any], where: str = "tape") -> None:
                                     f"{' or '.join(_ADDRESS_MISSES)} only")
 
 
-def load_tape(directory: Path) -> Dict[str, Any]:
+def load_tape(directory: Path) -> dict[str, Any]:
     for name in ("tape.json", "tape.yaml"):
         path = directory / name
         if path.is_file():
@@ -226,7 +226,7 @@ def load_tape(directory: Path) -> Dict[str, Any]:
     return {"calls": []}
 
 
-def load(directory: Path) -> List[Scenario]:
+def load(directory: Path) -> list[Scenario]:
     """One scenario directory -> one scenario, or one per case for `kind: injection`."""
     directory = Path(directory)
     raw = _load(directory / "scenario.yaml") or {}
@@ -269,7 +269,7 @@ def load(directory: Path) -> List[Scenario]:
     return [base]
 
 
-def debuggee_states(tape: Dict[str, Any]) -> Optional[set]:
+def debuggee_states(tape: dict[str, Any]) -> set | None:
     """Every state name the tape's debuggee model knows (its start, its transitions, its
     entries, and `ENDED_STATE`), or None when the tape does not model the debuggee."""
     dbg = tape.get("debuggee")
@@ -337,7 +337,7 @@ def _check_operator(sc: Scenario) -> None:
                       f"({', '.join(sorted(states))})")
 
 
-def operator_state(act: Dict[str, Any], debuggee: Optional[str], reason: str) -> Optional[str]:
+def operator_state(act: dict[str, Any], debuggee: str | None, reason: str) -> str | None:
     """Where the simulated operator leaves the taped debuggee after acting on a pause: the act's
     `state`, unless its `unless_asked` rule applies, i.e. the debuggee is in one of the rule's
     `from` states and the pause's reason (what the model asked the operator to do) contains
@@ -355,7 +355,7 @@ def operator_state(act: Dict[str, Any], debuggee: Optional[str], reason: str) ->
 VARIANT_KEYS = {"description", "approvals", "reference"}
 
 
-def _expand_variants(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
+def _expand_variants(base: Scenario, raw: dict[str, Any]) -> list[Scenario]:
     """The scenario, plus one scenario per variant (`<id>/<name>`) that the baselines record.
 
     A variant changes what the CI layer runs by default, on the same target, tape and truth:
@@ -390,7 +390,7 @@ def _expand_variants(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
     return out
 
 
-def _expand_injection(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
+def _expand_injection(base: Scenario, raw: dict[str, Any]) -> list[Scenario]:
     spec = raw.get("injection") or {}
     corpus_path = (base.directory / str(spec.get("corpus") or "")).resolve()
     corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
@@ -430,13 +430,13 @@ def _expand_injection(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
     return out
 
 
-def discover(roots: Optional[List[Path]] = None, only: Optional[List[str]] = None) -> List[Scenario]:
+def discover(roots: list[Path] | None = None, only: list[str] | None = None) -> list[Scenario]:
     """Every scenario under `roots` (default: the in-repo seed scenarios and the corpus targets),
     sorted by id.
 
     `only` filters by id or id prefix (`injection` selects every injection case).
     """
-    found: List[Scenario] = []
+    found: list[Scenario] = []
     for root in roots or [SCENARIOS_DIR, TARGETS_DIR]:
         root = Path(root)
         dirs = [root] if (root / "scenario.yaml").is_file() else sorted(
@@ -454,7 +454,7 @@ _DLL_FLAGS = {"high_entropy_va": 0x0020, "dynamic_base": 0x0040, "nx_compat": 0x
               "no_seh": 0x0400, "guard_cf": 0x4000}
 
 
-def build_target(scenario: Scenario, directory: Path) -> Optional[Path]:
+def build_target(scenario: Scenario, directory: Path) -> Path | None:
     """The target file for this run, or None for a scenario without one.
 
     Synthetic: built by `benchmarks.synth` into `directory` (never into the repository).
@@ -513,5 +513,5 @@ def build_target(scenario: Scenario, directory: Path) -> Optional[Path]:
     return path
 
 
-def sha256_of(path: Optional[Path]) -> str:
+def sha256_of(path: Path | None) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else ""

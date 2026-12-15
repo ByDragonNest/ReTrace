@@ -44,18 +44,17 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterable, Iterator
 from types import SimpleNamespace
-from typing import Annotated, Any, Dict, List, Set, Tuple
+from typing import Annotated, Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _catalogue
 import _out
 from _contract import NAME_CAP, ToolError, offload, one_line
-
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 
-def _readiness() -> "str | None":
+def _readiness() -> str | None:
     """Said once, at start, in the MCP `instructions`: whether angr is importable here. ReTrace's
     host reads only the `retrace-readiness:` line (mcp_host.readiness_gap) and reports the server
     as degraded; finding the module does not import it, so start-up stays fast."""
@@ -75,9 +74,9 @@ CAP = 14000
 #: entry is the plain data the build's child process sent back (`_snapshot_ctx`), far smaller than
 #: angr's objects, but a large binary's is still tens of MB, so only the last few are kept.
 MAX_CFGS = 2
-_CACHE: "OrderedDict[Tuple[int, ...], Dict[str, Any]]" = OrderedDict()
+_CACHE: OrderedDict[tuple[int, ...], dict[str, Any]] = OrderedDict()
 #: Builds running now (file identity -> start time), for the "still being built" answer.
-_BUILDING: Dict[Tuple[int, ...], float] = {}
+_BUILDING: dict[tuple[int, ...], float] = {}
 _GUARD = threading.Lock()
 #: One angr build at a time on this server.
 _BUILD_SLOT = threading.BoundedSemaphore(1)
@@ -336,7 +335,7 @@ def _snapshot_ctx(data: dict[str, Any], real: str) -> dict[str, Any]:
     return {"proj": proj, "cfg": cfg, "path": real}
 
 
-def _identity(path: str) -> Tuple[Tuple[int, ...], str]:
+def _identity(path: str) -> tuple[tuple[int, ...], str]:
     """The identity of the file `path` names - device, inode, size and modification time - and
     its resolved path. Size and mtime matter: a file replaced in place, or an inode reused for
     another project's binary, must not get the CFG of what used to be there."""
@@ -350,7 +349,7 @@ def _identity(path: str) -> Tuple[Tuple[int, ...], str]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), real
 
 
-def _from_cache(key: Tuple[int, ...]):
+def _from_cache(key: tuple[int, ...]):
     with _GUARD:
         entry = _CACHE.get(key)
         if entry is not None:
@@ -358,7 +357,7 @@ def _from_cache(key: Tuple[int, ...]):
         return entry
 
 
-def _load(path: str, force: bool = False) -> Dict[str, Any]:
+def _load(path: str, force: bool = False) -> dict[str, Any]:
     """Build (and cache) the project and a fast CFG, in a child process (`_run_child`). Only
     build_cfg calls this."""
     _angr()
@@ -395,7 +394,7 @@ def _load(path: str, force: bool = False) -> Dict[str, Any]:
         _BUILD_SLOT.release()
 
 
-def _cached(path: str) -> Dict[str, Any]:
+def _cached(path: str) -> dict[str, Any]:
     """The cached CFG of `path`, or a ToolError that says how to get one."""
     _angr()
     key, _real = _identity(path)
@@ -421,11 +420,11 @@ def _func_name(proj, addr) -> str:
         return hex(addr)
 
 
-def _build_callgraph(ctx) -> Tuple[Dict[int, Set[int]], Dict[int, Set[int]]]:
+def _build_callgraph(ctx) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
     """Forward and reverse call graphs keyed by function address."""
     cfg = ctx["cfg"]
-    fwd: Dict[int, Set[int]] = defaultdict(set)
-    rev: Dict[int, Set[int]] = defaultdict(set)
+    fwd: dict[int, set[int]] = defaultdict(set)
+    rev: dict[int, set[int]] = defaultdict(set)
     try:
         cg = cfg.functions.callgraph
         for caller, callee in cg.edges():
@@ -449,7 +448,7 @@ def _is_synthetic(proj, addr: int) -> bool:
     return False
 
 
-def _resolve_targets(ctx, name: str) -> List[int]:
+def _resolve_targets(ctx, name: str) -> list[int]:
     """Find every function address matching a name (imports, PLT stubs, local functions),
     excluding angr's synthetic hook addresses."""
     proj, cfg = ctx["proj"], ctx["cfg"]
@@ -465,12 +464,12 @@ def _resolve_targets(ctx, name: str) -> List[int]:
     return hits
 
 
-def _paths_to(rev: Dict[int, Set[int]], target: int, roots: Set[int],
-              max_depth: int = 12, max_paths: int = 6) -> List[List[int]]:
+def _paths_to(rev: dict[int, set[int]], target: int, roots: set[int],
+              max_depth: int = 12, max_paths: int = 6) -> list[list[int]]:
     """BFS backwards from a sink to any entry root, returning shortest call chains."""
-    paths: List[List[int]] = []
+    paths: list[list[int]] = []
     queue = deque([[target]])
-    seen: Set[int] = set()
+    seen: set[int] = set()
     while queue and len(paths) < max_paths:
         path = queue.popleft()
         head = path[-1]
@@ -543,7 +542,7 @@ def reachable_sinks(path: TargetPath,
     proj = ctx["proj"]
     fwd, rev = _build_callgraph(ctx)
 
-    roots: Set[int] = {proj.entry}
+    roots: set[int] = {proj.entry}
     if not from_entry:
         try:
             for exp in (proj.loader.main_object.exports or []):
@@ -556,7 +555,7 @@ def reachable_sinks(path: TargetPath,
     # Forward-reachable set from the roots, bounded by `max_depth` as the signature promises.
     # The argument used to be accepted and ignored, so "reachable within 12 calls" silently
     # meant "reachable at any depth".
-    reachable: Set[int] = set()
+    reachable: set[int] = set()
     queue = deque((r, 0) for r in roots)
     while queue:
         cur, depth = queue.popleft()
@@ -567,7 +566,7 @@ def reachable_sinks(path: TargetPath,
             queue.extend((n, depth + 1) for n in fwd.get(cur, ()))
 
     found, unreachable, sources = [], [], set()
-    present: Set[str] = set()
+    present: set[str] = set()
     for addr, name, hit in _catalogued_functions(ctx):
         if hit.role == "source":
             sources.add(name)
@@ -596,7 +595,7 @@ def _name(value: Any) -> str:
     return one_line(value, NAME_CAP)
 
 
-def _catalogued_functions(ctx) -> List[Tuple[int, str, Any]]:
+def _catalogued_functions(ctx) -> list[tuple[int, str, Any]]:
     """(address, name, catalogue entry) of every real function whose name the sink catalogue
     knows - imports, PLT stubs and local functions alike - in address order. One pass over the
     functions: each name is looked up once, A/W variants, decorations and `__imp_` included."""
@@ -612,14 +611,14 @@ def _catalogued_functions(ctx) -> List[Tuple[int, str, Any]]:
     return out
 
 
-def _listed(names: List[str]) -> str:
+def _listed(names: list[str]) -> str:
     more = len(names) - MAX_LISTED
     return (", ".join(_name(n) for n in names[:MAX_LISTED])
             + (f" …and {more} more" if more > 0 else ""))
 
 
-def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreachable: List[dict],
-                      sources: List[str], present: Set[str]) -> str:
+def _render_reachable(binary: str, from_entry: bool, found: list[dict], unreachable: list[dict],
+                      sources: list[str], present: set[str]) -> str:
     checked = [e for e in _catalogue.checked_sinks() if e.klass not in NOT_REACH_LEADS]
     absent = [e for e in checked if e.key not in present]
     absent_engine = sum(1 for e in absent if e.engine)
@@ -642,7 +641,7 @@ def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreacha
                      "`find_sink_imports` on the attack-surface server first, then look the "
                      "addresses up in Ghidra and use `paths_to_address`.")
     if leads:
-        by_cwe: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
+        by_cwe: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for f in leads:
             by_cwe[(f["cwe"], f["klass"])].append(f)
         lines.append(f"\n## 🔴 Reachable ({len(leads)}) — analyse these")
@@ -654,7 +653,7 @@ def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreacha
                 if f["caller_names"]:
                     lines.append("      from: " + ", ".join(_name(c) for c in f["caller_names"]))
     if context:
-        by_klass: Dict[str, List[str]] = defaultdict(list)
+        by_klass: dict[str, list[str]] = defaultdict(list)
         for f in context:
             by_klass[f["klass"]].append(f["name"])
         lines.append(f"\n<details>Also reachable (catalogue only, {len(context)}): a lead only "
@@ -702,7 +701,7 @@ def paths_to_sink(path: TargetPath, sink_name: SinkName, max_paths: MaxPaths = 6
                         "`reachable_sinks`, or use `paths_to_address` if you already have the "
                         "address from Ghidra.")
 
-    roots: Set[int] = {proj.entry}
+    roots: set[int] = {proj.entry}
     try:
         for exp in (proj.loader.main_object.exports or []):
             a = getattr(exp, "rebased_addr", None)
@@ -769,7 +768,7 @@ def paths_to_address(path: TargetPath,
         raise ToolError(f"{target_address} is not in the CFG. Check the address in Ghidra "
                         "(it must be the start of a function in this binary).")
 
-    roots: Set[int] = {proj.entry}
+    roots: set[int] = {proj.entry}
     try:
         for exp in (proj.loader.main_object.exports or []):
             a = getattr(exp, "rebased_addr", None)
@@ -876,7 +875,7 @@ def find_input_to_sink_flow(path: TargetPath,
     # Indirect: a source caller that transitively reaches a sink caller.
     indirect = []
     for sc in src_callers:
-        seen: Set[int] = set()
+        seen: set[int] = set()
         queue = deque([(sc, 0)])
         while queue:
             cur, d = queue.popleft()

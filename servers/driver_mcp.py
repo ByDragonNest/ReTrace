@@ -22,7 +22,7 @@ import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from typing import Annotated, Any, Dict, List, Tuple
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -143,7 +143,7 @@ def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
 
 
-def _run(cmd: List[str], timeout: int = 60) -> Dict[str, Any]:
+def _run(cmd: list[str], timeout: int = 60) -> dict[str, Any]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
         return {"ok": True, "out": p.stdout or "", "err": p.stderr or "", "rc": p.returncode}
@@ -155,7 +155,7 @@ def _run(cmd: List[str], timeout: int = 60) -> Dict[str, Any]:
         return {"ok": False, "err": str(e)}
 
 
-def _powershell(script: str, timeout: int = 90) -> Dict[str, Any]:
+def _powershell(script: str, timeout: int = 90) -> dict[str, Any]:
     # Windows PowerShell at its fixed place under the host's SystemRoot, else pwsh judged by
     # `_toolpath` (never a plain PATH search: on Windows it tries the current folder first).
     exe = _powershell_exe()
@@ -188,7 +188,7 @@ def _ps_quote(value: str) -> str:
 # ---------------------------------------------------------------------------
 # The decoding and the dispatch scan are the engine's (`reforge.winsurface`), so the codes this
 # server lists and the METHOD_NEITHER findings the offline path raises come from one scan.
-def decode_ioctl(code: int) -> Dict[str, Any]:
+def decode_ioctl(code: int) -> dict[str, Any]:
     """CTL_CODE(DeviceType, Function, Method, Access)
          = (DeviceType << 16) | (Access << 14) | (Function << 2) | Method
     """
@@ -201,11 +201,11 @@ def _ws():
     return _winsurface
 
 
-def _pe_text_sections(path: str) -> List[Tuple[str, bytes, int]]:
+def _pe_text_sections(path: str) -> list[tuple[str, bytes, int]]:
     return _pe_code(path)[0]
 
 
-def _pe_code(path: str) -> Tuple[List[Tuple[str, bytes, int]], List[str]]:
+def _pe_code(path: str) -> tuple[list[tuple[str, bytes, int]], list[str]]:
     """The code sections (each file byte once, bounded) and what the bound left unread."""
     try:
         import pefile
@@ -222,7 +222,7 @@ def _pe_code(path: str) -> Tuple[List[Tuple[str, bytes, int]], List[str]]:
     return _ws().code_sections(pe)
 
 
-def extract_ioctls(path: str, strict: bool = True) -> Dict[str, Any]:
+def extract_ioctls(path: str, strict: bool = True) -> dict[str, Any]:
     """Recover candidate IOCTL codes from a driver's executable sections.
 
     Two signals are combined, because raw dword scanning alone is far too noisy:
@@ -306,7 +306,7 @@ def _list_ioctls(path: str, strict: bool = True, limit: int = 30, offset: int = 
     high = [d for d in ioctls if d["method"] == 3 and d["access"] == 0]
 
     lines = [f"# IOCTL in {one_line(os.path.basename(path), NAME_CAP)} — {len(ioctls)} candidates",
-             f"Recurring DeviceTypes: "
+             "Recurring DeviceTypes: "
              + ", ".join(f"0x{t:04X}(×{n})" for t, n in res["device_types"][:5])]
     if high:
         lines.append(f"\n🔴 **{len(high)} with METHOD_NEITHER + FILE_ANY_ACCESS** — the highest-risk "
@@ -402,13 +402,13 @@ def driver_imports_audit(path: str) -> str:
     else:
         note = ""
 
-    imports: List[str] = []
+    imports: list[str] = []
     for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
         for imp in entry.imports or []:
             if imp.name:
                 imports.append(imp.name.decode("utf-8", "ignore"))
 
-    by_sev: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    by_sev: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for api in sorted(set(imports)):
         if api in KERNEL_RISK:
             sev, desc = KERNEL_RISK[api]

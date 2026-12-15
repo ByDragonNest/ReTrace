@@ -33,7 +33,7 @@ never interleave writes into one session.
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Literal
 
 from fastapi import Request
 from pydantic import BaseModel, Field, model_validator
@@ -99,7 +99,7 @@ def _persist(session) -> None:
 # --------------------------------------------------------------------------- evidence
 class EvidenceIn(BaseModel):
     tool: str = Field(..., description="Qualified tool name as the agent saw it, e.g. mcp__ghidra__decompile_function")
-    args: Dict[str, Any] = Field(default_factory=dict)
+    args: dict[str, Any] = Field(default_factory=dict)
     output: str = ""
     agent: str = ""                       # which external agent/subagent produced it
     is_error: bool = False
@@ -167,7 +167,7 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
         _persist(session)
         return {"evidence_id": None, "recorded": False,
                 "reason": "error or empty output is logged, not kept as evidence"}
-    loc: Dict[str, Any] = {}
+    loc: dict[str, Any] = {}
     for key in ("name", "function_name"):
         if body.args.get(key):
             loc["function"] = str(body.args[key])
@@ -193,7 +193,7 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
 
 # --------------------------------------------------------------------------- findings
 class FindingIn(BaseModel):
-    finding: Dict[str, Any]
+    finding: dict[str, Any]
     agent: str = ""
 
 
@@ -231,7 +231,7 @@ async def post_finding(pid: str, body: FindingIn, request: Request):
     return {"created": added, "finding": _finding_view(stored or {})}
 
 
-def _finding_view(f: Dict[str, Any]) -> Dict[str, Any]:
+def _finding_view(f: dict[str, Any]) -> dict[str, Any]:
     keep = ("id", "title", "location", "cwe", "status", "declared_status", "severity",
             "potential_severity", "confirmed_severity", "confidence", "cvss_vector", "cvss_error",
             "evidence_refs", "unresolved_evidence_refs", "blocked_enrichment", "validation_gaps",
@@ -245,7 +245,7 @@ async def list_findings(pid: str, request: Request, status: str = "", min_severi
     _actor, session = _project(request, pid, Permission.PROJECT_READ, write=False)
     order = ["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
     floor = order.index(min_severity.upper()) if min_severity.upper() in order else 0
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for f in session.findings:
         if status and str(f.get("status", "")).lower() != status.lower():
             continue
@@ -258,7 +258,7 @@ async def list_findings(pid: str, request: Request, status: str = "", min_severi
 
 # --------------------------------------------------------------------------- meta-tools
 class MetaIn(BaseModel):
-    args: Dict[str, Any] = Field(default_factory=dict)
+    args: dict[str, Any] = Field(default_factory=dict)
     agent: str = ""
 
 
@@ -318,7 +318,7 @@ ROUTES = {
 _DECL_MAX_CHARS = 50_000_000
 _DECL_RATE = 240                      # declarations per principal per minute
 _DECL_WINDOW_S = 60.0
-_decl_times: Dict[str, List[float]] = {}
+_decl_times: dict[str, list[float]] = {}
 
 
 class HarnessEgressIn(BaseModel):
@@ -334,7 +334,7 @@ class HarnessEgressIn(BaseModel):
     redactions: int = Field(0, ge=0, le=_DECL_MAX_CHARS)
 
     @model_validator(mode="after")
-    def _consistent(self) -> "HarnessEgressIn":
+    def _consistent(self) -> HarnessEgressIn:
         # Each mask is ten characters of what was sent.
         if self.redactions * len("[REDACTED]") > max(self.sent_chars, 0):
             raise ValueError("redactions exceed what sent_chars can hold")
@@ -417,12 +417,12 @@ class PromoteIn(BaseModel):
     its id; the content of a promoted finding is never taken from the request."""
     model_config = {"extra": "forbid"}
 
-    lead_ids: List[Annotated[str, Field(max_length=_LEAD_ID_MAX)]] = Field(
+    lead_ids: list[Annotated[str, Field(max_length=_LEAD_ID_MAX)]] = Field(
         default_factory=list, max_length=500)
-    callsite: Optional[str] = Field(None, max_length=_LEAD_ID_MAX)
+    callsite: str | None = Field(None, max_length=_LEAD_ID_MAX)
 
 
-async def promote_leads_route(pid: str, request: Request, body: Optional[PromoteIn] = None):
+async def promote_leads_route(pid: str, request: Request, body: PromoteIn | None = None):
     """Record pending leads (all, or the chosen ones) or one located call site as findings,
     through admission with the analyzer's origin. Answers counts and ids only.
 
@@ -431,7 +431,9 @@ async def promote_leads_route(pid: str, request: Request, body: Optional[Promote
     import asyncio
     import copy
 
-    from . import agent as _agent, audit, leads as _leads
+    from . import agent as _agent
+    from . import audit
+    from . import leads as _leads
     from .engine import grounding as _grounding
     from .server import APIError
 
@@ -441,7 +443,7 @@ async def promote_leads_route(pid: str, request: Request, body: Optional[Promote
                        "every pending lead", status=422,
                        fields=[{"loc": ["body"], "msg": "empty selection"}])
     rows = None
-    refs: List[str] = []
+    refs: list[str] = []
     if body is not None and body.callsite:
         rows = await asyncio.to_thread(_leads.located_rows, session)
         refs += [str(r) for row in rows if row.get("lead_id") == body.callsite

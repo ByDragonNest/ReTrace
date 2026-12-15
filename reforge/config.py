@@ -14,11 +14,11 @@ reported at startup by `legacy_drift()`. Editing it is no longer how you configu
 Safety settings are deliberately never migrated; see settings.NEVER_MIGRATED and
 docs/adr/0001-config-and-secrets.md.
 """
-from pathlib import Path
-from typing import Any, Dict
 import json
 import logging
 import os as _os
+from pathlib import Path
+from typing import Any
 
 from . import settings as _settings_mod
 
@@ -26,9 +26,9 @@ _log = logging.getLogger("reforge.config")
 
 # ==================== USER SETTINGS (LEGACY - migrated once) ====================
 # ------- LLM provider -------------------------------------------------
-# "auto"      : Anthropic if ANTHROPIC_API_KEY is set, else local if LOCAL_BASE_URL
-#               is set, else "none" (offline static analysis only)
-# "anthropic" : force cloud   "local" : force local   "none" : no LLM
+# "auto"      : Anthropic if ANTHROPIC_API_KEY is set, else OpenRouter if its key is in the secrets
+#               store, else local if LOCAL_BASE_URL is set, else "none" (offline static analysis)
+# "anthropic" : force cloud   "openrouter" : OpenRouter   "local" : force local   "none" : no LLM
 LLM_PROVIDER = "local"
 
 # Cloud (Anthropic). LEAVE THIS EMPTY. Put the key in the Settings UI (saved to the git-ignored
@@ -159,13 +159,36 @@ KNOWLEDGE_DIR_SETTING = "knowledge"
 # ========================== END USER SETTINGS =========================
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
 # All MUTABLE run-time state (project DB, project/session JSON, jobs, analyzed samples, the
-# settings file, the secrets store and derived caches) lives under STATE_ROOT. It defaults to the
-# repo root, but REFORGE_STATE_DIR redirects it elsewhere - this is what the test suite uses, and
-# what a packaged install should set. Code is read from ROOT; nothing is ever written there.
+# settings file, the secrets store and derived caches) lives under STATE_ROOT, chosen by
+# `state_root.default_state_root` (shared with servers/retrace_mcp.py):
+#   1. REFORGE_STATE_DIR, when set (the test suite sets it; so may a service unit);
+#   2. ROOT, when the code runs from a source checkout (`pyproject.toml` and `reforge/` there):
+#      the historical default, so an existing checkout keeps its data where it is;
+#   3. otherwise (an installed wheel, where ROOT is site-packages) the per-user data folder
+#      (`state_root.user_data_dir`).
+# Code is read from ROOT; outside a source checkout nothing is ever written there. Every folder
+# ReTrace creates under STATE_ROOT is 0700 and every state file 0600 (`state_perms`). State an
+# earlier version left at ROOT is reported at start (`state_root.legacy_state_at`), not moved.
+from . import state_perms as _state_perms  # noqa: E402 - needs only the standard library
+from . import state_root as _state_root  # noqa: E402 - needs only the standard library
+
+_is_source_checkout = _state_root.is_source_checkout
+_user_data_dir = _state_root.user_data_dir
+_default_state_root = _state_root.default_state_root
+
 _state_env = _os.environ.get("REFORGE_STATE_DIR")
-STATE_ROOT = Path(_state_env).resolve() if _state_env else ROOT
-STATE_ROOT.mkdir(parents=True, exist_ok=True)
+STATE_ROOT = _default_state_root(_state_env, ROOT)
+if not STATE_ROOT.exists():
+    # Created here: ReTrace's own, so marked (`state_perms.tighten_state` narrows only a marked
+    # folder or one holding a project database).
+    _state_perms.private_dir(STATE_ROOT, tighten=False)
+    _state_perms.write_marker(STATE_ROOT)
+else:
+    _state_perms.private_dir(STATE_ROOT, tighten=False)
+
 
 def _resolve_servers_config() -> Path:
     """Locate the MCP server catalogue, in order of precedence.
@@ -187,13 +210,10 @@ def _resolve_servers_config() -> Path:
 
 
 SERVERS_CONFIG = _resolve_servers_config()
-SESSIONS_DIR = STATE_ROOT / "sessions"
-SESSIONS_DIR.mkdir(exist_ok=True)
-PROJECTS_DIR = STATE_ROOT / "projects"
-PROJECTS_DIR.mkdir(exist_ok=True)
+SESSIONS_DIR = _state_perms.private_dir(STATE_ROOT / "sessions")
+PROJECTS_DIR = _state_perms.private_dir(STATE_ROOT / "projects")
 PROJECTS_DB = STATE_ROOT / "reforge.db"
-JOBS_DIR = STATE_ROOT / "jobs"
-JOBS_DIR.mkdir(exist_ok=True)
+JOBS_DIR = _state_perms.private_dir(STATE_ROOT / "jobs")
 SERVERS_STATE_FILE = STATE_ROOT / "servers_state.json"
 SETTINGS_FILE = STATE_ROOT / _settings_mod.SETTINGS_FILENAME
 
@@ -208,7 +228,7 @@ SECRETS_FILE = STATE_ROOT / ".reforge_secrets.json"
 LEGACY_SECRETS_FILE = ROOT / ".reforge_secrets.json"
 
 
-def _load_secrets() -> Dict[str, Any]:
+def _load_secrets() -> dict[str, Any]:
     """Read the secrets store, preferring the state-dir location over the legacy source-tree one.
 
     The legacy file is read only when there is no state-dir store (missing, or empty). A
@@ -228,7 +248,7 @@ def _load_secrets() -> Dict[str, Any]:
         return {}
 
 
-def save_secrets(values: Dict[str, Any]) -> None:
+def save_secrets(values: dict[str, Any]) -> None:
     """Merge+write secrets under STATE_ROOT with restrictive permissions.
 
     Never writes into the source tree, and never raises: a failure to persist must not take the
@@ -283,6 +303,15 @@ _warn_if_key_is_a_source_literal()
 
 # env > secrets store > legacy literal. Keys are never written back to source.
 ANTHROPIC_API_KEY = _os.environ.get("ANTHROPIC_API_KEY") or _secrets.get("anthropic_api_key") or ANTHROPIC_API_KEY
+# OpenRouter's key, like Anthropic's: env > secrets store. It has no literal in the legacy block
+# (there was never one to migrate), so it is never in a source file at all.
+OPENROUTER_API_KEY = (_os.environ.get("OPENROUTER_API_KEY") or _secrets.get("openrouter_api_key")
+                      or "")
+# Whether the key was given to ReTrace (the secrets store, through Settings). Only then does
+# `auto` pick OpenRouter: an OPENROUTER_API_KEY exported in the shell for another tool must not
+# route this install's requests to a third party. From the environment alone it is used with
+# llm_provider=openrouter set explicitly.
+OPENROUTER_KEY_IN_STORE = bool(_secrets.get("openrouter_api_key"))
 NEO4J_PASSWORD = _os.environ.get("REFORGE_NEO4J_PASSWORD") or _secrets.get("neo4j_password") or ""
 
 # ---------------------------------------------------------------- the typed settings object
@@ -300,6 +329,11 @@ if PROJECT_BUDGET_UNREADABLE:
     _log.warning("settings: %s", PROJECT_BUDGET_UNREADABLE)
 
 
+def _openrouter_for_auto() -> bool:
+    """Whether `auto` may resolve to OpenRouter: its key is the one in the secrets store."""
+    return bool(OPENROUTER_API_KEY) and OPENROUTER_KEY_IN_STORE
+
+
 def _export() -> None:
     """Publish the settings object under the historical UPPER_CASE module names.
 
@@ -311,7 +345,7 @@ def _export() -> None:
     g.update(
         DEPLOYMENT_PROFILE=s.deployment_profile,
         PROVIDER_SETTING=s.llm_provider,
-        LLM_PROVIDER=s.resolve_provider(bool(ANTHROPIC_API_KEY)),
+        LLM_PROVIDER=s.resolve_provider(bool(ANTHROPIC_API_KEY), _openrouter_for_auto()),
         ANTHROPIC_MODEL=s.anthropic_model,
         DEFAULT_MODEL=s.anthropic_model,          # back-compat alias used by the LLM layer
         LOCAL_BASE_URL=s.local_base_url,
@@ -323,6 +357,12 @@ def _export() -> None:
         LOCAL_MAX_TOOLS=s.local_max_tools,
         LOCAL_TEMPERATURE=s.local_temperature,
         LOCAL_KEEP_ALIVE=s.local_keep_alive,
+        OPENROUTER_MODEL=s.openrouter_model,
+        OPENROUTER_DATA_POLICY=s.openrouter_data_policy,
+        OPENROUTER_CONTEXT_TOKENS=s.openrouter_context_tokens,
+        PROMPT_PROFILE=s.prompt_profile,
+        TEAM_ROLE_MAX_STEPS=s.team_role_max_steps,
+        MAX_RUN_MINUTES=s.max_run_minutes,
         MAX_TOKENS=s.max_tokens,
         MAX_AGENT_STEPS=s.max_agent_steps,
         REPEAT_CALL_LIMIT=s.repeat_call_limit,
@@ -357,6 +397,7 @@ def _export() -> None:
         OIDC_DEFAULT_ROLE=s.oidc_default_role,
         OIDC_JWKS_TTL_S=s.oidc_jwks_ttl_s,
         CORS_ALLOW_ORIGINS=list(s.cors_allow_origins),
+        ALLOWED_HOSTS=list(s.allowed_hosts),
         RATE_LIMIT_PER_MINUTE=s.rate_limit_per_minute,
         ALLOW_OUTSIDE_WORKSPACE=s.allow_outside_workspace,
         EXTERNAL_ROOTS=list(s.external_roots),
@@ -389,7 +430,8 @@ def _export() -> None:
     g["KNOWLEDGE_DIR"] = _kd if _kd.is_absolute() else (ROOT / s.knowledge_dir)
     _wd = Path(s.workspace_dir)
     g["WORKSPACE_DIR"] = _wd if _wd.is_absolute() else (STATE_ROOT / s.workspace_dir)
-    g["WORKSPACE_DIR"].mkdir(parents=True, exist_ok=True)
+    # Created 0700; an existing folder (the operator may have chosen it) is left as it is.
+    _state_perms.private_dir(g["WORKSPACE_DIR"], tighten=False)
     _oidc_changed(s)
 
 
@@ -439,6 +481,7 @@ ALLOW_UNISOLATED_EXECUTION: bool = SETTINGS.allow_unisolated_execution
 APPROVAL_TIMEOUT_MINUTES: int = SETTINGS.approval_timeout_minutes
 LOG_FORMAT: str = SETTINGS.log_format
 CORS_ALLOW_ORIGINS: list = list(SETTINGS.cors_allow_origins)
+ALLOWED_HOSTS: list = list(SETTINGS.allowed_hosts)
 RATE_LIMIT_PER_MINUTE: int = SETTINGS.rate_limit_per_minute
 OPERATING_PROFILE: str = SETTINGS.operating_profile
 PROJECT_BUDGET_USD: float = SETTINGS.project_budget_usd
@@ -452,8 +495,28 @@ OIDC_ROLES_CLAIM: str = SETTINGS.oidc_roles_claim
 OIDC_ROLE_MAP: dict = dict(SETTINGS.oidc_role_map)
 OIDC_DEFAULT_ROLE: str = SETTINGS.oidc_default_role
 OIDC_JWKS_TTL_S: int = SETTINGS.oidc_jwks_ttl_s
+OPENROUTER_MODEL: str = SETTINGS.openrouter_model
+OPENROUTER_DATA_POLICY: str = SETTINGS.openrouter_data_policy
+PROMPT_PROFILE: str = SETTINGS.prompt_profile
+TEAM_ROLE_MAX_STEPS: int = SETTINGS.team_role_max_steps
+OPENROUTER_CONTEXT_TOKENS: int = SETTINGS.openrouter_context_tokens
+MAX_RUN_MINUTES: int = SETTINGS.max_run_minutes
 
 _export()
+
+
+def startup_provider_note() -> str:
+    """What `auto` resolved to, said once at startup (and by `reforge doctor`-style callers)."""
+    if SETTINGS.llm_provider != "auto":
+        return f"llm_provider={SETTINGS.llm_provider}"
+    note = f"llm_provider=auto resolved to {LLM_PROVIDER}"
+    if OPENROUTER_API_KEY and not OPENROUTER_KEY_IN_STORE:
+        note += ("; OPENROUTER_API_KEY from the environment is used only with "
+                 "llm_provider=openrouter (set the key in Settings for auto to pick OpenRouter)")
+    return note
+
+
+_log.info("%s", startup_provider_note())
 
 # ---- local API access token -------------------------------------------------------------
 # env > secrets store > generated once and saved. Generated only when auth is actually required,
@@ -480,7 +543,7 @@ def auth_token_location() -> str:
     return f"{SECRETS_FILE} (key 'auth_token')"
 
 
-def legacy_drift() -> Dict[str, Any]:
+def legacy_drift() -> dict[str, Any]:
     """Legacy-block values that no longer match the active settings.
 
     The block is only read on first start. Without this, editing it afterwards would silently do
@@ -495,16 +558,33 @@ def legacy_drift() -> Dict[str, Any]:
 def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
                   local_model=None, local_base_url=None, require_approval=None,
                   safety_mode=None, deployment_profile=None, local_model_hosts=None,
-                  refuse_unusable_endpoint: bool = False, analyst_name=None) -> None:
+                  refuse_unusable_endpoint: bool = False, analyst_name=None,
+                  openrouter_model=None, openrouter_api_key=None, openrouter_data_policy=None,
+                  prompt_profile=None, max_agent_steps=None, team_role_max_steps=None,
+                  max_run_minutes=None) -> None:
     """Update settings for the running process. Validation and profile hardening still apply.
 
     `refuse_unusable_endpoint`: raise ValueError, and keep the running settings, when the change
     leaves a local model endpoint the `local_only` profile would refuse at every call.
     """
-    global SETTINGS, ANTHROPIC_API_KEY
+    global SETTINGS, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, OPENROUTER_KEY_IN_STORE
     if anthropic_api_key is not None:
         ANTHROPIC_API_KEY = anthropic_api_key
-    update: Dict[str, Any] = {}
+    if openrouter_api_key is not None:
+        # Given through Settings: the key the secrets store holds from now on (persist_settings).
+        OPENROUTER_API_KEY = openrouter_api_key
+        OPENROUTER_KEY_IN_STORE = bool(openrouter_api_key)
+    update: dict[str, Any] = {}
+    for name, value in (("openrouter_model", openrouter_model),
+                        ("openrouter_data_policy", openrouter_data_policy),
+                        ("prompt_profile", prompt_profile),
+                        ("max_agent_steps", max_agent_steps),
+                        ("team_role_max_steps", team_role_max_steps),
+                        ("max_run_minutes", max_run_minutes)):
+        if value is not None:
+            update[name] = value
+    if update.get("team_role_max_steps") == -1:
+        update["team_role_max_steps"] = None      # back to each role's own limit
     if provider is not None:
         update["llm_provider"] = provider
     if anthropic_model is not None:
@@ -553,12 +633,13 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
     _export()
 
 
-def persist_settings(values: Dict[str, Any]) -> Path:
+def persist_settings(values: dict[str, Any]) -> Path:
     """Save settings to STATE_ROOT/settings.json. Secrets are routed to the secrets store.
 
     Replaces the old persist_to_file(), which rewrote this source file with regex substitutions.
     """
-    secret_map = {"anthropic_api_key": "anthropic_api_key"}
+    secret_map = {"anthropic_api_key": "anthropic_api_key",
+                  "openrouter_api_key": "openrouter_api_key"}
     secrets_out = {dst: values[src] for src, dst in secret_map.items()
                    if values.get(src) is not None}
     if secrets_out:
@@ -568,30 +649,41 @@ def persist_settings(values: Dict[str, Any]) -> Path:
               "local_model": "local_model", "local_base_url": "local_base_url",
               "local_model_hosts": "local_model_hosts",
               "safety_mode": "safety_mode", "ui_lang": "ui_lang",
-              "deployment_profile": "deployment_profile", "analyst_name": "analyst_name"}
+              "deployment_profile": "deployment_profile", "analyst_name": "analyst_name",
+              "openrouter_model": "openrouter_model",
+              "openrouter_data_policy": "openrouter_data_policy",
+              "prompt_profile": "prompt_profile", "max_agent_steps": "max_agent_steps",
+              "team_role_max_steps": "team_role_max_steps", "max_run_minutes": "max_run_minutes"}
     update = {keymap[k]: v for k, v in values.items() if k in keymap and v is not None}
     if update:
         apply_runtime(**{k: v for k, v in values.items()
                          if k in ("provider", "anthropic_model", "local_model",
                                   "local_base_url", "local_model_hosts", "safety_mode",
-                                  "deployment_profile", "analyst_name")})
+                                  "deployment_profile", "analyst_name", "openrouter_model",
+                                  "openrouter_data_policy", "prompt_profile",
+                                  "max_agent_steps", "team_role_max_steps",
+                                  "max_run_minutes")})
         if "analyst_name" in update:
             update["analyst_name"] = SETTINGS.analyst_name      # the validated one-line form
         if "local_model_hosts" in update:
             # model_copy() does not validate: keep the normalised list apply_runtime produced.
             update["local_model_hosts"] = list(SETTINGS.local_model_hosts)
+        if "team_role_max_steps" in update:
+            update["team_role_max_steps"] = SETTINGS.team_role_max_steps   # -1 read as unset
+        if "max_run_minutes" in update:
+            update["max_run_minutes"] = SETTINGS.max_run_minutes   # as validation left it
         globals()["SETTINGS"] = SETTINGS.model_copy(update=update)
         _export()
     return SETTINGS.save(STATE_ROOT)
 
 
-def persist_to_file(values: Dict[str, str]) -> None:
+def persist_to_file(values: dict[str, str]) -> None:
     """DEPRECATED alias for persist_settings(). Kept so an older client keeps working."""
     _log.warning("persist_to_file() is deprecated; use persist_settings()")
     persist_settings(values)
 
 
-def current_settings() -> Dict[str, Any]:
+def current_settings() -> dict[str, Any]:
     """What the UI and /api/settings report. Read from the validated object, not the mirrored
     globals, so the reported posture can never drift from the one actually in force."""
     from .redact import mask
@@ -599,10 +691,21 @@ def current_settings() -> Dict[str, Any]:
     return {
         "deployment_profile": s.deployment_profile,
         "provider_setting": s.llm_provider,
-        "provider_resolved": s.resolve_provider(bool(ANTHROPIC_API_KEY)),
+        "provider_resolved": s.resolve_provider(bool(ANTHROPIC_API_KEY), _openrouter_for_auto()),
         "anthropic_model": s.anthropic_model,
         "has_anthropic_key": bool(ANTHROPIC_API_KEY),
         "anthropic_key_masked": mask(ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else "",
+        "openrouter_model": s.openrouter_model,
+        "has_openrouter_key": bool(OPENROUTER_API_KEY),
+        # False for a key from the environment only: `auto` does not pick OpenRouter for it.
+        "openrouter_key_in_store": bool(OPENROUTER_API_KEY) and OPENROUTER_KEY_IN_STORE,
+        "openrouter_key_masked": mask(OPENROUTER_API_KEY) if OPENROUTER_API_KEY else "",
+        "openrouter_data_policy": s.openrouter_data_policy,
+        "prompt_profile": s.prompt_profile,
+        # 0 = no limit (`settings.max_agent_steps`).
+        "max_agent_steps": s.max_agent_steps,
+        "team_role_max_steps": s.team_role_max_steps,
+        "max_run_minutes": s.max_run_minutes,
         "local_model": s.local_model,
         "local_base_url": s.local_base_url,
         "local_model_hosts": list(s.local_model_hosts),
@@ -628,8 +731,32 @@ def current_settings() -> Dict[str, Any]:
     }
 
 
+def model_for(provider: str | None) -> str:
+    """The configured model id of `provider` (the resolved provider when None)."""
+    provider = provider or LLM_PROVIDER
+    if provider == "local":
+        return LOCAL_MODEL
+    if provider == "openrouter":
+        return OPENROUTER_MODEL
+    return ANTHROPIC_MODEL
+
+
 def active_model() -> str:
-    return LOCAL_MODEL if LLM_PROVIDER == "local" else ANTHROPIC_MODEL
+    return model_for(LLM_PROVIDER)
+
+
+def prompt_compact(provider: str | None = None) -> bool:
+    """Whether `provider`'s model gets the compact prompt and tool menu (`prompt_profile`)."""
+    return SETTINGS.prompt_profile_for(provider or LLM_PROVIDER) == "compact"
+
+
+def step_limit_text(limit: Any) -> str:
+    """A step limit as the report and the logs state it: the number, or "none" for 0."""
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return "unknown"
+    return "none" if n <= 0 else str(n)
 
 
 #: Why the MCP server catalogue was not loaded, when it was refused for its permissions; "" else.
@@ -741,7 +868,7 @@ def _open_catalogue(path: Path) -> int:
     return _os.open(str(path), flags)
 
 
-def _catalogue_refused(problem: str) -> Dict[str, Dict[str, Any]]:
+def _catalogue_refused(problem: str) -> dict[str, dict[str, Any]]:
     global SERVERS_CONFIG_PROBLEM, _LOGGED_CATALOGUE_PROBLEM
     SERVERS_CONFIG_PROBLEM = problem
     if problem != _LOGGED_CATALOGUE_PROBLEM:
@@ -750,7 +877,7 @@ def _catalogue_refused(problem: str) -> Dict[str, Dict[str, Any]]:
     return {}
 
 
-def load_server_config() -> Dict[str, Dict[str, Any]]:
+def load_server_config() -> dict[str, dict[str, Any]]:
     """The MCP server catalogue. Never raises.
 
     A missing or malformed catalogue means "no MCP servers", which the product is designed to
@@ -826,9 +953,9 @@ def _local_prompt(mode: str | None) -> str:
 
 def system_prompt(mode: str | None = None, provider: str | None = None) -> str:
     """Base execution prompt, optionally extended with an activity-specific appendix.
-    For local models (small context window), returns a compact prompt to avoid overflow."""
-    effective_provider = provider or LLM_PROVIDER
-    if effective_provider == "local":
+    For a compact prompt profile (`prompt_profile`; by default the local provider: a small model
+    and context window), returns the compact prompt."""
+    if prompt_compact(provider):
         return _local_prompt(mode) + _lang_directive()
     prompts = Path(__file__).parent / "prompts"
     base = (prompts / "reforge_system.md").read_text(encoding="utf-8")

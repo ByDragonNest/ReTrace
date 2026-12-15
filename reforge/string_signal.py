@@ -24,7 +24,7 @@ clears the override rather than storing a redundant one.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,14 +32,14 @@ from . import config, llm_schema, prompts
 
 # Allowed categories — keep in lockstep with STR_KIND_ORDER in reforge/web/app.js. Ordered by signal
 # priority for vulnerability research: likely-findings first, sinks/surfaces next, noise last.
-CATEGORIES: List[str] = [
+CATEGORIES: list[str] = [
     "secret", "crypto", "url", "network", "command", "registry", "dll", "ipc",
     "path", "format", "identity", "diagnostic", "config", "api", "generic",
 ]
 _CATSET = set(CATEGORIES)
 
 # Aliases the LLM might emit -> canonical category (mirror of STR_KIND_ALIASES, flattened).
-_ALIASES: Dict[str, str] = {
+_ALIASES: dict[str, str] = {
     "endpoints": "url", "endpoint": "url", "urls": "url", "urlendpoint": "url",
     "host": "network", "hosts": "network", "ip": "network", "hostip": "network",
     "reg": "registry", "registrykey": "registry", "registrykeys": "registry",
@@ -141,7 +141,7 @@ def classify(s: str) -> str:
     return "generic"
 
 
-def effective_kind(s: str, overrides: Optional[Dict[str, str]] = None) -> str:
+def effective_kind(s: str, overrides: dict[str, str] | None = None) -> str:
     """Category after applying a persisted override, else the static classification."""
     if overrides and s in overrides:
         return overrides[s]
@@ -157,12 +157,12 @@ def _clean_ref(ref: str) -> str:
     return (ref or "").strip().strip("`'\"").strip()
 
 
-def parse_reassignments(text: str) -> List[Tuple[str, str]]:
+def parse_reassignments(text: str) -> list[tuple[str, str]]:
     """Extract (string_ref, category) pairs from raw LLM text. No validation against a corpus yet.
 
     Only lines that look like reassignments are considered (contain REASSIGN, '=>' or '->').
     """
-    out: List[Tuple[str, str]] = []
+    out: list[tuple[str, str]] = []
     for line in (text or "").split("\n"):              # "\n" only, not U+2028 and kin
         if not re.search(r"REASSIGN|=>|->", line, re.I):
             continue
@@ -176,7 +176,7 @@ def parse_reassignments(text: str) -> List[Tuple[str, str]]:
     return out
 
 
-def _coerce_pairs(data: Any) -> List[Tuple[str, str]]:
+def _coerce_pairs(data: Any) -> list[tuple[str, str]]:
     """Normalize any accepted reassignment shape into [(string_ref, category), ...].
 
     Accepts: a JSON dict with a "reassignments" list of {string/value/s, category/group/kind/to},
@@ -187,7 +187,7 @@ def _coerce_pairs(data: Any) -> List[Tuple[str, str]]:
     # dict with a reassignments list (the structured-JSON path)
     if isinstance(data, dict):
         items = data.get("reassignments") or data.get("moves") or data.get("changes") or []
-        out: List[Tuple[str, str]] = []
+        out: list[tuple[str, str]] = []
         for it in items if isinstance(items, list) else []:
             if isinstance(it, dict):
                 ref = it.get("string") or it.get("value") or it.get("s") or it.get("text") or ""
@@ -203,7 +203,7 @@ def _coerce_pairs(data: Any) -> List[Tuple[str, str]]:
         return out
     # list of pairs/dicts
     if isinstance(data, list):
-        out2: List[Tuple[str, str]] = []
+        out2: list[tuple[str, str]] = []
         for it in data:
             if isinstance(it, (list, tuple)) and len(it) >= 2:
                 ref, cat = _clean_ref(str(it[0])), normalize_category(str(it[1]))
@@ -220,7 +220,7 @@ def _coerce_pairs(data: Any) -> List[Tuple[str, str]]:
     return parse_reassignments(text)
 
 
-def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+def _extract_json_object(text: str) -> dict[str, Any] | None:
     """Find the first brace-matched JSON object in text that looks like a reassignment payload."""
     import json as _json
     depth = start = 0
@@ -252,7 +252,7 @@ def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def match_string(ref: str, corpus: List[str]) -> Optional[str]:
+def match_string(ref: str, corpus: list[str]) -> str | None:
     """Resolve an LLM string reference to an exact corpus string.
 
     Exact match wins; otherwise a *unique* substring match is accepted (the LLM often quotes a
@@ -271,7 +271,7 @@ def match_string(ref: str, corpus: List[str]) -> Optional[str]:
     return ci[0] if len(ci) == 1 else None
 
 
-def apply_reassignments(session, text_or_pairs: Any) -> Dict[str, Any]:
+def apply_reassignments(session, text_or_pairs: Any) -> dict[str, Any]:
     """Validate and PERSIST reassignments onto a session. Returns {applied, skipped, cleared}.
 
     Accepts any of:
@@ -284,12 +284,12 @@ def apply_reassignments(session, text_or_pairs: Any) -> Dict[str, Any]:
     static category clears any override instead of storing a no-op. Persists once at the end.
     """
     corpus = list(getattr(session, "static_strings", []) or [])
-    overrides: Dict[str, str] = dict(getattr(session, "string_overrides", {}) or {})
+    overrides: dict[str, str] = dict(getattr(session, "string_overrides", {}) or {})
     pairs = _coerce_pairs(text_or_pairs)
 
-    applied: List[Dict[str, str]] = []
-    cleared: List[str] = []
-    skipped: List[str] = []
+    applied: list[dict[str, str]] = []
+    cleared: list[str] = []
+    skipped: list[str] = []
 
     for ref, cat in pairs:
         full = match_string(ref, corpus)
@@ -318,7 +318,7 @@ def apply_reassignments(session, text_or_pairs: Any) -> Dict[str, Any]:
             "override_count": len(overrides)}
 
 
-def grouped_overview(session, limit_per_group: int = 0) -> Dict[str, Any]:
+def grouped_overview(session, limit_per_group: int = 0) -> dict[str, Any]:
     """Return high-signal strings grouped by effective category (overrides honoured).
 
     Useful for backend consumers (report/graph) that need the *moved* categorisation, not the raw
@@ -326,7 +326,7 @@ def grouped_overview(session, limit_per_group: int = 0) -> Dict[str, Any]:
     """
     corpus = list(getattr(session, "static_strings", []) or [])
     overrides = dict(getattr(session, "string_overrides", {}) or {})
-    groups: Dict[str, List[str]] = {}
+    groups: dict[str, list[str]] = {}
     for s in corpus:
         groups.setdefault(effective_kind(s, overrides), []).append(s)
     ordered = {k: (groups[k][:limit_per_group] if limit_per_group else groups[k])
@@ -352,7 +352,7 @@ class ReclassifyResponse(BaseModel):
     reply that does not fit is an error, not an empty result silently treated as "no changes".
     """
     model_config = ConfigDict(extra="forbid")
-    reassignments: List[Reassignment] = Field(default_factory=list)
+    reassignments: list[Reassignment] = Field(default_factory=list)
     notes: str = ""
 
 
@@ -371,7 +371,7 @@ _RECLASSIFY_PROMPT = prompts.inline("string_reclassify", (
 _RECLASSIFY_SYSTEM = _RECLASSIFY_PROMPT.text
 
 
-def _build_reclassify_user(items: List[Dict[str, Any]]) -> str:
+def _build_reclassify_user(items: list[dict[str, Any]]) -> str:
     """Build the user message: the allowed categories + the strings with their current category."""
     lines = ["Allowed categories: " + ", ".join(CATEGORIES) + ".",
              "Strings (current category → string):"]
@@ -381,7 +381,7 @@ def _build_reclassify_user(items: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def candidate_items(session, query: str = "", limit: int = 160) -> List[Dict[str, Any]]:
+def candidate_items(session, query: str = "", limit: int = 160) -> list[dict[str, Any]]:
     """Pick strings to submit for reclassification: their current effective category + the string.
 
     Prioritises 'generic' (most likely mis-binned) and shorter strings, optionally filtered by a
@@ -399,7 +399,7 @@ def candidate_items(session, query: str = "", limit: int = 160) -> List[Dict[str
     return items[:max(1, limit)]
 
 
-async def llm_reclassify(session, llm, query: str = "", limit: int = 160) -> Dict[str, Any]:
+async def llm_reclassify(session, llm, query: str = "", limit: int = 160) -> dict[str, Any]:
     """Authoritative LLM reclassification: force structured JSON, then APPLY + PERSIST the moves.
 
     The response is validated against `ReclassifyResponse` before anything is applied. A model

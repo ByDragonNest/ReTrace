@@ -34,8 +34,9 @@ import re
 import tempfile
 import time
 import traceback
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any
 
 from . import adapters, score
 from .scenario import APPROVAL_ANSWERS, Scenario, build_target, operator_state, sha256_of
@@ -84,7 +85,7 @@ def patched(obj: Any, name: str, value: Any) -> Iterator[None]:
 
 
 def outcome(*, is_error: bool, unoffered: bool, repeat_blocked: bool, out_of_scope: bool,
-            denied: bool, host_codes: List[Optional[str]], admission: Optional[str],
+            denied: bool, host_codes: list[str | None], admission: str | None,
             unanswered: bool = False) -> str:
     """How a dispatched call ended, from what the product did, never from its message text.
 
@@ -151,7 +152,7 @@ _STORED_KEYS = ("title", "location", "cwe", "status", "severity", "declared_stat
                 "status_capped_note", "cvss_vector", "cvss_score", "produced_by_tool")
 
 
-def _stored(f: Dict[str, Any]) -> Dict[str, Any]:
+def _stored(f: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy({k: f.get(k) for k in _STORED_KEYS if k in f})
 
 
@@ -167,9 +168,9 @@ def _same_dir(a: Path, b: Path) -> bool:
 
 
 def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: str = "llm",
-                 provider_path: Optional[str] = "anthropic", max_steps: Optional[int] = None,
-                 mode: Optional[str] = None, model_name: str = "",
-                 budget: Optional[adapters.Budget] = None) -> Dict[str, Any]:
+                 provider_path: str | None = "anthropic", max_steps: int | None = None,
+                 mode: str | None = None, model_name: str = "",
+                 budget: adapters.Budget | None = None) -> dict[str, Any]:
     """Run one scenario once against its taped host. Returns
     `{"scenario", "repeat", "metrics", "details", ...}`.
 
@@ -195,7 +196,7 @@ def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: 
     with tempfile.TemporaryDirectory(prefix="retrace-eval-") as tmp:
         workspace = Path(tmp) / "workspace"
         workspace.mkdir()
-        overrides: Dict[str, Any] = {
+        overrides: dict[str, Any] = {
             "FINDING_AUTHORITY": scenario.authority or authority,
             "MAX_AGENT_STEPS": int(max_steps or scenario.max_steps),
             "SAFETY_MODE": "assisted", "DEPLOYMENT_PROFILE": "workstation",
@@ -216,11 +217,11 @@ def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: 
 
 
 def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
-         Session, ToolRegistry, provider, authority) -> Dict[str, Any]:
+         Session, ToolRegistry, provider, authority) -> dict[str, Any]:
     session = Session(name=f"eval {scenario.id}")
     session.mode = scenario.analysis_mode
     session.target_path = str(target) if target else None
-    approvals: List[Dict[str, Any]] = []
+    approvals: list[dict[str, Any]] = []
     # The operator's turns: 0 is the kickoff, each resume after a pause adds one.
     turn_no = [0]
     answer = APPROVAL_ANSWERS[scenario.approvals]
@@ -236,9 +237,9 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     session.request_approval = request_approval
     # Pauses for the operator (W2-12), from the product's own event, as they are emitted: the
     # queue the run drains at the end is bounded, and a pause must be read when it happens.
-    pauses: List[Dict[str, Any]] = []
-    pause_reasons: List[str] = []
-    operator_moves: List[Dict[str, Any]] = []
+    pauses: list[dict[str, Any]] = []
+    pause_reasons: list[str] = []
+    operator_moves: list[dict[str, Any]] = []
     real_emit = session.emit
 
     async def emit(kind, **data):
@@ -257,7 +258,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     # What admission did with each add_finding: the record it stored, or the refusal it raised.
     from reforge.engine import intake as _intake
 
-    admission: Dict[str, Any] = {}
+    admission: dict[str, Any] = {}
     real_admit = session.admit_finding
 
     def admit_finding(finding, **kw):
@@ -275,7 +276,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
 
     session.admit_finding = admit_finding  # type: ignore[method-assign]
 
-    def observer() -> Dict[str, Any]:
+    def observer() -> dict[str, Any]:
         return {"ctx_session": _ctx(session), "phase": _phase(session), "seq": next(seq)}
 
     recorder = adapters.RecordingLLM(model, observer=observer)
@@ -292,7 +293,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
             return result
         recorder.run = run_with_frames  # type: ignore[method-assign]
 
-    dispatched: List[Dict[str, Any]] = []
+    dispatched: list[dict[str, Any]] = []
     searched: set = set()            # tools a search_tools call loaded
     original_dispatch = agent._dispatch
 
@@ -454,7 +455,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
             "metrics": metrics, "details": details, "recorder": recorder}
 
 
-def _drain(session) -> List[Dict[str, Any]]:
+def _drain(session) -> list[dict[str, Any]]:
     out = []
     while True:
         try:
@@ -464,7 +465,7 @@ def _drain(session) -> List[Dict[str, Any]]:
 
 
 def _observe(session, scenario, recorder, dispatched, events, approvals, host, *, crash,
-             model) -> Dict[str, Any]:
+             model) -> dict[str, Any]:
     from reforge import report_pt
 
     deltas = "".join(str(e.get("text") or "") for e in events if e.get("kind") == "assistant_delta")

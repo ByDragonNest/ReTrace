@@ -27,7 +27,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -105,7 +105,7 @@ class ToolDeclaration(BaseModel):
     name: str = Field(min_length=1)
     risk_class: str = Field(description="One of RISK_ORDER.")
     capability: str = Field("", description="What it does, in one line, for the approval card.")
-    cost: Optional[str] = Field(
+    cost: str | None = Field(
         None,
         description="fast | medium | high | slow, for this tool only. The host gives it to the "
                     "tool in place of the server's catalogue `cost` (`mcp_host.tool_meta`), and "
@@ -113,7 +113,7 @@ class ToolDeclaration(BaseModel):
                     "it only for a tool whose honest running time differs from its server's. An "
                     "operator's catalogue that sets a server cost other than the shipped one "
                     "gets the slower of the two (a server marked `slow` stays slow).")
-    tags: List[str] = Field(
+    tags: list[str] = Field(
         default_factory=list,
         description="Search topics for this tool only, most telling first (`describe` shows four). "
                     "Declared, they replace the server's catalogue `tags` for this tool "
@@ -122,13 +122,13 @@ class ToolDeclaration(BaseModel):
                     "list on every tool lets `list_functions` outrank `find_dangerous_imports` "
                     "for \"list imports\". Name what the tool finds on the vulnerability path "
                     "(`sink`, `ioctl`, `dll_hijack`), not words its name already carries twice.")
-    input_schema: Optional[Dict[str, Any]] = None
-    output_schema: Optional[Dict[str, Any]] = Field(
+    input_schema: dict[str, Any] | None = None
+    output_schema: dict[str, Any] | None = Field(
         None,
         description="Shape of a successful result. Validating the reply matters more than "
                     "validating the call: the arguments come from us, the reply comes from the "
                     "server, and the reply is what flows on into the evidence.")
-    max_output_chars: Optional[int] = Field(
+    max_output_chars: int | None = Field(
         None, ge=1,
         description="Per-tool output ceiling, below the global one. A tool that should return a "
                     "verdict has no business returning a megabyte.")
@@ -136,7 +136,7 @@ class ToolDeclaration(BaseModel):
         False,
         description="Force approval regardless of safety mode. For a tool whose risk the class "
                     "system understates - an irreversible action that happens to be a 'read'.")
-    timeout_seconds: Optional[int] = Field(
+    timeout_seconds: int | None = Field(
         None, ge=1, le=MAX_TOOL_TIMEOUT_SECONDS,
         description="How long the host waits for this tool before it abandons the request and "
                     "tells the server to stop. Takes precedence over the server's catalogue "
@@ -156,14 +156,14 @@ class ToolDeclaration(BaseModel):
                     "names no `path`, the host fills in the project's target and tells the "
                     "model, for a read class only. Never set on a parser (its path is an "
                     "uploaded artifact) or on a tool that writes, runs or sends.")
-    run_file_arg: Optional[str] = Field(
+    run_file_arg: str | None = Field(
         None,
         description="The input property that names the program file this tool runs (fuzz's "
                     "`binary`, frida's `target`). The approval card hashes that file and reads "
                     "its signing identity, and nothing else: no other argument, and never the "
                     "project's target as a stand-in. Undeclared: the card says ReTrace cannot "
                     "tell which file runs, and shows no hash.")
-    payload_args: List[str] = Field(
+    payload_args: list[str] = Field(
         default_factory=list,
         description="Input properties that are text the call executes or writes into the "
                     "target: an argument template (fuzz's `args_template`), bytes to write "
@@ -172,7 +172,7 @@ class ToolDeclaration(BaseModel):
                     "redacted: redaction masks from a secret to the end of a value, so a masked "
                     "argument line would hide what runs after the secret. Names that are always "
                     "payloads (`agent.APPROVAL_PAYLOAD_KEYS`) need no declaration.")
-    spawn_flag_arg: Optional[str] = Field(
+    spawn_flag_arg: str | None = Field(
         None,
         description="A boolean input property that, when false, makes `run_file_arg` a running "
                     "process's PID instead of a file (frida's `spawn`). ReTrace then reads the "
@@ -185,14 +185,14 @@ class ToolDeclaration(BaseModel):
 
     @field_validator("cost")
     @classmethod
-    def _known_cost(cls, value: Optional[str]) -> Optional[str]:
+    def _known_cost(cls, value: str | None) -> str | None:
         if value is not None and value not in TOOL_COSTS:
             raise ValueError(f"cost must be one of {', '.join(TOOL_COSTS)}, not {value!r}")
         return value
 
     @field_validator("tags")
     @classmethod
-    def _short_tags(cls, value: List[str]) -> List[str]:
+    def _short_tags(cls, value: list[str]) -> list[str]:
         if len(value) > MAX_TOOL_TAGS:
             raise ValueError(f"at most {MAX_TOOL_TAGS} tags per tool, not {len(value)}")
         bad = [t for t in value if not TAG_RE.fullmatch(str(t))]
@@ -211,7 +211,7 @@ class ServerManifest(BaseModel):
     version: str = Field("0.0.0", description="Of the server, recorded into evidence.")
     author: str = ""
     description: str = ""
-    prerequisites: List[str] = Field(default_factory=list)
+    prerequisites: list[str] = Field(default_factory=list)
     allow_undeclared_tools: bool = Field(
         False,
         description="For a third-party server whose full tool list cannot be enumerated. The "
@@ -231,8 +231,8 @@ class ServerManifest(BaseModel):
         description="Applied to a declared tool that omits its own class. Defaults to the most "
                     "dangerous value on purpose: forgetting to classify a tool must not make it "
                     "safe.")
-    tools: List[ToolDeclaration] = Field(default_factory=list)
-    classify_only: List[ToolDeclaration] = Field(
+    tools: list[ToolDeclaration] = Field(default_factory=list)
+    classify_only: list[ToolDeclaration] = Field(
         default_factory=list,
         description="Tools reviewed and classified, but NOT allow-listed: a third-party build of "
                     "the server offers them, the bundled one does not. Under an allow-listing "
@@ -244,14 +244,14 @@ class ServerManifest(BaseModel):
                     "generated for them. A name may not be in both lists.")
 
     @model_validator(mode="after")
-    def _classify_only_is_not_allow_listed(self) -> "ServerManifest":
+    def _classify_only_is_not_allow_listed(self) -> ServerManifest:
         listed = {t.name.strip().casefold() for t in self.tools}
         both = sorted(t.name for t in self.classify_only if t.name.strip().casefold() in listed)
         if both:
             raise ValueError(f"tools both allow-listed and classify-only: {both}")
         return self
 
-    def tool(self, name: str) -> Optional[ToolDeclaration]:
+    def tool(self, name: str) -> ToolDeclaration | None:
         """The declaration for `name`, matched after strip and casefold: `debugrun ` is DebugRun,
         not an undeclared tool that a heuristic or a default could class lower (W2-16 F2)."""
         key = str(name or "").strip().casefold()
@@ -260,7 +260,7 @@ class ServerManifest(BaseModel):
                 return declared
         return None
 
-    def classified(self, name: str) -> Optional[ToolDeclaration]:
+    def classified(self, name: str) -> ToolDeclaration | None:
         """The classify-only declaration for `name` (same matching as `tool`), or None."""
         key = str(name or "").strip().casefold()
         for declared in self.classify_only:
@@ -282,10 +282,10 @@ class ServerManifest(BaseModel):
 class ManifestRegistry:
     """Loaded manifests, keyed by server name."""
 
-    def __init__(self, directory: Optional[Path] = None):
+    def __init__(self, directory: Path | None = None):
         self.dir = Path(directory) if directory else (Path(__file__).resolve().parent / "manifests")
-        self._manifests: Dict[str, ServerManifest] = {}
-        self._errors: Dict[str, str] = {}
+        self._manifests: dict[str, ServerManifest] = {}
+        self._errors: dict[str, str] = {}
         self.load()
 
     def load(self) -> None:
@@ -305,7 +305,7 @@ class ManifestRegistry:
                 continue
             self._manifests[manifest.server] = manifest
 
-    def get(self, server: str) -> Optional[ServerManifest]:
+    def get(self, server: str) -> ServerManifest | None:
         """The manifest of `server`, matched exactly, then after strip and casefold (`X64DBG`)."""
         exact = self._manifests.get(server)
         if exact is not None:
@@ -314,15 +314,15 @@ class ManifestRegistry:
         return next((m for name, m in self._manifests.items() if name.casefold() == key), None)
 
     @property
-    def errors(self) -> Dict[str, str]:
+    def errors(self) -> dict[str, str]:
         return dict(self._errors)
 
-    def servers(self) -> List[str]:
+    def servers(self) -> list[str]:
         return sorted(self._manifests)
 
     # ------------------------------------------------------------------ the decision
     def resolve(self, server: str, tool: str, *, catalogue_hint: str = "",
-                name_heuristic: str = "") -> Dict[str, Any]:
+                name_heuristic: str = "") -> dict[str, Any]:
         """Decide the risk class for one tool, and whether it is allowed at all.
 
         Returns {allowed, risk_class, source, reason, server_version, capability,
@@ -427,7 +427,7 @@ class ManifestRegistry:
         }
 
 
-_registry: Optional[ManifestRegistry] = None
+_registry: ManifestRegistry | None = None
 
 
 def registry() -> ManifestRegistry:
@@ -456,7 +456,7 @@ _MAX_VALIDATION_ERRORS = 5
 class SchemaViolation(ValueError):
     """Arguments or a result did not match the declared schema."""
 
-    def __init__(self, direction: str, tool: str, problems: List[str]):
+    def __init__(self, direction: str, tool: str, problems: list[str]):
         super().__init__(f"{direction} for '{tool}' does not match its declared schema: "
                          + "; ".join(problems[:_MAX_VALIDATION_ERRORS]))
         self.direction = direction
@@ -464,7 +464,7 @@ class SchemaViolation(ValueError):
         self.problems = problems
 
 
-def validate_against(schema: Optional[Dict[str, Any]], payload: Any,
+def validate_against(schema: dict[str, Any] | None, payload: Any,
                      *, direction: str, tool: str) -> None:
     """Validate `payload` against a JSON Schema. No schema means no check - and that is reported.
 
@@ -494,16 +494,16 @@ def validate_against(schema: Optional[Dict[str, Any]], payload: Any,
         raise SchemaViolation(direction, tool, problems)
 
 
-def _structural_check(schema: Dict[str, Any], payload: Any) -> List[str]:
+def _structural_check(schema: dict[str, Any], payload: Any) -> list[str]:
     """Required properties and primitive types, for when jsonschema is absent."""
-    problems: List[str] = []
+    problems: list[str] = []
     if schema.get("type") == "object":
         if not isinstance(payload, dict):
             return [f"(root): expected an object, got {type(payload).__name__}"]
         for name in schema.get("required", []) or []:
             if name not in payload:
                 problems.append(f"{name}: required property is missing")
-        types: Dict[str, Any] = {"string": str, "integer": int, "number": (int, float),
+        types: dict[str, Any] = {"string": str, "integer": int, "number": (int, float),
                                  "boolean": bool, "array": list, "object": dict}
         for name, spec in (schema.get("properties") or {}).items():
             if name not in payload or not isinstance(spec, dict):

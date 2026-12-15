@@ -43,6 +43,7 @@ def test_the_probe_is_cached_between_status_polls(local_on_a_closed_port, monkey
 
 def test_status_endpoint_carries_reachability(local_on_a_closed_port):
     from fastapi.testclient import TestClient
+
     from reforge import server as s
     with TestClient(s.app) as c:
         c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
@@ -106,6 +107,7 @@ def test_status_reports_a_reachable_server_without_the_model(local_on_a_closed_p
     monkeypatch.setattr(llm, "provider_problem", lambda: "")
     monkeypatch.setattr(llm, "_probe_url", lambda url, timeout: (True, "model 'qwen-test:1b' is not on the server (available: none). Pull it with `ollama pull qwen-test:1b` or set `local_model` to one of the available ones."))
     from fastapi.testclient import TestClient
+
     from reforge import server as s
     with TestClient(s.app) as c:
         c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
@@ -131,6 +133,7 @@ def test_a_no_llm_stand_in_reports_its_reason_through_status(local_on_a_closed_p
     monkeypatch.setattr(llm, "get_llm", lambda provider=None: llm.NoLLM(reason="No module named 'openai'", provider="local"))
     monkeypatch.setattr(llm, "_probe_url", lambda url, timeout: (True, ""))
     from fastapi.testclient import TestClient
+
     from reforge import server as s
     with TestClient(s.app) as c:
         c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})

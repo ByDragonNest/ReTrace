@@ -6,7 +6,7 @@ cookie and no DEP/ASLR. Produces a mitigations table + CWE findings for the gaps
 """
 import re
 import struct
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # PE DllCharacteristics bits
 _DYNAMICBASE = 0x0040      # ASLR
@@ -77,27 +77,27 @@ _METADATA_SIGNATURE = b"BSJB"
 _NATIVE_CODE_MITIGATIONS = ("Stack canary (/GS)", "Control Flow Guard", "SafeSEH")
 
 
-def _at(offset: Optional[int]) -> str:
+def _at(offset: int | None) -> str:
     """` at file offset 0x..`, or nothing when the offset is not known. Never `@ 0x..`: a
     location ending in `@ <address>` reads as a call site (`leads.callsite_of`)."""
     return f" at file offset 0x{offset:X}" if offset is not None else ""
 
 
-def _field_offset(structure, field: str) -> Optional[int]:
+def _field_offset(structure, field: str) -> int | None:
     try:
         return structure.get_field_absolute_offset(field)
     except Exception:  # noqa: BLE001 - a structure pefile could not place
         return None
 
 
-def _struct_offset(structure) -> Optional[int]:
+def _struct_offset(structure) -> int | None:
     try:
         return structure.get_file_offset()
     except Exception:  # noqa: BLE001
         return None
 
 
-def clr_header(pe) -> Optional[Dict[str, Any]]:
+def clr_header(pe) -> dict[str, Any] | None:
     """The CLR header of a .NET image, or None: {rva, offset, flags, il_only}.
 
     Read by hand from the COM descriptor directory (not through pefile's .NET parser) and only
@@ -131,7 +131,7 @@ def clr_header(pe) -> Optional[Dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------
-def _audit_pe(data: bytes) -> Dict[str, Any]:
+def _audit_pe(data: bytes) -> dict[str, Any]:
     import pefile
     pe = pefile.PE(data=data, fast_load=True)
     pe.parse_data_directories(directories=[
@@ -174,7 +174,7 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
     # A mixed-mode (C++/CLI) assembly does not set the flag and is audited like any native image.
     clr = clr_header(pe)
     il_only = bool(clr and clr["il_only"])
-    not_applicable: List[Dict[str, str]] = []
+    not_applicable: list[dict[str, str]] = []
 
     # Where each verdict was read, for the evidence of a gap: the field, its value, its offset.
     dc_off = _field_offset(pe.OPTIONAL_HEADER, "DllCharacteristics")
@@ -290,7 +290,7 @@ _PT_GNU_STACK = 0x6474E551
 _PT_GNU_RELRO = 0x6474E552
 
 
-def _audit_elf(data: bytes) -> Dict[str, Any]:
+def _audit_elf(data: bytes) -> dict[str, Any]:
     # EI_CLASS and EI_DATA decide every later read. Anything but 1 or 2 is not an ELF this audit
     # can read: it used to be taken as 32-bit big-endian and audited anyway (while `elf_arch`
     # already said "unknown"), producing mitigation findings from bytes read in the wrong layout.
@@ -353,7 +353,7 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
                     struct.unpack_from(en + "I", data, off + 4)[0],
                     struct.unpack_from(en + "I", data, off + 16)[0])
                 cut = cut or p_off + p_filesz > len(data)
-    coverage_gaps: List[str] = []
+    coverage_gaps: list[str] = []
     if not table_whole:
         coverage_gaps.append(
             f"The program-header table (e_phoff 0x{e_phoff:x}, {e_phnum} entries of "
@@ -441,7 +441,7 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
-def audit(path: str) -> Dict[str, Any]:
+def audit(path: str) -> dict[str, Any]:
     try:
         with open(path, "rb") as fh:
             data = fh.read()
@@ -460,7 +460,7 @@ def audit(path: str) -> Dict[str, Any]:
     return res
 
 
-def render(res: Dict[str, Any]) -> str:
+def render(res: dict[str, Any]) -> str:
     if "error" in res:
         return f"Hardening audit: {res['error']}"
     p = res["profile"]
@@ -550,7 +550,7 @@ _ORIGIN_COMPONENT = "/ORIGIN"
 _MAX_DEPTH_CHECKED = 64
 
 
-def _walk(path: str, stack: List[str]) -> int:
+def _walk(path: str, stack: list[str]) -> int:
     """Push the components of `path` onto `stack`, resolved lexically: '' and '.' skipped, '..'
     pops but never above '/', and a leading '//' is '/' as Linux reads it (posixpath.normpath
     keeps `//tmp`). Symbolic links are not known. Returns the shortest the stack became."""
@@ -567,7 +567,7 @@ def _walk(path: str, stack: List[str]) -> int:
     return low
 
 
-def _root_of(stack: List[str]) -> str:
+def _root_of(stack: list[str]) -> str:
     """The world-writable directory the resolved path `stack` is, or lies under, or ""."""
     for candidate in WORLD_WRITABLE_DIRS:
         parts = candidate.strip("/").split("/")
@@ -605,7 +605,7 @@ def _world_writable_root(element: str) -> str:
     depth."""
     first = _ORIGIN_DST.search(element)
     fixed = element if first is None else element[:first.start()]
-    stack: List[str] = []
+    stack: list[str] = []
     _walk(fixed, stack)
     root = _root_of(stack)
     if not root or first is None:
@@ -679,7 +679,7 @@ def _search_path_element(element: str) -> str:
     return why
 
 
-def elf_search_paths(data: bytes) -> Dict[str, Any]:
+def elf_search_paths(data: bytes) -> dict[str, Any]:
     """DT_RPATH and DT_RUNPATH of an ELF image, read through PT_DYNAMIC and DT_STRTAB.
 
     Returns {entries: [{tag, value, offset, string_offset, unsafe, more_unsafe}], effective,
@@ -689,7 +689,7 @@ def elf_search_paths(data: bytes) -> Dict[str, Any]:
     then ignores DT_RPATH), else DT_RPATH. At most MAX_ELEMENTS elements are classified and
     MAX_UNSAFE_LISTED unsafe ones listed (`more_unsafe` counts the rest). Every read is bounded
     by the file; a table that cannot be read is a coverage gap, never a finding."""
-    out: Dict[str, Any] = {"entries": [], "effective": "", "unsafe": [], "coverage_gap": ""}
+    out: dict[str, Any] = {"entries": [], "effective": "", "unsafe": [], "coverage_gap": ""}
     if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
         return out
     is64, en = data[4] == 2, "<" if data[5] == 1 else ">"
@@ -704,7 +704,7 @@ def elf_search_paths(data: bytes) -> Dict[str, Any]:
     entry = 56 if is64 else 32
     if e_phentsize < entry or e_phnum >= 0xFFFF:
         return out
-    loads: List[tuple] = []
+    loads: list[tuple] = []
     dynamic = None
     for i in range(min(e_phnum, _MAX_PHDRS)):
         off = e_phoff + i * e_phentsize
@@ -724,7 +724,7 @@ def elf_search_paths(data: bytes) -> Dict[str, Any]:
     dsize = 16 if is64 else 8
     fmt = en + ("qQ" if is64 else "iI")
     strtab = strsz = None
-    last: Dict[str, tuple] = {}                       # tag -> (string index, entry offset)
+    last: dict[str, tuple] = {}                       # tag -> (string index, entry offset)
     start, size = dynamic
     for n in range(min(size // dsize, _MAX_DYN_ENTRIES)):
         off = start + n * dsize
@@ -798,7 +798,7 @@ def elf_search_paths(data: bytes) -> Dict[str, Any]:
     return out
 
 
-def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
+def search_path_findings(res: dict[str, Any]) -> list[dict[str, Any]]:
     """One HYPOTHESIS (CWE-426) when the effective RPATH/RUNPATH has an unsafe element."""
     if not res.get("unsafe"):
         return []
@@ -869,7 +869,7 @@ def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
     }]
 
 
-def render_search_paths(res: Dict[str, Any]) -> str:
+def render_search_paths(res: dict[str, Any]) -> str:
     """The library-search-path section of the static report (ELF with RPATH/RUNPATH only)."""
     L = ["## Library search path (ELF)", ""]
     for e in res.get("entries") or []:

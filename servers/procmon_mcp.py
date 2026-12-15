@@ -26,7 +26,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict, defaultdict
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
@@ -86,7 +86,7 @@ CAP = 12000
 #: Loaded traces by id, least recently used first. Each keeps up to `max_events` events, so the
 #: count is bounded too: the oldest is dropped, and a query for it says to load it again.
 MAX_TRACES = 4
-_TRACES: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_TRACES: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _TRACES_LOCK = threading.Lock()          # loads run in worker threads, queries on the loop
 #: Longest value kept per event field. A field is attacker-controlled text from the export.
 MAX_FIELD_CHARS = 2048
@@ -103,7 +103,7 @@ def _trace_id(path: str, process_name: str, max_events: int) -> str:
     return "pm-" + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()[:12]
 
 
-def _trace(trace_id: str) -> Dict[str, Any]:
+def _trace(trace_id: str) -> dict[str, Any]:
     """The loaded trace `trace_id` names, or a ToolError that says how to get one."""
     wanted = (trace_id or "").strip()
     if not wanted:
@@ -121,7 +121,7 @@ def _trace(trace_id: str) -> Dict[str, Any]:
     return trace
 
 
-def _events(trace_id: str) -> List[Dict[str, str]]:
+def _events(trace_id: str) -> list[dict[str, str]]:
     return _trace(trace_id)["events"]
 
 _FIELDS = [
@@ -156,7 +156,7 @@ def _txt(elem: ET.Element, tag: str) -> str:
     return (v or "").strip()
 
 
-def _event_to_dict(elem: ET.Element) -> Dict[str, str]:
+def _event_to_dict(elem: ET.Element) -> dict[str, str]:
     out = {}
     for k in _FIELDS:
         value = _txt(elem, k)
@@ -212,7 +212,7 @@ def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str
     trace_id = _trace_id(path, process_name, max_events)
     deadline = time.monotonic() + LOAD_BUDGET
     out_of_time = False
-    events: List[Dict[str, str]] = []
+    events: list[dict[str, str]] = []
     ops: Counter[str] = Counter()
     results: Counter[str] = Counter()
     procs: Counter[str] = Counter()
@@ -426,8 +426,8 @@ def procmon_dll_hijack_candidates(trace_id: str = "", process_name: str = "",
     `trace_id` comes from procmon_load_xml."""
     evs = [e for e in _events(trace_id) if _match(e.get("Process_Name", ""), process_name)]
 
-    missing: Dict[str, List[str]] = {}
-    loaded: Dict[str, str] = {}
+    missing: dict[str, list[str]] = {}
+    loaded: dict[str, str] = {}
     for e in evs:
         path = e.get("Path", "") or ""
         low = path.lower()
@@ -540,7 +540,7 @@ def procmon_toctou_candidates(trace_id: str = "", process_name: str = "", limit:
     `trace_id` comes from procmon_load_xml."""
     evs = [e for e in _events(trace_id) if _match(e.get("Process_Name", ""), process_name)]
 
-    seq: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+    seq: dict[str, list[tuple[int, str]]] = defaultdict(list)
     for idx, e in enumerate(evs):
         path = e.get("Path", "") or ""
         op = (e.get("Operation", "") or "")
