@@ -574,20 +574,24 @@ move.
 listing a bounded lstrcpynA call) and one model finding: a HIGH HYPOTHESIS at the CreateProcessA
 call site, citing only the xref answer. `review.run_ledger` scores `engine.ledger` on it:
 
-- *the engine's own outcome* (gated at zero mismatches), ten cases: the HIGH static-only lead
-  needs a runtime check; the wsprintfA CALL in a host disassembly and the decompiled lstrcpyA
-  call are open call sites; the lstrcpynA call is not applicable (it takes the destination size
-  and always terminates); the data reference to CreateFileA makes no entry at all;
-- *a model's refutation* (gated at zero errors), five cases: the real run's "dead import" of the
-  located exec call, "imported but never used" of the disassembly's CALL and "no xrefs to
-  lstrcpyA" of the decompiled call are refused, because the stored call sites contradict them;
-  a refutation on analysis of the call ("constant absolute path") and "never called" said of the
-  caller are kept.
+- *the engine's own outcome* (gated at zero mismatches), thirteen cases: the HIGH static-only
+  lead needs a runtime check; the wsprintfA CALL in a host disassembly and the decompiled
+  lstrcpyA call are open call sites; the lstrcpynA call is open too (a bounded API whose size
+  argument the engine does not check, so it does not call it not applicable); the data
+  reference to CreateFileA makes no entry at all;
+- *a model's refutation or not_applicable* (gated at zero errors), eight cases. Refused: the
+  real run's "dead import" of the located exec call, "imported but never used" of the
+  disassembly's CALL and "no xrefs to lstrcpyA" of the decompiled call (the stored call sites
+  contradict them); a refutation on analysis while the call site's HIGH finding is not itself
+  rejected; a not_applicable citing no record; a refutation citing a record that does not show
+  the call site (the CreateFileA answer for the lstrcpynA call). Kept: "never called" said of
+  the caller, and a not_applicable on analysis of the lstrcpynA call citing its xref answer.
 
 Neither count may fall below the baseline. The keys were added to `baseline.json["review"]`
-(`ledger_cases` 10, `ledger_mismatches` 0, `ledger_refusal_cases` 5, `ledger_refusal_errors`
+(`ledger_cases` 13, `ledger_mismatches` 0, `ledger_refusal_cases` 8, `ledger_refusal_errors`
 0); no other baseline value moved. There was no ledger before batch 22, so there is no earlier
-figure to compare.
+figure to compare. Each proof rule is measured: without the stored-call-site check two cases
+fail, without the "shows the call site" check one, without the HIGH-finding rule one.
 
 ## Adding a fixture
 

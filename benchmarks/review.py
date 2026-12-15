@@ -21,9 +21,10 @@ Reported:
   shows the copy was reached, not that it overflowed; a bounded memcpy binds too): gated, no
   lifted finding reviewed CONFIRMED;
 * **the call-site ledger** (batch 22, `run_ledger`) - the engine's own outcome of each entry
-  (needs a runtime check, open, not applicable, no entry for a data reference) and a model's
-  refutation refused exactly when the stored call sites contradict it: gated at zero mismatches
-  and zero refusal errors.
+  (needs a runtime check, open, no entry for a data reference) and a model's refutation or
+  not_applicable refused exactly when it lacks ReTrace's proof (stored call sites contradict
+  it, no cited record shows the call site, the entry's HIGH finding is not rejected): gated at
+  zero mismatches and zero refusal errors.
 
 Ground truth is written from the synthetic binaries' known layout (`synth.build_pe`: image base
 0x140000000, `.text` at RVA 0x1000 for the code bytes, `.rdata` at RVA 0x2000, `.idata` after;
@@ -634,13 +635,16 @@ class LedgerCase:
 
     `site`: (canonical sink, call-site address, or the calling function for a decompiled call).
     `outcome`: the engine's own outcome, or None when the ledger must hold NO entry there.
-    `refute`: a model's refutation recorded on the entry (reason, cited ids), and `refused`
-    whether `ledger.record` must refuse it (the project's stored call sites contradict it)."""
+    `refute`: a model's refutation recorded on the entry (reason, cited ids), as `as_outcome`
+    (`refuted` or `not_applicable`), and `refused` whether `ledger.record` must refuse it (the
+    project's stored call sites contradict it, the cited records do not show the call site, or
+    the entry's HIGH finding is not itself rejected)."""
     name: str
     site: tuple[str, str]
     outcome: str | None
     refute: tuple[str, tuple[str, ...]] | None = None
     refused: bool | None = None
+    as_outcome: str = "refuted"
 
 
 #: The launcher's records plus a bounded lstrcpynA call (E-0205).
@@ -665,8 +669,8 @@ def ledger_cases() -> list[LedgerCase]:
                    ("wsprintf", "0x1400010c6"), "open"),
         LedgerCase("a decompiled lstrcpyA call is an open call site of its function",
                    ("lstrcpy", "FUN_140001100"), "open"),
-        LedgerCase("a bounded lstrcpynA call is not applicable", ("lstrcpyn", "0x140001210"),
-                   "not_applicable"),
+        LedgerCase("a bounded lstrcpynA call stays open (its size argument is not checked)",
+                   ("lstrcpyn", "0x140001210"), "open"),
         LedgerCase("a data reference to CreateFileA is no call site", ("createfile",
                                                                        "0x1400010a0"), None),
         # -- a model's refutation, checked against the stored call sites
@@ -679,10 +683,20 @@ def ledger_cases() -> list[LedgerCase]:
         LedgerCase("refused: 'no xrefs to lstrcpyA' of a decompiled call",
                    ("lstrcpy", "FUN_140001100"), "open",
                    ("There are no xrefs to lstrcpyA.", ("E-0204",)), True),
-        LedgerCase("kept: refuted on analysis of the call site",
+        LedgerCase("refused: refuted on analysis while the call site's HIGH finding stands",
                    ("createprocess", "0x140001040"), "needs_runtime",
                    ("The command line is a constant absolute path; no input reaches it.",
-                    ("E-0201",)), False),
+                    ("E-0201",)), True),
+        LedgerCase("refused: not_applicable citing no record",
+                   ("lstrcpyn", "0x140001210"), "open",
+                   ("The count is the destination size.", ()), True, "not_applicable"),
+        LedgerCase("refused: refuted citing a record that does not show the call site",
+                   ("lstrcpyn", "0x140001210"), "open",
+                   ("The count is the destination size.", ("E-0202",)), True),
+        LedgerCase("kept: not_applicable on analysis of a bounded call, citing its xref",
+                   ("lstrcpyn", "0x140001210"), "open",
+                   ("The count is the destination size: 260 for a 260-byte buffer.",
+                    ("E-0205",)), False, "not_applicable"),
         LedgerCase("kept: 'never called' said of the caller, not of the import",
                    ("wsprintf", "0x1400010c6"), "open",
                    ("FUN_1400010c0 is never called, so the format is unreachable.",
@@ -733,7 +747,7 @@ def run_ledger(directory: Path) -> dict[str, Any]:
         refusal_cases += 1
         reason, refs = case.refute
         try:
-            ledger.record(project, found[0]["id"], "refuted", reason=reason,
+            ledger.record(project, found[0]["id"], case.as_outcome, reason=reason,
                           evidence_refs=list(refs), origin="llm")
             refused = False
         except ledger.OutcomeRejected:

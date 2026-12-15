@@ -17,9 +17,12 @@ Entries are computed from ReTrace's own data, never from a model's claim:
   CRITICAL pending lead of `session.leads`;
 * the **findings** decide the engine's own outcome of the entry they cover.
 
-Each entry's id is `C-` and 8 hex digits of a SHA-256 over (canonical sink or the lead's own
-anchor, address or function): the same data gives the same id after a reload, and a finding
-whose location names a call site the xref job locates later keeps the id the call site gets.
+Each entry's id is `C-` and 8 hex digits of a SHA-256 over what the entry is: a call site's
+canonical sink and address (or calling function), a finding's first id (`intake.first_id`, kept
+by every update, content-derived: the same on a replay), a pending lead's id and address. The
+same data gives the same id after a reload and on a replay; two entries never share one (twins
+are told apart by their content, never by their position). An outcome recorded on a lead
+carries over to the call site its finding is linked to later (`_aliases`).
 
 The engine's own outcome (`decided_by` "engine", or None for `open`):
 
@@ -27,15 +30,19 @@ The engine's own outcome (`decided_by` "engine", or None for `open`):
   engine holds open, `rejection.FIELD`) is `refuted`, a HIGH/CRITICAL finding with static
   evidence only is `needs_runtime`; `decided_by` names who decided the finding's status (an
   analyst, the model, or the engine for an analyzer's);
-* a call site no finding covers whose sink is a bounded copy (`BOUNDED_COPY`: the API takes the
-  destination size and always terminates; antifp's overflow rule does not fire on it either) is
-  `not_applicable`;
-* everything else is `open`.
+* everything else is `open` (a bounded copy API, `BOUNDED_COPY`, says so in its reason: its
+  size argument is not checked, so the engine does not call it not applicable).
 
-A recorded outcome (`record`, persisted in `session.ledger_outcomes`) replaces the engine's,
-with two exceptions: an analyst's decision (recorded, or an analyst's decision on the finding)
-is never replaced by the model's, and a runtime confirmation of the finding settles an entry the
-model left `open` or `needs_runtime`.
+A recorded outcome (`record`, persisted in `session.ledger_outcomes`) replaces the engine's. An
+analyst's wins over everything (until the analyst decides the finding again). The model's
+counts only while nothing it was based on changed: never over a runtime confirmation
+(`confirmed`), an analyst's decision or review of the finding, and not once the finding's
+status, severity or `updated_at` moved after it was recorded (`finding_state`). The model
+settles a queued entry only with ReTrace's own proof (`record`): `refuted` and
+`not_applicable` cite a host record that shows the call site and that no stored call site
+contradicts, and on a HIGH/CRITICAL finding only once the finding itself is REJECTED through
+admission; `blocked` only when the project is blocked or a runtime call about the entry was
+denied or refused by a host gate.
 
 The runtime queue (`runtime_queue`) is what the exploitability phase waits for: entries whose
 outcome is `needs_runtime`, plus `open` entries linked to a HIGH/CRITICAL finding that is not
@@ -74,7 +81,8 @@ MAX_LEADS = 100
 MAX_FINDINGS = 5000
 MAX_RECORDED = 1000
 MAX_RECORDS = 4000          # evidence records scanned for call sites
-MAX_REASON = 300
+MAX_REASON = 300            # the model's reason
+MAX_REASON_ANALYST = 2000   # an analyst's (the route and the UI accept 2000)
 MAX_REFS = 10
 MAX_HISTORY = 10
 MAX_FUNCTION = 128
@@ -87,6 +95,9 @@ SETTLE_BANDS = ("CRITICAL", "HIGH")
 #: `log_tool(refused=...)` of a debugger call the host's target-state gate refused (batch 21,
 #: `agent._target_gate`; `report_pt.TARGET_STATE_REFUSED`).
 TARGET_STATE_REFUSED = "target_state"
+#: Host refusals of a runtime call that block its check: the target-state gate and the polling
+#: guard on debugger waits (loop22, `refused="polling"`).
+BLOCKING_REFUSALS = frozenset({TARGET_STATE_REFUSED, "polling"})
 #: Copy APIs that bound the write by the destination size AND always terminate it. strncpy is
 #: not one (it leaves the destination unterminated when the source fills it), strncat neither
 #: (its count is what is appended, not the room left), memcpy/memmove/CopyMemory take the copy
@@ -96,8 +107,7 @@ BOUNDED_COPY = frozenset({"lstrcpyn", "strlcat"})
 # --------------------------------------------------------------------------- fixed wording
 #: Engine reasons (fixed wording; an E- id ReTrace issued is the only value in them).
 R_CALLSITE_OPEN = "located call site: no finding covers it yet"
-R_BOUNDED = ("bounded copy API: the call passes the destination size and the copy is always "
-             "terminated (the size argument itself is not checked)")
+R_BOUNDED = "bounded API; size argument not checked"
 R_PENDING_LEAD = "pending lead: not recorded as a finding yet"
 R_CONFIRMED = "the finding is confirmed at runtime (CONFIRMED_DYNAMIC)"
 R_REFUTED = "the finding is rejected"
@@ -135,9 +145,18 @@ CONFIRMED_NEEDS_RUNTIME = ("Not recorded: a HIGH or CRITICAL finding confirmed s
                            "needs its runtime check. Confirm it at runtime (CONFIRMED_DYNAMIC, "
                            "citing the runtime record), or record blocked with the reason it "
                            "cannot run.")
-REFUTED_NEEDS_EVIDENCE = ("Not recorded: refuted needs at least one cited evidence id of a "
-                          "tool record ReTrace's host produced: the '— evidence E-…' marker on "
-                          "a tool result.")
+REFUTED_NEEDS_EVIDENCE = ("Not recorded: refuted and not_applicable need at least one cited "
+                          "evidence id of a tool record ReTrace's host produced that shows this "
+                          "call site (its API, address or function): the '— evidence E-…' "
+                          "marker on a tool result.")
+REJECT_FINDING_FIRST = ("Not recorded: this entry's finding is HIGH or CRITICAL and not "
+                        "rejected. Reject the finding with evidence first (status REJECTED, "
+                        "citing the records that show why); the entry follows it.")
+BLOCKED_NOT_SHOWN = ("Not recorded: blocked needs ReTrace's own record of the block: a static "
+                     "project, no runtime tool connected, or a runtime call about this entry "
+                     "that the operator denied or a host gate refused. Try the check first.")
+CONFIRMED_SETTLED = ("Not recorded: this entry's finding is confirmed at runtime; only an "
+                     "analyst changes its outcome.")
 #: The batch 21 hold's rule applied to a refutation: the same check, the same fixed reason.
 REFUTED_CONTRADICTED = ("Not recorded: stored call sites contradict this refutation ({reason}). "
                         "Settle it with what that call does: show why it does not matter, "
@@ -283,7 +302,8 @@ def _line_sites(ref: str, rec: Mapping[str, Any]) -> list[tuple[str, str, str]]:
                 return hit
     text = str(rec.get("raw_excerpt") or "")
     pre = _sink_re()
-    lines = [ln for ln in text.split("\n")[:_rejection.MAX_LINES * 4] if pre.search(ln)]
+    lines = ([ln for ln in text.split("\n")[:_rejection.MAX_LINES * 4] if pre.search(ln)]
+             if pre.search(text) else [])
     out: list[tuple[str, str, str]] = []
     if lines:
         tool = _ev.tool_of(rec).lower()
@@ -418,10 +438,31 @@ def _rank(f: Mapping[str, Any], i: int) -> tuple[int, int, int]:
 
 
 def _anchor(f: Mapping[str, Any]) -> str:
-    """What identifies a finding across updates: its first admission time (kept by every
-    update), else its id."""
-    at = f.get("admitted_at")
-    return f"F:{at!r}" if isinstance(at, (int, float)) else f"F:{f.get('id') or ''}"
+    """What identifies a finding across updates and replays: the id it was first admitted with
+    (`intake.first_id`: `first_id`, else its first previous id, else its id)."""
+    from . import intake as _intake
+    return "F:" + _intake.first_id(f)
+
+
+def _lead_entry_id(f: Mapping[str, Any], named: list[str]) -> str:
+    """The id of the lead entry a finding at no located call site has."""
+    return _digest("lead:" + (named[0] if named else ""), _anchor(f))
+
+
+def _analyst_touched(f: Mapping[str, Any]) -> bool:
+    """Whether an analyst decided or reviewed this finding, or wrote it."""
+    from . import intake as _intake
+    review = f.get(_intake.REVIEW_FIELD)
+    return (_intake.decided(f) or str(f.get("origin") or "") == _intake.ORIGIN_HUMAN
+            or (isinstance(review, Mapping) and bool(review.get("decision"))))
+
+
+def _state(f: Mapping[str, Any]) -> list[Any]:
+    """What a model's recorded outcome was based on: the finding's status, severity and
+    `updated_at`."""
+    at = f.get("updated_at")
+    return [st.normalize(f.get("status")), _band(f) or None,
+            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None]
 
 
 def _location_function(location: str) -> str | None:
@@ -434,9 +475,21 @@ def _location_function(location: str) -> str | None:
     return _function_name(head)
 
 
+def _entry(eid: str, kind: str, content: str, **kw: Any) -> dict[str, Any]:
+    e = {"id": eid, "kind": kind, "api": None, "address": None, "function": None,
+         "finding_id": None, "severity": None, "outcome": "open", "reason": "",
+         "evidence_refs": [], "decided_by": None, "updated_at": None,
+         "_aliases": [], "_queue_open": False, "_finding": None, "_rank": None,
+         "_content": content, "_analyst": False, "_state": None, "_high": False,
+         "_rejected": False}
+    e.update(kw)
+    return e
+
+
 def _base(session: Any) -> list[dict[str, Any]]:
     """The entries with the engine's own outcomes (no recorded outcome applied), each with the
-    private keys `_aliases`, `_queue_open`, `_finding` (index) and `_order`."""
+    private keys `_aliases`, `_queue_open`, `_finding` (index), `_content` (what the id is
+    derived from), `_analyst`, `_state`, `_high`, `_rejected` and `_order`."""
     from .. import leads as _leads
 
     known = _ev.index(getattr(session, "evidence", None) or []) or {}
@@ -444,21 +497,18 @@ def _base(session: Any) -> list[dict[str, Any]]:
     by_addr: dict[int, list[dict[str, Any]]] = {}
     for row in _callsites(session, known):
         where = row["address"] or "fn:" + (row["function"] or "").lower()
-        e = {"id": _digest(row["api"], where), "kind": "callsite", "api": row["api"],
-             "address": row["address"], "function": row["function"], "finding_id": None,
-             "severity": None, "outcome": "open", "reason": R_CALLSITE_OPEN,
-             "evidence_refs": list(row["refs"]), "decided_by": None, "updated_at": None,
-             "_aliases": list(row.get("aliases") or []), "_queue_open": False,
-             "_finding": None, "_rank": None}
-        if row["api"] in BOUNDED_COPY:
-            e["outcome"], e["reason"], e["decided_by"] = "not_applicable", R_BOUNDED, "engine"
+        e = _entry(_digest(row["api"], where), "callsite", f"callsite|{row['api']}|{where}",
+                   api=row["api"], address=row["address"], function=row["function"],
+                   reason=R_BOUNDED if row["api"] in BOUNDED_COPY else R_CALLSITE_OPEN,
+                   evidence_refs=list(row["refs"]),
+                   _aliases=list(row.get("aliases") or []))
         entries.append(e)
         if row["address"]:
             by_addr.setdefault(int(row["address"], 16), []).append(e)
 
     findings = [f for f in (getattr(session, "findings", None) or [])[:MAX_FINDINGS]
                 if isinstance(f, dict)]
-    leads_of: list[tuple[dict[str, Any], int]] = []
+    leads_of: list[tuple[dict[str, Any], int, list[str], int | None, str]] = []
     for i, f in enumerate(findings):
         if not _relevant(f):
             continue
@@ -471,25 +521,20 @@ def _base(session: Any) -> list[dict[str, Any]]:
                 target = e
                 break
         if target is not None:
+            # What was recorded while the finding sat at no located call site carries over.
+            alias = _lead_entry_id(f, named)
+            if alias not in target["_aliases"]:
+                target["_aliases"].append(alias)
             if target["_rank"] is None or _rank(f, i) > target["_rank"]:
                 target["_rank"], target["_finding"] = _rank(f, i), i
             continue
         if _band(f) in SETTLE_BANDS:
-            leads_of.append((f, i))
-    for f, i in leads_of:
-        location = _one_line(f.get("location"))[:500]
-        site = _leads.callsite_of(location)
-        named = _named_sinks(f)
-        api = named[0] if named else None
-        address = "0x%x" % site if site is not None else None
-        anchor = _anchor(f)
-        eid = _digest(api, address) if api and address else _digest(api or anchor,
-                                                                     anchor if api else "")
-        entries.append({"id": eid, "kind": "lead", "api": api, "address": address,
-                        "function": _location_function(location), "finding_id": None,
-                        "severity": None, "outcome": "open", "reason": "",
-                        "evidence_refs": [], "decided_by": None, "updated_at": None,
-                        "_aliases": [], "_queue_open": False, "_finding": i, "_rank": None})
+            leads_of.append((f, i, named, site, location))
+    for f, i, named, site, location in leads_of:
+        entries.append(_entry(_lead_entry_id(f, named), "lead", f"lead|{_anchor(f)}",
+                              api=named[0] if named else None,
+                              address="0x%x" % site if site is not None else None,
+                              function=_location_function(location), _finding=i))
 
     for e in entries:
         i = e["_finding"]
@@ -499,35 +544,50 @@ def _base(session: Any) -> list[dict[str, Any]]:
         e["finding_id"] = str(f.get("id") or "") or None
         e["severity"] = _band(f) or None
         e["outcome"], e["reason"], e["decided_by"], e["_queue_open"] = _finding_outcome(f, known)
+        e["_analyst"], e["_state"] = _analyst_touched(f), _state(f)
+        e["_high"], e["_rejected"] = _band(f) in SETTLE_BANDS, _is_rejection(f)
         refs = [str(r) for r in f.get("evidence_refs") or [] if str(r) in known]
         e["evidence_refs"] = list(dict.fromkeys(e["evidence_refs"] + refs))[:MAX_REFS]
+        # A pending lead's outcome carries over to the finding recorded from it.
+        address = _leads.callsite_of(_one_line(f.get("location"))[:500])
+        pending = _digest(_leads.lead_id(f), "0x%x" % address if address is not None else "")
+        if pending not in e["_aliases"]:
+            e["_aliases"].append(pending)
 
     stored_titles = {_leads.lead_id(f) for f in findings}
+    pending_seen: set[str] = set()
     for lead in (getattr(session, "leads", None) or [])[:MAX_LEADS * 4]:
         if not isinstance(lead, dict) or _band(lead) not in SETTLE_BANDS:
             continue
         lid = _leads.lead_id(lead)
-        if lid in stored_titles:
+        if lid in stored_titles or lid in pending_seen:
             continue
+        pending_seen.add(lid)
         location = _one_line(lead.get("location"))[:500]
         site = _leads.callsite_of(location)
         named = _named_sinks(lead)
         address = "0x%x" % site if site is not None else None
         refs = [str(r) for r in lead.get("evidence_refs") or [] if str(r) in known][:MAX_REFS]
-        entries.append({"id": _digest(lid, address or ""), "kind": "lead",
-                        "api": named[0] if named else None, "address": address,
-                        "function": _location_function(location), "finding_id": None,
-                        "severity": _band(lead), "outcome": "open", "reason": R_PENDING_LEAD,
-                        "evidence_refs": refs, "decided_by": None, "updated_at": None,
-                        "_aliases": [], "_queue_open": False, "_finding": None, "_rank": None})
-        if sum(1 for e in entries if e["reason"] == R_PENDING_LEAD) >= MAX_LEADS:
+        entries.append(_entry(_digest(lid, address or ""), "lead", f"pending|{lid}",
+                              api=named[0] if named else None, address=address,
+                              function=_location_function(location), severity=_band(lead),
+                              reason=R_PENDING_LEAD, evidence_refs=refs))
+        if len(pending_seen) >= MAX_LEADS:
             break
 
+    # Ids are derived from distinct content, so a shared id is a digest collision: every entry
+    # that shares it takes a digest of its own content instead, and none keeps the shared id
+    # (a twin never inherits another entry's outcome, whichever of them goes away later).
+    counts: dict[str, int] = {}
+    for e in entries:
+        counts[e["id"]] = counts.get(e["id"], 0) + 1
+    out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    out = []
     for n, e in enumerate(entries):
+        if counts[e["id"]] > 1:
+            e["id"] = _digest(e["id"], e["_content"])
         if e["id"] in seen:
-            e["id"] = _digest(e["id"], n)             # two leads with one anchor: keep both
+            continue                                  # the same content twice: one entry
         seen.add(e["id"])
         e["_order"] = n
         out.append(e)
@@ -615,7 +675,8 @@ def load_outcomes(raw: Any) -> dict[str, dict[str, Any]]:
         at = rec.get("updated_at")
         at = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
         clean = {"outcome": outcome, "decided_by": by, "updated_at": at,
-                 "reason": _one_line(rec.get("reason"))[:MAX_REASON],
+                 "reason": _one_line(rec.get("reason"))[:_reason_cap(by)],
+                 "finding_state": _clean_state(rec.get("finding_state")),
                  "evidence_refs": [str(r) for r in rec.get("evidence_refs") or []
                                    if isinstance(r, str) and _EVIDENCE_ID.fullmatch(r)
                                    ][:MAX_REFS]}
@@ -634,6 +695,24 @@ def load_outcomes(raw: Any) -> dict[str, dict[str, Any]]:
     return {eid: clean for _at, eid, clean in rows[-MAX_RECORDED:]}
 
 
+def _reason_cap(by: str) -> int:
+    return MAX_REASON_ANALYST if by == "analyst" else MAX_REASON
+
+
+def _clean_state(raw: Any) -> list[Any] | None:
+    """A stored `finding_state` ([status, severity, updated_at]) in shape, else None."""
+    if not (isinstance(raw, list) and len(raw) == 3):
+        return None
+    status, band, at = raw
+    if not (status is None or (isinstance(status, str) and len(status) <= 40)):
+        return None
+    if not (band is None or (isinstance(band, str) and len(band) <= 20)):
+        return None
+    if not (at is None or (isinstance(at, (int, float)) and not isinstance(at, bool))):
+        return None
+    return [status, band, float(at) if at is not None else None]
+
+
 def _recorded_for(e: Mapping[str, Any], recorded: Mapping[str, Mapping[str, Any]]
                   ) -> Mapping[str, Any] | None:
     for eid in [e["id"], *e.get("_aliases", [])]:
@@ -643,16 +722,25 @@ def _recorded_for(e: Mapping[str, Any], recorded: Mapping[str, Mapping[str, Any]
     return None
 
 
+def _applies(b: Mapping[str, Any], rec: Mapping[str, Any]) -> bool:
+    """Whether a recorded outcome replaces the engine's. An analyst's does, unless the analyst
+    decided the finding again after it (the latest analyst action wins). The model's does only
+    while nothing it was based on changed: never over a runtime confirmation, an analyst's
+    decision or review, and not once the finding's status, severity or `updated_at` moved."""
+    same = _clean_state(rec.get("finding_state")) == b["_state"]
+    if rec.get("decided_by") == "analyst":
+        return b["decided_by"] != "analyst" or same
+    return (b["outcome"] != "confirmed" and b["decided_by"] != "analyst" and not b["_analyst"]
+            and same)
+
+
 def _effective(base: list[dict[str, Any]], recorded: Mapping[str, Mapping[str, Any]]
                ) -> list[dict[str, Any]]:
     out = []
     for b in base:
         e = dict(b)
         rec = _recorded_for(b, recorded)
-        if rec is not None and not (
-                (b["decided_by"] == "analyst" and rec.get("decided_by") == "llm")
-                or (b["outcome"] == "confirmed" and rec.get("outcome") in ("open",
-                                                                           "needs_runtime"))):
+        if rec is not None and _applies(b, rec):
             e["outcome"] = rec["outcome"]
             e["decided_by"] = rec["decided_by"]
             e["reason"] = rec.get("reason") or R_RECORDED.get(rec["decided_by"], "")
@@ -781,17 +869,72 @@ def _subject(session: Any, e: Mapping[str, Any], reason: str) -> dict[str, Any]:
             "evidence": reason}
 
 
+def _hex_values(text: str) -> set[int]:
+    return {int(m, 16) for m in re.findall(r"(?<![0-9A-Za-z_])(?:0x)?([0-9a-fA-F]{6,16})"
+                                           r"(?![0-9A-Za-z_])", text)}
+
+
+def _mentions(text: str, e: Mapping[str, Any]) -> bool:
+    """Whether a text names an entry: its canonical sink (any spelling contains it), its
+    function or its address (with or without 0x, any zero padding)."""
+    low = text.lower()
+    if e.get("api") and str(e["api"]) in low:
+        return True
+    fn = str(e.get("function") or "").lower()
+    if fn and fn in low:
+        return True
+    addr = _addr(e.get("address"))
+    return bool(addr) and int(addr, 16) in _hex_values(text)
+
+
+def _shows(rec: Mapping[str, Any] | None, e: Mapping[str, Any]) -> bool:
+    """A cited record that can settle an entry: a host tool record that names it."""
+    if not _host_tool_record(rec):
+        return False
+    loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
+    text = " ".join([str(rec.get("raw_excerpt") or "")[:_ev.EXCERPT_CAP],
+                     str(rec.get("summary") or ""), *(str(v) for v in loc.values())])
+    return _mentions(text, e)
+
+
+def _refused_for(session: Any, e: Mapping[str, Any]) -> bool:
+    """Whether the log holds a runtime call about this entry (its arguments name it) that the
+    operator denied or a host gate refused (BLOCKING_REFUSALS)."""
+    import json
+    for entry in (getattr(session, "investigation_log", None) or [])[-2000:]:
+        if not (isinstance(entry, dict) and _runtime_tool(entry.get("tool"))):
+            continue
+        if not (entry.get("approved") is False
+                or entry.get("refused") in BLOCKING_REFUSALS):
+            continue
+        try:
+            args = json.dumps(entry.get("args"), ensure_ascii=False, default=str)[:20000]
+        except (TypeError, ValueError):
+            continue
+        if _mentions(args, e):
+            return True
+    return False
+
+
 def record(session: Any, entry_id: str, outcome: str, *, reason: str,
            evidence_refs: list[str], origin: str) -> dict[str, Any]:
     """Record an outcome on an entry (origin "llm" or "human"). Returns the updated entry.
 
-    Rules: `blocked` needs a reason; `confirmed` needs a CONFIRMED_* finding at the entry (and,
-    from the model, a HIGH/CRITICAL one confirmed at runtime or citing a runtime record ReTrace
-    produced: a static confirmation does not settle its runtime check); `refuted` from the model
-    needs at least one cited host tool record, and is refused when the project's stored call
-    sites contradict it (`rejection.objection`: it says the sink is not called and a host Ghidra
-    record shows a call); an analyst's outcome is never replaced by the model's. Raises
-    OutcomeRejected (fixed wording). The caller persists the session."""
+    Every outcome: `blocked` needs a reason; `confirmed` needs a CONFIRMED_* finding at the
+    entry. The model's outcome (origin "llm") also needs ReTrace's own proof:
+
+    * never on an entry an analyst settled, decided or reviewed, nor over a runtime confirmation;
+    * `confirmed` on a HIGH/CRITICAL finding: confirmed at runtime or citing a runtime record
+      ReTrace produced (a static confirmation does not settle its runtime check);
+    * `refuted` and `not_applicable`: a cited host tool record that names the entry (its API,
+      function or address), no stored call site contradicting it (`rejection.objection`), and,
+      on a HIGH/CRITICAL finding, the finding itself REJECTED through admission first;
+    * `blocked`: the project is blocked (`runtime_block`), or the log holds a runtime call about
+      the entry that the operator denied or a host gate refused (BLOCKING_REFUSALS).
+
+    The model's outcome is stored with the finding's state (`finding_state`) and stops counting
+    when that state changes. Raises OutcomeRejected (fixed wording). The caller persists the
+    session."""
     if origin not in _DECIDER:
         raise OutcomeRejected(BAD_ORIGIN)
     if outcome not in OUTCOMES:
@@ -802,24 +945,33 @@ def record(session: Any, entry_id: str, outcome: str, *, reason: str,
     if entry is None:
         raise OutcomeRejected(NO_ENTRY)
     by = _DECIDER[origin]
-    if by == "llm" and entry["decided_by"] == "analyst":
+    llm = by == "llm"
+    if llm and (entry["decided_by"] == "analyst" or entry["_analyst"]):
         raise OutcomeRejected(ANALYST_SETTLED)
-    text = _one_line(reason)[:MAX_REASON]
+    base = next((b for b in _base_memo(session) if b["id"] == eid), entry)
+    if llm and base["outcome"] == "confirmed" and outcome != "confirmed":
+        raise OutcomeRejected(CONFIRMED_SETTLED)
+    text = _one_line(reason)[:_reason_cap(by)]
     known = _ev.index(getattr(session, "evidence", None) or []) or {}
     refs = [r for r in dict.fromkeys(str(x) for x in (evidence_refs or [])[:50])
             if r in known][:MAX_REFS]
-    if outcome == "blocked" and not text:
-        raise OutcomeRejected(BLOCKED_NEEDS_REASON)
+    if outcome == "blocked":
+        if not text:
+            raise OutcomeRejected(BLOCKED_NEEDS_REASON)
+        if llm and not runtime_block(session) and not _refused_for(session, entry):
+            raise OutcomeRejected(BLOCKED_NOT_SHOWN)
     if outcome == "confirmed":
         f = _finding_at(session, entry)
         if f is None or not st.is_confirmed(f.get("status")):
             raise OutcomeRejected(CONFIRMED_NEEDS_FINDING)
-        if (by == "llm" and _band(f) in SETTLE_BANDS
+        if (llm and _band(f) in SETTLE_BANDS
                 and st.normalize(f.get("status")) != st.CONFIRMED_DYNAMIC
                 and not _runtime_ref(f, known)):
             raise OutcomeRejected(CONFIRMED_NEEDS_RUNTIME)
-    if outcome == "refuted" and by == "llm":
-        if not any(_host_tool_record(known.get(r)) for r in refs):
+    if outcome in ("refuted", "not_applicable") and llm:
+        if entry["_high"] and not entry["_rejected"]:
+            raise OutcomeRejected(REJECT_FINDING_FIRST)
+        if not any(_shows(known.get(r), entry) for r in refs):
             raise OutcomeRejected(REFUTED_NEEDS_EVIDENCE)
         obj = _rejection.objection(_subject(session, entry, text), known,
                                    context=_context(session))
@@ -836,7 +988,8 @@ def record(session: Any, entry_id: str, outcome: str, *, reason: str,
     if prior is not None:
         history.append({k: prior.get(k) for k in ("outcome", "decided_by", "updated_at")})
     row: dict[str, Any] = {"outcome": outcome, "reason": text, "evidence_refs": refs,
-                           "decided_by": by, "updated_at": time.time()}
+                           "decided_by": by, "updated_at": time.time(),
+                           "finding_state": entry["_state"]}
     if history:
         row["history"] = history[-MAX_HISTORY:]
     store[eid] = row
@@ -848,7 +1001,10 @@ def _make_room(session: Any, store: dict[str, Any]) -> None:
     ledger no longer lists first. Never an analyst's."""
     if len(store) < MAX_RECORDED:
         return
-    current = {e["id"] for e in _ordered(session)}
+    current = set()
+    for e in _ordered(session):
+        current.add(e["id"])
+        current.update(e.get("_aliases") or ())
     for gone in (True, False):
         llm = sorted(((r.get("updated_at") or 0.0, k) for k, r in store.items()
                       if r.get("decided_by") == "llm" and (k not in current or not gone)))
