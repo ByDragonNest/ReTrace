@@ -474,7 +474,7 @@ def retrace_assessment(project: str = "") -> str:
 @_served
 def retrace_workflow(project: str = "") -> str:
     """Read the current workflow phase (triage → classification → imports → attack surface →
-    vuln hunting → exploitability → reporting → validation): its objective, recommended tools,
+    vuln hunting → exploitability → validation → reporting): its objective, recommended tools,
     required evidence, next steps, and whether it is pinned. Changes nothing; to pin a phase
     use retrace_set_phase."""
     return _out(_call("POST", f"/projects/{_pid(project)}/agent-tools/workflow_status",

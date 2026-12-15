@@ -532,6 +532,13 @@ def _print(result: dict[str, Any]) -> None:
                   f"anti-FP rule   near misses lifted {rv['near_misses_lifted']}/"
                   f"{rv['lift_near_misses']}   lifted and reviewed CONFIRMED "
                   f"{rv.get('lifted_confirmed', 0)}")
+        if "rejection_cases" in rv:
+            # Batch 21: model rejections the project's evidence contradicts are held open; the
+            # near misses stand. Anti-FP coverage of the Win32 copy family and CreateFileA.
+            print(f"review reject {rv['rejections_held']}/{rv['rejection_cases']} contradicted "
+                  f"rejection(s) held   near misses held {rv['near_misses_held']}/"
+                  f"{rv['rejection_near_misses']}   anti-FP mismatches "
+                  f"{rv['antifp_mismatches']}/{rv['antifp_cases']}")
     lat = s["latency_ms"]
     print(f"latency  total {lat['total']:.1f} ms   p50 {lat['p50']:.2f}   p95 {lat['p95']:.2f}   "
           f"p99 {lat['p99']:.2f}   max {lat['max']:.2f}")

@@ -1515,8 +1515,29 @@ const STR_KIND_COPY = {
     generic:["Other","Low-signal strings: shown when you search or when no stronger signals exist."]
   }
 };
+// Mirror of reforge/string_signal.py MAX_CLASSIFY, _TLDS, _TLDS_WITH_SUBDOMAIN, _RX_DOMAIN and
+// _is_host (batch 21): a host name needs a known top-level domain, in lower case, as the last
+// label, after a label that is not only digits; an ambiguous one needs three labels or more.
+const STR_CLASSIFY_MAX=2048;
+const STR_TLDS=new Set(("com net org edu gov mil biz arpa onion eu asia jobs travel mobi museum aero coop tel xyz "+
+  "uk de fr es nl ch se fi dk ie pt gr cz sk hu ro bg hr si rs ru ua kz cn jp kr tw hk sg th vn ph pk "+
+  "ir il tr ae sa qa eg za ng ke ma au nz ca mx br ar cl pe ve uy ec lu lt lv ee mt cy").split(" "));
+const STR_TLDS_WITH_SUBDOMAIN=new Set(("io co me tv us it in is no at be to my id by li bo info int pro name app dev cloud online site top "+
+  "tech store shop blog live news link page host space website email digital network systems "+
+  "solutions services software security support local internal lan corp home").split(" "));
+const STR_RX_DOMAIN=/(?<![\p{L}\p{N}_.@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([a-z]{2,24})(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])(?::\d{2,5})?(?:\/\S*)?/gu;
+function strIsHost(x){
+  for(const m of x.matchAll(STR_RX_DOMAIN)){
+    const tld=m[1];
+    const labels=m[0].split("/")[0].split(":")[0].split(".");
+    if(labels.length<2 || /^\d+$/.test(labels[labels.length-2])) continue;
+    if(STR_TLDS.has(tld) || (STR_TLDS_WITH_SUBDOMAIN.has(tld) && labels.length>=3)) return true;
+  }
+  return false;
+}
 function strKindStatic(s){
-  const x=(s||"").toString();
+  // The first STR_CLASSIFY_MAX code points, as Python slices a str.
+  const x=Array.from((s||"").toString().slice(0,2*STR_CLASSIFY_MAX)).slice(0,STR_CLASSIFY_MAX).join("");
   // Mirror of reforge/string_signal.py classify(). ORDER MATTERS — keep the two in lockstep.
   // -- secrets & crypto (likely findings) --
   if(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----/.test(x)) return "secret";
@@ -1539,8 +1560,8 @@ function strKindStatic(s){
   // -- config: only flag-like tokens or a short whitelist (tight) --
   if(/^[-/]{1,2}[a-z][a-z0-9_-]{1,32}$/i.test(x)) return "config";
   if(/^.{0,48}\b(enable|disable|timeout|retry|verbose|maxsize|threshold|loglevel|configuration)\b.{0,16}$/i.test(x)) return "config";
-  // domain-like (no scheme) -> url, unless it is a module/object filename
-  if(/\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){1,}\b(?::\d{2,5})?(?:\/[^\s]*)?/i.test(x) && !/\.(dll|exe|pdb|obj|lib|sys|dat|cfg|ini|log)$/i.test(x)) return "url";
+  // host name (no scheme) -> url, unless it is a module/object filename (strIsHost)
+  if(strIsHost(x) && !/\.(dll|exe|pdb|obj|lib|sys|dat|cfg|ini|log)$/i.test(x)) return "url";
   return "generic";
 }
 function strKind(s){

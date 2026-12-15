@@ -166,6 +166,11 @@ _SECRET_PATH_RX = re.compile(
     r"(password|passwd|secret|token|apikey|api[_-]?key|credential|\.pem|\.pfx|\.key|id_rsa|"
     r"\.kdbx|wallet|private)", re.I)
 _CMD_RX = re.compile(r"\\(cmd|powershell|pwsh|wscript|cscript|bash|sh)\.exe\b|/bin/(sh|bash)\b", re.I)
+#: The program a command line starts, by its first token's file name (quoted or not, with or
+#: without a directory and the .exe extension).
+_CMD_FIRST_RX = re.compile(r'^\s*"?(?:[^"\s]*[\\/])?(cmd|powershell|pwsh|wscript|cscript|bash|sh)'
+                           r'(?:\.exe)?"?(?=\s|$)', re.I)
+_CMDLINE_MARK = "Command line:"
 _RUN_CTRL_RX = re.compile(
     r"\\(currentversion\\run(once)?|winlogon\\(shell|userinit)|services\\[^\\]+\\imagepath|"
     r"image file execution options\\|app paths\\)", re.I)
@@ -195,6 +200,31 @@ def _cwd_from(detail: str) -> str:
     environment also chose the real directory, so neither is a trust boundary here."""
     _, sep, cwd = _without_environment(detail[:_FIELD_CAP]).rpartition(_CWD_MARK)
     return cwd.strip().replace("/", "\\").rstrip("\\").lower() if sep else ""
+
+
+def _command_line(detail: str) -> str:
+    """The `Command line:` of a Process Create or Process Start detail, without what follows it
+    (the current directory, the environment block), or "". Plain string operations on a bounded
+    detail."""
+    d = _without_environment(str(detail or "")[:_FIELD_CAP])
+    head, sep, rest = d.partition(_CMDLINE_MARK)
+    if not sep:
+        return ""
+    return rest.split(_CWD_MARK, 1)[0].strip()
+
+
+def _spawns_interpreter(path: str, detail: str) -> bool:
+    """Whether a Process Create event starts a command interpreter: its path (the child's image)
+    or its command line names one. Only these two fields: a Process Start detail carries the
+    process's environment, whose ComSpec names cmd.exe in every Windows process (batch 21: the
+    target's own start read as a launch of cmd.exe)."""
+    if _CMD_RX.search(str(path or "")[:_FIELD_CAP]):
+        return True
+    cmdline = _command_line(detail)
+    if not cmdline and _CHILD_PID_RX.search(str(detail or "")[:_FIELD_CAP]) is None:
+        # A detail without the "PID: n, Command line:" shape is the command line itself.
+        cmdline = _without_environment(str(detail or "")[:_FIELD_CAP]).strip()
+    return bool(cmdline) and bool(_CMD_RX.search(cmdline) or _CMD_FIRST_RX.match(cmdline))
 
 
 def _shown_detail(detail: str) -> str:
@@ -383,8 +413,7 @@ def analyze_procmon(path: str, max_events: int = 1000000,
             if ("write" in opl) and _SECRET_PATH_RX.search(p) and not writable:
                 secret_writes.append(ev())
 
-            if "process" in opl and ("start" in opl or "create" in opl) and \
-                    _CMD_RX.search(p + " " + detail):
+            if opl == "process create" and _spawns_interpreter(p, detail):
                 cmd_spawns.append(ev(detail))
 
             if "reg" in opl and ("setvalue" in opl or "createkey" in opl) and \
