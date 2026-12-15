@@ -308,10 +308,22 @@ def endpoint_of(key: str) -> str:
     return key.split("?", 1)[0]
 
 
+#: A world's key for the world the plugin answers from once the server has called `Debug/Run`
+#: (batch 21): the composites read the debuggee's state BEFORE they run it, so a debuggee that
+#: dies on the run (or stops) is two worlds, before and after.
+AFTER_RUN = "after_run"
+
+
 def check_world(name: str, world: dict[str, Any]) -> list[str]:
     """Every reply of `world` in the plugin's documented JSON (`PLUGIN`)."""
     problems = []
     for key, reply in world.items():
+        if key == AFTER_RUN:
+            if not isinstance(reply, dict):
+                problems.append(f"{name}: {AFTER_RUN} is not a world")
+            else:
+                problems += check_world(f"{name}.{AFTER_RUN}", reply)
+            continue
         template = PLUGIN.get(endpoint_of(key))
         if template is None:
             problems.append(f"{name}: {key} is not an endpoint these tapes model")
@@ -377,17 +389,23 @@ def generate(server, tool: str, args: dict[str, Any], world: dict[str, Any],
              clock: float) -> tuple[str, bool]:
     """(text, is_error) ReTrace's host reads of `tool` (bare name) called with `args`, the plugin
     answering from `world`, the clock at `clock`. Raises WorldError when the server asked the
-    plugin for anything the world does not declare."""
+    plugin for anything the world does not declare. A world with `after_run` answers from that
+    world once the server has called `Debug/Run`."""
     asked: list[str] = []
     missing: list[str] = []
+    after = world.get(AFTER_RUN)
+    ran = [False]
 
     def bridge(endpoint: str, params: dict[str, Any] | None = None):
         key = _key(endpoint, params)
         asked.append(key)
-        if key in world:
-            return copy.deepcopy(world[key])
-        if endpoint in world:
-            return copy.deepcopy(world[endpoint])
+        current = after if (after is not None and ran[0]) else world
+        if endpoint == "Debug/Run":
+            ran[0] = True
+        if key in current and key != AFTER_RUN:
+            return copy.deepcopy(current[key])
+        if endpoint in current:
+            return copy.deepcopy(current[endpoint])
         missing.append(key)
         return f"Error 404: {key} is not in this world"
 

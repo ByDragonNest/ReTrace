@@ -325,6 +325,7 @@ def test_a_debuggee_that_ends_during_the_wait_is_terminated(x64, monkeypatch):
     _use(monkeypatch, x64, world)
     out = x64.BreakAndInspect(hex(BP), timeout_seconds=5)
     assert out["hit"] is False and out["state"] == "terminated"
+    assert out["debuggee"] == {"state": "terminated", "pid": None, "image": None}
     assert dbg_state.read_state_tool({"text": json.dumps({"state": "terminated",
                                                           "is_alive": False})})["state"] \
         == dbg_state.TERMINATED

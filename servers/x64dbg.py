@@ -2260,7 +2260,8 @@ def _wait_for_break(timeout_seconds: int, poll_interval_ms: int = 200,
         if state == "no_debuggee":
             if seen_alive:
                 return {"paused": False, "state": "terminated",
-                        "note": "the debuggee exited before the breakpoint was hit"}, last
+                        "note": "the debuggee exited before the breakpoint was hit"}, \
+                    {**last, "state": "terminated"}
             return {"paused": False, "state": "no_debuggee",
                     "note": "x64dbg has no debuggee: nothing is loaded, so nothing can break. "
                             "Load the target in x64dbg, then call x64dbg_state."}, last
