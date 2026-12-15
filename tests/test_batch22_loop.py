@@ -6,7 +6,7 @@ rejection's wording and x64dbg in a VM (docs/proposals/2026-12-15-batch22-contra
    in project_status, in the completion check and in a role's brief.
 2. Debugger waits that keep timing out are capped: the model is told to stop polling.
 3. A rejection the engine holds open says what holds it.
-4. x64dbg in a VM reports no SHA-256: the debugged file's name decides.
+4. x64dbg in a VM reports no SHA-256: a file name that differs is a warning naming the expected one.
 
 The ledger module is written in parallel (branch engine22): a fake with the contract's names is
 put in `sys.modules`. No debugger, no model, no target run.
@@ -51,32 +51,58 @@ def _entry(n, outcome="needs_runtime", **kw):
     return e
 
 
-#: engine22's fixed refusals (reforge/engine/ledger.py), the ones the model can receive.
+#: engine22's fixed refusals (reforge/engine/ledger.py, the fix round's), the ones the model can
+#: receive.
 NO_ENTRY = ("Not recorded: no ledger entry has this id. Use an id the ledger or the runtime "
             "queue lists (C- followed by 8 hex digits).")
 ANALYST_SETTLED = ("Not recorded: an analyst settled this entry, and only an analyst changes "
                    "it.")
+BLOCKED_NEEDS_REASON = ("Not recorded: blocked needs a reason: why the check cannot run (no "
+                        "debugger connected, the operator denied it, a static project).")
 CONFIRMED_NEEDS_RUNTIME = ("Not recorded: a HIGH or CRITICAL finding confirmed statically still "
                            "needs its runtime check. Confirm it at runtime (CONFIRMED_DYNAMIC, "
                            "citing the runtime record), or record blocked with the reason it "
                            "cannot run.")
-REFUTED_NEEDS_EVIDENCE = ("Not recorded: refuted needs at least one cited evidence id of a "
-                          "tool record ReTrace's host produced: the '— evidence E-…' marker on "
-                          "a tool result.")
+REFUTED_NEEDS_EVIDENCE = ("Not recorded: refuted and not_applicable need at least one cited "
+                          "evidence id of a tool record ReTrace's host produced that shows this "
+                          "call site (its API, address or function): the '— evidence E-…' "
+                          "marker on a tool result.")
+REJECT_FINDING_FIRST = ("Not recorded: this entry's finding is HIGH or CRITICAL and not "
+                        "rejected. Reject the finding with evidence first (status REJECTED, "
+                        "citing the records that show why); the entry follows it.")
+BLOCKED_NOT_SHOWN = ("Not recorded: blocked needs ReTrace's own record of the block: a static "
+                     "project, no runtime tool connected, or a runtime call about this entry "
+                     "that the operator denied or a host gate refused. Try the check first.")
+BLOCK_STATIC = "static project: ReTrace runs nothing"
+BLOCK_NO_TOOL = "no runtime tool (x64dbg, Frida, fuzz) connected in the latest run"
+
+
+def _on_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _fake_ledger(entries, block=""):
     """A ledger module shaped like engine22's: the contract's names plus `queue_state` (items
-    carry `blocked`) and `describe`; `record` raises OutcomeRejected with fixed wording."""
+    carry `blocked`), `entries` and `describe`; `record` raises OutcomeRejected with the fixed
+    wording of the fix round's rules for the model: refuted and not_applicable need a cited
+    record and, on a HIGH/CRITICAL finding, the finding rejected first (`rejected`); blocked
+    needs the project's block or a runtime refusal about the entry (`refused`). `reads` notes
+    each `queue_state` call and whether it ran on the event loop."""
     mod = types.ModuleType("reforge.engine.ledger")
     mod.OUTCOMES = ("open", "needs_runtime", "confirmed", "refuted", "blocked", "not_applicable")
     items = {e["id"]: e for e in entries}
     mod.items, mod.calls, mod.block = items, [], block
+    mod.rejected, mod.refused, mod.reads = set(), set(), []
 
     class OutcomeRejected(ValueError):
         pass
 
     def queue_state(session):
+        mod.reads.append("loop" if _on_loop() else "thread")
         queue = [e for e in items.values() if e["outcome"] == "needs_runtime"]
         blocked = mod.block if queue else ""
         return {"items": [{**e, "blocked": blocked} for e in queue], "total": len(queue),
@@ -88,12 +114,22 @@ def _fake_ledger(entries, block=""):
         e = items.get(entry_id)
         if e is None:
             raise OutcomeRejected(NO_ENTRY)
-        if origin == "llm" and e["decided_by"] == "analyst":
+        llm_origin = origin == "llm"
+        if llm_origin and e["decided_by"] == "analyst":
             raise OutcomeRejected(ANALYST_SETTLED)
+        if outcome == "blocked":
+            if not reason:
+                raise OutcomeRejected(BLOCKED_NEEDS_REASON)
+            if llm_origin and not mod.block and entry_id not in mod.refused:
+                raise OutcomeRejected(BLOCKED_NOT_SHOWN)
         if outcome == "confirmed":
             raise OutcomeRejected(CONFIRMED_NEEDS_RUNTIME)
-        if outcome == "refuted" and not evidence_refs:
-            raise OutcomeRejected(REFUTED_NEEDS_EVIDENCE)
+        if outcome in ("refuted", "not_applicable") and llm_origin:
+            if (e.get("finding_id") and e.get("severity") in ("HIGH", "CRITICAL")
+                    and e["finding_id"] not in mod.rejected):
+                raise OutcomeRejected(REJECT_FINDING_FIRST)
+            if not evidence_refs:
+                raise OutcomeRejected(REFUTED_NEEDS_EVIDENCE)
         e.update(outcome=outcome, reason=reason, decided_by=origin,
                  evidence_refs=list(evidence_refs))
         return dict(e)
@@ -110,8 +146,10 @@ def _fake_ledger(entries, block=""):
     mod.record, mod.queue_state, mod.describe = record, queue_state, describe
     mod.entries = lambda session: [dict(e) for e in items.values()]
     mod.runtime_queue = lambda session: queue_state(session)["items"]
-    mod.summary = lambda session: {"total": len(items), "by_outcome": {},
-                                   "runtime_queue": queue_state(session)["total"]}
+    mod.runtime_block = lambda session: mod.block
+    mod.summary = lambda session: {
+        "total": len(items), "by_outcome": {},
+        "runtime_queue": sum(1 for e in items.values() if e["outcome"] == "needs_runtime")}
     return mod
 
 
@@ -243,7 +281,12 @@ def test_settle_callsite_is_declared_like_add_finding():
     props = agent.SETTLE_CALLSITE["input_schema"]["properties"]
     assert set(props) == {"entry_id", "outcome", "reason", "evidence_refs"}
     assert "open" not in props["outcome"]["enum"]
-    assert len(json.dumps(llm.LocalLLM._to_tools([agent.SETTLE_CALLSITE]))) < 900
+    assert len(json.dumps(llm.LocalLLM._to_tools([agent.SETTLE_CALLSITE]))) < 1100
+    # The description says what the ledger takes from the model (engine22's fix round).
+    text = agent.SETTLE_CALLSITE["description"]
+    assert "reject the finding with add_finding first" in text
+    assert "only after a runtime call for it was refused or denied" in text
+    assert text.isascii()
 
 
 def _builtin():
@@ -254,6 +297,7 @@ def _builtin():
 
 def test_settle_records_through_the_ledger_as_the_model(env, ledger):
     led = ledger([_entry(1), _entry(2)])
+    led.refused = {"C-00000001"}          # a runtime call about it was denied
     s, host = _session(), Host()
     out = _dispatch(s, host, "settle_callsite",
                     {"entry_id": "C-00000001", "outcome": "blocked",
@@ -263,11 +307,16 @@ def test_settle_records_through_the_ledger_as_the_model(env, ledger):
     assert led.calls == [{"id": "C-00000001", "outcome": "blocked",
                           "reason": "no debugger on this host", "evidence_refs": ["E-0004"],
                           "origin": "llm"}]
-    assert int(s._ledger_marks) == 1
+    assert s._settled_run == {"C-00000001"}
 
 
 @pytest.mark.parametrize("entry, args, text", [
     (_entry(1), {"outcome": "refuted", "reason": "dead import"}, REFUTED_NEEDS_EVIDENCE),
+    (_entry(1), {"outcome": "not_applicable", "reason": "bounded"}, REFUTED_NEEDS_EVIDENCE),
+    (_entry(1, finding_id="F-0123456789ab"),
+     {"outcome": "refuted", "reason": "dead import", "evidence_refs": ["E-0003"]},
+     REJECT_FINDING_FIRST),
+    (_entry(1), {"outcome": "blocked", "reason": "no debugger"}, BLOCKED_NOT_SHOWN),
     (_entry(1, decided_by="analyst", outcome="open"), {"outcome": "blocked", "reason": "x"},
      ANALYST_SETTLED),
     (_entry(1, finding_id="F-0123456789ab"), {"outcome": "confirmed", "reason": "static proof"},
@@ -281,7 +330,7 @@ def test_an_outcome_the_ledger_rejects_is_the_tool_error_unchanged(env, ledger, 
     out = _dispatch(s, host, "settle_callsite", {"entry_id": "C-00000001", **args})
     assert out["is_error"] and out["content"] == text
     assert led.items["C-00000001"]["outcome"] == entry["outcome"]
-    assert not getattr(s, "_ledger_marks", 0)
+    assert not getattr(s, "_settled_run", None)
 
 
 @pytest.mark.parametrize("args, text", [
@@ -331,7 +380,8 @@ def test_settle_callsite_is_offered_by_the_ledger_s_state(env, ledger):
 
 
 def test_a_settlement_is_progress_for_the_stall_guard(env, ledger):
-    ledger([_entry(n) for n in range(1, 5)])
+    led = ledger([_entry(n) for n in range(1, 5)])
+    led.refused = set(led.items)
     env.setattr(config, "LOOP_STALL_LIMIT", 2)
     s, host = _session(), Host()
     model = Model([[ToolCall(f"c{n}", "settle_callsite",
@@ -339,6 +389,45 @@ def test_a_settlement_is_progress_for_the_stall_guard(env, ledger):
                               "reason": "operator denied the run"})] for n in range(1, 5)])
     asyncio.run(team.run_role(s, _ctx(host, model), "dynamic", "Settle the queue."))
     assert len(model.requests) >= 5, "four settlements in a row are not a loop"
+
+
+def test_a_repeated_or_reworded_settlement_is_no_progress(env, ledger):
+    """Only an entry reaching a settled outcome it did not have, the first time in the run, is
+    progress: the same outcome again (a new reason), or the same entry flipped between settled
+    outcomes, is a loop."""
+    led = ledger([_entry(1), _entry(2)])
+    led.refused = {"C-00000001"}
+    s, host = _session(), Host()
+    args = {"entry_id": "C-00000001", "outcome": "blocked", "reason": "operator denied the run"}
+    assert not _dispatch(s, host, "settle_callsite", args)["is_error"]
+    assert s._settled_run == {"C-00000001"}
+    s._settled_run = set()                # a new run: the same outcome again is still no change
+    again = _dispatch(s, host, "settle_callsite", {**args, "reason": "still denied"}, n=2)
+    assert not again["is_error"] and s._settled_run == set()
+    env.setattr(config, "LOOP_STALL_LIMIT", 3)
+    led2 = ledger([_entry(1), _entry(2)])
+    led2.refused = {"C-00000001", "C-00000002"}
+    reasons = ["denied", "denied again", "denied once more", "still denied", "denied", "x"]
+    model = Model([[ToolCall(f"c{k}", "settle_callsite",
+                             {"entry_id": "C-00000001", "outcome": "blocked", "reason": r})]
+                   for k, r in enumerate(reasons)])
+    s2 = _session()
+    asyncio.run(team.run_role(s2, _ctx(Host(), model), "dynamic", "Settle the queue."))
+    assert len(model.requests) == 4, "one settlement, then three rewordings: the guard stops it"
+    assert s2._settled_run == {"C-00000001"}
+
+
+def test_an_entry_flipped_between_settled_outcomes_counts_once(env, ledger):
+    led = ledger([_entry(1, severity="MEDIUM")])
+    led.refused = {"C-00000001"}
+    s, host = _session(), Host()
+    _dispatch(s, host, "settle_callsite", {"entry_id": "C-00000001", "outcome": "blocked",
+                                           "reason": "denied"})
+    out = _dispatch(s, host, "settle_callsite",
+                    {"entry_id": "C-00000001", "outcome": "not_applicable",
+                     "reason": "bounded copy", "evidence_refs": ["E-0002"]}, n=2)
+    assert not out["is_error"] and led.items["C-00000001"]["outcome"] == "not_applicable"
+    assert s._settled_run == {"C-00000001"}
 
 
 # =========================================================================== 1b. where it is shown
@@ -378,11 +467,33 @@ def test_project_status_lists_the_queue_and_routes_it(env, ledger):
     out = _dispatch(s, Host(), "project_status", {})
     head = out["content"].split("[UNTRUSTED DATA", 1)[0]
     assert head.strip() == agent.QUEUE_LEAD_DYNAMIC.strip()
+    # No debugger and no block (another runtime tool may serve): still the dynamic role. The
+    # validator is never sent to settle items as blocked: the ledger refuses that without a
+    # runtime refusal about the item.
     s._turn_ctx = _ctx(Host(debugger=False), lead)
     out = _dispatch(s, Host(debugger=False), "project_status", {}, n=2)
     head = out["content"].split("[UNTRUSTED DATA", 1)[0]
-    assert head.strip() == agent.QUEUE_LEAD_BLOCKED.strip() and '"no debugger"' in head
+    assert head.strip() == agent.QUEUE_LEAD_DYNAMIC.strip()
     assert "Runtime-queue items" in team.lead_system_prompt("")
+    assert "settle as blocked" not in team.lead_system_prompt("")
+
+
+def test_project_status_states_a_project_block_once_without_per_item_work(env, ledger):
+    led = ledger([_entry(1), _entry(2)], block=BLOCK_NO_TOOL)
+    s = _session()
+    s._lead_mode = True
+    s._turn_ctx = _ctx(Host(debugger=False), Model())
+    out = _dispatch(s, Host(debugger=False), "project_status", {})
+    head, framed = out["content"].split("[UNTRUSTED DATA", 1)
+    assert head.strip() == agent.QUEUE_BLOCKED.strip()
+    assert "settle_callsite" not in head and "delegate them to" not in head
+    assert f"Blocked now: {BLOCK_NO_TOOL}." in framed
+    # A connected debugger wins over a block read from an earlier run.
+    s._turn_ctx = _ctx(Host(), Model())
+    out = _dispatch(s, Host(), "project_status", {}, n=2)
+    assert out["content"].split("[UNTRUSTED DATA", 1)[0].strip() == \
+        agent.QUEUE_LEAD_DYNAMIC.strip()
+    assert all(r == "thread" for r in led.reads), "project_status reads the ledger off the loop"
 
 
 def test_the_completion_check_sends_a_debugger_run_back_to_the_queue(env, ledger):
@@ -407,6 +518,118 @@ def test_no_debugger_no_queue_in_the_completion_check(env, ledger):
     assert model.requests[1]["history"][-1]["content"] == agent._COMPLETION_CHECK
 
 
+class Replies:
+    """A model that answers in turn with text (no tool call) or with the given tool calls."""
+    available = True
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.requests = []
+
+    async def run(self, system, history, tools, on_delta):
+        self.requests.append({"system": system, "history": list(history),
+                              "names": [t["name"] for t in tools], "tools": list(tools)})
+        step = self.script.pop(0) if self.script else "Done."
+        if isinstance(step, str):
+            return TurnResult(step, [], "end", dict(_ZERO))
+        return TurnResult("", list(step), "tool_use", dict(_ZERO))
+
+
+def test_a_project_block_is_said_once_in_the_completion_check(env, ledger):
+    """No runtime tool (or a static project, for the lead): the ledger counts the block for
+    every item. The completion check says so once, with the ids and the block, and asks for no
+    per-item settling; the next completion check of the turn does not repeat it."""
+    led = ledger([_entry(n) for n in range(1, 4)], block=BLOCK_NO_TOOL)
+    s, host = _session(), Host(debugger=False)
+    model = Replies(["All done.", [ToolCall("c1", "ghidra__decompile_function",
+                                            {"name": "FUN_401000"})], "All done again."])
+    env.setattr(agent, "get_llm", lambda route=None: model)
+    asyncio.run(agent.run_turn(s, host, ToolRegistry(host), "Assess"))
+    first = model.requests[1]["history"][-1]["content"]
+    head, framed = first.split("[UNTRUSTED DATA", 1)
+    assert head.rstrip("\n") == (agent._COMPLETION_CHECK + agent.QUEUE_BLOCKED).rstrip("\n")
+    assert "Runtime queue: 3 ledger item(s): C-00000001, C-00000002, C-00000003." in framed
+    assert f"Blocked now: {BLOCK_NO_TOOL}." in framed
+    assert "- C-0000" not in framed, "no per-item lines: nothing is asked of each item"
+    second = model.requests[3]["history"][-1]["content"]
+    assert second == agent._COMPLETION_CHECK
+    assert led.calls == []
+    # A single agent of a static project knows nothing runs: it is not told.
+    led.block = BLOCK_STATIC
+    s2, model2 = _session(mode="static"), Replies(["All done."])
+    env.setattr(agent, "get_llm", lambda route=None: model2)
+    asyncio.run(agent.run_turn(s2, host, ToolRegistry(host), "Assess"))
+    assert model2.requests[1]["history"][-1]["content"] == agent._COMPLETION_CHECK
+
+
+def test_under_a_block_blocked_is_neither_offered_nor_taken(env, ledger):
+    led = ledger([_entry(1)], block=BLOCK_NO_TOOL)
+    s, host = _session(), Host()
+    llm_context.refresh_ledger(s)
+    spec = agent.settle_spec(s)
+    assert "blocked" not in spec["input_schema"]["properties"]["outcome"]["enum"]
+    assert "blocked:" not in spec["description"]
+    tools = {t["name"]: t for t in agent.build_tools(s, ToolRegistry(host), provider="local")}
+    assert "blocked" not in tools["settle_callsite"]["input_schema"]["properties"]["outcome"][
+        "enum"]
+    out = _dispatch(s, host, "settle_callsite",
+                    {"entry_id": "C-00000001", "outcome": "blocked", "reason": "no debugger"})
+    assert out["is_error"] and out["content"] == agent.SETTLE_UNDER_BLOCK and led.calls == []
+    led.block = ""
+    llm_context.refresh_ledger(s)
+    assert "blocked" in agent.settle_spec(s)["input_schema"]["properties"]["outcome"]["enum"]
+    head = llm_context.queue_head(s)
+    assert head.endswith(llm_context.QUEUE_HEAD_WORK)
+    led.block = BLOCK_NO_TOOL
+    llm_context.refresh_ledger(s)
+    assert llm_context.queue_head(s).endswith(llm_context.QUEUE_HEAD_BLOCKED)
+
+
+def test_the_ledger_is_read_once_per_step_off_the_event_loop(env, ledger):
+    """A cold ledger read can take seconds: each step reads it once, in a worker thread, and
+    the menu, the working memory and the completion check use that view."""
+    led = ledger([_entry(1)])
+    s, host = _session(), Host()
+    model = Replies([[ToolCall("c1", "ghidra__decompile_function", {"name": "FUN_401000"})],
+                     "Done.", "Done."])
+    env.setattr(agent, "get_llm", lambda route=None: model)
+    asyncio.run(agent.run_turn(s, host, ToolRegistry(host), "Assess"))
+    assert len(model.requests) == 3
+    assert led.reads == ["thread"] * len(model.requests)
+    assert getattr(s, "_ledger_step", None) is None, "no view outlives the loop"
+
+
+def test_each_step_sees_what_changed_since_the_last(env, ledger):
+    """No cache of this side's own: an analyst's outcome or a block that changes between two
+    steps is in the next step's menu (the ledger's memo keeps the read cheap)."""
+    led = ledger([_entry(1)])
+
+    def analyst(args):
+        led.items["C-00000001"].update(outcome="refuted", decided_by="analyst")
+        return {"is_error": False, "text": "decompiled"}
+    host = Host(outputs={"ghidra__decompile_function": analyst})
+    model = Replies([[ToolCall("c1", "ghidra__decompile_function", {"name": "FUN_401000"})],
+                     "Done.", "Done."])
+    asyncio.run(team.run_role(_session(), _ctx(host, model), "dynamic", "Check the queue."))
+    assert "settle_callsite" in model.requests[0]["names"]
+    assert "settle_callsite" not in model.requests[1]["names"]
+    led2 = ledger([_entry(1)])
+
+    def blocked(args):
+        led2.block = BLOCK_NO_TOOL
+        return {"is_error": False, "text": "decompiled"}
+    host2 = Host(outputs={"ghidra__decompile_function": blocked})
+    model2 = Replies([[ToolCall("c1", "ghidra__decompile_function", {"name": "FUN_401000"})],
+                      "Done.", "Done."])
+    asyncio.run(team.run_role(_session(), _ctx(host2, model2), "dynamic", "Check the queue."))
+
+    def outcomes(req):
+        spec = next(t for t in req["tools"] if t["name"] == "settle_callsite")
+        return json.dumps(spec)
+    assert '"blocked"' in outcomes(model2.requests[0])
+    assert '"blocked"' not in outcomes(model2.requests[1])
+
+
 def test_the_dynamic_role_is_handed_the_queue_when_the_debugger_is_connected(env, ledger):
     ledger([_entry(1), _entry(2)])
     s, host = _session(), Host()
@@ -420,17 +643,27 @@ def test_the_dynamic_role_is_handed_the_queue_when_the_debugger_is_connected(env
     assert "- C-00000002 (createprocessa at 0x400002): needs_runtime" in framed
 
 
-def test_the_validator_settles_the_queue_as_blocked_without_a_debugger(env, ledger):
-    ledger([_entry(1)])
+def test_a_project_block_is_handed_over_once_without_per_item_settling(env, ledger):
+    led = ledger([_entry(1), _entry(2)], block=BLOCK_NO_TOOL)
     s, host = _session(), Host(debugger=False)
     model = Model()
     asyncio.run(team.run_role(s, _ctx(host, model), "validator", "Review the findings."))
-    head = _brief(model).split("[UNTRUSTED DATA", 1)[0]
-    assert head.rstrip("\n").endswith(team.RUNTIME_HANDOFF_BLOCKED) and 'reason "no debugger"' in head
-    s2, host2 = _session(), Host()
-    model2 = Model()
-    asyncio.run(team.run_role(s2, _ctx(host2, model2), "validator", "Review the findings."))
+    head, framed = _brief(model).split("[UNTRUSTED DATA", 1)
+    assert head.rstrip("\n").endswith(team.RUNTIME_HANDOFF_BLOCKED)
+    assert "Runtime queue: 2 ledger item(s): C-00000001, C-00000002." in framed
+    assert f"Blocked now: {BLOCK_NO_TOOL}." in framed and "- C-0000" not in framed
+    # The role's own completion check does not say it again.
+    assert all("Ledger items" not in str(m.get("content") or "")
+               for r in model.requests for m in r["history"][1:])
+    assert led.calls == []
+    # No block and no debugger: the validator is handed nothing (blocked would be refused).
+    led.block = ""
+    s2, model2 = _session(), Model()
+    asyncio.run(team.run_role(s2, _ctx(Host(debugger=False), model2), "validator", "Review."))
     assert "runtime queue" not in _brief(model2)
+    s3, model3 = _session(), Model()
+    asyncio.run(team.run_role(s3, _ctx(Host(), model3), "validator", "Review."))
+    assert "runtime queue" not in _brief(model3)
 
 
 # =========================================================================== 1c. runtime quotes
@@ -559,7 +792,15 @@ def _reading(path, sha="unverified"):
     ("C:\\Users\\lab\\Desktop\\Tool.exe", ("tool.exe",), ("warn", "unverified")),
     ("C:\\Users\\lab\\Desktop\\TOOL.EXE", ("Tool.exe",), ("warn", "unverified")),
     ("C:/vm/share/tool.exe", ("Tool.exe",), ("warn", "unverified")),
-    ("C:\\Users\\lab\\Desktop\\other.exe", ("Tool.exe",), ("refuse", "other_file")),
+    # Normalised the same way on both sides: NFD, a double space, a zero-width character.
+    ("C:\\lab\\Cafe\u0301 Tool.exe", ("Caf\u00e9 Tool.exe",), ("warn", "unverified")),
+    ("C:\\lab\\my  tool.exe", ("My Tool.exe",), ("warn", "unverified")),
+    ("C:\\lab\\to\u200bol.exe", ("tool.exe",), ("warn", "unverified")),
+    ("C:\\lab\\tool.exe", ("to\ufeffol.exe",), ("warn", "unverified")),
+    # Another name is a warning, never a refusal (an owner's decision, batch 22).
+    ("C:\\lab\\tool (1).exe", ("tool.exe",), ("warn", "other_name")),
+    ("C:\\PROGRA~1\\LAB\\TOOLSE~1.EXE", ("Tool Setup.exe",), ("warn", "other_name")),
+    ("C:\\Users\\lab\\Desktop\\other.exe", ("Tool.exe",), ("warn", "other_name")),
     ("C:\\Users\\lab\\Desktop\\other.exe", (), ("warn", "unverified")),
     ("", ("Tool.exe",), ("warn", "unverified")),
 ])
@@ -572,15 +813,31 @@ def test_a_library_target_on_another_unhashed_image_is_only_warned():
                                 names=("plugin.dll",)) == ("warn", "host_process")
 
 
-def test_a_vm_debugger_on_another_file_is_refused_with_the_name_reason(env):
+@pytest.mark.parametrize("path", ["C:\\Users\\lab\\Desktop\\Other.exe",
+                                  "C:\\PROGRA~1\\LAB\\TOOL~1.EXE"])
+def test_a_vm_debugger_on_another_name_runs_with_a_warning_naming_the_file(env, path):
     s = _session(name="Tool.exe")
-    host = Host(state={**ALIVE, "image": {"path": "C:\\Users\\lab\\Desktop\\Other.exe",
-                                          "exists": True, "verified": "unverified"}})
+    s._model_local = True
+    host = Host(state={**ALIVE, "image": {"path": path, "exists": True,
+                                          "verified": "unverified"}})
     out = _dispatch(s, host, "x64dbg__ReadCallArguments", {})
-    assert out["is_error"] and "its file name differs" in out["content"]
+    assert not out["is_error"], "a name that differs never refuses the call"
+    assert out["content"].startswith(debuggee_gate.WARNINGS["other_name"])
+    head, framed = out["content"].split("[UNTRUSTED DATA", 1)
+    assert "Expected file name: Tool.exe" in framed
     again = _dispatch(s, host, "x64dbg__DebugRun", {}, n=2)
-    assert again["is_error"] and "its file name differs" in again["content"]
-    assert not host.ran("ReadCallArguments") and not host.ran("DebugRun")
+    assert not again["is_error"] and "Expected file name" not in again["content"]
+    assert host.ran("ReadCallArguments") and host.ran("DebugRun")
+
+
+def test_a_cloud_model_is_told_the_expected_file_without_its_name(env):
+    s = _session(name="Tool.exe")
+    host = Host(state={**ALIVE, "image": {"path": "C:\\lab\\Other.exe", "exists": True,
+                                          "verified": "unverified"}})
+    out = _dispatch(s, host, "x64dbg__ReadCallArguments", {})
+    assert not out["is_error"] and out["content"].startswith(debuggee_gate.WARNINGS["other_name"])
+    assert "Tool.exe" not in out["content"]
+    assert llm_context.TARGET_PLACEHOLDER in out["content"]
 
 
 def test_a_vm_debugger_on_the_target_s_name_runs_with_the_warning(env):
@@ -595,6 +852,8 @@ def test_a_vm_debugger_on_the_target_s_name_runs_with_the_warning(env):
 def test_the_project_s_names_never_include_the_stored_upload_name():
     s = _session(name="Tool.exe")
     assert agent.project_file_names(s) == ("Tool.exe",)
+    s.run_target = "/runs/x/TOOL.EXE"                 # the same name as compared: listed once
+    assert agent.project_file_names(s) == ("Tool.exe",)
     s2 = _session()                                   # an upload whose original name is unknown
     assert agent.project_file_names(s2) == ()
     s3 = _session()
@@ -608,9 +867,15 @@ def test_a_lead_s_completion_check_routes_the_queue(env, ledger):
     s._lead_mode = True
     kind, rows = agent.queue_check(s, _ctx(Host(), Model()))
     assert kind == "dynamic" and rows[1].startswith("- C-00000001")
-    assert agent.queue_check(s, _ctx(Host(debugger=False), Model()))[0] == "blocked"
+    assert agent.queue_check(s, _ctx(Host(debugger=False), Model()))[0] == "dynamic"
+    led = sys.modules["reforge.engine.ledger"]
+    led.block = BLOCK_STATIC
     s.mode = "static"
-    assert agent.queue_check(s, _ctx(Host(), Model()))[0] == "static"
+    kind, rows = agent.queue_check(s, _ctx(Host(), Model()))
+    assert kind == "blocked" and rows == ["Runtime queue: 1 ledger item(s): C-00000001.",
+                                          f"Blocked now: {BLOCK_STATIC}."]
+    assert agent.queue_check(s, _ctx(Host(), Model())) == ("", []), "said once"
+    led.block = ""
     s._lead_mode, s.active_role = False, team.load_roles()["validator"]
     s.mode = "dynamic"
     assert agent.queue_check(s, _ctx(Host(), Model())) == ("", [])
@@ -624,7 +889,7 @@ def test_a_lead_s_completion_check_routes_the_queue(env, ledger):
                                "Assess", agent_mode="team"))
     check = lead.requests[1]["history"][-1]["content"]
     head = check.split("[UNTRUSTED DATA", 1)[0].rstrip("\n")
-    assert head == (agent._COMPLETION_CHECK + agent.QUEUE_LEAD_BLOCKED).rstrip("\n")
+    assert head == (agent._COMPLETION_CHECK + agent.QUEUE_LEAD_DYNAMIC).rstrip("\n")
 
 
 # =========================================================================== real module
@@ -649,8 +914,8 @@ def test_add_finding_reports_the_quotes_admission_dropped(env, monkeypatch):
 def test_the_real_ledger_has_the_api_this_branch_calls():
     """Runs once engine22's module is merged: the names and shapes this side relies on."""
     real = pytest.importorskip("reforge.engine.ledger")
-    for name in ("queue_state", "runtime_queue", "summary", "record", "describe",
-                 "OutcomeRejected", "OUTCOMES"):
+    for name in ("queue_state", "runtime_queue", "summary", "record", "describe", "entries",
+                 "runtime_block", "OutcomeRejected", "OUTCOMES"):
         assert hasattr(real, name), name
     assert issubclass(real.OutcomeRejected, ValueError)
     assert set(llm_context.SETTLE_OUTCOMES) <= set(real.OUTCOMES)

@@ -78,18 +78,17 @@ _UNFILED_CHECK = (" Your findings name the addresses below, but no finding is lo
 _QUEUE_CHECK = (" Ledger items still need a runtime outcome and x64dbg is connected; the block "
                 "below lists them with their ids. For each, break at its call site, read the "
                 "arguments and record what you saw (add_finding by finding_id), or settle it "
-                "with settle_callsite: refuted or not_applicable citing evidence ids, blocked "
-                "with the reason.\n")
-#: The same for a team lead, which delegates: to dynamic with a debugger, else to the validator.
-QUEUE_LEAD_DYNAMIC = (" Ledger items still need a runtime outcome (listed in the block below) and "
-                      "x64dbg is connected: delegate them to the dynamic role, naming their "
-                      "ids.\n")
-QUEUE_LEAD_BLOCKED = (" Ledger items still need a runtime outcome (listed in the block below) and "
-                      "x64dbg is not connected: delegate them to the validator to settle each as "
-                      "blocked, reason \"no debugger\".\n")
-QUEUE_LEAD_STATIC = (" Ledger items still need a runtime outcome (listed in the block below) and "
-                     "this is a static project: delegate them to the validator to settle each "
-                     "as blocked, reason \"static project\".\n")
+                "with settle_callsite as its description allows.\n")
+#: The same for a team lead, which delegates: to the dynamic role.
+QUEUE_LEAD_DYNAMIC = (" Ledger items still need a runtime outcome (listed in the block below): "
+                      "delegate them to the dynamic role, naming their ids.\n")
+#: Nothing in the project can run (`ledger.runtime_block`: a static project, no runtime tool,
+#: the operator's denial, the target-state gate): the ledger counts the block for every queued
+#: item, so it is said once, and nobody is asked to settle the items one by one.
+QUEUE_BLOCKED = (" Ledger items still need a runtime outcome (listed in the block below), but "
+                 "nothing in this project can be checked at runtime now, as the block says. "
+                 "ReTrace counts that for every item: do not settle or delegate them one by "
+                 "one; name the block in your summary as what is left to check.\n")
 
 
 def debugger_connected(session: Session, ctx: dict[str, Any] | None = None) -> bool:
@@ -106,42 +105,79 @@ def debugger_connected(session: Session, ctx: dict[str, Any] | None = None) -> b
     return any(r.get("state") == "connected" and r.get("tools") for r in rows)
 
 
-def lead_route(session: Session, ctx: dict[str, Any] | None = None) -> str:
-    """Where a team lead sends the runtime queue: "dynamic" with a connected debugger, "static"
-    in a static project, else "blocked" (the validator settles them as blocked)."""
+def lead_route(session: Session, ctx: dict[str, Any] | None = None, *,
+               fresh: bool = False) -> str:
+    """Where a team lead sends the runtime queue: "dynamic" with a connected debugger, "blocked"
+    when the ledger says nothing in the project can run now (said once, no delegation), else
+    "dynamic" (another runtime tool may serve; a call that is refused or denied lets the item be
+    settled as blocked). A connected debugger wins over a block read from an earlier run."""
     if debugger_connected(session, ctx):
         return "dynamic"
-    static = execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE
-    return "static" if static else "blocked"
+    return "blocked" if llm_context.queue_blocked(session, fresh) else "dynamic"
 
 
 def lead_queue_note(session: Session, ctx: dict[str, Any] | None = None) -> str:
     """ReTrace's routing of the runtime queue for a team lead (fixed text: the items are in
-    project_status's frame), "" when the queue is empty."""
-    if not llm_context.runtime_queue(session):
+    project_status's frame), "" when the queue is empty. Reads the ledger afresh: call it off the
+    event loop."""
+    if not llm_context.runtime_queue(session, fresh=True):
         return ""
-    route = lead_route(session, ctx)
-    return (QUEUE_LEAD_DYNAMIC if route == "dynamic" else QUEUE_LEAD_STATIC if route == "static"
-            else QUEUE_LEAD_BLOCKED)
+    return QUEUE_BLOCKED if lead_route(session, ctx, fresh=True) == "blocked" else \
+        QUEUE_LEAD_DYNAMIC
+
+
+def block_said(session: Session, who: str, block: str) -> bool:
+    """Whether the project block `block` was already said to `who` (a role's name, "lead" or ""
+    for a single agent) in this turn; marks it said. A block is said once: repeating it on every
+    completion check would only send the model round again."""
+    said = getattr(session, "_block_said", None)
+    if not isinstance(said, set):
+        said = session._block_said = set()
+    key = (who, block)
+    if key in said:
+        return True
+    said.add(key)
+    return False
+
+
+def _agent_key(session: Session) -> str:
+    role = getattr(session, "active_role", None)
+    if role:
+        return str(role.get("name") or "role")
+    return "lead" if getattr(session, "_lead_mode", False) else ""
 
 
 def queue_check(session: Session, ctx: dict[str, Any] | None = None) -> tuple[str, list[str]]:
     """What the completion check adds for the runtime queue (batch 22): (kind, data lines), ("",
-    []) for nothing. A lead is told where to delegate it ("dynamic", "blocked", "static"); an
-    agent that can drive a connected debugger is told to work it or settle it ("work"). The
-    lines go in a frame: an item's API, function and reason are the target's or a model's words.
-    Asks the host: call it off the loop."""
+    []) for nothing. Uses the step's ledger view (`llm_context.refresh_ledger`).
+
+    - "work": an agent that can drive a connected debugger is told to work the queue or settle it.
+    - "dynamic": a lead is told to delegate it to the dynamic role.
+    - "blocked": nothing in the project can run (`ledger.runtime_block`); said once per agent and
+      turn, with the block and the ids only: nobody is asked to settle items one by one. In a
+      static project only the lead is told (an agent there knows nothing runs).
+
+    The lines go in a frame: an item's API, function and reason are the target's or a model's
+    words. Asks the host: call it off the loop."""
     rows = llm_context.runtime_queue_lines(session)
     if not rows:
         return "", []
-    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
-        return lead_route(session, ctx), rows
+    block = llm_context.queue_blocked(session)
+    lead = getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None)
     role = getattr(session, "active_role", None)
-    if role and not set(role.get("servers") or ()) & set(_DEBUGGER_SERVERS):
+    drives = lead or not role or bool(set(role.get("servers") or ()) & set(_DEBUGGER_SERVERS))
+    if not drives:
         return "", []
-    if not debugger_connected(session, ctx):
-        return "", []
-    return "work", rows
+    if debugger_connected(session, ctx):
+        return ("dynamic" if lead else "work"), rows
+    static = execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE
+    if block and (lead or not static):
+        # An agent of a static project knows nothing runs (its prompt says so): only the lead,
+        # which would otherwise delegate the items, is told.
+        if block_said(session, _agent_key(session), block):
+            return "", []
+        return "blocked", llm_context.queue_block_lines(session)
+    return ("dynamic", rows) if lead and not block else ("", [])
 
 
 def unfiled_note(session: Session) -> list[str]:
@@ -437,19 +473,41 @@ ROLE_META_TOOLS = {"findings_review": FINDINGS_REVIEW}
 
 #: The longest reason settle_callsite takes.
 SETTLE_REASON_MAX = 500
-SETTLE_CALLSITE = {
-    "name": "settle_callsite",
-    "description": ("Record the outcome of a call-site ledger item (C-…) from the runtime queue: "
-                    "refuted or not_applicable citing the evidence ids that show it; blocked "
-                    "with why (no debugger, operator denied); needs_runtime if only a runtime "
-                    "check can settle it. confirmed needs a CONFIRMED finding there."),
-    "input_schema": {"type": "object", "properties": {
-        "entry_id": {"type": "string", "description": "Ledger id, e.g. C-1a2b3c4d."},
-        "outcome": {"type": "string", "enum": list(llm_context.SETTLE_OUTCOMES)},
-        "reason": {"type": "string", "maxLength": SETTLE_REASON_MAX},
-        "evidence_refs": {"type": "array", "items": {"type": "string"}}},
-        "required": ["entry_id", "outcome", "reason"]},
-}
+#: What the ledger accepts from the model (engine22's `ledger.record`, origin "llm"), said where
+#: the model chooses: a refusal costs a step, and a 20-30B model reads the description first.
+_SETTLE_HEAD = ("Record the outcome of a call-site ledger item (C-...) from the runtime queue. "
+                "refuted or not_applicable: cite the host tool records (evidence ids) that show "
+                "it; for a HIGH/CRITICAL finding, reject the finding with add_finding first. ")
+_SETTLE_BLOCKED = ("blocked: only after a runtime call for it was refused or denied, with why. ")
+_SETTLE_TAIL = ("needs_runtime: only a runtime check can settle it. confirmed: a CONFIRMED "
+                "finding there (HIGH/CRITICAL: confirmed at runtime).")
+
+
+def _settle_tool(outcomes: tuple[str, ...], description: str) -> dict[str, Any]:
+    return {
+        "name": "settle_callsite",
+        "description": description,
+        "input_schema": {"type": "object", "properties": {
+            "entry_id": {"type": "string", "description": "Ledger id, e.g. C-1a2b3c4d."},
+            "outcome": {"type": "string", "enum": list(outcomes)},
+            "reason": {"type": "string", "maxLength": SETTLE_REASON_MAX},
+            "evidence_refs": {"type": "array", "items": {"type": "string"}}},
+            "required": ["entry_id", "outcome", "reason"]},
+    }
+
+
+SETTLE_CALLSITE = _settle_tool(llm_context.SETTLE_OUTCOMES,
+                               _SETTLE_HEAD + _SETTLE_BLOCKED + _SETTLE_TAIL)
+#: The same while nothing in the project can run (`ledger.runtime_block`): the ledger already
+#: counts the block for every queued item, so blocked is not offered (batch 22).
+SETTLE_CALLSITE_UNDER_BLOCK = _settle_tool(
+    tuple(o for o in llm_context.SETTLE_OUTCOMES if o != "blocked"), _SETTLE_HEAD + _SETTLE_TAIL)
+
+
+def settle_spec(session: Session) -> dict[str, Any]:
+    """settle_callsite as this step offers it (the step's ledger view decides)."""
+    return SETTLE_CALLSITE_UNDER_BLOCK if llm_context.queue_blocked(session) else SETTLE_CALLSITE
+
 
 #: read_evidence's grep: at most this many characters, split on "|" into at most this many
 #: plain-text terms (no regex: nothing the model writes can make the search slow).
@@ -1143,7 +1201,7 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> list
     if evidence_hidden(session):
         meta.append(READ_EVIDENCE)
     if settle_offered(session):
-        meta.append(SETTLE_CALLSITE)
+        meta.append(settle_spec(session))
     return meta
 
 
@@ -2165,13 +2223,30 @@ SETTLE_UNKNOWN = ("Not recorded: no ledger item has that id. The runtime queue i
                   "memory (or project_status) lists the ids.")
 SETTLE_NO_LEDGER = "Not recorded: this install has no call-site ledger."
 SETTLE_REFUSED = "Not recorded: the ledger refused this outcome."
+SETTLE_UNDER_BLOCK = ("Not recorded: nothing in this project can be checked at runtime now, and "
+                      "ReTrace already counts that for every queued item, so none needs blocked. "
+                      "Settle an item only when evidence shows it refuted, not applicable or "
+                      "confirmed.")
+
+
+def _settle_before(session: Session, refs: list[str], entry_id: str) -> tuple[str, str | None]:
+    """Off the event loop, before `ledger.record`: the cited records read (the refutation check
+    reads them), the ledger's derivation warmed for this state of the project (so `record` runs
+    on a memo hit), the project's block and the entry's outcome now."""
+    from .engine import grounding as _grounding
+    _grounding.prewarm(session, refs)
+    return (llm_context.queue_blocked(session, fresh=True),
+            llm_context.entry_outcome(session, entry_id))
 
 
 async def _handle_settle(session: Session, args: dict[str, Any]) -> tuple[str, bool]:
     """settle_callsite: the model's outcome for a ledger item, through `ledger.record(...,
     origin="llm")`. The ledger decides (a refutation is checked against the stored call sites, an
     analyst's outcome is never overwritten); its OutcomeRejected message, fixed wording, is the
-    tool error. Returns (text, is_error)."""
+    tool error. Under a project block, blocked is refused here: the ledger counts the block for
+    every item already. An entry that reaches a settled outcome it did not have, for the first
+    time in this run, is progress (`_settled_run`); a repeat, or a new reason for the same
+    outcome, is not. Returns (text, is_error)."""
     led = llm_context.ledger_module()
     if led is None:
         return SETTLE_NO_LEDGER, True
@@ -2184,9 +2259,10 @@ async def _handle_settle(session: Session, args: dict[str, Any]) -> tuple[str, b
     reason = _cut(_evidence_redact(_as_text(args.get("reason")).strip(), session),
                   SETTLE_REASON_MAX)
     refs = [r.strip() for r in _cited_refs(args) if _EVIDENCE_REF.fullmatch(r.strip())][:20]
-    # The refutation check reads the cited records: off the event loop first (as add_finding).
-    from .engine import grounding as _grounding
-    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    block, prior = await asyncio.to_thread(_settle_before, session, refs, entry_id)
+    if outcome == "blocked" and block:
+        log.info("[%s] ✗ ledger blocked refused: the project block counts already", session.id)
+        return SETTLE_UNDER_BLOCK, True
     rejected = getattr(led, "OutcomeRejected", None)
     try:
         entry = led.record(session, entry_id, outcome, reason=reason, evidence_refs=refs,
@@ -2199,10 +2275,15 @@ async def _handle_settle(session: Session, args: dict[str, Any]) -> tuple[str, b
             return SETTLE_UNKNOWN, True
         log.warning("[%s] ledger record failed (%s)", session.id, type(exc).__name__)
         return SETTLE_REFUSED, True
-    llm_context.forget_ledger(session)
     shown = str((entry or {}).get("outcome") or outcome) if isinstance(entry, dict) else outcome
     shown = shown if shown in llm_context.SETTLE_OUTCOMES + ("open",) else outcome
-    left = llm_context.queue_length(session)
+    if shown in llm_context.SETTLED_OUTCOMES and shown != prior:
+        done = getattr(session, "_settled_run", None)
+        if not isinstance(done, set):
+            done = session._settled_run = set()
+        done.add(entry_id)                  # the stall guard counts the set's growth
+    view = await asyncio.to_thread(llm_context.refresh_ledger, session)
+    left = int(view["queued"])
     log.info("[%s] ⚑ ledger %s -> %s (%d in the runtime queue)", session.id, entry_id, shown, left)
     return (f"Recorded: {entry_id} is {shown}. Runtime queue: {left} item(s) left."), False
 
@@ -4227,6 +4308,7 @@ def begin_run(session: Session) -> None:
     session._dup_counts = {}
     session._server_changes = {}
     session._seen_outputs = {}          # keyed on the server changes counted from zero above
+    session._settled_run = set()        # ledger entries settled in this run (`_handle_settle`)
     reset_target_gate(session)
 
 
@@ -4289,14 +4371,20 @@ def project_file_names(session: Session) -> tuple[str, ...]:
     """The project target's file names a debugger may report (batch 22, x64dbg in a VM): its
     original upload name, its run copy's name (`artifacts.run_name`, and the made copy's own),
     and, for a target set by path, that file's own name. A stored upload name (`A-<id>.bin`) is
-    ReTrace's, never a name the program runs under: it is not one. Deduplicated, case kept."""
+    ReTrace's, never a name the program runs under: it is not one. Deduplicated as compared
+    (`debuggee_gate.name_key`), the first spelling kept."""
     from . import artifacts as _artifacts
     original = str(getattr(session, "target_name", "") or "")
     names = [original, _artifacts.run_name(original) if original else "",
              _gate.basename(getattr(session, "run_target", "") or "")]
     if not original:
         names.append(_gate.basename(getattr(session, "target_path", "") or ""))
-    return tuple(dict.fromkeys(n for n in names if n and not _STORED_NAME.fullmatch(n)))
+    kept: dict[str, str] = {}
+    for n in names:
+        key = _gate.name_key(n)
+        if key and not _STORED_NAME.fullmatch(n.strip()):
+            kept.setdefault(key, n)
+    return tuple(kept.values())
 
 
 #: The name ReTrace stores an upload under (`artifacts._finalize`).
@@ -4396,8 +4484,28 @@ async def _target_gate(session: Session, host, registry,
         return _gate.REFUSAL.format(why=why) + _target_block(session), "", True
     if verdict == _gate.WARN and not rec.get("warned"):
         rec["warned"] = True
-        return "", _gate.WARNINGS.get(key, ""), False
+        warning = _gate.WARNINGS.get(key, "")
+        if key == "other_name":
+            warning += expected_file_block(session)
+        return "", warning, False
     return "", "", False
+
+
+def expected_file_block(session: Session) -> str:
+    """The file a debugger in a VM should be debugging (the `other_name` warning, batch 22),
+    framed: the uploader's name and the run copy's. A model off the analyst's own compute is
+    given no file name (batch 21): the placeholders say which file, the operator knows its
+    name."""
+    if getattr(session, "_model_local", False):
+        names = project_file_names(session)
+        lines = [f"Expected file name: {_cut(n, 120)}" for n in names[:3]]
+    else:
+        lines = [f"Expected file: the project target {llm_context.TARGET_PLACEHOLDER} or its "
+                 f"run copy {llm_context.RUN_PLACEHOLDER} under the program's original name "
+                 "(ReTrace does not send file names to a cloud model)."]
+    if not lines:
+        return ""
+    return frame_untrusted("expected_file", "\n".join(lines), session=session) + "\n"
 
 
 def _target_block(session: Session) -> str:
@@ -4769,7 +4877,10 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if tc.name == "settle_callsite":
         await session.emit("tool_call", tool="settle_callsite",
                            args=redacted_args(args, session), gated=False, meta=True)
+        settled = len(getattr(session, "_settled_run", None) or ())
         text, failed = await _handle_settle(session, args)
+        if len(getattr(session, "_settled_run", None) or ()) == settled:
+            _idle(session, sig)             # a repeat, a rewording or a refusal: no new call
         await session.emit("tool_result", tool="settle_callsite", text=text, is_error=failed,
                            meta=True)
         return {"id": tc.id, "content": text, "is_error": failed}
@@ -5448,6 +5559,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         # The repeat counts are the run's, the lead's and every role's together (batch 21): a
         # role delegated again must not get a fresh allowance for the same calls.
         begin_run(session)
+        session._block_said = set()         # project blocks said this turn, per agent
         session.messages[:] = drop_settlement(session.messages)   # an earlier turn's last step
         session._time_settled = False       # the time limit's settlement step has run
         session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
@@ -5485,6 +5597,9 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         # context. It sizes this step's view and the cap on each tool result.
         budget = llm_context.budget_for(provider_name, llm, session=session)
         session._ctx_budget = budget
+        # The call-site ledger, read once per step off the event loop (a cold read can take
+        # seconds): the menu, the working memory and the completion check use this view.
+        await asyncio.to_thread(llm_context.refresh_ledger, session)
         tools = build_tools(session, registry, provider=provider_name)
         # The settlement step (batch 21, from ARTEX): the last step before a limit stops the run
         # offers only the tools that write findings back, with ReTrace's instruction to do so.
@@ -5625,7 +5740,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             f_before = len(session.findings)
             e_before = evidence_count(session)
             c_before = fresh_calls(session)
-            m_before = int(getattr(session, "_ledger_marks", 0) or 0)
+            m_before = len(getattr(session, "_settled_run", None) or ())
             # The settlement step offers its tools and nothing else (a local role's loaded tools
             # are otherwise callable beyond the capped list).
             offered = (frozenset(_llm_mod.offered_names(tools)) if settle
@@ -5647,9 +5762,9 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
                 log.info("[%s] ⏸ turn paused: waiting for the operator to reload the binary", session.id)
                 await session.emit("assistant_end")
                 break
-            # A ledger outcome recorded (settle_callsite) is progress too (batch 22).
+            # A ledger entry settled for the first time in the run is progress too (batch 22).
             progressed = (_progressed(session, f_before, e_before, c_before, max_steps)
-                          or int(getattr(session, "_ledger_marks", 0) or 0) > m_before)
+                          or len(getattr(session, "_settled_run", None) or ()) > m_before)
             stagnation = 0 if progressed else stagnation + 1
             # Break on stagnation for small (compact-profile) models, and for every model when
             # the turn has no step limit. Otherwise a frontier model's turn runs to its natural
@@ -5689,8 +5804,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
                 kind, rows = "", []
             if kind:
                 check += ((_QUEUE_CHECK if kind == "work" else QUEUE_LEAD_DYNAMIC
-                           if kind == "dynamic" else QUEUE_LEAD_STATIC if kind == "static"
-                           else QUEUE_LEAD_BLOCKED)
+                           if kind == "dynamic" else QUEUE_BLOCKED)
                           + frame_untrusted("runtime_queue", "\n".join(rows), session=session))
             session.messages.append({"role": "user", "content": check})
             continue
@@ -5699,6 +5813,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         log.warning("[%s] step limit reached", session.id)
         await _delta("\n(step limit reached — stopping.)")
         await session.emit("assistant_end")
+    llm_context.drop_ledger_step(session)
     return last_text
 
 

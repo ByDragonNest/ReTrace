@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 #: The `state` values of the server contract of batch 21: `x64dbg_state` answers paused, running,
@@ -67,9 +68,10 @@ POLL_REFUSAL = ("Not run: your last {n} waits on the debugger all timed out with
 #: After the answer of the wait that reaches the limit.
 POLL_NOTE = ("\n[ReTrace: {n} waits in a row timed out with no change; another wait will be "
              "refused. " + POLL_INSTEAD + "]")
-#: Added when settle_callsite is offered: the call site may be settled instead.
-POLL_SETTLE = (" If the runtime check cannot be done now, settle its ledger item with "
-               "settle_callsite (outcome blocked, with the reason).")
+#: Added when settle_callsite is offered. A wait that timed out is no reason to record the item
+#: as blocked (the ledger takes blocked only after a runtime call for it was refused or denied).
+POLL_SETTLE = (" If the runtime check cannot be done now, say so in the concerned finding's "
+               "missing_validation_steps; settle_callsite only as its description allows.")
 
 #: Why a call was refused, by the key `decide` returns. Fixed text only.
 WHY = {
@@ -80,10 +82,6 @@ WHY = {
     "other_file": ("x64dbg is debugging a different file from this project's target (its SHA-256 "
                    "differs)"),
 }
-#: `other_file` decided by the file's name (batch 22): x64dbg in a VM reports no SHA-256 for the
-#: file it debugs, and its path is the guest's, so only the name can tie it to the project.
-WHY_OTHER_NAME = ("x64dbg is debugging a different file from this project's target (its file "
-                  "name differs, and the debugger did not report the file's SHA-256)")
 #: The first refusal: what happened and the one thing to do.
 REFUSAL = ("Not run: {why}. ReTrace runs no debugger call on a process it cannot confirm is this "
            "project's target, so the debugger's dynamic tools are paused until x64dbg_state "
@@ -117,6 +115,15 @@ WARNINGS = {
                  "debugger did not report which file it is debugging.)\n"),
     "no_project_hash": ("(ReTrace could not verify that x64dbg is debugging this project's "
                         "target: the project's own SHA-256 is not known.)\n"),
+    # x64dbg in a VM (batch 22): no SHA-256, a guest path, and a file name that is not the
+    # project's. A name is weak evidence either way (an 8.3 short name, a renamed copy): the
+    # call runs, and the expected names follow in a frame (`agent._target_gate`).
+    "other_name": ("(ReTrace could not verify that x64dbg is debugging this project's target: the "
+                   "debugger did not report the file's SHA-256, and the file it debugs is not "
+                   "named as expected (the expected name is in the block below). A short 8.3 "
+                   "name or a renamed copy of the target is fine; if it is another program, call "
+                   "wait_for_reload with kind=\"operator_action\" so the operator loads the "
+                   "target before you rely on this result.)\n"),
     "host_process": ("(x64dbg's main image is not this project's target, which is a library: you "
                      "are debugging through a host process. Confirm the target module is loaded "
                      "(GetModuleList) before you rely on this result.)\n"),
@@ -198,21 +205,30 @@ def _unhashed(image: Any) -> bool:
     return isinstance(image, dict) and (not image.get("sha256") or image["sha256"] == UNVERIFIED)
 
 
+def name_key(name: Any) -> str:
+    """A file name as compared (batch 22): `session.clean_name` (the last path component, NFC,
+    no format or control characters, whitespace collapsed), then NFC again, format characters
+    stripped, whitespace collapsed and casefolded, so the uploader's name and the name the
+    debugger reports are normalised the same way. Windows file names are case-insensitive."""
+    from .session import clean_name
+    text = unicodedata.normalize("NFC", clean_name(str(name or "").strip()))
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return " ".join(text.split()).casefold()
+
+
 def name_differs(image: Any, names: tuple[str, ...] | list[str] = ()) -> bool:
     """The debugger reported a path but no SHA-256, and the path's file name is none of the
-    project's file names (`names`: the original upload name, the run copy's). Case-insensitive,
-    as Windows file names are. Unknown either way (no path, no names) is not a difference."""
+    project's file names (`names`: the original upload name, the run copy's), both normalised by
+    `name_key`. Unknown either way (no path, no names) is not a difference."""
     if not _unhashed(image) or not isinstance(image.get("path"), str):
         return False
-    shown = basename(image["path"]).casefold()
-    known = {basename(n).casefold() for n in names or () if basename(n)}
+    shown = name_key(basename(image["path"]))
+    known = {name_key(basename(n)) for n in names or ()} - {""}
     return bool(shown and known) and shown not in known
 
 
 def why(key: str, reading: dict[str, Any] | None = None) -> str:
-    """The fixed reason for a REFUSE key; for `other_file` decided by name, WHY_OTHER_NAME."""
-    if key == "other_file" and _unhashed((reading or {}).get("image")):
-        return WHY_OTHER_NAME
+    """The fixed reason for a REFUSE key."""
     return WHY.get(key, WHY["unknown"])
 
 
@@ -223,9 +239,10 @@ def decide(reading: dict[str, Any], project_sha256: str = "",
     differs is a warning to check the module, not a refusal.
 
     `names`: the project target's file names (its original upload name and the run copy's).
-    When the debugger reports the file's path but not its SHA-256 (x64dbg in a VM), a path whose
-    file name is none of them is another file (`other_file`); a matching name keeps the
-    `unverified` warning: a name is not a hash."""
+    When the debugger reports the file's path but not its SHA-256 (x64dbg in a VM), a name that
+    matches keeps the `unverified` warning (a name is not a hash), and one that does not is the
+    `other_name` warning: the call runs (an owner's decision, batch 22: a short 8.3 name or a
+    renamed copy in the guest is common, and a name never proves the file either way)."""
     state = reading.get("state")
     if state not in ALIVE:
         return REFUSE, state if state in WHY else "unknown"
@@ -238,7 +255,7 @@ def decide(reading: dict[str, Any], project_sha256: str = "",
     project = str(project_sha256 or "").strip().lower()
     if not sha or sha == UNVERIFIED:
         if name_differs(image, names):
-            return (WARN, "host_process") if library else (REFUSE, "other_file")
+            return WARN, ("host_process" if library else "other_name")
         return WARN, "unverified"
     if not _SHA256.fullmatch(project):
         return WARN, "no_project_hash"

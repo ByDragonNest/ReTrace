@@ -1016,29 +1016,22 @@ def ledger_module() -> Any:
         return None
 
 
-def _cache_key(session: Any) -> tuple:
-    findings = [f for f in getattr(session, "findings", None) or [] if isinstance(f, dict)]
-    outcomes = getattr(session, "ledger_outcomes", None)
-    return (len(findings), max((str(f.get("updated_at") or "") for f in findings), default=""),
-            len(getattr(session, "evidence", None) or []), len(getattr(session, "leads", None)
-                                                              or []),
-            len(outcomes) if isinstance(outcomes, dict) else 0,
-            int(getattr(session, "_ledger_marks", 0) or 0))
+#: The settled outcomes: an entry that reaches one of them leaves the runtime queue for good
+#: (needs_runtime puts it back on).
+SETTLED_OUTCOMES = ("confirmed", "refuted", "blocked", "not_applicable")
+_EMPTY_VIEW = {"total": 0, "queue": [], "queued": 0, "blocked": ""}
 
 
-def _ledger_view(session: Any) -> dict[str, Any]:
+def read_ledger(session: Any) -> dict[str, Any]:
     """{"total": entries, "queue": [items], "queued": the queue's full length, "blocked": why
-    nothing can be checked at runtime now ("" when it can)}, from the ledger's `queue_state`
-    and `summary`; cached while the project's findings, evidence, leads and recorded outcomes
-    are unchanged. Empty on any failure: a hint, never a reason to fail a step."""
-    empty = {"total": 0, "queue": [], "queued": 0, "blocked": ""}
+    nothing in the project can be checked at runtime now ("" when it can)}, from the ledger's
+    `queue_state` and `summary`. Nothing is cached here: the ledger memoises its derivation per
+    project (a hit costs well under a millisecond), but a cold read can take seconds, so a step
+    reads it once off the event loop (`refresh_ledger`). Empty on any failure: a hint, never a
+    reason to fail a step."""
     led = ledger_module()
     if led is None:
-        return empty
-    key = _cache_key(session)
-    cached = getattr(session, "_ledger_cache", None)
-    if isinstance(cached, tuple) and cached[0] == key and cached[1] is led:
-        return cached[2]
+        return dict(_EMPTY_VIEW)
     try:
         state = led.queue_state(session) or {}
         queue = [e for e in state.get("items") or [] if isinstance(e, dict)
@@ -1048,33 +1041,64 @@ def _ledger_view(session: Any) -> dict[str, Any]:
         total = int((led.summary(session) or {}).get("total") or 0)
     except Exception as exc:  # noqa: BLE001
         log.debug("ledger not read: %s", type(exc).__name__)
-        return empty
-    view = {"total": max(total, queued), "queue": queue, "queued": queued, "blocked": blocked}
-    try:
-        session._ledger_cache = (key, led, view)
-    except Exception:  # noqa: BLE001 - a session that takes no attribute is read every time
-        pass
+        return dict(_EMPTY_VIEW)
+    return {"total": max(total, queued), "queue": queue, "queued": queued, "blocked": blocked}
+
+
+def refresh_ledger(session: Any) -> dict[str, Any]:
+    """Read the ledger for this step (`read_ledger`) and keep it as the step's view: the menu,
+    the working memory and the completion check use it. Blocking: call it off the event loop,
+    once at the start of each step and after an outcome is recorded."""
+    view = read_ledger(session)
+    session._ledger_step = view
     return view
 
 
-def runtime_queue(session: Any) -> list[dict[str, Any]]:
+def drop_ledger_step(session: Any) -> None:
+    """The agent loop ended: its step view is no longer current."""
+    session._ledger_step = None
+
+
+def _ledger_view(session: Any, fresh: bool = False) -> dict[str, Any]:
+    """The step's view (`refresh_ledger`), or a fresh read when there is none or `fresh` (a
+    caller mid-step, after tools may have changed the findings: off the event loop)."""
+    view = None if fresh else getattr(session, "_ledger_step", None)
+    return view if isinstance(view, dict) else read_ledger(session)
+
+
+def runtime_queue(session: Any, fresh: bool = False) -> list[dict[str, Any]]:
     """The ledger's runtime queue (`ledger.queue_state` items): items with a well-formed id."""
-    return list(_ledger_view(session)["queue"])
+    return list(_ledger_view(session, fresh)["queue"])
 
 
-def queue_length(session: Any) -> int:
+def queue_length(session: Any, fresh: bool = False) -> int:
     """The runtime queue's full length (0 without a ledger)."""
-    return int(_ledger_view(session)["queued"])
+    return int(_ledger_view(session, fresh)["queued"])
 
 
-def ledger_total(session: Any) -> int:
+def ledger_total(session: Any, fresh: bool = False) -> int:
     """How many entries the ledger has (0 without one)."""
-    return int(_ledger_view(session)["total"])
+    return int(_ledger_view(session, fresh)["total"])
 
 
-def forget_ledger(session: Any) -> None:
-    """An outcome was recorded: the next read asks the ledger again."""
-    session._ledger_marks = int(getattr(session, "_ledger_marks", 0) or 0) + 1
+def queue_blocked(session: Any, fresh: bool = False) -> str:
+    """Why nothing in the project can be checked at runtime now (`ledger.runtime_block`, the
+    ledger's fixed wording, only while the queue holds items), else ""."""
+    return str(_ledger_view(session, fresh)["blocked"] or "")
+
+
+def entry_outcome(session: Any, entry_id: str) -> str | None:
+    """A ledger entry's effective outcome now (`ledger.entries`), None when the ledger does not
+    list it or cannot say. Blocking: off the event loop."""
+    led = ledger_module()
+    try:
+        rows = led.entries(session) if led is not None else []
+    except Exception:  # noqa: BLE001 - unknown
+        return None
+    for e in rows or []:
+        if isinstance(e, dict) and e.get("id") == entry_id:
+            return str(e.get("outcome") or "") or None
+    return None
 
 
 def describe(item: dict[str, Any]) -> str:
@@ -1089,24 +1113,34 @@ def describe(item: dict[str, Any]) -> str:
     return str(text or (eid if _ENTRY_ID.fullmatch(eid) else "an entry"))
 
 
+#: ReTrace's line after the queue's ids in the working memory, by who reads it and whether the
+#: project can run anything (`queue_head`).
+QUEUE_HEAD_WORK = ("Check each at runtime and record what you saw, or settle it with "
+                   "settle_callsite.")
+QUEUE_HEAD_LEAD = "Delegate them: project_status says to which role."
+QUEUE_HEAD_BLOCKED = ("Nothing in this project can be checked at runtime now (the block says "
+                      "why), and ReTrace counts that for every item: do not settle them one by "
+                      "one.")
+
+
 def queue_head(session: Any, *, lead: bool = False) -> str:
     """ReTrace's line before the framed queue: the count and the ledger ids, nothing else. A team
-    lead runs no tool on them: it delegates."""
+    lead runs no tool on them: it delegates. Under a project block nobody settles them one by
+    one: ReTrace counts the block for each."""
     view = _ledger_view(session)
     ids = [str(e["id"]) for e in view["queue"][:QUEUE_SHOWN]]
     more = view["queued"] - len(ids)
     return (f"Runtime queue: {view['queued']} ledger item(s) still need a runtime outcome ("
             + ", ".join(ids) + (f" and {more} more" if more > 0 else "") + "), listed in the "
-            "block below. " + ("Delegate them: project_status says to which role." if lead else
-                               "Check each at runtime and record what you saw, or settle it "
-                               "with settle_callsite."))
+            "block below. " + (QUEUE_HEAD_BLOCKED if view["blocked"] else QUEUE_HEAD_LEAD if lead
+                               else QUEUE_HEAD_WORK))
 
 
-def runtime_queue_lines(session: Any, limit: int = QUEUE_SHOWN) -> list[str]:
+def runtime_queue_lines(session: Any, limit: int = QUEUE_SHOWN, fresh: bool = False) -> list[str]:
     """The runtime queue as data lines, for a frame, [] when it is empty: the count, why nothing
     can run now (the ledger's fixed wording), and per item `ledger.describe`, its outcome, the
     function it is in and its reason (the target's or a model's words: framed)."""
-    view = _ledger_view(session)
+    view = _ledger_view(session, fresh)
     queue = view["queue"]
     if not queue:
         return []
@@ -1121,3 +1155,16 @@ def runtime_queue_lines(session: Any, limit: int = QUEUE_SHOWN) -> list[str]:
     if view["queued"] > limit:
         out.append(f"... {view['queued'] - limit} more")
     return out
+
+
+def queue_block_lines(session: Any, fresh: bool = False) -> list[str]:
+    """The block over the whole queue, stated once (batch 22): the count with the ids and why
+    nothing can run, no per-item lines (nobody settles them one by one). [] without a block."""
+    view = _ledger_view(session, fresh)
+    if not (view["queue"] and view["blocked"]):
+        return []
+    ids = [str(e["id"]) for e in view["queue"][:QUEUE_SHOWN]]
+    more = view["queued"] - len(ids)
+    return [f"Runtime queue: {view['queued']} ledger item(s): " + ", ".join(ids)
+            + (f" and {more} more" if more > 0 else "") + ".",
+            f"Blocked now: {_clip(view['blocked'], 200)}."]
