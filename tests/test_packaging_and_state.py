@@ -340,6 +340,149 @@ def test_the_default_mcp_catalogue_is_packaged_and_valid():
     assert isinstance(json.loads(default.read_text(encoding="utf-8"))["mcpServers"], dict)
 
 
+# --------------------------------------------------------------------------- bundled MCP servers
+# The packaged catalogue names its servers as `servers/<name>.py`, resolved against the directory
+# that holds `reforge` (`config.ROOT`; site-packages in a wheel install). `servers*` used to be
+# excluded from the wheel, so a wheel-only install had a catalogue and not one server behind it,
+# not even the Ghidra bridge.
+def _build_release():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_release
+    finally:
+        sys.path.pop(0)
+    return build_release
+
+
+def _packaged_catalogue_scripts() -> list[str]:
+    pkg = Path(__import__("reforge").__file__).resolve().parent
+    raw = (pkg / "mcp.servers.default.json").read_bytes()
+    return _build_release().catalogue_scripts(raw)
+
+
+def _find_matches(name: str, patterns: list[str]) -> bool:
+    """setuptools' `packages.find` matching: fnmatch on the dotted package name."""
+    import fnmatch
+    return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+
+
+def test_every_script_the_packaged_catalogue_runs_is_a_bundled_server():
+    scripts = _packaged_catalogue_scripts()
+    assert scripts, "the packaged catalogue names no server script"
+    for script in scripts:
+        assert script.startswith("servers/") and script.count("/") == 1, \
+            f"{script}: a packaged catalogue entry must run a script from servers/"
+        assert (ROOT / script).is_file(), f"the packaged catalogue runs {script}, which is missing"
+
+
+def test_the_wheel_packages_the_bundled_servers(pyproject):
+    """`servers` is found as a package (a namespace one: it has no __init__.py, and namespace
+    discovery is setuptools' default under pyproject.toml), so all its .py files are in the
+    wheel. Only .py files are taken, and no subdirectory: anything else there would be missing."""
+    find = pyproject["tool"]["setuptools"]["packages"]["find"]
+    assert find.get("namespaces", True) is True, "servers/ has no __init__.py: namespaces are needed"
+    assert _find_matches("servers", find["include"]), "servers/ is not packaged"
+    assert not _find_matches("servers", find.get("exclude", [])), "servers/ is excluded"
+    stray = [p.name for p in (ROOT / "servers").iterdir()
+             if p.name not in ("__pycache__", ".DS_Store")
+             and not (p.is_file() and p.suffix == ".py")]
+    assert not stray, f"servers/ holds files a wheel would not carry: {stray}"
+    # The source-tree-only directories stay out, servers or not.
+    for name in ("mcp_servers", "tests", "benchmarks", "evals"):
+        assert not _find_matches(name, find["include"]) or _find_matches(name, find["exclude"])
+
+
+def test_a_shipped_server_needs_only_core_dependencies(pyproject):
+    """A wheel install has the core dependencies only: a bundled server's unguarded import of
+    anything else would kill it before the MCP handshake ("Server disconnected")."""
+    core, _ = _declared(pyproject)
+    siblings = {p.stem for p in (ROOT / "servers").glob("*.py")}
+    missing: dict[str, list[str]] = {}
+    for src in sorted((ROOT / "servers").glob("*.py")):
+        hard, _g = _classify_imports(src)
+        for mod in hard - siblings:
+            if mod in _OUT_OF_SCOPE:
+                continue
+            if _dist(mod) not in core:
+                missing.setdefault(mod, []).append(src.name)
+    assert not missing, f"bundled servers import undeclared packages at module level: {missing}"
+
+
+def test_the_release_check_refuses_a_wheel_without_the_catalogues_servers(tmp_path):
+    import zipfile
+    br = _build_release()
+    pkg = Path(__import__("reforge").__file__).resolve().parent
+    catalogue = (pkg / "mcp.servers.default.json").read_bytes()
+    base = {name: b"x" for name in br.REQUIRED_IN_WHEEL}
+    base[br.CATALOGUE] = catalogue
+
+    def wheel(name: str, members: dict) -> Path:
+        path = tmp_path / name
+        with zipfile.ZipFile(path, "w") as zf:
+            for member, data in members.items():
+                zf.writestr(member, data)
+        return path
+
+    complete = dict(base, **{s: b"x" for s in br.catalogue_scripts(catalogue)})
+    assert br.inspect(wheel("retrace-0.0.0-py3-none-any.whl", complete)) == []
+
+    ghidra = "servers/bridge_mcp_ghidra.py"
+    without = {k: v for k, v in complete.items() if k != ghidra}
+    problems = br.inspect(wheel("retrace-0.0.1-py3-none-any.whl", without))
+    assert any(ghidra in p for p in problems), problems
+
+    no_servers = {k: v for k, v in complete.items() if not k.startswith("servers/")}
+    problems = br.inspect(wheel("retrace-0.0.2-py3-none-any.whl", no_servers))
+    assert any("servers/_reforge_locator.py" in p for p in problems), problems
+
+
+def test_catalogue_scripts_reads_relative_script_paths_only():
+    br = _build_release()
+    raw = json.dumps({"mcpServers": {
+        "a": {"command": "python", "args": ["-u", "servers/a_mcp.py", "--x", "1"]},
+        "b": {"command": "python", "args": ["./servers/b.py"]},
+        "c": {"command": "python", "args": ["/opt/own/c.py"]},
+        "d": {"command": "python", "args": ["C:\\tools\\d.py"]},
+        "e": {"command": "node", "args": ["e.js"]},
+    }}).encode("utf-8")
+    assert br.catalogue_scripts(raw) == ["servers/a_mcp.py", "servers/b.py"]
+
+
+def _setuptools_can_build() -> bool:
+    probe = subprocess.run(
+        [sys.executable, "-c",
+         "import setuptools, wheel, sys; "
+         "sys.exit(0 if int(setuptools.__version__.split('.')[0]) >= 68 else 1)"],
+        capture_output=True)
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(not _setuptools_can_build(),
+                    reason="setuptools>=68 and wheel are not installed in this interpreter "
+                           "(CI's dist job builds the wheel with scripts/build_release.py)")
+def test_a_wheel_built_from_the_tree_carries_the_servers_its_catalogue_runs(tmp_path):
+    """The real build, offline (no build isolation, no index): the wheel holds every script the
+    packaged catalogue runs, at the path the catalogue gives, and passes the release check."""
+    import shutil
+    import zipfile
+    src = tmp_path / "src"
+    shutil.copytree(ROOT, src, ignore=shutil.ignore_patterns(
+        ".git", ".venv", "venv", "__pycache__", "*.pyc", "build", "dist", "*.egg-info",
+        "projects", "sessions", "jobs", "workspace", "uploads", "cache", "reforge.db*",
+        ".reforge_*", "settings.json", "mcp.servers.json", "servers_state.json", ".claude"))
+    out = tmp_path / "dist"
+    built = subprocess.run(
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "--no-index",
+         "-w", str(out), str(src)],
+        capture_output=True, text=True, timeout=600)
+    assert built.returncode == 0, built.stdout[-2000:] + built.stderr[-2000:]
+    wheel = next(out.glob("retrace-*.whl"))
+    names = set(zipfile.ZipFile(wheel).namelist())
+    for script in _packaged_catalogue_scripts():
+        assert script in names, f"the wheel lacks {script}, which its catalogue runs"
+    assert _build_release().inspect(wheel) == []
+
+
 def test_a_missing_or_broken_mcp_catalogue_is_not_fatal(tmp_path, monkeypatch):
     """Acceptance criterion 4: the product works without MCP. That includes having no catalogue."""
     from reforge import config

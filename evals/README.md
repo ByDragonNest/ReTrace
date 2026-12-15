@@ -959,10 +959,13 @@ Not gated, not in CI: three repeats cannot show a small change, and the compare 
 ## Local models on a 16 GB Apple-silicon Mac
 
 Measured with `--json`: `meta.model_memory` is Ollama's own report (`/api/ps`) of the loaded
-model's size and context. Check its `context_length` before reading any local number: ReTrace
-passes `local_num_ctx` as an option Ollama's OpenAI-compatible endpoint does not apply, so the
-model runs at Ollama's default (4,096 on Ollama 0.40) unless the server is started with
-`OLLAMA_CONTEXT_LENGTH=16384` or the model is a Modelfile variant with `PARAMETER num_ctx 16384`.
+model's size and context. Check its `context_length` before reading any local number. Since
+W2-15, when the local endpoint is Ollama, ReTrace talks to its native `/api/chat`, which applies
+`local_num_ctx` per request (`reforge/llm_ollama.py`); the OpenAI-compatible `/v1` endpoint did
+not, and runs recorded before W2-15 ran at Ollama's default (4,096 on Ollama 0.40). After the
+first call ReTrace reads the served context from `/api/ps` and warns when it is below
+`local_num_ctx`. Other OpenAI-compatible servers (llama.cpp, LM Studio, vLLM) stay on `/v1`,
+where the context is the server's own setting.
 
 Weights at Q4 plus an fp16 KV cache must fit in the 8-10 GB left free: qwen3:8b is 5.1 GB at
 4,096 context (measured) and about 7.5 GB at 16,384 (the KV cache adds about 0.14 MB per token);

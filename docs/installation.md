@@ -11,7 +11,7 @@ There is no third profile. ReTrace is a tool for a single analyst and small team
 
 | | |
 |---|---|
-| Python | 3.10 or later (CI covers 3.10 and 3.12 on Linux, 3.12 on Windows) |
+| Python | 3.10 or later (CI covers 3.10 and 3.12 on Linux; the Windows CI job is suspended since 2026-10-14, see `.github/workflows/ci.yml`) |
 | OS | Linux, macOS or Windows. PE analysis, x64dbg, Procmon and Frida are Windows-first |
 | Disk | the install is a few MB; plan for uploaded samples — the default project quota is 20 GiB |
 | Network | **none required.** No telemetry, no licence check, no outbound call unless you enable one |
@@ -24,8 +24,11 @@ pip install retrace                                     # or: pip install ./retr
 retrace
 ```
 
-The wheel is self-contained: it carries the web UI, the prompts, the playbooks and a default MCP
-catalogue, and runs from any working directory.
+The wheel is self-contained: it carries the web UI, the prompts, the playbooks, a default MCP
+catalogue and the bundled MCP servers that catalogue points at (installed as `servers/` next to
+the `reforge` package), and runs from any working directory. The servers' own optional
+dependencies are not in the wheel: `pip install -r requirements-servers.txt` from a source
+checkout, or install the ones you need by hand.
 
 From a source checkout:
 
@@ -44,7 +47,10 @@ of them, with that one feature unavailable:
 | `reports` | DOCX and PDF export |
 | `knowledge` | PDF ingestion for `consult_methodology` |
 | `neo4j` | optional Neo4j mirror of the Evidence Graph |
-| `servers` | optional dependencies of the bundled MCP servers |
+| `oidc` | OIDC bearer-token validation (identity on a shared install) |
+
+The bundled MCP servers' optional dependencies are not an extra: they are listed in
+`requirements-servers.txt`.
 
 `angr` (for the reachability server) goes in its own virtualenv — see `requirements-angr.txt`.
 It is ~1 GB with tightly pinned transitive dependencies and will fight anything it shares an
@@ -52,6 +58,7 @@ environment with.
 
 ## Where state lives
 
+<!-- STATE_DIR_DEFAULT: lead fills in -->
 Everything mutable — project database, projects, sessions, jobs, uploaded samples, the settings
 file, the secrets store and derived caches — lives under `REFORGE_STATE_DIR`. It defaults to the
 current directory, which is fine for a quick try and wrong for anything you intend to upgrade:

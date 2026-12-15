@@ -1119,7 +1119,8 @@ def test_evals_stay_out_of_the_release():
     except ImportError:                                   # Python 3.10
         import tomli as tomllib
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["tool"]["setuptools"]["packages"]["find"]["include"] == ["reforge*"]
+    # The package and the bundled MCP servers its catalogue runs; nothing else, evals included.
+    assert pyproject["tool"]["setuptools"]["packages"]["find"]["include"] == ["reforge*", "servers"]
 
 
 def test_a_scenario_outside_the_repository_is_never_synthetic(tmp_path):

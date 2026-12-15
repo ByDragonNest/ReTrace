@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import subprocess
 import sys
 import tarfile
@@ -47,7 +48,14 @@ REQUIRED_IN_WHEEL = (
     # The UI's fonts are served by ReTrace itself (no CDN), and OFL 1.1 requires the licence to
     # travel with them.
     "reforge/web/fonts/OFL.txt", "reforge/web/fonts/IBMPlexSansVar-Roman-Latin1.woff2",
+    # The bundled MCP servers' shared helpers. The scripts the catalogue names are checked one by
+    # one against the wheel's own catalogue (`catalogue_scripts`).
+    "servers/_reforge_locator.py", "servers/_out.py", "servers/_contract.py",
+    "servers/_catalogue.py", "servers/_toolpath.py",
 )
+#: The catalogue a wheel ships; its relative script paths resolve against the wheel's root, the
+#: directory that holds `reforge/` (`config.ROOT`, site-packages once installed).
+CATALOGUE = "reforge/mcp.servers.default.json"
 
 
 def _members(path: Path) -> List[str]:
@@ -56,6 +64,19 @@ def _members(path: Path) -> List[str]:
             return tf.getnames()
     with zipfile.ZipFile(path) as zf:
         return zf.namelist()
+
+
+def catalogue_scripts(catalogue: bytes) -> List[str]:
+    """The relative `.py` script paths a catalogue's entries run (absolute ones are the
+    operator's and are not shipped), in the wheel's `/` form."""
+    servers = json.loads(catalogue.decode("utf-8")).get("mcpServers") or {}
+    scripts: List[str] = []
+    for spec in servers.values():
+        for arg in (spec or {}).get("args") or []:
+            a = str(arg).replace("\\", "/")
+            if a.endswith(".py") and not a.startswith("/") and ":" not in a:
+                scripts.append(a[2:] if a.startswith("./") else a)
+    return scripts
 
 
 def _strip_root(name: str) -> str:
@@ -84,6 +105,13 @@ def inspect(path: Path) -> List[str]:
         for required in REQUIRED_IN_WHEEL:
             if required not in present:
                 problems.append(f"{path.name}: MISSING {required} - the wheel cannot run alone")
+        if CATALOGUE in present:
+            with zipfile.ZipFile(path) as zf:
+                scripts = catalogue_scripts(zf.read(CATALOGUE))
+            for script in scripts:
+                if script not in present:
+                    problems.append(f"{path.name}: the packaged catalogue runs {script}, which "
+                                    "the wheel does not contain")
     return problems
 
 
