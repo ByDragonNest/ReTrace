@@ -999,7 +999,7 @@ def test_s8_the_static_job_runs_the_analysis_off_the_event_loop(tmp_path, monkey
         def get(self, sid):
             return SimpleNamespace(target_path=str(tmp_path / "t.exe"))
 
-    monkeypatch.setattr(static_analysis, "analyze", analyze)
+    monkeypatch.setattr(static_analysis, "analyze_bounded", analyze)
     monkeypatch.setattr(jobs, "_registered", False)
     monkeypatch.setattr(manager, "_handlers", dict(manager._handlers))
     jobs.ensure_registered(Store(), None, None)

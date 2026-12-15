@@ -398,7 +398,7 @@ def _retrace_roots() -> List[str]:
     try:
         from _reforge_locator import ensure_reforge
 
-        root, _tried = ensure_reforge()
+        root, _tried = ensure_reforge(settings=True)       # the workspace is a setting
         if not root:
             return []
         from reforge import workspace

@@ -627,7 +627,7 @@ def test_the_analyze_route_runs_the_analysis_off_the_event_loop(api, monkeypatch
             seen["on_loop"] = False
         return {"findings": [], "summary": "probe"}
 
-    monkeypatch.setattr(static_analysis, "analyze", probe)
+    monkeypatch.setattr(static_analysis, "analyze_bounded", probe)
     pid = api.post("/api/projects", json={"name": "probe"}).json()["id"]
     f = api.post(f"/api/projects/{pid}/artifacts",
                  files={"file": ("x.exe", b"MZ" + b"\0" * 100)}).json()["artifact"]["path"]

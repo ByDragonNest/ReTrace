@@ -372,6 +372,29 @@ class Settings(BaseModel):
         description="Headroom kept free. An upload that would eat into it is refused before the "
                     "first byte is written, so filling the disk cannot take the host down with it.")
 
+    # ---- the offline static pass (threat-model T-2) ----------------------------------------
+    # It reads every target, hostile or not, before any model or analyst looks at it, so it
+    # runs in a child process that is killed at its deadline (`static_analysis.analyze_bounded`).
+    static_analysis_timeout_s: int = Field(
+        600, ge=10, le=7200,
+        description="Wall-clock deadline of the offline static pass over one target, in seconds. "
+                    "The pass runs in a child process killed at the deadline; the result then "
+                    "carries a coverage gap instead of findings. About 40 s per 100 MB on an M4 "
+                    "laptop, so 600 covers an ordinary image up to the 1 GiB upload limit.")
+    static_analysis_max_memory_mb: int = Field(
+        4096, ge=0,
+        description="Memory cap of the offline static pass's child process, in MB (0: none). "
+                    "The pass peaks at about four times the file size. Enforced on Linux "
+                    "(address space and resident size) and macOS (peak resident size, checked "
+                    "while it runs); "
+                    "Windows has the deadline only.")
+    static_analysis_max_parallel: int = Field(
+        1, ge=1, le=8,
+        description="How many offline static passes run at once, across every project. Each "
+                    "can take up to its memory cap, so 1 suits a 16 GB laptop; a pass waits "
+                    "for a slot before its deadline starts. A file already analysed and not "
+                    "changed since is not analysed again.")
+
     # ---- where dangerous work may run ----------------------------------------------------------
     allow_unisolated_execution: bool = Field(
         True,

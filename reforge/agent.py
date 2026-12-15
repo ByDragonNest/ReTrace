@@ -4090,7 +4090,7 @@ async def _ensure_static(session: Session) -> None:
     from . import binary_identity as _binary_identity
     version = _binary_identity.file_version(session.target_path)
     try:
-        res = await asyncio.to_thread(static_analysis.analyze, session.target_path)
+        res = await asyncio.to_thread(static_analysis.analyze_bounded, session.target_path)
         # Parse the image map for the grounded review now, off the event loop (W2-9): every
         # later admission then reads it from the cache.
         from .engine import grounding as _grounding
@@ -4099,11 +4099,18 @@ async def _ensure_static(session: Session) -> None:
         log.warning("[%s] static analysis failed (%s)", session.id, type(exc).__name__)
         content_log.warning("[%s] static analysis failed: %s", session.id, _log_redact(str(exc)))
         session.static_done = True
+        session.static_stopped = f"failed with an internal error ({type(exc).__name__})"
         return
     if res.get("error"):
         await session.emit("note", text=f"Static analysis: {res['error']}")
         session.static_done = True
+        session.static_stopped = "failed before reading the file"
         return
+    # A stopped pass has no findings and is not a clean result (`assessment.risk`, the report's
+    # coverage limits); None when it finished.
+    session.static_stopped = res.get("stopped_reason") if res.get("stopped") else None
+    if session.static_stopped:
+        await session.emit("note", text=static_analysis.stopped_note(res))
     added = 0
     llm_first = llm_first_active()
     for f in res.get("findings", []):

@@ -76,7 +76,7 @@ def bucket(found: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
 # --------------------------------------------------------------------------------------
 def risk(vulnerabilities: List[Dict[str, Any]],
          hardening: List[Dict[str, Any]],
-         analyzed: bool = True) -> Dict[str, Any]:
+         analyzed: bool = True, incomplete: str | None = None) -> Dict[str, Any]:
     """Overall risk: the CONFIRMED band, and the potential band beside it as a second value.
 
     `band` is the highest severity among *confirmed* vulnerabilities, exactly the report's
@@ -88,8 +88,23 @@ def risk(vulnerabilities: List[Dict[str, Any]],
     amplifier so the analyst sees why an open bug would be worse here than elsewhere.
 
     ``analyzed=False`` (no static pass yet) yields ``UNKNOWN`` rather than ``NONE``: "we have not
-    looked" and "we looked and found nothing" must not render the same.
+    looked" and "we looked and found nothing" must not render the same. Nor must "the pass was
+    stopped": `incomplete` (`session.static_stopped`, why the static pass did not complete)
+    turns every ``NONE`` into ``UNKNOWN`` and says why in the basis.
     """
+    if incomplete:
+        out = risk(vulnerabilities, hardening, analyzed=True)
+        note = (f"The static pass did not complete (static analysis {incomplete}), so the "
+                "binary was not analysed in full and no clean result can be read from it.")
+        if not vulnerabilities:
+            out["basis"] = note
+        else:
+            out["basis"] = f"{out['basis']} {note}"
+        for key in ("band", "potential_band"):
+            if out[key] == "NONE":
+                out[key] = "UNKNOWN"
+        out["incomplete"] = True
+        return out
     if not vulnerabilities:
         if not analyzed:
             return {"band": "UNKNOWN", "confirmed": False, "potential_band": "UNKNOWN",
@@ -320,6 +335,13 @@ def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
             "p0", "assessment")
         return out
 
+    stopped = getattr(session, "static_stopped", None)
+    if stopped:
+        add("static_incomplete", "Static triage did not complete",
+            f"Static analysis {stopped}. Its empty result is not a clean one: analyse the binary "
+            "in Ghidra, or raise the limit (static_analysis_timeout_s, "
+            "static_analysis_max_memory_mb) and set the target again.", "p0", "assessment")
+
     tentative_high = [f for f in buckets["vulnerabilities"]
                       if fx.category(f) == "tentative"
                       and sev.severity_rank(f.get("severity")) <= sev.severity_rank("HIGH")]
@@ -435,9 +457,11 @@ def snapshot(session) -> Dict[str, Any]:
     profile["name"] = _stored_target_name(session) or profile.get("file")
 
     posture = risk(buckets["vulnerabilities"], buckets["hardening"],
-                   analyzed=bool(getattr(session, "static_done", False)))
+                   analyzed=bool(getattr(session, "static_done", False)),
+                   incomplete=getattr(session, "static_stopped", None))
     # The report's two values. `band` IS the report's confirmed band (owner decision, W1-4
-    # review): NONE with nothing confirmed, UNKNOWN only before any analysis.
+    # review): NONE with nothing confirmed, UNKNOWN before any analysis and while the static
+    # pass is incomplete (the report then states the stopped pass as a coverage limit).
     posture["confirmed_band"] = rv["risk"]["confirmed"]
     posture["potential_band"] = rv["risk"]["potential"]
     return {

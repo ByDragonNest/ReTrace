@@ -441,6 +441,7 @@ def view_key(session) -> tuple:
     return (_authority(), _redaction_inputs(), str(getattr(session, "id", "") or ""),
             getattr(session, "target_path", None), prof.get("sha256") or prof.get("sha-256"),
             getattr(session, "target_name", None), bool(getattr(session, "static_done", False)),
+            getattr(session, "static_stopped", None),
             len(getattr(session, "static_imports", None) or ()), surface_n,
             len(getattr(session, "artifacts", None) or ()),
             len(evidence), last.get("id"), findings)
