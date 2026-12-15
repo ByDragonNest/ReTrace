@@ -348,7 +348,7 @@ def journal_row(raw: Any) -> dict[str, Any] | None:
     allowed = {"call_id", "ts", "provider", "model", "step", "usage", "estimated_cost_usd",
                "cost_note", "egress", "endpoint_host", "profile", "role", "phase", "purpose",
                "provisional", "ended_by", "usage_error", "transport", "dropped",
-               *_JOURNAL_INTS}
+               "fallback_from", *_JOURNAL_INTS}
     if set(raw) - allowed:
         return None
     checks = (
@@ -379,6 +379,12 @@ def journal_row(raw: Any) -> dict[str, Any] | None:
             for k in ("ended_by", "usage_error")),
         "transport" not in raw or raw["transport"] == "unobserved",
         "dropped" not in raw or (isinstance(raw["dropped"], str) and len(raw["dropped"]) <= 128),
+        "fallback_from" not in raw or (isinstance(raw["fallback_from"], dict)
+                                       and set(raw["fallback_from"]) == {"provider", "model"}
+                                       and raw["fallback_from"]["provider"] in _JOURNAL_PROVIDERS
+                                       and isinstance(raw["fallback_from"]["model"], str)
+                                       and bool(_JOURNAL_MODEL.match(
+                                           raw["fallback_from"]["model"]))),
         all(k not in raw or _journal_int(raw[k]) or (k == "step" and raw[k] is None)
             for k in _JOURNAL_INTS),
         isinstance(raw.get("usage", {}), dict),
@@ -421,8 +427,12 @@ class MeteredCall:
 
     def __init__(self, session, *, llm, provider: str, model: str, payload: Any,
                  step: int | None = None, role: str | None = None,
-                 phase: str | None = None, purpose: str | None = None, cfg=None):
+                 phase: str | None = None, purpose: str | None = None, cfg=None,
+                 fallback_from: dict[str, str] | None = None):
         self.session = session
+        # {provider, model} of the model this call stands in for (`role_models` failover, D4):
+        # the row names the model that answered, and this one.
+        self.fallback_from = fallback_from
         self.llm = llm
         self.provider = provider
         self.model = model
@@ -470,6 +480,9 @@ class MeteredCall:
             row["phase"] = str(self.phase)
         if self.purpose:
             row["purpose"] = self.purpose
+        if isinstance(self.fallback_from, dict):
+            row["fallback_from"] = {"provider": str(self.fallback_from.get("provider") or ""),
+                                    "model": str(self.fallback_from.get("model") or "")}
         return row
 
     def _bound_row(self, note: str, *, duration_ms: int | None = None) -> dict[str, Any]:

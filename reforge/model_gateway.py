@@ -35,6 +35,7 @@ you have to redact before showing it is not evidence of anything.
 """
 from __future__ import annotations
 
+import contextvars as _contextvars
 import logging
 import math
 import re
@@ -347,10 +348,21 @@ def provenance_class(text: str, tool: str = "") -> DataClass | None:
     return _stricter(*found) if found else None
 
 
+#: ReTrace's own answer to a call of a tool that was not offered (`llm.unoffered_refusal`): the
+#: tool never ran, so its name says nothing about the text. Fixed sentences around the name the
+#: model wrote; matched whole, so no tool output can pass for it.
+_NOT_RUN = re.compile(r"\ARefused: '[^'\n]{1,200}' was not in the tool list offered for this "
+                      r"step, so it was not executed\. [A-Za-z ,:_-]{1,200}\.\Z")
+
+
 def classify_result(name: str, text: str) -> DataClass:
     """Target content: the stricter of its provenance (`provenance_class`) and its content
     (`classify_target`; a model-written report, `MODEL_WRITTEN_TOOLS`, by `classify_authored`
-    and the C block rule)."""
+    and the C block rule). ReTrace's refusal of a tool that was not offered (`_NOT_RUN`) is
+    authored text: a cloud model that names the decompiler is refused, and the refusal does not
+    end its turn."""
+    if _NOT_RUN.match(str(text or "")):
+        return classify_authored(str(text))
     if str(name or "").rsplit("__", 1)[-1].strip().lower() in MODEL_WRITTEN_TOOLS:
         cls = classify_authored(text)
         if _C_CODE_BLOCK.search(text):
@@ -361,17 +373,187 @@ def classify_result(name: str, text: str) -> DataClass:
     return _stricter(cls, by_source) if by_source is not None else cls
 
 
-def withholds(cfg, provider: str, data_class: DataClass) -> bool:
-    """Whether the active profile keeps `data_class` from `provider` (a remote one)."""
-    return is_remote(provider) and data_class not in _ALLOWED_REMOTE.get(active_profile(cfg), [])
+def client_is_remote(llm, provider: str, cfg) -> bool:
+    """Whether a call through `llm` (for `provider`) is egress for the profile: a cloud provider
+    by name (the client's or the caller's), or an endpoint that is neither loopback nor declared
+    (`call_endpoint`: a `local` model on an undeclared host). Never less strict than the name
+    alone. An endpoint every request is refused at (`Endpoint.refusal`: no host, clear text to
+    an undeclared host) sends nothing, so it withholds nothing more."""
+    if not provider and llm is None:
+        return False
+    if is_remote(provider) or is_remote(_client_provider(llm, provider)):
+        return True
+    try:
+        ep = call_endpoint(llm, provider, cfg)
+    except Exception:                        # noqa: BLE001 - unknown is remote
+        return True
+    return bool(ep.remote and not ep.refusal)
 
 
-def withheld_tool(cfg, provider: str, name: str) -> bool:
-    """Whether a tool's output could never be sent to `provider` under the active profile: such
-    a tool is not offered (`agent.build_tools`), because one result of it in the history would
-    refuse every later request of the turn."""
+def withholds(cfg, provider: str, data_class: DataClass, llm=None) -> bool:
+    """Whether the active profile keeps `data_class` from a call through `llm` for `provider`:
+    remote by name or by endpoint (`client_is_remote`), and the class not permitted."""
+    return (client_is_remote(llm, provider, cfg)
+            and data_class not in _ALLOWED_REMOTE.get(active_profile(cfg), []))
+
+
+def withheld_tool(cfg, provider: str, name: str, llm=None) -> bool:
+    """Whether a tool's output could never be sent through `llm` (for `provider`) under the
+    active profile: such a tool is not offered (`agent.build_tools`), because one result of it
+    in the history would refuse every later request of the turn. Decided by the client's
+    endpoint (ADR 0009 item 4), so a `local:` model on an undeclared host loses the code tools
+    up front instead of failing at the guard on every step."""
     cls = tool_output_class(name)
-    return cls is not None and withholds(cfg, provider, cls)
+    return cls is not None and withholds(cfg, provider, cls, llm)
+
+
+# --------------------------------------------------------------------------- a role's report
+# A team role may read code (a local model under `hybrid`) and its lead may not (a cloud model).
+# The role's report enters the lead's history as the `delegate` result; with code in it, it would
+# refuse that request and every later one of the lead's turn. So the report is shaped for its
+# lead (ADR 0009 item 5): code-shaped lines are elided, evidence ids, titles and statuses stay,
+# and the elision is recorded in the ledger. The stored report (`session.role_reports`) keeps the
+# whole text for the analyst.
+ELIDED_NOTE = "[code elided for a cloud {audience}: see evidence ids {ids}]"
+ELIDED_NO_IDS = ("[code elided for a cloud {audience}: the text cites no evidence id; the "
+                 "analyst has the whole text]")
+ELIDED_WHOLE = ("[text elided for a cloud {audience}: it could not be separated from the code "
+                "it quotes. Evidence ids it cites: {ids}. Read findings and statuses with "
+                "project_status; the analyst has the whole text]")
+_EVIDENCE_REF = re.compile(r"\bE-[0-9]{1,8}\b")
+_FENCE_LINE = re.compile(r"^\s*(?:```|~~~)")
+
+
+def _code_line(line: str) -> bool:
+    """A line that is code by its shape: an instruction, an address listing line, a C
+    statement, a hex dump, or an instruction or calling convention by name. A line that only
+    names a function (a finding's title: "strcpy in FUN_00401000") is not."""
+    return bool(_ASM_LINE.match(line) or _ADDR_INSN_LINE.match(line)
+                or _C_STMT_LINE.match(line) or _HEXDUMP.search(line)
+                or any(m.search(line) for m in _IDENTIFIER_MARKERS[1:]))
+
+
+def _span_lines(text: str, lines: list[str], pattern: re.Pattern) -> set[int]:
+    """Indexes of the lines a match of `pattern` in `text` touches."""
+    starts, pos = [], 0
+    for line in lines:
+        starts.append(pos)
+        pos += len(line) + 1
+    out: set[int] = set()
+    for m in pattern.finditer(text):
+        for i, st in enumerate(starts):
+            end = st + len(lines[i])
+            if st <= m.end() and end >= m.start():
+                out.add(i)
+    return out
+
+
+def _elide(lines: list[str], marked: set[int], all_ids: list[str], audience: str) -> str:
+    out: list[str] = []
+    run: list[str] = []
+
+    def flush():
+        if not run:
+            return
+        ids = list(dict.fromkeys(_EVIDENCE_REF.findall("\n".join(run)))) or all_ids
+        out.append(ELIDED_NOTE.format(audience=audience, ids=", ".join(ids[:12])) if ids
+                   else ELIDED_NO_IDS.format(audience=audience))
+        run.clear()
+
+    for i, line in enumerate(lines):
+        if i in marked:
+            run.append(line)
+            continue
+        flush()
+        out.append(line)
+    flush()
+    return "\n".join(out)
+
+
+def _shaped_candidates(text: str, audience: str):
+    """Ever stricter versions of `text` for a cloud lead, with the lines each elides."""
+    lines = text.split("\n")
+    all_ids = list(dict.fromkeys(_EVIDENCE_REF.findall(text)))
+    marked: set[int] = set()
+    fenced = False
+    for i, line in enumerate(lines):
+        if _FENCE_LINE.match(line):
+            marked.add(i)
+            fenced = not fenced
+            continue
+        if fenced or _code_line(line):
+            marked.add(i)
+    marked |= _span_lines(text, lines, _C_CODE_BLOCK)
+    yield _elide(lines, marked, all_ids, audience), len(marked)
+    marked |= _span_lines(text, lines, _C_BLOCK)
+    yield _elide(lines, marked, all_ids, audience), len(marked)
+    # Lines naming code identifiers too (titles may go; the evidence ids stay).
+    marked |= {i for i, line in enumerate(lines) if _IDENTIFIER_MARKERS[0].search(line)
+               and not _EVIDENCE_REF.search(line)}
+    yield _elide(lines, marked, all_ids, audience), len(marked)
+    yield ELIDED_WHOLE.format(audience=audience, ids=", ".join(all_ids[:24]) or "none"), len(lines)
+
+
+def _classify_as(kind: str, text: str) -> DataClass:
+    """How the reader's request will judge `text`: a role's report is the `delegate` result
+    (`classify_result`); a brief is an authored message with its frames as target content."""
+    if kind == "brief":
+        return classify_parts(authored_parts(text, "brief"))[0]
+    return classify_result("delegate", text)
+
+
+def shape_for_lead(text: str, *, llm, provider: str, model: str, cfg, role: str = "",
+                   project_id: str = "", wrap=None,
+                   kind: str = "report") -> tuple[str, dict[str, Any] | None]:
+    """A role's report as its lead may receive it (`kind="report"`), or a lead's brief as a
+    role may receive it (`kind="brief"`): (`wrap(text)` or its shaped version, what was done
+    or None). `llm`, `provider` and `model` are the READER's client.
+
+    Nothing changes when the lead's client is on own compute (`client_is_remote`) or the
+    profile lets it read code, or when the report, wrapped as the lead receives it
+    (`wrap`: head line and frame), already classifies (`classify_result("delegate", ...)`) at a
+    class the profile permits. Otherwise code-shaped lines are elided, stricter each time until
+    the wrapped text passes, and the elision is recorded in the ledger (`SHAPED_ACTION`): the
+    role, the class before, the lines elided, sizes; never the text."""
+    wrap = wrap or (lambda t: t)
+    whole = wrap(text)
+    if not withholds(cfg, provider, DataClass.DERIVED_ANALYSIS, llm):
+        return whole, None
+    permitted = _ALLOWED_REMOTE.get(active_profile(cfg), [])
+    before = _classify_as(kind, whole)
+    if before in permitted:
+        return whole, None
+    audience = "role" if kind == "brief" else "lead"
+    whole_head = ELIDED_WHOLE.format(audience=audience, ids="").split(":")[0]
+    final, elided, after, whole_cut = whole, 0, before, False
+    for candidate, n in _shaped_candidates(str(text or ""), audience):
+        final, elided = wrap(candidate), n
+        after = _classify_as(kind, final)
+        whole_cut = candidate.startswith(whole_head)
+        if after in permitted:
+            break
+    info = {"kind": kind, "role": role, "class_before": before.value,
+            "class_after": after.value,
+            "elided_lines": elided, "whole": whole_cut, "chars_before": len(whole),
+            "chars_after": len(final)}
+    try:
+        ep = call_endpoint(llm, provider, cfg)
+    except Exception:  # noqa: BLE001
+        ep = Endpoint(str(provider or "?"), remote=True)
+    decision = EgressDecision(
+        after in permitted, active_profile(cfg), after, provider, model,
+        "role_brief" if kind == "brief" else "role_report",
+        payload_chars=len(whole),
+        reason=(f"code-shaped lines of the brief to the {role or 'role'} role elided for a model "
+                "that may not read code" if kind == "brief" else
+                f"code-shaped lines of the {role or 'role'} role's report elided for a lead that "
+                "may not read code"),
+        extra={**ep.as_ledger(), "shaped": kind, "role": role, "class_before": before.value,
+               "elided_lines": elided, "whole": whole_cut, "sent_chars": len(final),
+               "redactions": 0,
+               **({"profile_source": "project"} if profile_source() == "project" else {})})
+    record_shaped(decision, project_id=project_id)
+    return final, info
 
 
 # The opening and closing markers `agent.frame_untrusted` writes. The nonce is per frame and the
@@ -457,8 +639,72 @@ def classify_parts(parts: list[Part]) -> tuple[DataClass, dict[str, Any]]:
     return worst, detail
 
 
+#: The session whose requests are being decided (`session_scope`): its project's profile, when
+#: the project overrides the install's (ADR 0009, D3), is the one the gateway enforces.
+_SESSION: _contextvars.ContextVar = _contextvars.ContextVar("retrace_egress_session",
+                                                            default=None)
+
+
+def bind_session(session):
+    """Decide this task's requests (and every task it starts) for `session`. Returns the token
+    for `unbind_session`."""
+    return _SESSION.set(session)
+
+
+def unbind_session(token) -> None:
+    try:
+        _SESSION.reset(token)
+    except (ValueError, LookupError):        # another context's token: leave it
+        _SESSION.set(None)
+
+
+class session_scope:
+    """`with session_scope(session):` the requests made inside are decided under the profile in
+    force for `session` (`active_profile`)."""
+
+    def __init__(self, session):
+        self._session = session
+        self._token = None
+
+    def __enter__(self):
+        self._token = bind_session(self._session)
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        unbind_session(self._token)
+        return False
+
+
+def profile_source() -> str:
+    """"project" when the bound session's project sets the profile, else "install"."""
+    session = _SESSION.get()
+    if session is None:
+        return "install"
+    try:
+        from . import role_models
+        return "project" if role_models.project_profile(session) else "install"
+    except Exception:  # noqa: BLE001
+        return "install"
+
+
 def active_profile(cfg) -> Profile:
-    """The operating profile in force, derived from configuration."""
+    """The operating profile in force: the project's, when a session is bound (`session_scope`)
+    and its project overrides the profile (ADR 0009, D3); else the install's configuration."""
+    session = _SESSION.get()
+    if session is not None:
+        try:
+            from . import role_models
+            project = role_models.project_profile(session)
+        except Exception:  # noqa: BLE001 - an unreadable override: the install's profile
+            project = None
+        if project:
+            return Profile(project)
+    return install_profile(cfg)
+
+
+def install_profile(cfg) -> Profile:
+    """The install's operating profile, from configuration (`OPERATING_PROFILE`), whatever
+    session is bound: what a project without an override runs under."""
     raw = str(getattr(cfg, "OPERATING_PROFILE", "") or "").strip().lower()
     try:
         return Profile(raw)
@@ -694,10 +940,14 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
         data_class = classify(text)
     ep = _endpoint_for(provider, cfg, endpoint)
 
+    # Recorded only when a project's override set the profile (D3), so the ledger says why
+    # this request was judged under another profile than the install's.
+    source = {"profile_source": "project"} if profile_source() == "project" else {}
+
     def decide(allowed: bool, reason: str) -> EgressDecision:
         return EgressDecision(allowed, profile, data_class, provider, model, purpose,
                               payload_chars=len(text or ""), reason=reason,
-                              extra={**ep.as_ledger(), **part_detail})
+                              extra={**ep.as_ledger(), **part_detail, **source})
 
     # No model at all, wherever it runs: checked before anything about the endpoint.
     if profile is Profile.OFFLINE_DETERMINISTIC:
@@ -781,8 +1031,6 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
 # decided destination, and a loopback decision whose name resolves to anything but loopback. It
 # records every attempt after the first: an SDK retry, or the second request of a fallback, sends
 # the payload again, and the ledger counts sends.
-import contextvars as _contextvars
-
 _SEND: _contextvars.ContextVar = _contextvars.ContextVar("retrace_egress_send", default=None)
 
 
@@ -1023,13 +1271,30 @@ def record(decision: EgressDecision) -> None:
         log.error("egress ledger write failed: %s", exc)
 
 
+#: The ledger action of a shaped send (`shape_for_lead`): what ReTrace cut from a text before a
+#: model it was meant for could receive it. Listed by `ledger`; not a request, so `summary`
+#: counts it apart.
+SHAPED_ACTION = "llm.egress_shaped"
+_LEDGER_ACTIONS = ("llm.egress", "llm.egress_denied", SHAPED_ACTION)
+
+
+def record_shaped(decision: EgressDecision, project_id: str = "") -> None:
+    """Append a shaped send (`shape_for_lead`) to the ledger. Never raises."""
+    try:
+        from . import audit
+
+        audit.record(SHAPED_ACTION, project_id=str(project_id or ""), outcome="shaped",
+                     **decision.as_ledger_entry())
+    except Exception as exc:                 # noqa: BLE001 - never break a call over bookkeeping
+        log.error("egress ledger write failed: %s", exc)
+
+
 def ledger(limit: int = 200) -> list[dict[str, Any]]:
     """What has been sent off this host, newest first."""
     from . import audit
 
     entries = audit.read(limit=limit * 2)
-    return [e for e in entries
-            if e.get("action") in ("llm.egress", "llm.egress_denied")][:limit]
+    return [e for e in entries if e.get("action") in _LEDGER_ACTIONS][:limit]
 
 
 _SUMMARY_CACHE: dict[str, Any] = {}
@@ -1048,8 +1313,7 @@ def _all_egress_entries() -> list[dict[str, Any]]:
         key = None
     if key is not None and _SUMMARY_CACHE.get("key") == key:
         return _SUMMARY_CACHE["entries"]
-    entries = [e for e in audit._iter_entries()
-               if e.get("action") in ("llm.egress", "llm.egress_denied")]
+    entries = [e for e in audit._iter_entries() if e.get("action") in _LEDGER_ACTIONS]
     _SUMMARY_CACHE.update(key=key, entries=entries)
     return entries
 
@@ -1061,7 +1325,9 @@ def summary() -> dict[str, Any]:
     calls, or as many refused declarations), and "nothing has left" must not become true again
     because the send that did leave scrolled out of it.
     """
-    sent = _all_egress_entries()
+    entries = _all_egress_entries()
+    shaped = [e for e in entries if e.get("action") == SHAPED_ACTION]
+    sent = [e for e in entries if e.get("action") != SHAPED_ACTION]
     # Only sends that LEFT count. A loopback call is recorded for completeness - the ledger
     # should show every model request - but counting it here would mean a `local_only`
     # deployment could never demonstrate that nothing left, which is the one claim this exists
@@ -1099,6 +1365,8 @@ def summary() -> dict[str, Any]:
         # Sends to a lab host listed in local_model_hosts: off this machine, but vouched for.
         "requests_to_declared_hosts": len(declared),
         "requests_refused": len(refused),
+        # Role reports whose code-shaped lines were elided before a cloud lead read them.
+        "reports_shaped": len(shaped),
         "by_data_class": by_class,
         "by_provider": by_provider,
         "by_destination": by_destination,

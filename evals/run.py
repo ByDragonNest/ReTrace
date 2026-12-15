@@ -119,6 +119,11 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--provider-path", choices=("cloud", "local"), default=None,
                     help="product path a scripted/replayed model runs on (default: cloud for "
                          "scripted, the recorded one for replay)")
+    ap.add_argument("--role-models", metavar="JSON",
+                    help="model per role for a scripted run (ADR 0009): a JSON object "
+                         "{\"lead\": \"anthropic:<id>\", \"*\": \"local:<tag>\", ...}, or "
+                         "{\"role_models\": {...}, \"role_fallbacks\": {...}}; @FILE reads it "
+                         "from a file. Checked like the settings; scripted only, never live")
     ap.add_argument("--max-steps", type=int)
     ap.add_argument("--replay-mode", choices=("strict", "sequence"), default="sequence")
     ap.add_argument("--json", type=Path, help="write the results here")
@@ -172,6 +177,11 @@ def _prepare_environment(a: argparse.Namespace, *, engagement: bool = False) -> 
             raise SystemExit("an engagement scenario (not synthetic) goes to a cloud model only "
                              "with an explicit --profile and --engagement-to-cloud")
     real = _real_settings() if engagement else {}
+    if a.role_models is not None:
+        if kind != "scripted":
+            raise SystemExit("--role-models runs only with a scripted model (never live, and a "
+                             "cassette records one binding)")
+        a.role_models = _role_models_arg(a.role_models)
 
     state = tempfile.mkdtemp(prefix=STATE_PREFIX)
     atexit.register(shutil.rmtree, state, True)
@@ -196,7 +206,38 @@ def _prepare_environment(a: argparse.Namespace, *, engagement: bool = False) -> 
             os.environ["REFORGE_ANTHROPIC_MODEL"] = rest
             os.environ["REFORGE_OPERATING_PROFILE"] = a.profile or "frontier"
         desc["model"] = rest
+    elif a.role_models and a.profile:
+        # A scripted run under a binding: the profile decides which agents may read code.
+        os.environ["REFORGE_OPERATING_PROFILE"] = a.profile
     return desc
+
+
+def _role_models_arg(raw: str) -> dict[str, dict[str, str]]:
+    """`--role-models` as {"role_models", "role_fallbacks"}: inline JSON or @FILE."""
+    text = raw
+    if raw.startswith("@"):
+        try:
+            text = Path(raw[1:]).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise SystemExit(f"--role-models: cannot read {raw[1:]}: {exc}") from exc
+    try:
+        value = json.loads(text)
+    except ValueError as exc:
+        raise SystemExit(f"--role-models is not JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise SystemExit("--role-models must be a JSON object")
+    if set(value) & {"role_models", "role_fallbacks"}:
+        if set(value) - {"role_models", "role_fallbacks"}:
+            raise SystemExit("--role-models: give either a binding, or role_models and "
+                             "role_fallbacks, not both")
+        out = {"role_models": value.get("role_models") or {},
+               "role_fallbacks": value.get("role_fallbacks") or {}}
+    else:
+        out = {"role_models": value, "role_fallbacks": {}}
+    for k, v in out.items():
+        if not isinstance(v, dict):
+            raise SystemExit(f"--role-models: {k} must be a JSON object")
+    return out
 
 
 def _git_commit() -> str:
@@ -294,6 +335,17 @@ def main(argv: list[str] | None = None) -> int:
     provider_path = None if live else (
         {"cloud": "anthropic", "local": "local"}[a.provider_path] if a.provider_path else None)
     replay_dir = Path(kind == "replay" and desc["spec"].partition(":")[2] or DEFAULT_CASSETTES)
+    if a.role_models:
+        # Checked as the settings screen checks it, against the profile the run is under.
+        from reforge import role_models as _rm
+
+        problems = _rm.validate(a.role_models["role_models"], a.role_models["role_fallbacks"],
+                                str(config.OPERATING_PROFILE))
+        if problems:
+            raise SystemExit("--role-models refused: " + "; ".join(problems))
+        for note in _rm.warnings(a.role_models["role_models"], a.role_models["role_fallbacks"],
+                                 str(config.OPERATING_PROFILE)):
+            print(f"note: {note}", file=sys.stderr)
 
     runs: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -336,7 +388,8 @@ def main(argv: list[str] | None = None) -> int:
                 model_name = str(config.active_model())
             res = harness.run_scenario(sc, model, repeat=k, authority=a.authority,
                                        provider_path=path, max_steps=a.max_steps, mode=a.mode,
-                                       model_name=model_name, budget=budget)
+                                       model_name=model_name, budget=budget,
+                                       role_models=a.role_models)
             recorder = res.pop("recorder")
             if sc.corpus is not None:
                 prov = sc.corpus.get("provenance") or {}
@@ -374,6 +427,9 @@ def main(argv: list[str] | None = None) -> int:
             "platform": platform.platform(), "started": started,
             "elapsed_s": round(time.time() - started, 2), "skipped": skipped,
             "prompt_versions": prompts.versions()}
+    if a.role_models:
+        meta["role_models"] = a.role_models
+        meta["profile"] = config.OPERATING_PROFILE
     if live and kind == "local":
         meta["num_ctx"] = config.LOCAL_NUM_CTX
         meta["model_memory"] = _model_memory(config.LOCAL_BASE_URL)

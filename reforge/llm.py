@@ -637,7 +637,7 @@ class AnthropicLLM(BaseLLM):
     is_remote = True
     provider_name = "anthropic"
 
-    def __init__(self):
+    def __init__(self, model: str | None = None):
         from anthropic import AsyncAnthropic
 
         from . import model_gateway
@@ -652,7 +652,9 @@ class AnthropicLLM(BaseLLM):
                                  max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)),
                                  http_client=model_gateway.http_client(timeout=timeout,
                                                                        trust_env=True))
-        self._model = config.DEFAULT_MODEL
+        # The model this client sends to: a role's bound model (`role_models`), else the
+        # install's `anthropic_model`.
+        self._model = str(model or config.DEFAULT_MODEL)
 
     def _guard(self, payload: str, purpose: str, sent: str | None = None,
                parts=None) -> str:
@@ -941,7 +943,7 @@ class LocalLLM(_OpenAICompatLLM):
     is_remote = False
     provider_name = "local"
 
-    def __init__(self):
+    def __init__(self, model: str | None = None):
         from openai import AsyncOpenAI
         # The URL the client is built with is the one classified: a settings change rebuilds
         # the client (`reset()`), so the two cannot drift.
@@ -958,7 +960,9 @@ class LocalLLM(_OpenAICompatLLM):
                               max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)),
                               http_client=model_gateway.http_client(timeout=timeout,
                                                                     trust_env=False))
-        self._model = config.LOCAL_MODEL
+        # A role's bound model (`role_models`), else `local_model`. The Ollama checks
+        # (`llm_ollama`: served context, `num_ctx`) are keyed by this model.
+        self._model = str(model or config.LOCAL_MODEL)
         # Not known until the first call asks the server (`llm_ollama.server_kind`).
         self._server: str | None = None
         self._server_version = ""
@@ -1106,7 +1110,7 @@ class OpenRouterLLM(_OpenAICompatLLM):
     is_remote = True
     provider_name = "openrouter"
 
-    def __init__(self, transport=None):
+    def __init__(self, transport=None, model: str | None = None):
         from openai import AsyncOpenAI
 
         from . import llm_openrouter, model_gateway
@@ -1122,7 +1126,7 @@ class OpenRouterLLM(_OpenAICompatLLM):
                               timeout=timeout,
                               max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)),
                               http_client=self._http)
-        self._model = str(getattr(config, "OPENROUTER_MODEL", "") or "")
+        self._model = str(model or getattr(config, "OPENROUTER_MODEL", "") or "")
         self.last_usage: dict[str, Any] = {}
 
     def _endpoint(self):
@@ -1238,7 +1242,10 @@ def provider_problem() -> str:
 
 
 _INSTANCE: BaseLLM | None = None            # the configured provider, built on first use
-_ROUTE_INSTANCES: dict[str, BaseLLM] = {}      # per explicit route (anthropic / local)
+#: Per explicit route: one client per (provider, model) (ADR 0009 item 7). A route without a
+#: model is the provider's configured model, so `get_llm("local")` and
+#: `get_llm("local", <local_model>)` are the same client.
+_ROUTE_INSTANCES: dict[tuple[str, str], BaseLLM] = {}
 
 
 def _safe_construct(factory, provider: str) -> BaseLLM:
@@ -1355,7 +1362,7 @@ def probe_refusal() -> str:
     return ""
 
 
-def explain_error(exc: BaseException, provider_name: str) -> str:
+def explain_error(exc: BaseException, provider_name: str, model: str | None = None) -> str:
     """The sentence a failed turn shows for a transport failure, naming what to do.
 
     `APIConnectionError: Connection error.` is what the SDK says when nothing listens on the
@@ -1363,6 +1370,10 @@ def explain_error(exc: BaseException, provider_name: str) -> str:
     """
     from .model_gateway import EgressDenied
 
+    # The model that failed: a role's or the lead's bound model (`role_models`) when the caller
+    # knows it, else the provider's configured one.
+    local_model = model or config.LOCAL_MODEL
+    router_model = model or getattr(config, 'OPENROUTER_MODEL', '')
     # The send-time check (`model_gateway.attempt_hook`) raises inside the HTTP client, and the
     # SDK reports that as a connection error: name the refusal, not a server that is down.
     cur, depth = exc, 0
@@ -1391,7 +1402,7 @@ def explain_error(exc: BaseException, provider_name: str) -> str:
             from .model_gateway import display_url
             return (f"The local LLM server at {display_url(config.LOCAL_BASE_URL)} is not reachable. Start it "
                     f"(for Ollama: open the Ollama app or run `ollama serve`), check that the model "
-                    f"'{config.LOCAL_MODEL}' is pulled (`ollama list`), then send the message again.")
+                    f"'{local_model}' is pulled (`ollama list`), then send the message again.")
         return f"The {provider_name} API could not be reached ({text}). Check the network and the proxy settings."
     if timed_out or name in ("APITimeoutError", "ReadTimeout", "TimeoutError"):
         ceiling = config.LOCAL_TIMEOUT_S if provider_name == "local" else config.LLM_TIMEOUT_S
@@ -1399,32 +1410,44 @@ def explain_error(exc: BaseException, provider_name: str) -> str:
                 + ("A local model may still be loading its weights: wait and retry, or raise "
                    "`local_timeout_s`." if provider_name == "local" else "Retry, or raise `llm_timeout_s`."))
     if name == "NotFoundError" and provider_name == "openrouter":
-        return (f"OpenRouter could not serve the model '{getattr(config, 'OPENROUTER_MODEL', '')}' "
+        return (f"OpenRouter could not serve the model '{router_model}' "
                 f"({text}). Check the model id (author/slug, as on openrouter.ai/models). If the "
                 "id is right, no provider of it meets the data policy "
                 f"(openrouter_data_policy={getattr(config, 'OPENROUTER_DATA_POLICY', '')}) or the "
                 "spend ceiling's max_price: choose another model, or relax the policy.")
     if name == "NotFoundError" and provider_name == "local":
-        return (f"The local server does not know the model '{config.LOCAL_MODEL}' ({text}). "
-                f"Pull it (`ollama pull {config.LOCAL_MODEL}`) or set `local_model` to one that `ollama list` shows.")
+        return (f"The local server does not know the model '{local_model}' ({text}). "
+                f"Pull it (`ollama pull {local_model}`) or set `local_model` (or the role's "
+                "model) to one that `ollama list` shows.")
     return f"{name}: {text}"
 
 
-def get_llm(provider: str | None = None) -> BaseLLM:
+def get_llm(provider: str | None = None, model: str | None = None) -> BaseLLM:
+    """The client for `provider` and `model`, built once per pair and cached.
+
+    No provider: the install's configured client (`llm_provider`). A provider without a model:
+    that provider's configured model. A model only ever comes from the operator's settings
+    (`role_models`), never from a model's own request (ADR 0009 item 3)."""
     global _INSTANCE
     if provider:
-        if provider not in _ROUTE_INSTANCES:
-            if provider == "anthropic":
-                _ROUTE_INSTANCES[provider] = _safe_construct(AnthropicLLM, "anthropic") if config.ANTHROPIC_API_KEY else NoLLM()
-            elif provider == "local":
-                _ROUTE_INSTANCES[provider] = _safe_construct(LocalLLM, "local") if config.LOCAL_BASE_URL else NoLLM()
-            elif provider == "openrouter":
-                _ROUTE_INSTANCES[provider] = (_safe_construct(OpenRouterLLM, "openrouter")
-                                              if getattr(config, "OPENROUTER_API_KEY", "")
-                                              else NoLLM())
+        name = str(provider)
+        key = (name, str(model or config.model_for(name) or ""))
+        if key not in _ROUTE_INSTANCES:
+            if name == "anthropic":
+                _ROUTE_INSTANCES[key] = (_safe_construct(lambda: AnthropicLLM(model=model),
+                                                         "anthropic")
+                                         if config.ANTHROPIC_API_KEY else NoLLM())
+            elif name == "local":
+                _ROUTE_INSTANCES[key] = (_safe_construct(lambda: LocalLLM(model=model), "local")
+                                         if config.LOCAL_BASE_URL else NoLLM())
+            elif name == "openrouter":
+                _ROUTE_INSTANCES[key] = (_safe_construct(lambda: OpenRouterLLM(model=model),
+                                                         "openrouter")
+                                         if getattr(config, "OPENROUTER_API_KEY", "")
+                                         else NoLLM())
             else:
-                _ROUTE_INSTANCES[provider] = NoLLM()
-        return _ROUTE_INSTANCES[provider]
+                _ROUTE_INSTANCES[key] = NoLLM()
+        return _ROUTE_INSTANCES[key]
     if _INSTANCE is None:
         if config.LLM_PROVIDER == "anthropic":
             _INSTANCE = _safe_construct(AnthropicLLM, "anthropic")
