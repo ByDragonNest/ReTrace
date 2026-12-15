@@ -576,8 +576,18 @@ MISS_COUNT_MAX = 1_000_000
 
 def miss_key(asked: Any) -> str | None:
     """The checklist key a model asked for, as it is recorded when no checklist matches it, or
-    None when the request does not have a key's shape (`MISS_KEY`)."""
-    key = _norm(asked)
+    None when the request does not have a key's shape (`MISS_KEY`) or holds what looks like a
+    secret: redaction (`redact.redact`, ingest profile) is run on the request as written, before
+    any lowercasing, and a request it changes is never stored (`AKIA...` is caught only in
+    capitals)."""
+    from . import redact
+    raw = str(asked or "")
+    try:
+        if redact.redact(raw, profile="ingest") != raw:
+            return None
+    except Exception:  # noqa: BLE001 - what cannot be checked is not stored
+        return None
+    key = _norm(raw)
     if (not key or len(key) > MISS_KEY_CHARS or not MISS_KEY.fullmatch(key)
             or any(len(w) > MISS_WORD_CHARS for w in key.split("_"))):
         return None

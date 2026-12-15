@@ -574,8 +574,9 @@ truth):
 - **Playbooks** (`reforge/playbook.py` + `reforge/playbooks/*.yaml`) — repeatable procedures, each
   declaring its steps, the UI modules it is offered in and a system prompt. A playbook runs under
   the install's safety mode; whether it requires dynamic tools is derived from its steps (a step
-  that drives the debugger) and shown as a read-only label. Fields older playbooks carry
-  (`safety_mode`, `expected_outputs`, `min_validation`, `requires_dynamic`) had no effect and
+  that drives the debugger, traces or fuzzes) and shown as a read-only label. A stored
+  `requires_dynamic: true` still counts and is kept when the playbook is saved again. Fields
+  older playbooks carry (`safety_mode`, `expected_outputs`, `min_validation`) had no effect and
   are ignored on load. API: `GET /api/playbooks`, `POST /api/playbooks/run`. UI: **Playbook**
   tab (a `safe`-mode session refuses a playbook that requires dynamic tools).
 - **Job system** (`reforge/job_manager.py` + `reforge/jobs.py`) — decouples long-running work from

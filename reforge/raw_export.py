@@ -1066,7 +1066,7 @@ def _delegation_usage(r: dict[str, Any]) -> dict[str, Any]:
     """A delegation report's model use, as `team._role_usage` stored it: the provider and model
     of its calls, tokens, the estimated cost (null: none priced) and the calls not priced."""
     from . import llm_cost
-    if "models" not in r:
+    if not isinstance(r.get("models"), list):
         return {}
     t = llm_cost.totals([])
     t.update({k: r[k] for k in _USAGE_INTS
@@ -1074,7 +1074,8 @@ def _delegation_usage(r: dict[str, Any]) -> dict[str, Any]:
     t["estimated_cost_usd"] = llm_cost._cost(r.get("estimated_cost_usd"))
     t["models"] = [{"provider": llm_cost._name(m.get("provider")),
                     "model": llm_cost._name(m.get("model")),
-                    "calls": m.get("calls") if isinstance(m.get("calls"), int) else 0}
+                    "calls": m["calls"] if isinstance(m.get("calls"), int)
+                    and not isinstance(m.get("calls"), bool) and m["calls"] >= 0 else 0}
                    for m in r.get("models") or [] if isinstance(m, dict)]
     out = {k: t[k] for k in ("models", *_USAGE_INTS, "estimated_cost_usd")}
     out["model_text"] = llm_cost.models_text(t["models"])
@@ -1181,19 +1182,20 @@ def _roles_md(roles: list[dict[str, Any]]) -> list[str]:
                     for r in roles])]
 
 
-def misses_json(record: Any) -> dict[str, Any]:
+def misses_json(record: Any, key: Any = None) -> dict[str, Any]:
     """The checklists the model asked for and ReTrace does not have (`knowledge.load_misses`):
-    keys, most asked first, with how often; requests of another shape counted, never quoted."""
+    keys, most asked first, with how often, secret-looking values masked with the project's key
+    (`key`, as the timeline); requests of another shape counted, never quoted."""
     from . import knowledge
     rec = knowledge.load_misses(record)
-    return {"keys": [{"key": k, "requests": n}
+    return {"keys": [{"key": _masked(k, key), "requests": n}
                      for k, n in sorted(rec["keys"].items(), key=lambda kv: (-kv[1], kv[0]))],
             "malformed_requests": rec["malformed"], "requests_beyond_cap": rec["dropped"]}
 
 
 def _misses_md(record: Any, key: Any) -> list[str]:
     from . import knowledge
-    data = misses_json(record)
+    data = misses_json(record, key)
     if not (data["keys"] or data["malformed_requests"] or data["requests_beyond_cap"]):
         return []
     out = [_h(2, "11. Checklists requested but not available"),
@@ -1202,7 +1204,7 @@ def _misses_md(record: Any, key: Any) -> list[str]:
            f"recorded, at most {knowledge.MISSES_MAX} keys per project._\n\n"]
     if data["keys"]:
         out.append(_table(["requested key", "requests"],
-                          [[rp._code(_masked(r["key"], key)), r["requests"]]
+                          [[rp._code(r["key"]), r["requests"]]
                            for r in data["keys"]]))
     if data["malformed_requests"]:
         out.append(_kv("Requests not in a key's shape (counted, not recorded)",
@@ -1473,7 +1475,7 @@ def build_bundle(session) -> dict[str, Any]:
         "llm_usage": {k: v for k, v in usage_totals(
             getattr(session, "llm_usage", None) or []).items() if k != "by_phase"},
         "checklists_requested_not_available": misses_json(
-            getattr(session, "checklist_misses", None)),
+            getattr(session, "checklist_misses", None), rp.project_fp_key(session)),
     }
 
 

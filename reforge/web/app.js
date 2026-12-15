@@ -698,7 +698,7 @@ function renderUsage(summary, last){
     const nf = "en-US";
     const u=last.usage||{};
     const {who, how}=costLabel(last);
-    addNote(`${who}: ${fmtUsd(last.estimated_cost_usd)} ${how} (${Number(u.input_tokens||0).toLocaleString(nf)} input tokens, ${Number(u.output_tokens||0).toLocaleString(nf)} output tokens). Project total: ${fmtUsd(usageLast.estimated_cost_usd)}.`);
+    addNote(`${who}: ${fmtUsd(last.estimated_cost_usd)} ${how} (${Number(u.input_tokens||0).toLocaleString(nf)} input tokens, ${Number(u.output_tokens||0).toLocaleString(nf)} output tokens). Project total: ${usageCostText(usageLast)}.`);
   }
 }
 

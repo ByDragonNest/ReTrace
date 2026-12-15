@@ -79,7 +79,8 @@ def _static_project(session) -> bool:
 def _parse(path: Path) -> dict[str, Any] | None:
     try:
         import yaml
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
         if not text.startswith("---"):
             return None
         _, front, body = text.split("---", 2)
@@ -126,7 +127,7 @@ def _parse(path: Path) -> dict[str, Any] | None:
         # The role as it runs: the whole file, front matter (servers, tools, limits) and text.
         # Recorded in each delegation's report, so the reproducibility section names the exact
         # role text a run used (`role_identity`).
-        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 

@@ -183,6 +183,34 @@ def test_a_delegation_report_records_the_model_tokens_cost_and_role_text(monkeyp
                                "calls": lead["calls"]}]
 
 
+def test_a_delegation_usage_out_of_shape_is_not_read():
+    assert raw_export._delegation_usage({"models": 5, "input_tokens": 3}) == {}
+    assert raw_export._delegation_usage({"models": "x"}) == {}
+    out = raw_export._delegation_usage({"models": [{"provider": "local", "model": "q",
+                                                    "calls": True},
+                                                   {"provider": "local", "model": "r",
+                                                    "calls": -2}, 7]})
+    assert out["models"] == [{"provider": "local", "model": "q", "calls": 0},
+                             {"provider": "local", "model": "r", "calls": 0}]
+    s = Session("du23", "shape")
+    s.role_reports = [{"role": "static", "task": "t", "ts": 1.0, "models": 5}]
+    [ev] = [e for e in raw_export.timeline(s) if e["kind"] == "delegation"]
+    assert "models" not in ev
+
+
+def test_the_role_hash_is_the_files_own_sha256(monkeypatch, tmp_path):
+    """Bytes, not decoded and re-encoded text: a CRLF file or one with a BOM hashes as
+    `sha256sum` says."""
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    own = tmp_path / "roles"
+    own.mkdir()
+    data = b"---\r\nname: crlf\r\nservers: [ghidra]\r\n---\r\nRead it.\r\n"
+    (own / "crlf.md").write_bytes(data)
+    role = team.load_roles()["crlf"]
+    assert role["sha256"] == hashlib.sha256(data).hexdigest()
+    assert role["prompt"] == "Read it."
+
+
 def test_the_restored_run_block_gets_the_usage_of_its_report():
     from reforge import server
     it = {}
@@ -333,6 +361,54 @@ def test_the_misses_are_bounded_and_a_stored_record_is_not_trusted():
     assert knowledge.load_misses("junk") == {"keys": {}, "malformed": 0, "dropped": 0}
 
 
+@pytest.mark.parametrize("asked", [
+    "sk_l" "ive_4eC39HqLyjWDarjtT1zdp7dc", "ghp_" "16C7e42F292c6912E7710c838347Ae178B4a",
+    "AKIA" "IOSFODNN7EXAMPLE", "password=hunter2", "password: hunter2"])
+def test_a_secret_looking_request_is_counted_never_stored(asked):
+    rec = knowledge.note_miss(None, asked)
+    assert rec == {"keys": {}, "malformed": 1, "dropped": 0}
+    assert knowledge.miss_key(asked) is None
+
+
+def test_an_access_key_is_caught_before_lowercasing():
+    """`AKIA...` passes the key shape (one 20-character word) and is a secret only in capitals:
+    the redaction check runs on the request as written."""
+    from reforge import redact
+    low = "akiaiosfodnn7example"
+    assert redact.redact(low, profile="ingest") == low            # lowercased, not caught
+    assert knowledge.miss_key("AKIA" "IOSFODNN7EXAMPLE") is None
+    assert knowledge.miss_key("Heap Spray") == "heap_spray"
+
+
+def test_the_export_masks_a_stored_key_with_the_project_key(monkeypatch):
+    """A record written before the check (or edited on disk) holding a secret-shaped key is
+    masked on the way out, in the Markdown and the JSON, as the timeline is."""
+    s = Session("ck23d", "mask")
+    s.checklist_misses = {"keys": {"heap_spray": 1}, "malformed": 0, "dropped": 0}
+    calls = []
+    real = raw_export._masked
+
+    def spy(value, key):
+        calls.append((value, key))
+        return "MASKED" if value == "heap_spray" else real(value, key)
+
+    monkeypatch.setattr(raw_export, "_masked", spy)
+    data = raw_export.build_bundle(s)["checklists_requested_not_available"]
+    assert data["keys"] == [{"key": "MASKED", "requests": 1}]
+    assert ("heap_spray", report_pt.project_fp_key(s)) in calls
+    md = raw_export.build_markdown(s)
+    assert "| `MASKED` | 1 |" in md and "heap_spray" not in md.split("## 11.")[1]
+
+
+def test_no_miss_is_recorded_without_checklists(monkeypatch):
+    from reforge import agent
+    s = Session("ck23e", "damaged")
+    monkeypatch.setattr(knowledge, "vuln_classes", lambda: {})
+    text = asyncio.run(agent._handle_vuln_checklist(s, {"vuln_class": "heap_spray"}))
+    assert "No checklists are installed" in text
+    assert s.checklist_misses == {"keys": {}, "malformed": 0, "dropped": 0}
+
+
 def test_the_raw_export_lists_checklists_requested_but_not_available():
     s = Session("ck23b", "misses")
     s.checklist_misses = {"keys": {"heap_spray": 1, "type_confusion": 4}, "malformed": 2,
@@ -378,10 +454,82 @@ def test_a_stored_playbook_with_the_retired_fields_still_loads(tmp_path, monkeyp
     loaded = playbook.load_all()
     assert "_errors" not in loaded
     old = loaded["old_one"]
-    assert not set(playbook.RETIRED_FIELDS) - {"requires_dynamic"} & set(old)
-    assert old["requires_dynamic"] is False, "declared, not derived: its steps run nothing"
+    assert not set(playbook.RETIRED_FIELDS) & set(old)
+    assert old["requires_dynamic"] is True, "a stored true stands (fail-safe), whatever the steps"
     assert loaded["old_json"]["requires_dynamic"] is True
     assert "old_one" in {s["id"] for s in playbook.for_module("findings")}
+
+
+#: The flags the shipped playbooks declared before batch 23: the derivation must give the same.
+_SHIPPED_DYNAMIC = {"artifact_intake_triage": False, "dynamic_confirmation": True,
+                    "evidence_graph_review": False, "patch_diff": False,
+                    "procmon_runtime_investigation": False, "report_only": False,
+                    "source_to_sink_audit": False, "supply_chain_audit": False,
+                    "vuln_triage": False, "vulnerability_audit": False,
+                    "x64dbg_state_validation": True}
+
+
+def test_the_derivation_gives_the_shipped_playbooks_their_old_flags():
+    assert {s["id"]: s["requires_dynamic"]
+            for s in playbook.list_summaries() if not s["custom"]} == _SHIPPED_DYNAMIC
+
+
+@pytest.mark.parametrize("step", ["Attach the DEBUGGER", "set a Breakpoint on recv",
+                                  "X64DBG__ReadMemory", "frida hook", "Fuzz the parser",
+                                  "trace the input", "argument_capture"])
+def test_a_dynamic_word_anywhere_in_a_step_marks_the_playbook(step):
+    assert playbook.requires_dynamic(["static_triage", step]) is True
+
+
+def test_a_static_playbook_stays_static():
+    assert playbook.requires_dynamic(["static_triage", "source_to_sink_tracing",
+                                      "report_generation"]) is False
+    assert playbook.requires_dynamic("trace") is False                 # not a list
+
+
+def test_the_stored_flag_is_one_way(tmp_path, monkeypatch):
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    monkeypatch.setattr(playbook, "CUSTOM_DIR", custom)
+    (custom / "legacy.yaml").write_text(
+        "id: legacy\nname: Legacy\nrequires_dynamic: true\nsafety_mode: assisted\n"
+        "steps: [look at the live process, collect what it does]\n", encoding="utf-8")
+    assert playbook.get("legacy")["requires_dynamic"] is True
+    # Saved again with a false: the flag is written again, never cleared.
+    rec = playbook.save_custom({"id": "legacy", "name": "Legacy", "requires_dynamic": False,
+                                "steps": ["look at the live process"]})
+    assert rec["requires_dynamic"] is True
+    stored = (custom / "legacy.yaml").read_text(encoding="utf-8")
+    assert "requires_dynamic: true" in stored and "safety_mode" not in stored
+    assert playbook.get("legacy")["requires_dynamic"] is True
+    # A new playbook with static steps and no flag stays static; a caller's true is kept.
+    assert playbook.save_custom({"name": "Plain", "steps": ["static_triage"]})[
+        "requires_dynamic"] is False
+    assert playbook.save_custom({"name": "Flagged", "steps": ["static_triage"],
+                                 "requires_dynamic": True})["requires_dynamic"] is True
+
+
+def test_a_legacy_dynamic_playbook_is_refused_in_safe_mode(tmp_path, monkeypatch):
+    """Free-text steps no rule recognises, and `requires_dynamic: true` as it was stored: the run
+    route still refuses it in safe mode."""
+    from fastapi.testclient import TestClient
+
+    from reforge.server import app
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    monkeypatch.setattr(playbook, "CUSTOM_DIR", custom)
+    (custom / "legacy_live.yaml").write_text(
+        "id: legacy_live\nname: Legacy live\nrequires_dynamic: true\nsafety_mode: assisted\n"
+        "steps: [start the program, watch what it opens]\n", encoding="utf-8")
+    assert playbook.requires_dynamic(playbook.get("legacy_live")["steps"]) is False
+    monkeypatch.setattr(config, "SAFETY_MODE", "safe")
+    with TestClient(app) as c:
+        c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
+        pid = c.post("/api/projects", json={"name": "legacy23"}).json()["id"]
+        r = c.post("/api/playbooks/run", json={"session_id": pid, "playbook_id": "legacy_live"})
+        assert r.status_code == 400 and "requires dynamic actions" in r.text
+        listed = {p["id"]: p for p in c.get("/api/playbooks").json()["playbooks"]}
+        assert listed["legacy_live"]["requires_dynamic"] is True
 
 
 def test_saving_drops_the_retired_fields(tmp_path, monkeypatch):
@@ -551,6 +699,10 @@ def test_the_run_block_and_badge_are_wired():
     assert 'provider==="none" ? ""' in model
     assert ':r.provider_resolved==="anthropic"?r.anthropic_model:""' in APP
     assert ".usage-panel{" in CSS and ".run-usage{" in CSS
+    # The note after a priced call names the project's calls that are not priced.
+    note = _block("function renderUsage(")
+    assert "Project total: ${usageCostText(usageLast)}." in note
+    assert "fmtUsd(usageLast.estimated_cost_usd)" not in note
 
 
 @needs_node

@@ -5518,8 +5518,9 @@ async def playbooks_for_module(module: str):
 
 class PlaybookSaveIn(BaseModel):
     """A custom playbook. The fields that never had an effect (`safety_mode`, `expected_outputs`,
-    `min_validation`) and `requires_dynamic` (derived from the steps) are not part of it: a
-    client that still sends them has them ignored (`playbook.RETIRED_FIELDS`)."""
+    `min_validation`) and `requires_dynamic` are not part of it: a client that still sends them
+    has them ignored. `requires_dynamic` is derived from the steps, and a stored `true` is kept
+    when the playbook is saved again (`playbook.save_custom`)."""
     id: str | None = None
     name: str
     description: str | None = ""
