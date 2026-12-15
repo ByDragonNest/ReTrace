@@ -3225,12 +3225,25 @@ def operator_note_line(note: str) -> str:
         if note else ""
 
 
+def _logged_note(session: Session, note: str) -> str:
+    """The operator's note as the investigation log and the UI keep it: redacted as a call's
+    arguments are (`redacted_args`), withheld if that fails. The model is given the note as
+    typed."""
+    if not note:
+        return ""
+    try:
+        return str(redacted_args({"note": note}, session).get("note") or "")
+    except Exception:  # noqa: BLE001 - a log entry never holds what could not be redacted
+        return "<withheld: it could not be redacted>"
+
+
 def _log_operator_note(session: Session, note: str) -> None:
-    """Keep the operator's note on the call's investigation log entry (the raw export lists
-    approvals with their notes). Called right after `log_tool`, with nothing awaited between."""
+    """Keep the operator's note, redacted (`_logged_note`), on the call's investigation log
+    entry (the raw export lists approvals with their notes). Called right after `log_tool`,
+    with nothing awaited between."""
     log = getattr(session, "investigation_log", None)
     if note and log and isinstance(log[-1], dict):
-        log[-1]["operator_note"] = note
+        log[-1]["operator_note"] = _logged_note(session, note)
 
 
 async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistry,
@@ -3416,12 +3429,13 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             if runs:
                 session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
             session._approval_denials = int(getattr(session, "_approval_denials", 0) or 0) + 1
-            text = "DENIED by operator. Action was not executed." + operator_note_line(op_note)
-            session.log_tool(qualified, args, text, True, False,
+            text = "DENIED by operator. Action was not executed."
+            shown_text = text + operator_note_line(_logged_note(session, op_note))
+            session.log_tool(qualified, args, shown_text, True, False,
                              redacted_args=shown_red if display_args is None else None)
             _log_operator_note(session, op_note)
-            await session.emit("tool_result", tool=qualified, text=text, denied=True)
-            return _refused(text, denied=True)
+            await session.emit("tool_result", tool=qualified, text=shown_text, denied=True)
+            return _refused(text + operator_note_line(op_note), denied=True)
         # The wait may have been long. What was approved is checked again now (L1): the paths
         # (a link swapped into the project since), and the file the card showed.
         changed = await asyncio.to_thread(path_arg_refusal, session, args, schema, bases=bases)

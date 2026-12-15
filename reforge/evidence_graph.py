@@ -132,6 +132,9 @@ def function_key(name: str, callsite: str = "", entry: Any = None) -> str:
     return function_entry(name, entry) or str(name or "") or str(callsite)
 
 
+#: How many call sites a model's chains may leave on one call edge (`record_chain`): the most
+#: recent unique ones.
+CLAIMED_CALLSITES_KEPT = 32
 #: How many call sites `edge_location` prints before "and N more".
 EDGE_SITES_SHOWN = 5
 
@@ -433,9 +436,10 @@ class EvidenceGraph:
                                 (fn, snk, "FUNCTION_CALLS_IMPORT")).fetchone()
                 eattrs = json.loads(row["attrs"] or "{}") if row else {}
                 if callsite:
-                    have = list(eattrs.get("claimed_callsites") or [])
-                    if callsite not in have:
-                        eattrs["claimed_callsites"] = have + [callsite]
+                    # Unique, and only the most recent CLAIMED_CALLSITES_KEPT: a model that
+                    # records chain after chain cannot grow one edge without bound.
+                    have = [x for x in eattrs.get("claimed_callsites") or [] if x != callsite]
+                    eattrs["claimed_callsites"] = (have + [callsite])[-CLAIMED_CALLSITES_KEPT:]
                 if row:
                     c.execute("UPDATE edge SET attrs=? WHERE src=? AND dst=? AND type=?",
                               (json.dumps(eattrs), fn, snk, "FUNCTION_CALLS_IMPORT"))

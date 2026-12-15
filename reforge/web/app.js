@@ -4176,12 +4176,13 @@ function disputeChanges(d){
   if(d.severity) out.push(`severity ${d.from_severity||"?"} → ${d.severity}`);
   return out.join("; ")||"no change";
 }
-/* The model's stated dispute reason. add_finding has no field for one, so a model that disputes a
-   finding it does not own writes its reasoning in its prose, kept beside the finding as the AI
+/* The model's stated dispute reason (add_finding's dispute_reason, stored on the dispute), quoted
+   and labelled as the AI model's words. Without one (the model left it out, or the dispute
+   predates the field) its reasoning, if any, is in its prose, kept beside the finding as the AI
    model's text: point there rather than say no reason was given. */
 function disputeReason(f, d){
   const r=String((d && d.reason)||"").trim();
-  if(r && r!=="no reason given") return r;
+  if(r && r!=="no reason given") return `“${r}” (written by the AI model, not verified)`;
   const e=f && f.model_enrichment;
   const hasText=!!(e && typeof e==="object" && !Array.isArray(e)
     && Object.entries(e).some(([k,v])=>typeof v==="string" && v.trim() && k!=="evidence_refs"));

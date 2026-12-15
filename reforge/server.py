@@ -4095,14 +4095,38 @@ async def stop(body: StopIn, request: Request):
     return {"stopped": cancelled}
 
 
+#: Domain separation for the note digest: the project key also fingerprints secrets
+#: (`redact.fingerprint`), and a note's digest must never equal a value's fingerprint.
+_NOTE_DIGEST_CONTEXT = b"retrace/approval-note/v1\x00"
+
+
+def _approval_note_digest(project_id: str, note: str) -> dict[str, Any]:
+    """The audit's record of an operator's approval note: its length and HMAC-SHA256 under the
+    project's own key (`redact.project_key`, deleted with the project: once the project is gone
+    the digest can no longer be checked against a guess). A project with no key (no stored row)
+    falls back to a plain SHA-256, named as such."""
+    import hashlib
+    import hmac
+
+    from . import redact
+    data = note.encode("utf-8")
+    try:
+        key = redact.project_key(project_id)
+    except Exception:  # noqa: BLE001 - the fallback below still records the note
+        key = None
+    if key:
+        return {"note_chars": len(note),
+                "note_hmac_sha256": hmac.new(key, _NOTE_DIGEST_CONTEXT + data,
+                                             hashlib.sha256).hexdigest()}
+    return {"note_chars": len(note), "note_sha256": hashlib.sha256(data).hexdigest()}
+
+
 @app.post("/api/approve")
 async def approve(body: ApproveIn, request: Request):
     # Membership first: approvals are bound to their project's session, so a non-member can
     # neither resolve one nor learn the project exists, and a refused call is not audited as a
     # grant.
     actor, sessions = require_body_project(request, body)
-    import hashlib
-
     session = sessions["session_id"]
     note = body.note or ""
     ok = session.resolve_approval(body.approval_id, body.decision == "approve", note=note)
@@ -4111,9 +4135,8 @@ async def approve(body: ApproveIn, request: Request):
     action = ("approval." + ("grant" if body.decision == "approve" else "deny")) if ok \
         else "approval.late"
     # The note's text stays with the project (its investigation log); the audit trail outlives
-    # the project, so it gets the note's length and hash only, as for a review's reason.
-    noted = ({"note_chars": len(note),
-              "note_sha256": hashlib.sha256(note.encode("utf-8")).hexdigest()} if note else {})
+    # the project, so it gets the note's length and a digest only, as for a review's reason.
+    noted = _approval_note_digest(body.session_id, note) if note else {}
     audit.record(action, principal=actor, project_id=body.session_id,
                  approval_id=body.approval_id, decision=body.decision,
                  outcome="applied" if ok else "no open approval", **noted)

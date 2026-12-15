@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import re
 import shutil
@@ -25,7 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reforge import agent, audit, config, evidence_graph, raw_export, report_pt
+from reforge import agent, audit, config, evidence_graph, raw_export, redact, report_pt
 from reforge.engine import intake
 from reforge.llm import ToolCall
 from reforge.session import APPROVAL_NOTE_MAX, Session
@@ -224,8 +225,22 @@ def test_the_route_takes_a_bounded_note_and_audits_its_length_and_hash_only(api)
         lp.close()
     (entry,) = audit.read(action="approval.deny", project_id=pid)
     assert entry["detail"]["note_chars"] == len(note)
-    assert entry["detail"]["note_sha256"] == hashlib.sha256(note.encode()).hexdigest()
+    # HMAC under the project's own key (deleted with the project), domain-separated from the
+    # key's secret fingerprints; no unsalted digest when the key exists.
+    key = redact.project_key(pid)
+    assert key and entry["detail"]["note_hmac_sha256"] == hmac.new(
+        key, b"retrace/approval-note/v1\x00" + note.encode(), hashlib.sha256).hexdigest()
+    assert "note_sha256" not in entry["detail"]
+    assert entry["detail"]["note_hmac_sha256"] != hmac.new(key, note.encode(),
+                                                           hashlib.sha256).hexdigest()
     assert note not in json.dumps(entry)
+
+
+def test_without_a_project_key_the_note_digest_falls_back_to_a_named_sha256(monkeypatch):
+    from reforge import server
+    monkeypatch.setattr(redact, "project_key", lambda _pid: None)
+    assert server._approval_note_digest("nope", "launch it") == {
+        "note_chars": 9, "note_sha256": hashlib.sha256(b"launch it").hexdigest()}
 
 
 def test_the_route_without_a_note_is_unchanged(api):
@@ -381,7 +396,12 @@ def test_the_log_shows_approvals_with_their_note_delegations_and_finding_events(
     assert timeline[0]["approval"] == "denied"
     assert timeline[0]["operator_note"] == "wrong address, use 0x401234"
     assert timeline[2]["refused"] == "approval_timeout" and timeline[2]["approval"] is None
-    assert timeline[3]["brief"] == "Break on CreateFileA and read its path"
+    assert timeline[3]["as_stored_unverified"] == {
+        "written_by": "llm", "claim_filter": "not applied",
+        "brief": "Break on CreateFileA and read its path"}
+    assert timeline[0]["as_stored_unverified"] == {
+        "written_by": None, "claim_filter": "not applied", "args": '{"cmd": "bp 0x401000"}'}
+    assert "args" not in timeline[0] and "brief" not in timeline[3]
 
 
 # =========================================================================== graph
@@ -492,7 +512,7 @@ process.stdout.write(JSON.stringify([
     assert res.returncode == 0, res.stderr
     assert json.loads(res.stdout) == [
         "none given as a separate reason; see “The AI model's text (not applied)” on this "
-        "finding", "none given", "the flag is set"]
+        "finding", "none given", "“the flag is set” (written by the AI model, not verified)"]
 
 
 # =========================================================================== coverage
@@ -562,4 +582,208 @@ def test_a_team_roles_delegations_with_no_debuggee_count_as_degraded():
     assert rows[("static", "x64dbg")]["states"] == {"no_debuggee": 1}
     lines = "\n".join(report_pt._coverage_lines(cov, handoff=True))
     assert "connected with no debuggee loaded in 1" in lines
-    assert "A debugger that answered its own state check with no debuggee loaded" in lines
+    assert ("A debugger that answered its state check or a wait with no debuggee loaded" in lines
+            and "whose calls ReTrace refused because it could not confirm the project target "
+                "loaded and alive" in lines)
+
+
+# =========================================================================== fix round
+#: The target-state gate's refusal and pause texts (loop21, `debuggee_gate.REFUSAL` / `BLOCKED`
+#: and `WHY`), as `agent._target_gate` logs them: `log_tool(qualified, args, refusal, True, None,
+#: refused="target_state")`, the project target's paths framed after the first line.
+GATE_WHY = {
+    "no_debuggee": "x64dbg has no debuggee loaded",
+    "terminated": "the debuggee has terminated",
+    "unknown": "the debugger did not confirm a live debuggee (its state is unknown)",
+    "missing_file": "the file x64dbg is debugging does not exist on disk",
+    "other_file": ("x64dbg is debugging a different file from this project's target (its SHA-256 "
+                   "differs)"),
+}
+GATE_REFUSAL = ("Not run: {why}. ReTrace runs no debugger call on a process it cannot confirm is "
+                "this project's target, so the debugger's dynamic tools are paused until "
+                "x64dbg_state reports the project target loaded and alive. Do not retry them.")
+GATE_BLOCKED = ("Not run: the debugger's dynamic tools are paused ({why}, from ReTrace's last "
+                "x64dbg_state reading). Call wait_for_reload with kind=\"operator_action\".")
+FRAMED_PATHS = ("\n[UNTRUSTED DATA n0nce project_target]\nC:/lab/has no debuggee loaded.exe\n"
+                "[END UNTRUSTED DATA n0nce]")
+
+
+def _gate_refusal(s, ts, key, tool="x64dbg__ReadCallArguments", blocked=False, role=None):
+    text = (GATE_BLOCKED if blocked else GATE_REFUSAL).format(why=GATE_WHY[key]) + FRAMED_PATHS
+    s.log_tool(tool, {"address": "0x401234"}, text, True, None, refused="target_state")
+    s.investigation_log[-1]["ts"] = ts
+    if role:
+        s.investigation_log[-1]["role"] = role
+    else:
+        s.investigation_log[-1].pop("role", None)
+
+
+def _wait(s, ts, tool, state, role=None):
+    s.log_tool(f"x64dbg__{tool}", {"timeout": 5}, json.dumps({"state": state, "hit": False}),
+               False, True)
+    s.investigation_log[-1]["ts"] = ts
+    if role:
+        s.investigation_log[-1]["role"] = role
+    else:
+        s.investigation_log[-1].pop("role", None)
+
+
+def _runs(n):
+    return [{"ts": 100.0 * (i + 1), "servers": _servers()} for i in range(n)]
+
+
+@pytest.mark.parametrize("key,state,words", [
+    ("no_debuggee", "no_debuggee", "connected with no debuggee loaded"),
+    ("terminated", "no_debuggee", "connected with no debuggee loaded"),
+    ("unknown", "unconfirmed_debuggee", "connected without a confirmed live debuggee"),
+    ("missing_file", "wrong_debuggee", "connected to a debuggee that was not the project target"),
+    ("other_file", "wrong_debuggee", "connected to a debuggee that was not the project target"),
+])
+def test_a_target_state_refusal_marks_the_run_with_its_reason(key, state, words):
+    s = Session("u21h", "gate")
+    s.agent_mode = "single"
+    s.agent_runs = _runs(2)
+    _gate_refusal(s, 250.0, key)                                 # run 2
+    cov = report_pt.analysis_coverage(s)
+    (x64,) = cov["single_servers_not_connected"]
+    assert x64["server"] == "x64dbg" and x64["runs"] == 2 and x64["not_connected"] == 1
+    assert x64["states"] == {state: 1}
+    assert x64["reasons"] == [report_pt.DEBUGGEE_REASONS[key][1]]
+    assert f"({words} in 1)" in "\n".join(report_pt._coverage_lines(cov))
+    if key in ("missing_file", "other_file"):
+        assert "the debuggee was not the project target" in x64["reasons"][0]
+
+
+def test_the_gate_reason_is_read_from_the_first_line_only():
+    """The framed target path after the first line says "has no debuggee loaded"; the reason is
+    the first line's, and the paused-tools text is read the same way."""
+    s = Session("u21i", "gate")
+    s.agent_mode = "single"
+    s.agent_runs = _runs(1)
+    _gate_refusal(s, 150.0, "other_file", blocked=True)
+    (x64,) = report_pt.analysis_coverage(s)["single_servers_not_connected"]
+    assert x64["states"] == {"wrong_debuggee": 1}
+    entry = s.investigation_log[-1]
+    assert report_pt._debuggee_reason({**entry, "result_preview": "Not run: something new."}) \
+        == "unknown"
+    assert report_pt._debuggee_reason({**entry, "refused": "static_mode"}) == ""
+
+
+def test_waits_that_report_no_debuggee_or_termination_mark_the_run():
+    s = Session("u21j", "waits")
+    s.agent_mode = "single"
+    s.agent_runs = _runs(4)
+    _wait(s, 150.0, "WaitForBreak", "terminated")               # run 1
+    _wait(s, 250.0, "x64dbg_wait_for_exit", "no_debuggee")      # run 2
+    _wait(s, 350.0, "WaitForBreak", "paused")                   # run 3: a live break
+    _wait(s, 450.0, "x64dbg_wait_for_exit", "running")          # run 4
+    (x64,) = report_pt.analysis_coverage(s)["single_servers_not_connected"]
+    assert x64["not_connected"] == 2 and x64["states"] == {"no_debuggee": 2}
+    # A truncated preview: the leading field still counts, nothing deeper does.
+    cut = '{"state": "terminated", "regs": {"cip": "' + "0" * 600
+    assert report_pt._debuggee_reason({"tool": "x64dbg__WaitForBreak",
+                                       "result_preview": cut[:500]}) == "terminated"
+    assert report_pt._debuggee_reason({"tool": "x64dbg__WaitForBreak",
+                                       "result_preview": '{"hit": true, "x": {"state": '
+                                                         '"terminated"}}'}) == ""
+
+
+def test_a_run_with_several_debuggee_problems_is_counted_once_by_rank():
+    s = Session("u21k", "rank")
+    s.agent_mode = "single"
+    s.agent_runs = _runs(1)
+    _gate_refusal(s, 110.0, "unknown")
+    _state_call(s, 120.0, "no_debuggee")
+    _gate_refusal(s, 130.0, "other_file")
+    (x64,) = report_pt.analysis_coverage(s)["single_servers_not_connected"]
+    assert x64["not_connected"] == 1 and x64["states"] == {"wrong_debuggee": 1}
+    assert x64["reasons"] == [report_pt.DEBUGGEE_REASONS[k][1]
+                              for k in ("other_file", "no_debuggee", "unknown")]
+
+
+def test_a_roles_gate_refusals_mark_its_delegation():
+    s = Session("u21l", "team")
+    s.role_reports = [{"role": "dynamic", "ts": 200.0, "servers": _servers(), "paused": False},
+                      {"role": "dynamic", "ts": 300.0, "servers": _servers(), "paused": False}]
+    _gate_refusal(s, 250.0, "missing_file", role="dynamic")
+    _gate_refusal(s, 260.0, "no_debuggee")                     # no role: not the delegation's
+    cov = report_pt.analysis_coverage(s)
+    (row,) = [r for r in cov["servers_not_connected"] if r["server"] == "x64dbg"]
+    assert row["role"] == "dynamic" and row["delegations"] == 2 and row["not_connected"] == 1
+    assert row["states"] == {"wrong_debuggee": 1}
+
+
+def test_the_log_words_target_state_and_undeclared_argument_refusals():
+    s = Session("u21m", "words")
+    _gate_refusal(s, 1_765_000_000.0, "other_file", role="dynamic")
+    s.log_tool("ghidra__decompile_function", {"name": "x", "project": "other"}, "Refused", True,
+               None, refused="undeclared_argument")
+    s.investigation_log[-1]["ts"] = 1_765_000_010.0
+    md = raw_export.build_markdown(s)
+    log = md[md.index("## 9. Investigation log"):md.index("---\n_End of export.")]
+    assert ("| tool call (dynamic role), not run: the debuggee was not the project target (a "
+            "different file) |") in log
+    assert "| tool call, not run: it named an argument the tool does not declare |" in log
+    tl = raw_export.build_bundle(s)["timeline"]
+    assert tl[0]["refused"] == "target_state" and tl[0]["target_state"] == "other_file"
+    assert tl[1]["refused"] == "undeclared_argument" and "target_state" not in tl[1]
+
+
+def test_the_timeline_caps_long_arguments_with_a_marker():
+    s = Session("u21n", "cap")
+    s.log_tool("x64dbg__ExecCommand", {"cmd": "A" * 10_000}, "ok", False, True)
+    (ev,) = raw_export.build_bundle(s)["timeline"]
+    args = ev["as_stored_unverified"]["args"]
+    full = len(json.dumps({"cmd": "A" * 10_000}))
+    assert args.startswith('{"cmd": "AAAA') and len(args) < raw_export.TIMELINE_ARGS_CHARS + 40
+    assert args.endswith(f"…[{full - raw_export.TIMELINE_ARGS_CHARS} characters omitted]")
+
+
+def test_the_note_is_logged_redacted_but_given_to_the_model_as_typed(gated):
+    s, host = Session(name="secret note"), _Host()
+    secret = "Hunter2Secret9"
+    out = _answered(s, host, ToolCall("c1", "x64dbg__ExecCommand", {"cmd": "g"}), False,
+                    note=f"retry with password={secret}")
+    assert out["content"].endswith(f"{NOTE_HEAD} retry with password={secret}")
+    entry = s.investigation_log[-1]
+    assert secret not in entry["operator_note"] and "[REDACTED" in entry["operator_note"]
+    assert secret not in entry["result_preview"] and "[REDACTED" in entry["result_preview"]
+    shown = [e for e in list(s.events._queue) if e.get("kind") == "tool_result"]
+    assert shown and all(secret not in e["text"] for e in shown)
+
+
+def test_claimed_call_sites_keep_the_last_32_unique():
+    g = evidence_graph.EvidenceGraph(":memory:")
+    bid = g.add_binary({"file": "t.exe", "sha256": "a" * 64})
+    for i in range(40):
+        g.record_chain(bid, {"source": "argv[1]", "sink": "wsprintfA",
+                             "function": "FUN_00401000", "callsite": f"0x{0x401000 + i:x}"})
+    g.record_chain(bid, {"source": "argv[1]", "sink": "wsprintfA", "function": "FUN_00401000",
+                         "callsite": "0x401010"})                      # again: moves to the end
+    (edge,) = g.query_edges("FUNCTION_CALLS_IMPORT")
+    kept = edge["attrs"]["claimed_callsites"]
+    assert len(kept) == evidence_graph.CLAIMED_CALLSITES_KEPT == 32 and len(set(kept)) == 32
+    assert kept[-1] == "0x401010" and kept[-2] == f"0x{0x401000 + 39:x}"
+    assert "0x401000" not in kept
+
+
+def test_a_given_dispute_reason_is_shown_as_the_models_filtered_text():
+    s = Session("u21o", "dispute")
+    s.add_finding({"title": "Missing mitigation: DEP", "status": "OBSERVATION",
+                   "severity": "LOW", "vuln_type": "hardening", "location": "PE headers"},
+                  origin=intake.ORIGIN_STATIC)
+    s.add_finding({"title": "Missing mitigation: DEP", "location": "PE headers",
+                   "status": "REJECTED", "description": "The header has the flag.",
+                   "dispute_reason": "NXCOMPAT is set in the optional header.\n### Forged"},
+                  origin=intake.ORIGIN_LLM)
+    f = s.findings[-1]
+    assert f["model_dispute"]["reason"].startswith("NXCOMPAT is set")
+    line = report_pt._dispute_line(f)
+    assert "The model's reason: NXCOMPAT is set in the optional header." in line
+    assert "Model note" not in line and "\n" not in line
+    md = raw_export.build_markdown(s)
+    assert "The model's reason: NXCOMPAT is set in the optional header." in md
+    assert not any(ln.startswith("#") and "Forged" in ln for ln in md.splitlines())
+    d = raw_export._dispute_json(f)
+    assert d["reason_in_model_note"] is False
+    assert d["as_stored_unverified"]["written_by"] == "llm"
