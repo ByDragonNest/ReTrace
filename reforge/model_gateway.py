@@ -101,6 +101,27 @@ _CODE_MARKERS = (
     re.compile(r"\bdecompil", re.IGNORECASE),
 )
 _HEXDUMP = re.compile(r"(?:[0-9a-fA-F]{2}[ \-]){16,}")
+#: An encoded blob: a long run of base64 or of hex digits, or a run of `\x..` escapes. Longer
+#: than any hash or key ReTrace writes itself (a SHA-512 is 128 hex digits), so a finding that
+#: cites a file's SHA-256 is not bytes; a dump the model re-encoded to slip a hex-dump rule is.
+_ENCODED_BLOB = re.compile(r"[A-Za-z0-9+/]{160,}={0,2}|(?:\\x[0-9a-fA-F]{2}){32,}")
+
+
+def _encoded_blob(text: str) -> bool:
+    """A run `_ENCODED_BLOB` finds that is an encoding, not one character repeated: base64 mixes
+    upper case, lower case and digits; hex mixes digits and letters; `\\x..` escapes are one."""
+    for m in _ENCODED_BLOB.finditer(text or ""):
+        run = m.group()
+        if run.startswith("\\x"):
+            return True
+        if all(c in "0123456789abcdefABCDEF" for c in run):
+            if any(c.isdigit() for c in run) and any(c.isalpha() for c in run):
+                return True
+            continue
+        if (any(c.isupper() for c in run) and any(c.islower() for c in run)
+                and any(c.isdigit() for c in run)):
+            return True
+    return False
 #: A braced block with a declaration or a statement inside it - the shape of decompiled C, which
 #: prose about a finding does not have.
 _C_BLOCK = re.compile(r"\{[^{}]*;[^{}]*\}", re.DOTALL)
@@ -215,8 +236,9 @@ _CODE_SOURCE = re.compile(r"(?i)(?<![a-z])(?:decompil|disassembl|disasm)")
 
 
 def _shape_class(text: str) -> DataClass:
-    """The shape rules: a hex dump; a disassembly listing (with or without addresses); C code."""
-    if _HEXDUMP.search(text):
+    """The shape rules: a hex dump or an encoded blob; a disassembly listing (with or without
+    addresses); C code."""
+    if _HEXDUMP.search(text) or _encoded_blob(text):
         return DataClass.ARTIFACT_BYTES
     if (_DISASM_LISTING.search(text) or len(_ASM_LINE.findall(text)) >= 3
             or len(_ADDR_INSN_LINE.findall(text)) >= 3 or len(_C_STMT_LINE.findall(text)) >= 4):
@@ -351,8 +373,9 @@ def provenance_class(text: str, tool: str = "") -> DataClass | None:
 #: ReTrace's own answer to a call of a tool that was not offered (`llm.unoffered_refusal`): the
 #: tool never ran, so its name says nothing about the text. Fixed sentences around the name the
 #: model wrote; matched whole, so no tool output can pass for it.
-_NOT_RUN = re.compile(r"\ARefused: '[^'\n]{1,200}' was not in the tool list offered for this "
-                      r"step, so it was not executed\. [A-Za-z ,:_-]{1,200}\.\Z")
+_NOT_RUN = re.compile(r"\ARefused: (?:'[A-Za-z0-9_.:-]{1,128}'|the tool named in this call) was "
+                      r"not in the tool list offered for this step, so it was not executed\. "
+                      r"[A-Za-z ,:_-]{1,200}\.\Z")
 
 
 def classify_result(name: str, text: str) -> DataClass:
@@ -430,6 +453,7 @@ def _code_line(line: str) -> bool:
     names a function (a finding's title: "strcpy in FUN_00401000") is not."""
     return bool(_ASM_LINE.match(line) or _ADDR_INSN_LINE.match(line)
                 or _C_STMT_LINE.match(line) or _HEXDUMP.search(line)
+                or _encoded_blob(line)
                 or any(m.search(line) for m in _IDENTIFIER_MARKERS[1:]))
 
 
@@ -496,61 +520,85 @@ def _shaped_candidates(text: str, audience: str):
 
 def _classify_as(kind: str, text: str) -> DataClass:
     """How the reader's request will judge `text`: a role's report is the `delegate` result
-    (`classify_result`); a brief is an authored message with its frames as target content."""
+    (`classify_result`); a brief is an authored message with its frames as target content; a
+    listing (`project_status`, `findings_review`) is judged by content without the size rule
+    (`classify_part` for `PART_LISTING`)."""
     if kind == "brief":
         return classify_parts(authored_parts(text, "brief"))[0]
+    if kind == "listing":
+        return classify_target(text, by_size=False)
     return classify_result("delegate", text)
 
 
 def shape_for_lead(text: str, *, llm, provider: str, model: str, cfg, role: str = "",
-                   project_id: str = "", wrap=None,
-                   kind: str = "report") -> tuple[str, dict[str, Any] | None]:
-    """A role's report as its lead may receive it (`kind="report"`), or a lead's brief as a
-    role may receive it (`kind="brief"`): (`wrap(text)` or its shaped version, what was done
-    or None). `llm`, `provider` and `model` are the READER's client.
+                   project_id: str = "", wrap=None, kind: str = "report",
+                   read: DataClass | None = None) -> tuple[str, dict[str, Any] | None]:
+    """A role's report as its lead may receive it (`kind="report"`), a lead's brief as a role
+    may receive it (`kind="brief"`), or one of ReTrace's listings as its reader may receive it
+    (`kind="listing"`): (`wrap(text)` or its shaped version, what was done or None). `llm`,
+    `provider` and `model` are the READER's client.
 
-    Nothing changes when the lead's client is on own compute (`client_is_remote`) or the
-    profile lets it read code, or when the report, wrapped as the lead receives it
-    (`wrap`: head line and frame), already classifies (`classify_result("delegate", ...)`) at a
-    class the profile permits. Otherwise code-shaped lines are elided, stricter each time until
-    the wrapped text passes, and the elision is recorded in the ledger (`SHAPED_ACTION`): the
-    role, the class before, the lines elided, sizes; never the text."""
+    Nothing changes when the reader's client is on own compute (`client_is_remote`) or the
+    profile lets it read code. `read` is the strictest class of what the text's author read
+    (`provenance_class` of the role's tool results): when the reader may not receive that
+    class, the reader gets only the digest (`ELIDED_WHOLE`: the evidence ids it cites), since a
+    model that read a decompilation can paraphrase it past any shape rule. Otherwise, when the
+    text wrapped as the reader receives it (`wrap`: head line and frame) classifies at a class
+    the profile permits, it goes as it is; if not, code-shaped lines are elided, stricter each
+    time until the wrapped text passes. Each shaping is recorded in the ledger
+    (`SHAPED_ACTION`): the role, the class before, the lines elided, sizes; never the text."""
     wrap = wrap or (lambda t: t)
     whole = wrap(text)
     if not withholds(cfg, provider, DataClass.DERIVED_ANALYSIS, llm):
         return whole, None
     permitted = _ALLOWED_REMOTE.get(active_profile(cfg), [])
     before = _classify_as(kind, whole)
-    if before in permitted:
+    by_provenance = read is not None and read not in permitted
+    if before in permitted and not by_provenance:
         return whole, None
-    audience = "role" if kind == "brief" else "lead"
+    audience = "role" if kind == "brief" else "reader" if kind == "listing" else "lead"
     whole_head = ELIDED_WHOLE.format(audience=audience, ids="").split(":")[0]
     final, elided, after, whole_cut = whole, 0, before, False
-    for candidate, n in _shaped_candidates(str(text or ""), audience):
+    candidates = list(_shaped_candidates(str(text or ""), audience))
+    if by_provenance:
+        candidates = candidates[-1:]
+    for candidate, n in candidates:
         final, elided = wrap(candidate), n
         after = _classify_as(kind, final)
         whole_cut = candidate.startswith(whole_head)
         if after in permitted:
             break
+    if after not in permitted:
+        # Not even the digest passes (a head the caller wrote): nothing of the text goes.
+        final = wrap(ELIDED_NO_IDS.format(audience=audience))
+        after, whole_cut = _classify_as(kind, final), True
     info = {"kind": kind, "role": role, "class_before": before.value,
             "class_after": after.value,
             "elided_lines": elided, "whole": whole_cut, "chars_before": len(whole),
-            "chars_after": len(final)}
+            "chars_after": len(final),
+            **({"provenance": read.value} if by_provenance else {})}
     try:
         ep = call_endpoint(llm, provider, cfg)
     except Exception:  # noqa: BLE001
         ep = Endpoint(str(provider or "?"), remote=True)
+    reason = (f"code-shaped lines of the brief to the {role or 'role'} role elided for a "
+              "model that may not read code" if kind == "brief" else
+              f"code-shaped lines of {role or 'a listing'} elided for a model that may not read "
+              "code" if kind == "listing" else
+              f"code-shaped lines of the {role or 'role'} role's report elided for a lead that "
+              "may not read code")
+    if by_provenance:
+        reason = (f"the {role or 'role'} role read {read.value}, which this model may not "
+                  "receive: only the evidence ids it cites were passed on")
     decision = EgressDecision(
         after in permitted, active_profile(cfg), after, provider, model,
-        "role_brief" if kind == "brief" else "role_report",
+        {"brief": "role_brief", "listing": "listing"}.get(kind, "role_report"),
         payload_chars=len(whole),
-        reason=(f"code-shaped lines of the brief to the {role or 'role'} role elided for a model "
-                "that may not read code" if kind == "brief" else
-                f"code-shaped lines of the {role or 'role'} role's report elided for a lead that "
-                "may not read code"),
+        reason=reason,
         extra={**ep.as_ledger(), "shaped": kind, "role": role, "class_before": before.value,
                "elided_lines": elided, "whole": whole_cut, "sent_chars": len(final),
                "redactions": 0,
+               **({"provenance": read.value} if by_provenance else {}),
                **({"profile_source": "project"} if profile_source() == "project" else {})})
     record_shaped(decision, project_id=project_id)
     return final, info
@@ -675,6 +723,50 @@ class session_scope:
         return False
 
 
+def bound_session():
+    """The session bound for this task (`session_scope`), or None."""
+    return _SESSION.get()
+
+
+class ScopeStandIn:
+    """Stands for a session where there is none: only `model_settings` (what `role_models`
+    reads), with the operating profile it sets, or None for the install's."""
+
+    def __init__(self, profile: str | None = None):
+        self.model_settings = ({"operating_profile": profile, "role_models": None,
+                                "role_fallbacks": None} if profile else None)
+        self.id = ""
+
+
+#: Bound where a request is deliberately decided under the install's profile and carries no
+#: project's data (ReTrace's own catalogue to the external harness).
+INSTALL_SCOPE = ScopeStandIn(None)
+
+#: Purposes decided with no session bound, as a matter of course: they carry nothing of a
+#: project (a provider's price list, a server probe). Anything else that reaches `evaluate`
+#: unbound, above metadata and off this machine, is refused (`UNBOUND_REASON`).
+UNBOUND_PURPOSES = frozenset({"price_lookup", "server_probe"})
+UNBOUND_REASON = ("no project is bound to this request, so the project's operating profile "
+                  "cannot be checked; ReTrace refuses it rather than decide under the install's")
+
+
+def strictest_profile(cfg, profiles) -> Profile:
+    """The narrowest of the install's profile and `profiles` (values that cannot be read are
+    `local_only`, as a stored override that cannot be read is)."""
+    order = [Profile.OFFLINE_DETERMINISTIC, Profile.LOCAL_ONLY, Profile.HYBRID, Profile.FRONTIER]
+    best = install_profile(cfg)
+    for raw in profiles:
+        if raw is None:
+            continue
+        try:
+            p = Profile(str(raw))
+        except ValueError:
+            p = Profile.LOCAL_ONLY
+        if order.index(p) < order.index(best):
+            best = p
+    return best
+
+
 def profile_source() -> str:
     """"project" when the bound session's project sets the profile, else "install"."""
     session = _SESSION.get()
@@ -700,6 +792,13 @@ def active_profile(cfg) -> Profile:
         if project:
             return Profile(project)
     return install_profile(cfg)
+
+
+def profile_for(session, cfg) -> Profile:
+    """The operating profile in force for `session` (its project's override, else the
+    install's), whatever is bound now."""
+    with session_scope(session):
+        return active_profile(cfg)
 
 
 def install_profile(cfg) -> Profile:
@@ -955,6 +1054,16 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
 
     if ep.refusal:
         return decide(False, ep.refusal)
+
+    # The backstop for a call site that forgot `session_scope`: a project's override may be
+    # narrower than the install's profile, and nothing says which project this is. It fails
+    # closed for anything above metadata that leaves the machine. A loopback request stays on
+    # the host whatever the profile; a price lookup or a probe carries no project's data.
+    if (_SESSION.get() is None and data_class is not DataClass.METADATA and not ep.loopback
+            and purpose not in UNBOUND_PURPOSES):
+        log.warning("egress refused: a %s request for %r reached the gateway with no project "
+                    "bound", data_class.value, purpose)
+        return decide(False, UNBOUND_REASON)
 
     if not ep.remote:
         if ep.loopback:

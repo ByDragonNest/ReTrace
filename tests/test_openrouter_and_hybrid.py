@@ -19,6 +19,16 @@ from reforge.model_gateway import DataClass, EgressDenied
 from reforge.session import Session
 from reforge.settings import Settings
 
+
+@pytest.fixture(autouse=True)
+def _decided_under_the_install_profile():
+    """These tests call the gateway or a provider directly, as a call site bound to no project
+    would. Since batch 24's fix round such a request fails closed above metadata
+    (`model_gateway.UNBOUND_REASON`, tested in test_batch24_fix_round): here the install's
+    profile is bound on purpose, which is what every call site now does for its project."""
+    with mg.session_scope(mg.INSTALL_SCOPE):
+        yield
+
 DECOMPILED = """undefined4 FUN_00401000(char *param_1)
 {
   char local_48 [64];

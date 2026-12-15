@@ -1956,16 +1956,21 @@ def _model_use(session: Session) -> list[dict[str, Any]]:
 
 #: Where the setting in force came from, in the report's words (`role_models.effective`).
 SOURCE_TEXT = {"project": "project override", "install": "install setting"}
-#: A model reference the report prints (`settings.ROLE_REF_RE`); anything else is not printed.
-_REF_TEXT = _re.compile(r"^(?:inherit|(?:local|anthropic|openrouter):[A-Za-z0-9._:/@+-]{1,120})$")
 #: The class of a resolved reference (`role_models.ref_class`), and the providers it names.
 _CLASSES = ("local", "lab", "cloud")
-_REF_PROVIDERS = ("local", "anthropic", "openrouter")
 
 
 def _ref_text(ref: Any) -> str:
-    text = str(ref or "").strip()
-    return text if _REF_TEXT.match(text) else ""
+    """A model reference as the report prints it (`role_models.show_ref`): "" for anything that
+    is not one, credentials masked."""
+    from . import role_models
+    return role_models.show_ref(ref)
+
+
+def _key_text(key: Any) -> str:
+    """A binding key (`lead`, `*`, a role name) as printed; "?" for anything else."""
+    from . import role_models
+    return str(key) if role_models.is_key(key) else "?"
 
 
 def _effective_settings(session: Any) -> dict[str, Any]:
@@ -1984,36 +1989,35 @@ def _effective_settings(session: Any) -> dict[str, Any]:
 def effective_profile(session: Any) -> tuple[str, str]:
     """(the operating profile in force for this project, "project" or "install"): a project's
     override decides its egress (ADR 0009, D3), else the install's profile."""
-    from . import config
+    from . import config, role_models
     from . import model_gateway as _mg
-    from . import settings as _settings
     eff = _effective_settings(session)
     profile = str(eff.get("profile") or "")
     source = (eff.get("source") or {}).get("profile") if isinstance(eff.get("source"), dict) \
         else None
-    if source == "project" and profile in _settings.OPERATING_PROFILES:
+    if source == "project" and profile in role_models.PROFILES:
         return profile, "project"
-    # The install's profile as the model gateway reads it.
-    return _mg.active_profile(config).value, "install"
+    # The install's profile, whatever project is bound now.
+    return _mg.install_profile(config).value, "install"
 
 
 def _resolved(session: Any, role: str) -> dict[str, Any] | None:
     """What `role_models.resolve(session, role)` gives, reduced to printable identifiers:
     {provider, model, class, fallback: {provider, model, class} | None}. None without the
-    resolver or when it cannot resolve the role."""
-    from . import settings as _settings
-    rm = _settings._role_models_module()
-    if rm is None:
-        return None
+    resolver cannot resolve the role (logged)."""
+    from . import role_models
     try:
-        r = rm.resolve(session, role)
-    except Exception:  # noqa: BLE001
+        r = role_models.resolve(session, role)
+    except Exception:  # noqa: BLE001 - a report must not fail on one role
+        import logging
+        logging.getLogger(__name__).warning("report: the binding of a role could not be "
+                                            "resolved")
         return None
     if not isinstance(r, dict):
         return None
 
     def shape(d: Any) -> dict[str, str] | None:
-        if not isinstance(d, dict) or d.get("provider") not in _REF_PROVIDERS:
+        if not isinstance(d, dict) or d.get("provider") not in role_models.PROVIDERS:
             return None
         cls = str(d.get("class") or "")
         return {"provider": d["provider"],
@@ -2061,7 +2065,7 @@ def model_binding(session: Any) -> dict[str, Any]:
     role (`lead`, `*`, every bound role and every role a delegation ran) its reference, its
     fallback and what it resolves to; and every fallback that fired. The binding is today's: which
     model each call went to is recorded per call (`model_use`)."""
-    from . import settings as _settings
+    from . import role_models
     eff = _effective_settings(session)
     profile, profile_source = effective_profile(session)
     source = eff.get("source") if isinstance(eff.get("source"), dict) else {}
@@ -2069,10 +2073,10 @@ def model_binding(session: Any) -> dict[str, Any]:
     fallbacks = eff.get("role_fallbacks") if isinstance(eff.get("role_fallbacks"), dict) else {}
     keys = ["lead", "*"]
     keys += sorted(k for k in set(bindings) | set(fallbacks)
-                   if isinstance(k, str) and k not in keys and _settings._binding_key_ok(k))
+                   if k not in keys and role_models.is_key(k))
     for rep in getattr(session, "role_reports", None) or []:
-        name = _ident(rep.get("role"), 32) if isinstance(rep, dict) else ""
-        if name and name not in keys and _settings.ROLE_KEY_RE.match(name):
+        name = rep.get("role") if isinstance(rep, dict) else None
+        if isinstance(name, str) and name not in keys and role_models.is_key(name):
             keys.append(name)
     roles = []
     for key in keys:
@@ -2252,7 +2256,7 @@ def _binding_table(mb: Any) -> list[str]:
         fb = r.get("resolves_to", {}) or {}
         if r.get("fallback") and isinstance(fb, dict) and fb.get("fallback"):
             resolved += f"; fallback {_resolved_text(fb['fallback'])}"
-        L.append(_row(_code(_ident(r.get("role"), 40)), _code(_ref_text(r.get("reference")))
+        L.append(_row(_code(_key_text(r.get("role"))), _code(_ref_text(r.get("reference")))
                       or "unreadable",
                       _code(_ref_text(r.get("fallback"))) if r.get("fallback") else "none",
                       resolved or "—"))
@@ -4469,6 +4473,26 @@ async def _render(session: Session, enrichment: Any = None,
     return await asyncio.to_thread(_deterministic, snapshot, enrichment, out)
 
 
+def _enrichment_client(session: Session, get_llm) -> tuple[str, str, Any]:
+    """(provider, model, client) the report enrichment runs on: the model the lead is bound to
+    in a team project, the `*` model in a single-agent one (`role_models.resolve`, ADR 0009),
+    else the install's. A binding that cannot be read is not replaced by another model: no
+    enrichment (None)."""
+    from . import config, role_models
+    from . import team as _team
+    try:
+        key = "lead" if _team.effective_mode(session) == "team" else "*"
+        res = role_models.resolve(session, key)
+    except Exception:  # noqa: BLE001 - logged; the deterministic report stands alone
+        import logging
+        logging.getLogger(__name__).warning("report enrichment: the model binding could not "
+                                            "be read; no enrichment")
+        return "", "", None
+    if res.get("source") == "install":
+        return config.LLM_PROVIDER, config.active_model(), get_llm()
+    return res["provider"], res["model"], get_llm(res["provider"], res["model"])
+
+
 async def generate(session: Session, lang: str | None = None,
                    out: dict[str, Any] | None = None) -> str:
     """The single, complete report.
@@ -4500,8 +4524,8 @@ async def generate(session: Session, lang: str | None = None,
 
     from .config import system_prompt
     from .llm import get_llm
-    llm = get_llm()
-    if not llm.available or not session.findings:
+    provider, model, llm = _enrichment_client(session, get_llm)
+    if llm is None or not llm.available or not session.findings:
         return base
     try:
         # Only what the report stands behind, labelled by bucket: refuted hypotheses and
@@ -4517,7 +4541,6 @@ async def generate(session: Session, lang: str | None = None,
                    "`unconfirmed_leads_not_proven` must be described as leads to validate, never "
                    "as vulnerabilities:\n" + json.dumps(buckets, indent=2, default=str)
                    + "\n\nMissing mitigations: " + (", ".join(missing) or "none") + "\n\n" + _ENRICH_EN)
-        provider, model = config.LLM_PROVIDER, config.active_model()
         # Metered like every model call (`llm_cost.MeteredCall`): checked against the project's
         # spend ceiling before it is sent, and recorded whether or not the provider reported token
         # usage, with where it went. A failed call keeps its provisional row.

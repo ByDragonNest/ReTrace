@@ -436,7 +436,9 @@ def test_the_model_request_is_masked_by_the_gateway_whatever_the_seams_do(env, m
     async def nothing(_):
         return None
 
-    asyncio.run(_fake_anthropic(sent).run("system", history, [], nothing))
+    from reforge import model_gateway
+    with model_gateway.session_scope(s):                 # as run_turn binds the project
+        asyncio.run(_fake_anthropic(sent).run("system", history, [], nothing))
     wire = json.dumps(sent["messages"])
     assert _DIGEST not in wire and "Sup3rS3cretPassw0rd" not in wire
     assert keyed in wire                                  # the fingerprint, keyed
@@ -1227,7 +1229,9 @@ def test_the_ledger_counts_the_redactions_actually_sent(env, monkeypatch):
     async def nothing(_):
         return None
 
-    asyncio.run(provider.run("sys", history, [], nothing))
+    # Decided under the install's profile: no project is bound outside a turn (fix round 24).
+    with model_gateway.session_scope(model_gateway.INSTALL_SCOPE):
+        asyncio.run(provider.run("sys", history, [], nothing))
     entry = model_gateway.ledger(limit=1)[0]
     detail = entry.get("detail", entry)
     assert detail["redactions"] == json.dumps(sent["messages"]).count(R._MASK) == 2

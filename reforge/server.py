@@ -1605,9 +1605,13 @@ async def _harness_gate(request: Request, call_next):
         refused_before = "HEAD requests are not served to the external harness"
     elif key in _harness.STREAMING:
         refused_before = "an event stream cannot pass the egress gate"
+    # Decided under the profile in force for this project (its override, ADR 0009 D3); a route
+    # with no project under the install's, or the narrowest of all (`_harness_scope`).
+    scope = await asyncio.to_thread(_harness_scope, project, key)
     if refused_before:
-        await asyncio.to_thread(_harness._record_refusal, config, purpose, 0, refused_before,
-                                project=project, status=403)
+        with model_gateway.session_scope(scope):
+            await asyncio.to_thread(_harness._record_refusal, config, purpose, 0,
+                                    refused_before, project=project, status=403)
         return JSONResponse(
             _error_body("egress_withheld",
                         _harness.withheld_message(refused_before, write=False), 403),
@@ -1616,10 +1620,11 @@ async def _harness_gate(request: Request, call_next):
     body = b""
     async for chunk in response.body_iterator:
         body += chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
-    allowed, payload, reason = await asyncio.to_thread(
-        _harness.release, request.method, template, response.status_code, body,
-        response.headers.get("content-type", ""), project=project, cfg=config,
-        query=dict(request.query_params))
+    with model_gateway.session_scope(scope):
+        allowed, payload, reason = await asyncio.to_thread(
+            _harness.release, request.method, template, response.status_code, body,
+            response.headers.get("content-type", ""), project=project, cfg=config,
+            query=dict(request.query_params))
     if allowed:
         return JSONResponse(payload, status_code=response.status_code)
     write = getattr(request.state, "egress_write", None)
@@ -1633,6 +1638,28 @@ async def _harness_gate(request: Request, call_next):
     if write:
         return JSONResponse({"applied": True, "withheld": message}, status_code=200)
     return JSONResponse(_error_body("egress_withheld", message, 403), status_code=403)
+
+
+def _harness_scope(project: str, key: tuple[str, str]):
+    """What the harness gate binds while it decides an answer (`model_gateway.session_scope`):
+    the project's session, so its override of the operating profile is the one enforced; for a
+    route without a project, the install's profile when the route carries no project's data
+    (`harness.NO_PROJECT_DATA`), else the narrowest of the install's profile and every
+    project's override. A project that cannot be found gets the narrowest too."""
+    if project:
+        session = store.get(project)
+        if session is not None:
+            return session
+    elif key in _harness.NO_PROJECT_DATA:
+        return model_gateway.INSTALL_SCOPE
+    return model_gateway.ScopeStandIn(
+        model_gateway.strictest_profile(config, _override_profiles()).value)
+
+
+def _override_profiles() -> list[str]:
+    """The operating profile every stored project's override sets (`SessionStore.
+    override_profiles`)."""
+    return store.override_profiles()
 
 
 # ---------------------------------------------------------------------------- identity / authz
@@ -3140,9 +3167,22 @@ def _model_settings_view(session: Any) -> dict[str, Any]:
             "effective": _effective_model_settings(session),
             "warnings": notes, "errors": errors,
             # Beyond the contract's keys, for the "Team & models" screen: what the lead and each
-            # role resolve to in this project (`role_models.resolve`), as `GET /api/roles`.
+            # role resolve to in this project (`role_models.resolve`), as `GET /api/roles`, and
+            # what the project's agent runs on as its mode stands (`runs`: the lead in team
+            # mode, `*` in single), for the model chip.
             "lead": _resolved_binding(session, "lead"),
+            "runs": _runs_on(session),
             "roles": [role_entry(r, session) for r in team.load_roles().values()]}
+
+
+def _runs_on(session: Any) -> dict[str, Any] | None:
+    """The binding the project's next turn runs its agent on: `lead` in team mode, `*` in single
+    (`team.effective_mode`), with `mode` and `key`."""
+    from . import team
+    mode = team.effective_mode(session)
+    key = "lead" if mode == "team" else "*"
+    res = _resolved_binding(session, key)
+    return {**res, "mode": mode, "key": key} if isinstance(res, dict) else None
 
 
 #: Stands for "no project" where the resolver takes one: the install's binding only.
@@ -3150,14 +3190,11 @@ _INSTALL_SCOPE = _WithModelSettings(None, None)
 
 
 def _resolved_binding(session: Any, role: str) -> dict[str, Any] | None:
-    """`role_models.resolve(session, role)`, or None when this build has no resolver or it
-    cannot resolve the role (logged, never raised: a listing must not fail on one role)."""
-    from . import settings as _settings
-    rm = _settings._role_models_module()
-    if rm is None:
-        return None
+    """`role_models.resolve(session, role)`, or None when it cannot resolve the role (logged,
+    never raised: a listing must not fail on one role)."""
+    from . import role_models
     try:
-        return rm.resolve(session, role)
+        return role_models.resolve(session, role)
     except Exception as exc:  # noqa: BLE001
         logging.getLogger("reforge.server").warning(
             "role binding of %s could not be resolved: %s", role, type(exc).__name__)
@@ -3168,12 +3205,15 @@ def role_entry(role: dict[str, Any], session: Any = None) -> dict[str, Any]:
     """One role as `GET /api/roles` lists it (contract §2): its catalogue fields, where its text
     came from and its file's SHA-256 (batch 23), whether it reads code (D2) and the model it
     would run on now (`role_models.resolve`; the install's binding when no project is given)."""
+    from . import role_models
     from . import settings as _settings
     name = str(role.get("name") or "")
     return {"name": name, "description": role.get("description", ""),
             "servers": list(role.get("servers") or []), "max_steps": role.get("max_steps"),
             "origin": str(role.get("origin") or ""), "sha256": str(role.get("sha256") or ""),
             "code_reading": _settings.role_reads_code(role),
+            # A name outside the key grammar cannot be bound on its own: it runs on `*`.
+            "bindable": role_models.is_key(name),
             "binding": _resolved_binding(session if session is not None else _INSTALL_SCOPE,
                                          name)}
 
@@ -4063,7 +4103,7 @@ async def list_evidence(pid: str, request: Request, contains: str = "",
     harness_caller = callable(getattr(actor, "is_harness", None)) and actor.is_harness()
     if view == "summary":
         fields = _EVIDENCE_SUMMARY_FIELDS
-        if harness_caller and model_gateway.active_profile(config) is not \
+        if harness_caller and model_gateway.profile_for(s, config) is not \
                 model_gateway.Profile.FRONTIER:
             # A summary is "<tool>: <first line of the output>", up to 300 characters of the
             # target's output. Under any profile that keeps derived analysis on the host, the

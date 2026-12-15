@@ -31,6 +31,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from . import role_models as _rm
+
 log = logging.getLogger("reforge.settings")
 
 SETTINGS_FILENAME = "settings.json"
@@ -681,9 +683,11 @@ class Settings(BaseModel):
         operating profile), from `role_models.validate`; [] when it does.
 
         Reported, not raised, as `local_endpoint_problem`: raising would make `load()` drop the
-        whole configuration to its defaults. The refusal itself happens at call time (the
-        resolver and the model gateway); a write through the API is refused at once
-        (`config.apply_runtime`)."""
+        whole configuration to its defaults. At call time the model gateway refuses a request
+        the profile does not permit, a turn refuses a binding that mixes families outside
+        hybrid (`role_models.mixing_problem`), and a fallback of the other family is never used;
+        a write through the API, and a change of the provider, its model or the local endpoint
+        under a binding, is refused at once (`config.apply_runtime`)."""
         return role_binding_check(self.role_models, self.role_fallbacks,
                                   profile or self.operating_profile)[0]
 
@@ -913,35 +917,28 @@ _QUIET: contextvars.ContextVar[bool] = contextvars.ContextVar("reforge_settings_
 
 
 # ------------------------------------------------------------------------------ model per role
-#: The most keys one binding (`role_models`, `role_fallbacks`) may hold: `lead`, `*` and the roles.
-ROLE_BINDING_MAX_KEYS = 32
-#: A role name as a binding key. `lead` and `*` are keys too.
-ROLE_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-#: A model reference (contract §1): `inherit`, or `<provider>:<model>`.
-ROLE_REF_RE = re.compile(r"^(?:inherit|(?:local|anthropic|openrouter):[A-Za-z0-9._:/@+-]{1,120})$")
-#: Providers whose references are always cloud: whatever a `local:` reference is (loopback or a
-#: lab host) is decided by its endpoint (`role_models.ref_class`), never here.
-CLOUD_REF_PROVIDERS = ("anthropic", "openrouter")
-#: The operating profiles, narrowest first (`_EGRESS_RANK`).
-OPERATING_PROFILES = ("offline_deterministic", "local_only", "hybrid", "frontier")
-#: Roles that read code whatever their file says (contract §1, D2), and the servers whose output is
-#: decompiled code or disassembly (`model_gateway.CODE_OUTPUT_TOOLS` come from them).
-CODE_READING_ROLES = ("static", "dynamic", "reconstruct", "validator")
-CODE_SERVERS = ("ghidra", "x64dbg")
-_REF_GRAMMAR = ("inherit, local:<model>, anthropic:<model> or openrouter:<model>, the model "
-                "part letters, digits and . _ : / @ + -, at most 120 characters")
+# The grammar and the rules are `role_models`' (one source of truth); these names are the
+# settings' view of them.
+ROLE_BINDING_MAX_KEYS = _rm.MAX_KEYS
+ROLE_KEY_RE = _rm.KEY_RE
+ROLE_REF_RE = _rm.REF_RE
+CLOUD_REF_PROVIDERS = _rm.CLOUD_PROVIDERS
+OPERATING_PROFILES = _rm.PROFILES
+CODE_READING_ROLES = _rm.CODE_READING_ROLES
+#: The most characters a binding may have in the environment (`REFORGE_ROLE_MODELS`): 32 keys of
+#: a reference each, with room for the JSON around them.
+BINDING_ENV_MAX_CHARS = 16384
 
 
 def _binding_key_ok(key: Any) -> bool:
-    return isinstance(key, str) and (key.strip() in ("lead", "*")
-                                     or bool(ROLE_KEY_RE.match(key.strip())))
+    return isinstance(key, str) and _rm.is_key(key.strip())
 
 
 def binding_problems(value: Any, field: str = "role_models") -> list[str]:
     """Why `value` is not a model binding, [] when it is: an object of at most
-    ROLE_BINDING_MAX_KEYS keys (`lead`, `*` or a role name) to references (ROLE_REF_RE). A
-    reference is never quoted back (the grammar allows `user:pass@host`-shaped text); a key only
-    when it is in the key grammar."""
+    ROLE_BINDING_MAX_KEYS keys (`lead`, `*` or a role name) to references (`role_models.parse`:
+    no scheme, no `user:password@`). A reference is never quoted back (the grammar allows
+    `user:pass@host`-shaped text); a key only when it is in the key grammar."""
     if value is None:
         return []
     if not isinstance(value, dict):
@@ -955,8 +952,9 @@ def binding_problems(value: Any, field: str = "role_models") -> list[str]:
             problems.append(f"{field}: key {n} is not lead, * or a role name (a lowercase "
                             "letter, then up to 31 lowercase letters, digits, _ or -)")
             continue
-        if not isinstance(ref, str) or not ROLE_REF_RE.match(ref.strip()):
-            problems.append(f"{field}[{key.strip()}] is not a model reference ({_REF_GRAMMAR})")
+        if not isinstance(ref, str) or not _rm.is_ref(ref.strip()):
+            problems.append(f"{field}[{key.strip()}] is not a model reference "
+                            f"({_rm.REF_GRAMMAR})")
     keys = [k.strip() for k in value if isinstance(k, str)]
     if len(set(keys)) != len(keys):
         problems.append(f"{field} names a key twice")
@@ -973,7 +971,7 @@ def normalise_binding(value: Any) -> dict[str, str]:
 def ref_provider(ref: Any) -> str:
     """The provider a reference names ("" for `inherit` or text that is not a reference)."""
     text = str(ref or "").strip()
-    if not ROLE_REF_RE.match(text) or text == "inherit":
+    if not _rm.is_ref(text) or text == _rm.INHERIT:
         return ""
     return text.split(":", 1)[0]
 
@@ -1009,42 +1007,21 @@ def profile_relaxes(profile: Any, than: Any) -> bool:
 
 
 def role_reads_code(role: dict[str, Any] | None) -> bool:
-    """Whether a role reads code (D2): a built-in code-reading role by name, or any role with a
-    decompiler or debugger server, whose tools return decompiled code or disassembly."""
-    if not isinstance(role, dict):
-        return False
-    if str(role.get("name") or "") in CODE_READING_ROLES:
-        return True
-    return any(str(s) in CODE_SERVERS for s in role.get("servers") or [])
-
-
-def _role_models_module():
-    """`reforge.role_models` (contract §1), imported lazily; None when this build has none."""
-    try:
-        from . import role_models
-    except ImportError:
-        return None
-    return role_models
-
-
-ROLE_MODELS_UNAVAILABLE = ("a model per role is not available in this build of ReTrace; remove "
-                           "role_models and role_fallbacks")
+    """Whether a role reads code (D2): `role_models.code_reading`."""
+    return isinstance(role, dict) and _rm.code_reading(role)
 
 
 def role_binding_check(bindings: Any, fallbacks: Any, profile: str) -> tuple[list[str], list[str]]:
     """(errors, warnings) of a binding under `profile`, from `role_models.validate` and
-    `role_models.warnings`. An empty binding holds under every profile. Fails closed: without
-    the module, or when the check itself fails, a non-empty binding is an error."""
+    `role_models.warnings`. An empty binding holds under every profile. Fails closed: when the
+    check itself fails, a non-empty binding is an error."""
     bindings = bindings if isinstance(bindings, dict) else {}
     fallbacks = fallbacks if isinstance(fallbacks, dict) else {}
     if not bindings and not fallbacks:
         return [], []
-    rm = _role_models_module()
-    if rm is None:
-        return [ROLE_MODELS_UNAVAILABLE], []
     try:
-        errors = [str(e) for e in rm.validate(dict(bindings), dict(fallbacks), str(profile)) or []]
-        notes = [str(w) for w in rm.warnings(dict(bindings), dict(fallbacks), str(profile)) or []]
+        errors = [str(e) for e in _rm.validate(dict(bindings), dict(fallbacks), str(profile)) or []]
+        notes = [str(w) for w in _rm.warnings(dict(bindings), dict(fallbacks), str(profile)) or []]
     except Exception as exc:  # noqa: BLE001 - a check that fails must not pass the binding
         log.warning("role binding check failed: %s", type(exc).__name__)
         return [f"the model binding could not be checked ({type(exc).__name__})"], []
@@ -1052,7 +1029,7 @@ def role_binding_check(bindings: Any, fallbacks: Any, profile: str) -> tuple[lis
 
 
 # ------------------------------------------------------------------------------ model hosts
-_HOSTNAME =re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
                        r"(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$")
 
 
@@ -1216,9 +1193,12 @@ def _coerce(field: str, raw: str) -> Any:
         return float(raw)
     if field in ("role_models", "role_fallbacks"):
         # A JSON object, as `retrace config show` prints it: REFORGE_ROLE_MODELS='{"lead": ...}'.
+        # Bounded, and a nesting deep enough to exhaust the parser is refused like any bad value.
+        if len(raw) > BINDING_ENV_MAX_CHARS:
+            raise ValueError(f"longer than {BINDING_ENV_MAX_CHARS} characters")
         try:
             parsed = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise ValueError("expected a JSON object of key: reference") from None
         if not isinstance(parsed, dict):
             raise ValueError("expected a JSON object of key: reference")

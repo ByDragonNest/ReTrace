@@ -955,6 +955,11 @@ def test_only_a_title_one_finding_has_is_linked_and_never_inside_a_link_or_code(
 
 # --------------------------------------------------------------------------- fix round: state machine
 _DOM_PRELUDE = r"""
+// The Team & models section the run view calls into (app.js, tested in test_ui_batch24): this
+// harness loads the run section only, so it stands in for it with nothing bound.
+let mbStatusProfile = "";
+function mbRoleBinding(){ return null; }
+function renderModelChip(){}
 class El {
   constructor(tag){ this.tagName=tag; this.children=[]; this.className=""; this.dataset={};
     this.attrs={}; this.hidden=false; this._text=""; this._html=""; this._q={}; this.parent=null;

@@ -713,7 +713,7 @@ function renderUsage(summary, last){
   const fbFrom = last && last.fallback_from ? usageFallbackFrom(last.fallback_from) : "";
   if(fbFrom){
     addNote(`Fallback used: ${fbFrom} failed; ${usageWho(last.provider, last.model)} answered.`);
-    if(typeof runLive!=="undefined" && runLive && last.role && runLive.role===String(last.role)){
+    if(runLive && last.role && runLive.role===String(last.role)){
       runLive.fbLive=fbFrom; runPaint(runLive);
     }
   }
@@ -815,7 +815,7 @@ async function boot(){
   // A refused or failed status call is announced by api(); the projects still load.
   try{
     const st = await api("/api/status");
-    if(typeof mbStatusProfile!=="undefined") mbStatusProfile=String(st.operating_profile||"");
+    mbStatusProfile=String(st.operating_profile||"");
     renderModel(st.provider, st.model);
     renderSafety(st.safety_mode);
     renderLlmBanner(st);
@@ -855,7 +855,7 @@ function renderModel(provider, model){
   usageConfigured = {provider:String(provider||""), model:m};
   renderCostBadge();
   // "inherit" ends at the install's model: the chip names it when nothing binds the lead.
-  if(typeof renderModelChip==="function") renderModelChip();
+  renderModelChip();
 }
 /* Every way a turn can end goes through here: "done", "error", "stopped", a refused POST, and a
    stream that reconnects to a server with no turn running (a restart mid-turn left the bar on
@@ -1265,13 +1265,13 @@ function runPaint(run){
   usage.hidden=!run.usage;
   usage.textContent=run.usage ? runUsageText(run.usage) : "";
   // Where the role's model ran (local, lab, cloud) and whether its fallback answered (batch 24).
-  const bind=runBinding(run.usage, typeof mbRoleBinding==="function" ? mbRoleBinding(run.role) : null, run.fbLive);
+  const bind=runBinding(run.usage, mbRoleBinding(run.role), run.fbLive);
   const cls=el.querySelector(".run-class");
   cls.hidden=!bind.cls; cls.textContent=bind.cls; cls.dataset.class=bind.cls;
   cls.title=bind.cls ? `Egress class of the model this role ran on: ${bind.cls}` : "";
   const fb=el.querySelector(".run-fb");
   fb.hidden=!bind.fallback; fb.textContent=bind.fallback ? "fallback used" : "";
-  fb.title=bind.fallback ? (bind.from ? `${bind.from} failed; the role's fallback model answered.`
+  fb.title=bind.fallback ? (bind.from ? `${bind.from} failed; the role's fallback model${bind.to ? ` ${bind.to}` : ""} answered.`
     : "The role's model failed; its fallback model answered.") : "";
   const live=el.querySelector(".run-live");
   if(run.status!=="running"){ live.hidden=true; live.textContent=""; }
@@ -1433,17 +1433,23 @@ function runUsageText(r){
 const RUN_CLASSES = {local:1, lab:1, cloud:1};
 function runBinding(r, binding, live){
   r=r && typeof r==="object" ? r : {};
+  // A role_end report: `model_binding` {provider, model, class, fallback: {provider, model}},
+  // and `fallback_calls`, the calls its fallback answered.
+  const mb=r.model_binding && typeof r.model_binding==="object" ? r.model_binding : {};
   const models=Array.isArray(r.models) ? r.models.filter(m=>m && typeof m==="object") : [];
   const last=models[models.length-1] || {};
-  let cls=[r.class, r.binding && r.binding.class, last.class].find(c=>typeof c==="string" && RUN_CLASSES[c]) || "";
+  let cls=[mb.class, r.class, r.binding && r.binding.class, last.class].find(c=>typeof c==="string" && RUN_CLASSES[c]) || "";
   if(!cls && binding && RUN_CLASSES[binding.class]
      && models.some(m=>m.provider===binding.provider && m.model===binding.model)) cls=binding.class;
   if(!cls && models.length && models.every(m=>m.provider==="anthropic" || m.provider==="openrouter")) cls="cloud";
   const fb=[r.fallback_from, ...models.map(m=>m.fallback_from)].find(v=>v && (typeof v==="string" || typeof v==="object"));
-  let from=typeof fb==="string" ? fb : fb ? [fb.provider, fb.model].filter(Boolean).join(":") : "";
-  if(!fb && live) from=String(live);
-  from=String(from).replace(/[^A-Za-z0-9_.:\/@+-]/g, "").slice(0, 160);
-  return {cls, fallback:!!(fb || live), from};
+  const fired=Number(r.fallback_calls) > 0;
+  const pair=(v)=>v && typeof v==="object" ? [v.provider, v.model].filter(Boolean).join(":") : "";
+  let from=typeof fb==="string" ? fb : fb ? pair(fb) : fired ? pair(mb) : "";
+  if(!fb && !fired && live) from=String(live);
+  const clean=(v)=>String(v).replace(/[^A-Za-z0-9_.:\/@+-]/g, "").slice(0, 160);
+  const to=fired ? clean(pair(mb.fallback)) : "";
+  return {cls, fallback:!!(fb || fired || live), from:clean(from), to};
 }
 /* The running role ended without its report: the turn was stopped, failed or ended. */
 function runClose(why){
@@ -6247,7 +6253,7 @@ function deselectProject(err){
     try{ r(); }catch(e){ /* a view that cannot render empty keeps its markup */ }
   }
   $("#activeProj").textContent="—"; $("#targetPath").value=""; targetName="";
-  if(typeof refreshModelChip==="function") refreshModelChip(null);
+  refreshModelChip(null);
   const rp=$("#railProj"); if(rp) rp.value="";
   for(const id of ["#assessmentBody","#postureBody","#reportsBody"]){
     const box=$(id); if(box) box.innerHTML=err ? apiErrorHtml("No project is open.", err) : "";
@@ -6353,7 +6359,7 @@ async function openProject(id){
   artifactsData = p.artifacts||[]; setCount("#acount",artifactsData.length||"");
   renderUsage(p.usage_summary || {});
   // The project's egress profile and the lead's model, in the top bar (batch 24).
-  if(typeof refreshModelChip==="function") refreshModelChip(id);
+  refreshModelChip(id);
   // The global search index is a snapshot of one project: drop it so a search never returns
   // findings belonging to the project the operator just left.
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
@@ -6696,6 +6702,11 @@ const MB_FAMILY = {local:"local", anthropic:"cloud", openrouter:"cloud"};
 const MB_LABEL = {inherit:"inherit", none:"no fallback", local:"local", anthropic:"Anthropic", openrouter:"OpenRouter"};
 const MB_MODEL_MAX = 120;
 const MB_MODEL_RE = /^[A-Za-z0-9._:\/@+-]{1,120}$/;
+/* What a model name never needs and a URL with credentials has: a scheme, or user:password@
+   (the server refuses both, `role_models.CREDENTIAL_RE`). */
+const MB_CREDENTIAL_RE = /:\/\/|[^:\/@]+:[^@\/]*@/;
+/* A role name the model settings can bind (`role_models.KEY_RE`); `lead` and `*` too. */
+const MB_KEY_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const MB_PROFILES = ["offline_deterministic", "local_only", "hybrid", "frontier"];
 const MB_PROFILE_SHORT = {offline_deterministic:"offline", local_only:"local", hybrid:"hybrid", frontier:"cloud"};
 const MB_PROFILE_TEXT = {
@@ -6720,9 +6731,10 @@ function mbParse(ref){
   const i = s.indexOf(":");
   if(i < 1) return null;
   const provider = s.slice(0, i), model = s.slice(i + 1);
-  if(!MB_FAMILY[provider] || !MB_MODEL_RE.test(model)) return null;
+  if(!MB_FAMILY[provider] || !MB_MODEL_RE.test(model) || MB_CREDENTIAL_RE.test(model)) return null;
   return {provider, model};
 }
+function mbBindable(k){ return k === "lead" || k === "*" || MB_KEY_RE.test(String(k)); }
 function mbRef(provider, model){
   return MB_FAMILY[provider] ? `${provider}:${String(model ?? "").trim()}` : "inherit";
 }
@@ -6734,6 +6746,7 @@ function mbModelError(provider, model){
   if(!m) return "Enter the model name.";
   if(m.length > MB_MODEL_MAX) return `At most ${MB_MODEL_MAX} characters (${m.length} now).`;
   if(!MB_MODEL_RE.test(m)) return "Letters, digits and . _ : / @ + - only, no spaces.";
+  if(MB_CREDENTIAL_RE.test(m)) return "A model name, not a URL: no scheme (://) and no user:password@.";
   return "";
 }
 /* The fallback providers offered for a primary of `family`: none, or the same family only (D4).
@@ -6896,7 +6909,7 @@ function mbView(st){
 function mbFieldErrors(st){
   const v = mbView(st), out = {};
   for(const k of st.keys){
-    const r = v.rows[k]; if(!r) continue;
+    const r = v.rows[k]; if(!r || !mbBindable(k)) continue;
     const e = {};
     if(v.editModels){ const m = mbModelError(r.provider, r.model); if(m) e.model = m; }
     if(v.editFallbacks && r.fb !== "none"){ const f = mbModelError(r.fb, r.fbModel); if(f) e.fallback = f; }
@@ -6935,7 +6948,7 @@ function mbChecks(st){
 function mbMaps(rows, keys){
   const role_models = {}, role_fallbacks = {};
   for(const k of keys){
-    const r = rows[k]; if(!r) continue;
+    const r = rows[k]; if(!r || !mbBindable(k)) continue;
     if(MB_FAMILY[r.provider]) role_models[k] = mbRef(r.provider, r.model);
     if(MB_FAMILY[r.fb]) role_fallbacks[k] = mbRef(r.fb, r.fbModel);
   }
@@ -6991,7 +7004,8 @@ function mbRowHtml(st, v, k, i, errs){
   const c = mbClass(prim.provider, prim.model, mbKnownClass(st, prim.provider, prim.model));
   const fc = r.fb !== "none" ? mbClass(r.fb, r.fbModel, mbKnownClass(st, r.fb, r.fbModel)) : null;
   const e = errs[k] || {}, show = st.show;
-  const dM = !v.editModels || busy, dF = !v.editFallbacks || busy;
+  const bindable = mbBindable(k);
+  const dM = !v.editModels || busy || !bindable, dF = !v.editFallbacks || busy || !bindable;
   const inherits = !MB_FAMILY[r.provider];
   const via = prim.via === "install" ? "install" : "*";
   // An inheriting row shows the model it ends at; the class cell says where it comes from.
@@ -7003,6 +7017,7 @@ function mbRowHtml(st, v, k, i, errs){
   const unread = (r.unread || []).length
     ? `<p class="mb-row-note">${esc(`The stored ${r.unread.join(" and ")} could not be read: shown as ${r.unread.includes("model") ? "inherit" : "no fallback"}.`)}</p>` : "";
   const dropped = st.dropped[k] ? `<p class="mb-row-note">${esc(st.dropped[k])}</p>` : "";
+  const unbindable = bindable ? "" : `<p class="mb-row-note">${esc("This role's name cannot be bound on its own (a lowercase letter, then up to 31 lowercase letters, digits, _ or -): it runs on the * binding. Rename its file to bind it.")}</p>`;
   const desc = role && role.description ? `<span class="mb-desc">${esc(String(role.description).slice(0, 160))}</span>` : "";
   const name = k === "*" ? `<span class="mono">*</span> <span class="mb-desc">default for every role</span>`
     : `<span class="mono">${esc(k)}</span>${!role && k !== "lead" ? ` <span class="mb-desc">not installed</span>` : ""}${desc}`;
@@ -7013,7 +7028,7 @@ function mbRowHtml(st, v, k, i, errs){
       `<select id="mbP${i}" class="field-in mb-prov" data-mb="p" data-i="${i}"${dM ? " disabled" : ""}>${mbProviderOptions(k, r.provider)}</select>`+
       `<label class="sr-only" for="mbM${i}">Model for ${esc(mbKeyName(k))}</label>`+
       `<input id="mbM${i}" class="field-in mono mb-model" data-mb="m" data-i="${i}" type="text" maxlength="${MB_MODEL_MAX}" spellcheck="false" autocomplete="off" value="${esc(inherits ? "" : r.model)}" placeholder="${esc(placeholder)}"${dM || inherits ? " disabled" : ""}${show && e.model ? ' aria-invalid="true"' : ""} aria-describedby="mbME${i}"></div>`+
-      `<p id="mbME${i}" class="af-err mb-err">${show && e.model ? esc(e.model) : ""}</p>${codeWarn}${unread}</td>`+
+      `<p id="mbME${i}" class="af-err mb-err">${show && e.model ? esc(e.model) : ""}</p>${codeWarn}${unread}${unbindable}</td>`+
     `<td class="mb-class-cell" id="mbCls${i}">${mbClassHtml(c)}${inherits && MB_FAMILY[prim.provider] ? `<span class="mb-via">via ${esc(via)}</span>` : ""}</td>`+
     `<td class="mb-cell">${isProj ? mbSrcHtml(r.srcFallback) : ""}<div class="mb-ed">`+
       `<label class="sr-only" for="mbFP${i}">Fallback provider for ${esc(mbKeyName(k))}</label>`+
@@ -7240,10 +7255,14 @@ function mbChipParts(ms, configured, statusProfile){
   const models = eff.role_models && typeof eff.role_models === "object" ? eff.role_models : {};
   const c = configured || {};
   let who, via;
-  const res = ms && ms.lead && typeof ms.lead === "object" && typeof ms.lead.provider === "string" ? ms.lead : null;
-  if(res){   // the server resolved the lead for this project
+  // What the project's next turn runs on (`runs`: the lead in team mode, `*` in single), else
+  // the lead as the server resolved it.
+  const runs = ms && ms.runs && typeof ms.runs === "object" && typeof ms.runs.provider === "string" ? ms.runs : null;
+  const res = runs || (ms && ms.lead && typeof ms.lead === "object" && typeof ms.lead.provider === "string" ? ms.lead : null);
+  const single = !!(runs && runs.key === "*");
+  if(res){   // the server resolved it for this project
     who = {provider:res.provider, model:String(res.model || "")};
-    via = res.source === "role" ? "lead" : res.source === "default" ? "*" : "install";
+    via = res.source === "role" ? (single ? "*" : "lead") : res.source === "default" ? "*" : "install";
   }else{
     let lead = mbParse(models.lead); via = "lead";
     if(!lead || !MB_FAMILY[lead.provider]){ lead = mbParse(models["*"]); via = "*"; }
@@ -7256,12 +7275,13 @@ function mbChipParts(ms, configured, statusProfile){
   if(!short && !who.provider) return {hidden:true, text:"", title:"", label:"", short:"", model:"", override:false, profile:""};
   const text = [short, model].filter(Boolean).join(" · ") + (override ? " · project" : "");
   const viaText = via === "lead" ? "bound to the lead" : via === "*" ? "from the default (*)" : "the install's model";
+  const whoWord = single ? "Agent" : "Lead";
   const title = [
     `Egress profile: ${profile || "not reported"}${MB_PROFILE_TEXT[profile] ? ` (${MB_PROFILE_TEXT[profile]})` : ""}`,
-    `Lead: ${none ? "no model" : usageWho(who.provider, who.model)}, ${viaText}`,
+    `${whoWord}: ${none ? "no model" : usageWho(who.provider, who.model)}, ${viaText}`,
     override ? "This project overrides the install's model settings." : "",
     "Open Team & models"].filter(Boolean).join("\n");
-  const label = `Team and models. Profile ${profile || "not reported"}; lead ${none ? "no model" : usageWho(who.provider, who.model)}`+
+  const label = `Team and models. Profile ${profile || "not reported"}; ${whoWord.toLowerCase()} ${none ? "no model" : usageWho(who.provider, who.model)}`+
     (override ? "; project override active" : "");
   return {hidden:false, text, title, label, short, model, override, profile};
 }
@@ -7295,7 +7315,7 @@ async function refreshModelChip(pid){
     if(seq !== refreshModelChip.seq) return;
   }
   renderModelChip();
-  if(typeof runRepaintAll === "function") runRepaintAll();
+  runRepaintAll();
 }
 /* Team & models wiring: the chip, the Settings button, the screen's tabs, fields and buttons. */
 {

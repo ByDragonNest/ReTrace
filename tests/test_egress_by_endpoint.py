@@ -24,6 +24,16 @@ from reforge import model_gateway as mg
 from reforge.model_gateway import EgressDenied
 from reforge.settings import Settings
 
+
+@pytest.fixture(autouse=True)
+def _decided_under_the_install_profile():
+    """These tests call the gateway or a provider directly, as a call site bound to no project
+    would. Since batch 24's fix round such a request fails closed above metadata
+    (`model_gateway.UNBOUND_REASON`, tested in test_batch24_fix_round): here the install's
+    profile is bound on purpose, which is what every call site now does for its project."""
+    with mg.session_scope(mg.INSTALL_SCOPE):
+        yield
+
 ROOT = Path(__file__).resolve().parent.parent
 SECRET = "sk-a" "nt-api03-REDACTME0123456789"
 DECOMPILED = """
@@ -382,6 +392,11 @@ def api(monkeypatch, ledger):
 
     from reforge import server
 
+    # A declaration that names no project is decided under the narrowest profile of every stored
+    # project (batch 24 fix round): only this test's projects count.
+    earlier = frozenset(str(r.get("id")) for r in server.store.list_projects())
+    real = server.store.override_profiles
+    monkeypatch.setattr(server.store, "override_profiles", lambda: real(skip=earlier))
     with TestClient(server.app) as client:
         client.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
         yield client

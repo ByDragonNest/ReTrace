@@ -94,6 +94,11 @@ def _parse(path: Path) -> dict[str, Any] | None:
     name = str(meta.get("name") or "").strip()
     if not name:
         return None
+    if name in ("lead", "*"):
+        # `lead` and `*` are binding keys (`role_models.ROLE_KEYS`): a role of either name would
+        # run on the lead's or the default's model, whatever the operator bound it to.
+        log.warning("role file %s ignored: %r is reserved for the model settings", path, name)
+        return None
     scope = str(meta.get("artifacts") or ARTIFACT_SCOPE_DEFAULT).strip().lower()
     if scope not in ARTIFACT_SCOPES:
         # Fail closed: a typo must not widen what the role may read.
@@ -346,10 +351,61 @@ def project_status(session) -> str:
     leads = getattr(session, "leads", []) or []
     if leads:
         lines.append(f"Deterministic leads awaiting review: {len(leads)} (the recon role reviews them).")
+    reader = getattr(session, "_turn_ctx", None) or {}
     for rep in (getattr(session, "role_reports", []) or [])[-6:]:
+        summary = agent._redact_cut(rep['summary'], 300, session)
+        read = _read_class(rep)
+        if read is not None and _reader_withholds(reader, read):
+            # The role read code or bytes this reader may not receive: its words about them
+            # are not passed on either (the stored report keeps them for the analyst).
+            from . import model_gateway as _mg
+            ids = ", ".join(dict.fromkeys(_mg._EVIDENCE_REF.findall(str(rep['summary']))))
+            summary = _mg.ELIDED_WHOLE.format(audience="reader", ids=ids or "none")
         lines.append(f"Role {rep['role']}{' (paused)' if rep.get('paused') else ''}: "
-                     f"{agent._redact_cut(rep['summary'], 300, session)}")
+                     f"{summary}")
     return "\n".join(lines)
+
+
+def _read_class(report: dict[str, Any]):
+    """The strictest class of what a role read in a delegation (`read_class` in its report),
+    or None."""
+    from . import model_gateway as _mg
+    try:
+        return _mg.DataClass(report.get("read_class")) if report.get("read_class") else None
+    except ValueError:
+        return _mg.DataClass.ARTIFACT_BYTES          # unreadable: the strictest
+
+
+def _reader_withholds(ctx: dict[str, Any], data_class) -> bool:
+    """Whether the model of `ctx` (the reader of a listing) may not receive `data_class`."""
+    from . import config as _config
+    from . import model_gateway as _mg
+    return _mg.withholds(_config, str(ctx.get("provider_name") or ""), data_class,
+                         ctx.get("llm"))
+
+
+def role_read_class(messages: list[dict[str, Any]], log_entries: list[dict[str, Any]]):
+    """The strictest class of what a role read (`model_gateway.provenance_class`): from the
+    tools it ran (`investigation_log`) and the results in its thread, a page `read_evidence`
+    framed under the tool that made the record included. None when it read no code or bytes."""
+    from . import llm as _llm
+    from . import model_gateway as _mg
+    found = []
+    for entry in log_entries:
+        if isinstance(entry, dict):
+            cls = _mg.tool_output_class(str(entry.get("tool") or ""))
+            if cls is not None:
+                found.append(cls)
+    try:
+        parts = _llm._payload_parts("", _llm.AnthropicLLM._to_messages(list(messages or [])))
+    except Exception:  # noqa: BLE001 - the log above still counts
+        parts = []
+    for part in parts:
+        if part.kind == _mg.PART_TARGET:
+            cls = _mg.provenance_class(part.text, part.tool)
+            if cls is not None:
+                found.append(cls)
+    return _mg._stricter(*found) if found else None
 
 
 def lead_system_prompt(base: str) -> str:
@@ -615,10 +671,16 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     # report above keeps the whole text for the analyst.
     from . import config as _config
     from . import model_gateway as _mg
+    # What the role read: a lead that may not receive it gets only the evidence ids the report
+    # cites, whatever the report's own shape (a paraphrase of code passes any shape rule).
+    read = role_read_class(role_messages,
+                           (getattr(session, "investigation_log", None) or [])[log_from:])
+    if read is not None:
+        report["read_class"] = read.value
     returned, shaped = _mg.shape_for_lead(
         full, llm=ctx.get("llm"), provider=str(ctx.get("provider_name") or ""),
         model=str(ctx.get("model_name") or ""), cfg=_config, role=role_name,
-        project_id=str(getattr(session, "id", "") or ""),
+        project_id=str(getattr(session, "id", "") or ""), read=read,
         wrap=lambda text: head + agent.frame_untrusted(f"role:{role_name}", text,
                                                       max_chars=_SUMMARY_CAP, session=session))
     if shaped:

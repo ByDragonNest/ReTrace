@@ -453,6 +453,10 @@ class MeteredCall:
         self._t0 = 0.0
         self._transport: dict[str, int] | None = None
         self._transport_token = None
+        # The operating profile that governed this call (the project's, when it overrides the
+        # install's), decided in `open`; every row this call writes is stamped with it.
+        self.profile: str | None = None
+        self._scope_token = None
 
     def _config(self):
         if self.cfg is None:
@@ -480,6 +484,8 @@ class MeteredCall:
             row["phase"] = str(self.phase)
         if self.purpose:
             row["purpose"] = self.purpose
+        if self.profile:
+            row["profile"] = self.profile
         if isinstance(self.fallback_from, dict):
             row["fallback_from"] = {"provider": str(self.fallback_from.get("provider") or ""),
                                     "model": str(self.fallback_from.get("model") or "")}
@@ -525,6 +531,30 @@ class MeteredCall:
         from . import model_gateway as _mg
 
         cfg = self._config()
+        if _mg.bound_session() is None and self.session is not None:
+            # A tripwire: every caller binds its session (`agent.run_turn`, `MeteredLLM`), so the
+            # gateway decides under the project's profile. One that forgot is bound here, to this
+            # call's project, until the call ends (`__exit__`).
+            log.warning("a model call reached metering with no project bound (%s); bound to "
+                        "its project", self.purpose or self.role or "agent")
+            self._scope_token = _mg.bind_session(self.session)
+        try:
+            self._open(cfg)
+        except BaseException:
+            self._unbind()
+            raise
+        return self
+
+    def _unbind(self) -> None:
+        if self._scope_token is not None:
+            from . import model_gateway as _mg
+            _mg.unbind_session(self._scope_token)
+            self._scope_token = None
+
+    def _open(self, cfg) -> None:
+        from . import model_gateway as _mg
+
+        self.profile = _mg.active_profile(cfg).value
         self.own_compute = _mg.is_own_compute(self.llm, self.provider, cfg)
         if not self.own_compute:
             self.bound = projected_call_usd(
@@ -540,7 +570,6 @@ class MeteredCall:
         self._transport_token, self._transport = _mg.begin_transport_record()
         self._opened = True
         self._t0 = time.perf_counter()
-        return self
 
     def __enter__(self) -> MeteredCall:
         return self.open()
@@ -615,6 +644,7 @@ class MeteredCall:
                 self._account_failure(exc_type, exc)
         finally:
             self._end_transport()
+            self._unbind()
         return False
 
     def _account_failure(self, exc_type, exc) -> None:
@@ -670,22 +700,33 @@ class MeteredLLM:
                            cfg=self._cfg)
 
     async def complete(self, system: str, history, extra_user: str) -> str:
-        meter = self._meter([system, history, extra_user])
-        await meter.prepare()
-        with meter:
-            text = await self._llm.complete(system, history, extra_user)
-            self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
+        from . import model_gateway as _mg
+        # The project's session is bound for the whole call, the price lookup included: the
+        # gateway decides it under the project's operating profile (ADR 0009, D3).
+        with _mg.session_scope(self._session):
+            meter = self._meter([system, history, extra_user])
+            await meter.prepare()
+            with meter:
+                text = await self._llm.complete(system, history, extra_user)
+                self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
         return text
 
     async def complete_json(self, system: str, extra_user: str) -> dict[str, Any]:
-        meter = self._meter([system, extra_user])
-        await meter.prepare()
-        with meter:
-            out = await self._llm.complete_json(system, extra_user)
-            self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
+        from . import model_gateway as _mg
+        with _mg.session_scope(self._session):
+            meter = self._meter([system, extra_user])
+            await meter.prepare()
+            with meter:
+                out = await self._llm.complete_json(system, extra_user)
+                self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
         return out
 
     def __getattr__(self, name: str) -> Any:
+        # A model call through the wrapped client would be neither metered nor bound to the
+        # project: only `complete` and `complete_json` are offered.
+        if name == "run" or name.startswith("complete"):
+            raise AttributeError(f"MeteredLLM does not offer {name}: only complete and "
+                                 "complete_json, which are metered")
         return getattr(self._llm, name)
 
 

@@ -34,6 +34,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_batch24_role_models import env  # noqa: F401 - a fixture: real role reports
+
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "reforge" / "web"
 APP = (WEB / "app.js").read_text(encoding="utf-8")
@@ -170,7 +172,7 @@ out.foot = mbFootHtml(st);
     assert len(ids) == 16
     for i in ids:
         assert f'<label class="sr-only" for="{i}">' in html, i
-    assert html.count(f'maxlength="120"') == 8
+    assert html.count('maxlength="120"') == 8
     assert 'for="mbM0">Model for lead<' in html and 'for="mbFP1">Fallback provider for * (default)<' in html
     assert 'aria-describedby="mbME2"' in html and 'id="mbME2"' in html
     # The roles' own flags and the server's class: static reads code and runs in the lab.
@@ -593,30 +595,63 @@ process.stdout.write(JSON.stringify(out));
 
 
 # =========================================================================== role blocks
+def _real_role_reports(env):
+    """Two `role_end` reports as `team.run_role` writes them (a scripted team turn, no model):
+    a role on a declared lab host, and a role whose model timed out and whose fallback of the
+    same family answered."""
+    import httpx
+
+    from reforge import config as _config
+    from tests.test_batch24_role_models import LOCAL, Fake, _clients, _session, _turn
+    env.setattr(_config, "LOCAL_BASE_URL", "http://gpu.lab.internal:11434/v1")
+    env.setattr(_config, "LOCAL_MODEL_HOSTS", ["gpu.lab.internal"])
+    lead = Fake("local", LOCAL, {"lead": [
+        {"call": "delegate", "args": {"role": "static", "task": "Read FUN_00401000."}}]})
+    primary = Fake("local", "qwen3:14b", fail=[httpx.ReadTimeout("slow")])
+    backup = Fake("local", "qwen3:4b", {"role:static": [{"say": "Nothing found."}]})
+    _clients(env, lead, primary, backup)
+    s = _session(role_models={"static": "local:qwen3:14b"},
+                 role_fallbacks={"static": "local:qwen3:4b"})
+    _turn(s)
+    fired = s.role_reports[-1]
+    lead2 = Fake("local", LOCAL, {"lead": [
+        {"call": "delegate", "args": {"role": "recon", "task": "Map the imports."}}]})
+    recon = Fake("local", "qwen3:14b", {"role:recon": [{"say": "Imports mapped."}]})
+    _clients(env, lead2, recon)
+    s = _session(role_models={"recon": "local:qwen3:14b"})
+    _turn(s)
+    return json.loads(json.dumps(fired, default=str)), json.loads(json.dumps(s.role_reports[-1],
+                                                                             default=str))
+
+
 @needs_node
-def test_a_role_block_shows_its_class_and_a_fallback():
+def test_a_role_block_shows_its_class_and_a_fallback(env):
+    """Built from real `role_end` reports (`model_binding`, `fallback_calls`), not from a shape
+    the UI guessed."""
+    fired, lab = _real_role_reports(env)
+    assert fired["fallback_calls"] == 1 and fired["model_binding"]["class"] == "lab"
+    assert lab["fallback_calls"] == 0 and lab["model_binding"]["class"] == "lab"
     out = _node(r"""
-out.cls = runBinding({models:[{provider:"local", model:"qwen3:8b", calls:3, class:"lab"}]}, null, "");
-out.report = runBinding({class:"local", models:[{provider:"local", model:"qwen3:8b", calls:1}]}, null, "");
+out.fired = runBinding(FIRED, null, "");
+out.lab = runBinding(LAB, null, "");
+out.cloud = runBinding({models:[{provider:"anthropic", model:"claude-sonnet-4-5", calls:1}, {provider:"openrouter", model:"x/y", calls:1}]}, null, "");
 out.server = runBinding({models:[{provider:"local", model:"qwen3:8b", calls:1}]}, {provider:"local", model:"qwen3:8b", class:"lab"}, "");
 out.otherModel = runBinding({models:[{provider:"local", model:"qwen3:14b", calls:1}]}, {provider:"local", model:"qwen3:8b", class:"lab"}, "");
-out.cloud = runBinding({models:[{provider:"anthropic", model:"claude-sonnet-4-5", calls:1}, {provider:"openrouter", model:"x/y", calls:1}]}, null, "");
-out.fb = runBinding({models:[{provider:"anthropic", model:"claude-sonnet-4-5", calls:6, fallback_from:"openrouter:anthropic/claude-opus-4.1"}]}, null, "");
-out.fbObj = runBinding({fallback_from:{provider:"local", model:"qwen3:8b" + PAY}, models:[]}, null, "");
+out.hostile = runBinding({model_binding:{provider:"local", model:"m" + PAY, class:"<b>", fallback:{provider:"local", model:PAY}}, fallback_calls:2, models:[]}, null, "");
 out.live = runBinding(null, null, "local:qwen3:8b");
 out.none = runBinding(null, null, "");
-out.bogus = runBinding({class:"<b>", models:[{provider:"local", model:"m", class:"orbit"}]}, null, "");
-""".replace("PAY", json.dumps(PAYLOAD)))
-    assert out["cls"] == {"cls": "lab", "fallback": False, "from": ""}
-    assert out["report"]["cls"] == "local"
-    assert out["server"]["cls"] == "lab" and out["otherModel"]["cls"] == ""
+""".replace("FIRED", json.dumps(fired)).replace("LAB", json.dumps(lab))
+       .replace("PAY", json.dumps(PAYLOAD)))
+    assert out["fired"] == {"cls": "lab", "fallback": True, "from": "local:qwen3:14b",
+                            "to": "local:qwen3:4b"}
+    assert out["lab"] == {"cls": "lab", "fallback": False, "from": "", "to": ""}
     assert out["cloud"]["cls"] == "cloud"
-    assert out["fb"] == {"cls": "cloud", "fallback": True, "from": "openrouter:anthropic/claude-opus-4.1"}
-    assert out["fbObj"]["fallback"] is True and "<" not in out["fbObj"]["from"]
-    assert out["fbObj"]["from"].startswith("local:qwen3:8bimgsrcx")
-    assert out["live"] == {"cls": "", "fallback": True, "from": "local:qwen3:8b"}
-    assert out["none"] == {"cls": "", "fallback": False, "from": ""}
-    assert out["bogus"]["cls"] == "", "a class that is none of the three is not shown"
+    assert out["server"]["cls"] == "lab" and out["otherModel"]["cls"] == ""
+    assert out["hostile"]["cls"] == "", "a class that is none of the three is not shown"
+    assert out["hostile"]["fallback"] is True
+    assert "<" not in out["hostile"]["from"] + out["hostile"]["to"]
+    assert out["live"] == {"cls": "", "fallback": True, "from": "local:qwen3:8b", "to": ""}
+    assert out["none"] == {"cls": "", "fallback": False, "from": "", "to": ""}
 
 
 def test_the_role_block_badges_are_text_and_in_the_head():
@@ -713,3 +748,42 @@ out.chipNone = mbChipParts({...ms, lead:{provider:"none", model:"", class:"local
     assert "bound to the lead" in out["chip"]["title"]
     assert out["chipNone"]["model"] == "no model"
 
+
+
+# =========================================================================== fix round
+@needs_node
+def test_a_model_name_with_credentials_is_refused_and_never_shown():
+    out = _node(r"""
+out.url = mbModelError("openrouter", "https://api.example/m");
+out.user = mbModelError("local", "admin:pw@gpu");
+out.ok = mbModelError("openrouter", "anthropic/claude-sonnet-4.5");
+out.parsed = mbParse("openrouter:user:secret@host/m");
+out.parsedOk = mbParse("local:qwen3:8b");
+""")
+    assert out["url"] == out["user"] == ("A model name, not a URL: no scheme (://) and no "
+                                         "user:password@.")
+    assert out["ok"] == ""
+    assert out["parsed"] is None, "a stored reference with credentials is not read back"
+    assert out["parsedOk"] == {"provider": "local", "model": "qwen3:8b"}
+
+
+@needs_node
+def test_a_role_the_key_grammar_refuses_says_it_runs_on_the_default():
+    out = _node(r"""
+const roles = {roles:[...ROLES.roles, {name:"Crypto Review", description:"d", origin:"custom",
+  sha256:"c".repeat(64), code_reading:false, bindable:false,
+  binding:{provider:"openrouter", model:"anthropic/claude-sonnet-4.5", class:"cloud", fallback:null, ref:"inherit", source:"install"}}]};
+const st = loaded(undefined, SETTINGS, roles);
+const i = st.keys.indexOf("Crypto Review");
+out.has = i >= 0;
+out.html = i >= 0 ? mbRowHtml(st, mbView(st), "Crypto Review", i, {}) : "";
+out.bindable = [mbBindable("lead"), mbBindable("*"), mbBindable("static"), mbBindable("Crypto Review")];
+if(i >= 0){ st.install.rows["Crypto Review"].provider = "anthropic";
+             st.install.rows["Crypto Review"].model = "claude-sonnet-4-5"; }
+out.maps = mbInstallBody(st);
+""")
+    assert out["bindable"] == [True, True, True, False]
+    assert out["has"], "the role is listed, with its note"
+    assert "it runs on the * binding" in out["html"]
+    assert "disabled" in out["html"]
+    assert "Crypto Review" not in json.dumps(out["maps"]), "never sent: the server answers 422"

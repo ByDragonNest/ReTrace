@@ -1216,8 +1216,9 @@ def load_model_settings(raw: Any) -> dict[str, Any] | None:
     cannot be read fails closed, as the install's settings do (`settings.FAIL_CLOSED_VALUES`):
     an operating profile becomes `local_only`, a binding `{}` (every role inherits). Whether the
     binding holds under the profile is not decided here (the install may have changed since it
-    was written): `GET /api/projects/{pid}/model_settings` reports it, the resolver and the model
-    gateway refuse at call time."""
+    was written): `GET /api/projects/{pid}/model_settings` reports it; at call time the model
+    gateway refuses what the profile does not permit, a turn refuses a binding that mixes
+    families outside hybrid, and a fallback of the other family is never used."""
     import logging
 
     from . import settings as _settings
@@ -1247,34 +1248,20 @@ def load_model_settings(raw: Any) -> dict[str, Any] | None:
 
 
 def install_model_settings() -> dict[str, Any]:
-    """The install's model settings, in the shape of a project's override: the operating profile
-    as the model gateway reads it (`model_gateway.active_profile`), the bindings as exported."""
+    """The install's model settings, in the shape of a project's override: the install's
+    operating profile (`model_gateway.install_profile`, whatever project is bound now), the
+    bindings as exported."""
     from . import model_gateway
-    return {"operating_profile": model_gateway.active_profile(config).value,
+    return {"operating_profile": model_gateway.install_profile(config).value,
             "role_models": dict(getattr(config, "ROLE_MODELS", None) or {}),
             "role_fallbacks": dict(getattr(config, "ROLE_FALLBACKS", None) or {})}
 
 
 def effective_model_settings(session: Any) -> dict[str, Any]:
-    """`role_models.effective(session)` (contract §1): {"profile", "role_models",
-    "role_fallbacks", "source": {"profile": "install"|"project", ...}}.
-
-    Without that module (a build before batch 24's resolver), the same view from the override and
-    the install, a project value winning field by field, so the routes and the report still
-    answer; every non-empty binding is then refused (`settings.role_binding_check`)."""
-    from . import settings as _settings
-    rm = _settings._role_models_module()
-    if rm is not None:
-        return rm.effective(session)
-    install = install_model_settings()
-    project = load_model_settings(getattr(session, "model_settings", None)) or {}
-    view: dict[str, Any] = {"source": {}}
-    for key, out in (("operating_profile", "profile"), ("role_models", "role_models"),
-                     ("role_fallbacks", "role_fallbacks")):
-        own = project.get(key)
-        view[out] = own if own is not None else install[key]
-        view["source"][out] = "project" if own is not None else "install"
-    return view
+    """`role_models.effective(session)` (contract section 1): {"profile", "role_models",
+    "role_fallbacks", "source": {"profile": "install"|"project", ...}}."""
+    from . import role_models
+    return role_models.effective(session)
 
 
 def ownerless_projects_restricted() -> bool:
@@ -1540,6 +1527,27 @@ class SessionStore:
                         "messages": len(d.get("messages", [])),
                         "usage": d.get("llm_usage", [])})
         out.sort(key=lambda p: p.get("updated") or 0, reverse=True)
+        return out
+
+    def override_profiles(self, skip=frozenset()) -> list[str]:
+        """The operating profile each stored project's override sets
+        (`role_models.project_profile`, a team install's `frontier` capped), projects without
+        one left out, and those in `skip`. A project that cannot be read counts as `local_only`.
+        Not a listing for any caller: what the harness gate needs to decide an answer that names
+        no project under the narrowest profile in force (`server._harness_scope`)."""
+        from . import role_models
+        out: list[str] = []
+        for row in self.list_projects():
+            pid = str(row.get("id") or "") if isinstance(row, dict) else ""
+            if not pid or pid in skip:
+                continue
+            try:
+                session = self.get(pid)
+                profile = role_models.project_profile(session) if session is not None else None
+            except Exception:  # noqa: BLE001 - unreadable: the narrowest a project may be
+                profile = "local_only"
+            if profile:
+                out.append(profile)
         return out
 
     def delete(self, sid: str) -> bool:

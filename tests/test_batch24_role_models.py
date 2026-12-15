@@ -524,9 +524,9 @@ def test_a_cloud_role_never_receives_code_under_hybrid(env):
 
 def test_a_cloud_lead_never_receives_a_code_shaped_report(env):
     """A local static role reads the decompiler and reports with the code in it; its cloud
-    lead gets the report with the code elided (evidence ids, the title and the status kept),
-    no request of the lead is refused, the ledger records the shaping, and the stored report
-    keeps the whole text for the analyst."""
+    lead gets only the evidence ids the report cites (the role read code: a paraphrase of it
+    would pass any shape rule, fix round item 7), no request of the lead is refused, the ledger
+    records the shaping, and the stored report keeps the whole text for the analyst."""
     lead = Fake("anthropic", CLOUD, {"lead": [
         {"call": "delegate", "args": {"role": "static", "task": "Read FUN_00401000."}},
         {"say": "Plan: confirm E-0001 at runtime."}]})
@@ -540,18 +540,45 @@ def test_a_cloud_lead_never_receives_a_code_shaped_report(env):
     assert len(lead.requests) >= 2 and not lead.refused
     assert not [r for r in lead.requests if UNIQUE in r["text"]]
     after = lead.requests[1]["text"]
-    assert "[code elided for a cloud lead: see evidence ids E-0001]" in after
-    assert "Stack overflow in FUN_00401000" in after and "HYPOTHESIS" in after
+    assert "[text elided for a cloud lead: it could not be separated" in after
+    assert "Evidence ids it cites: E-0001" in after
+    assert "[static finished;" in after                      # ReTrace's status line stays
+    assert "The copy is unbounded" not in after and "confirm the caller" not in after
     assert all(r["class"] in (DataClass.METADATA, DataClass.FINDINGS) for r in lead.requests)
     rep = s.role_reports[-1]
     assert UNIQUE in rep["summary"]                          # the analyst's copy is whole
+    assert rep["read_class"] == "derived_analysis"
     assert rep["shaped_for_lead"]["class_before"] == "derived_analysis"
+    assert rep["shaped_for_lead"]["provenance"] == "derived_analysis"
     shaped = [e for e in mg.ledger() if e["action"] == mg.SHAPED_ACTION]
     assert shaped and shaped[0]["detail"]["shaped"] == "report"
     assert shaped[0]["detail"]["provider"] == "anthropic"
+    assert shaped[0]["detail"]["provenance"] == "derived_analysis"
     assert mg.summary()["reports_shaped"] == 1 and mg.summary()["requests_refused"] == 0
     # Unshaped, the same report would have refused the lead's every later request.
     assert mg.classify_result("delegate", CODE_REPORT) is DataClass.DERIVED_ANALYSIS
+
+
+def test_a_role_that_read_no_code_has_its_code_shaped_lines_elided(env):
+    """A role that ran no decompiler or disassembler but wrote code-shaped lines (from its
+    brief, say): its cloud lead gets the report with those lines elided, the finding's title,
+    status and evidence id kept."""
+    lead = Fake("anthropic", CLOUD, {"lead": [
+        {"call": "delegate", "args": {"role": "static", "task": "Review FUN_00401000."}},
+        {"say": "Plan: confirm E-0001 at runtime."}]})
+    local = Fake("local", LOCAL, {"role:static": [
+        {"call": "ghidra__list_functions", "args": {}},
+        {"say": CODE_REPORT}]})
+    _clients(env, lead, local)
+    s = _session(role_models={"lead": "anthropic:" + CLOUD})
+    _turn(s)
+    assert len(lead.requests) >= 2 and not lead.refused
+    after = lead.requests[1]["text"]
+    assert UNIQUE not in after
+    assert "[code elided for a cloud lead: see evidence ids E-0001]" in after
+    assert "Stack overflow in FUN_00401000" in after and "HYPOTHESIS" in after
+    rep = s.role_reports[-1]
+    assert "read_class" not in rep and "provenance" not in rep["shaped_for_lead"]
 
 
 class _OpenRouterScript:
@@ -632,8 +659,20 @@ def test_a_local_only_project_refuses_a_cloud_role_too(env):
     _clients(env, lead, cloud)
     s = _session(operating_profile="local_only", role_models={"static": "anthropic:" + CLOUD})
     _turn(s)
-    assert cloud.refused and not cloud.requests
-    assert lead.requests and not lead.refused                  # the local lead ran
+    # A local lead with a cloud role mixes families outside hybrid (D1): the turn is refused
+    # before anything is sent, with the keys and classes named, never the reference.
+    assert not cloud.requests and not lead.requests
+    errors = [e for e in _events(s) if e["kind"] == "error"]
+    assert errors and "never mixed" in errors[0]["text"] and "static (cloud)" in errors[0]["text"]
+    assert CLOUD not in errors[0]["text"]
+    # Not mixed (every key on the cloud): the gateway refuses each call under local_only.
+    cloud2 = Fake("anthropic", CLOUD, {"lead": [
+        {"call": "delegate", "args": {"role": "static", "task": "Read FUN_00401000."}}]})
+    _clients(env, lead, cloud2)
+    s = _session(operating_profile="local_only",
+                 role_models={"lead": "anthropic:" + CLOUD, "*": "anthropic:" + CLOUD})
+    _turn(s)
+    assert cloud2.refused and not cloud2.requests
 
 
 def test_each_project_is_judged_under_its_own_profile_concurrently(env):

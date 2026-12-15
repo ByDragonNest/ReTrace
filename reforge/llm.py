@@ -297,6 +297,10 @@ def offered_names(tools: list[dict[str, Any]]) -> frozenset:
     return frozenset(str(t.get("name")) for t in (tools or []) if t.get("name"))
 
 
+#: A tool name as a refusal repeats it (`unoffered_refusal`); a name outside it is not repeated.
+TOOL_NAME_SHOWN = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+
 def unoffered_refusal(name: str, offered) -> str:
     """"" when `name` was offered in this step; otherwise the refusal the model is shown.
 
@@ -306,8 +310,13 @@ def unoffered_refusal(name: str, offered) -> str:
     """
     if offered is None or name in offered:
         return ""
-    head = (f"Refused: '{name}' was not in the tool list offered for this step, so it was not "
-            "executed. ")
+    if isinstance(name, str) and TOOL_NAME_SHOWN.fullmatch(name):
+        head = (f"Refused: '{name}' was not in the tool list offered for this step, so it was "
+                "not executed. ")
+    else:
+        # Not a tool name: the model's text is not repeated back to it.
+        head = ("Refused: the tool named in this call was not in the tool list offered for this "
+                "step, so it was not executed. ")
     if "search_tools" in offered:
         return head + ("Call one of the offered tools, or use search_tools to load another one "
                        "if your role allows it.")

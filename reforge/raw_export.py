@@ -1205,7 +1205,7 @@ def _binding_md(mb: dict[str, Any]) -> list[str]:
             fb = r.get("resolves_to") or {}
             if r.get("fallback") and isinstance(fb, dict) and fb.get("fallback"):
                 resolved += f"; fallback {rp._resolved_text(fb['fallback'])}"
-            rows.append([rp._ident(r.get("role"), 40), rp._ref_text(r.get("reference"))
+            rows.append([rp._key_text(r.get("role")), rp._ref_text(r.get("reference"))
                          or "unreadable", rp._ref_text(r.get("fallback")) or "none",
                          resolved or "—"])
         out.append("\n")

@@ -14,18 +14,17 @@ ADR 0009 with the owner decisions D1-D4, contract section 2 (branch settings24).
 - The reproducibility section and the raw export name the profile in force and its source, each
   role's reference and fallback, and every fallback that fired (`fallback_from`).
 
-`reforge.role_models` belongs to the llm24 branch: these tests install a fake shaped exactly like
-contract section 1, and one test checks the real module when it is there.
+Every rule here is the real one (`reforge.role_models`, the single source of the grammar and
+the rules): its `validate` is only spied on, to see which profile a binding was checked under.
+The install runs a local model on loopback unless a test says otherwise, so a key bound to
+nothing inherits a local model: a test that binds the cloud outside hybrid binds `*` too.
 """
 from __future__ import annotations
 
 import json
-import sys
-import types
 
 import pytest
 
-import reforge
 from reforge import audit, config, llm, raw_export, report_pt, route_policy, team
 from reforge import settings as settings_mod
 from reforge.identity import Permission, Principal, Role
@@ -37,102 +36,23 @@ D2_WARNING = "the role will not see decompiler or disassembly output"
 MEMORY_WARNING = "each switch reloads a model on this machine"
 
 
-# =========================================================================== the fake resolver
-def _family(cls: str) -> str:
-    return "cloud" if cls == "cloud" else "local"
-
-
-def _make_fake(lab: bool = False) -> types.ModuleType:
-    """`reforge.role_models` as contract section 1 shapes it, with its rules: cloud refused under
-    local_only / offline_deterministic, D1 no mixing outside hybrid, D2 warning under hybrid,
-    D4 fallback in the same family, the memory warning for two loopback local models."""
-    m = types.ModuleType("reforge.role_models")
-    m.ROLE_KEYS = ("lead", "*")
-    m.calls = []
-
-    def parse(ref):
-        if ref == "inherit":
-            return None
-        provider, _, model = str(ref).partition(":")
-        return provider, model
-
-    def ref_class(ref, cfg=None):
-        p = parse(ref)
-        if p is None:
-            return "local"
-        if p[0] in ("anthropic", "openrouter"):
-            return "cloud"
-        return "lab" if lab else "local"
-
-    def validate(bindings, fallbacks, profile):
-        m.calls.append(("validate", dict(bindings), dict(fallbacks), profile))
-        errors = []
-        refs = [(k, r) for k, r in {**bindings}.items() if r != "inherit"]
-        refs += [(f"fallback {k}", r) for k, r in fallbacks.items() if r != "inherit"]
-        if profile in ("local_only", "offline_deterministic"):
-            errors += [f"{k}: a cloud reference is refused under {profile}"
-                       for k, r in refs if ref_class(r) == "cloud"]
-        elif profile != "hybrid" and len({_family(ref_class(r)) for _k, r in refs}) > 1:
-            errors.append("D1: outside hybrid one binding is all local or all cloud")
-        for k, fb in fallbacks.items():
-            primary = bindings.get(k) or bindings.get("*") or "inherit"
-            if primary != "inherit" and _family(ref_class(fb)) != _family(ref_class(primary)):
-                errors.append(f"D4: the fallback of {k} is not in the family of its primary")
-        return errors
-
-    def warnings(bindings, fallbacks, profile):
-        out = []
-        if profile == "hybrid":
-            out += [f"{k}: {D2_WARNING}" for k, r in bindings.items()
-                    if k in CODE_ROLES and ref_class(r) == "cloud"]
-        local = {r for r in list(bindings.values()) + list(fallbacks.values())
-                 if str(r).startswith("local:")}
-        if len(local) > 1 and not lab:
-            out.append(f"two local models: {MEMORY_WARNING}")
-        return out
-
-    def effective(session):
-        own = getattr(session, "model_settings", None) or {}
-        install = {"operating_profile": config.OPERATING_PROFILE,
-                   "role_models": dict(config.ROLE_MODELS),
-                   "role_fallbacks": dict(config.ROLE_FALLBACKS)}
-        view = {"source": {}}
-        for key, out in (("operating_profile", "profile"), ("role_models", "role_models"),
-                         ("role_fallbacks", "role_fallbacks")):
-            value = own.get(key)
-            view[out] = value if value is not None else install[key]
-            view["source"][out] = "project" if value is not None else "install"
-        return view
-
-    def resolve(session, role):
-        eff = effective(session)
-        ref = eff["role_models"].get(role) or eff["role_models"].get("*") or "inherit"
-        p = parse(ref) or ("local", config.LOCAL_MODEL)
-        fb = eff["role_fallbacks"].get(role) or eff["role_fallbacks"].get("*")
-        fpar = parse(fb) if fb else None
-        return {"provider": p[0], "model": p[1], "class": ref_class(ref),
-                "fallback": ({"provider": fpar[0], "model": fpar[1], "class": ref_class(fb)}
-                             if fpar else None),
-                "ref": ref, "source": eff["source"]["role_models"]}
-
-    m.parse, m.ref_class, m.validate, m.warnings = parse, ref_class, validate, warnings
-    m.effective, m.resolve = effective, resolve
-    return m
-
-
+# =========================================================================== the real resolver
 @pytest.fixture()
-def fake_rm(monkeypatch):
-    fake = _make_fake()
-    monkeypatch.setitem(sys.modules, "reforge.role_models", fake)
-    monkeypatch.setattr(reforge, "role_models", fake, raising=False)
-    return fake
+def rm_spy(monkeypatch):
+    """The real `reforge.role_models`, with `validate` recording each call (bindings, fallbacks,
+    profile) before it applies the real rules. `rm_spy.module` is the module."""
+    from types import SimpleNamespace
 
+    from reforge import role_models
+    calls = []
+    real = role_models.validate
 
-@pytest.fixture()
-def no_rm(monkeypatch):
-    """A build without the resolver: `from . import role_models` raises ImportError."""
-    monkeypatch.setitem(sys.modules, "reforge.role_models", None)
-    monkeypatch.delattr(reforge, "role_models", raising=False)
+    def spy(bindings, fallbacks, profile, cfg=None):
+        calls.append(("validate", dict(bindings or {}), dict(fallbacks or {}), profile))
+        return real(bindings, fallbacks, profile, cfg)
+
+    monkeypatch.setattr(role_models, "validate", spy)
+    return SimpleNamespace(calls=calls, module=role_models)
 
 
 @pytest.fixture()
@@ -146,6 +66,8 @@ def restored():
 
 
 def _install(**values):
+    values.setdefault("llm_provider", "local")
+    values.setdefault("local_base_url", "http://127.0.0.1:11434/v1")
     config.SETTINGS = settings_mod.Settings(**values)
     config._export()
 
@@ -212,7 +134,8 @@ def test_a_binding_in_shape_is_kept_and_stripped():
 def test_a_binding_out_of_shape_is_refused(value, needle):
     problems = settings_mod.binding_problems(value, "role_models")
     assert problems and any(needle in p for p in problems), problems
-    with pytest.raises(Exception):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
         settings_mod.Settings(role_models=value)
 
 
@@ -276,18 +199,27 @@ def test_binding_relaxes_names_the_keys_newly_sent_to_the_cloud():
 
 
 # =========================================================================== 2. rules per profile
+LOCAL_ONLY_REFUSAL = "local_only sends nothing off this machine"
+D1_MIXED = "a run is all local or all cloud, never mixed"
+D4_FAMILY = "a fallback stays local to local or cloud to cloud"
+
+
 @pytest.mark.parametrize("profile,binding,fallbacks,error", [
-    ("local_only", {"lead": "anthropic:claude-sonnet-4-5"}, {}, "refused under local_only"),
-    ("offline_deterministic", {"*": "openrouter:a/b"}, {}, "refused under offline"),
+    ("local_only", {"lead": "anthropic:claude-sonnet-4-5"}, {}, LOCAL_ONLY_REFUSAL),
+    ("offline_deterministic", {"*": "openrouter:a/b"}, {},
+     "offline_deterministic sends nothing off this machine"),
     ("local_only", {"lead": "local:qwen3:8b"}, {}, None),
-    ("frontier", {"lead": "anthropic:x", "static": "local:qwen3:8b"}, {}, "D1"),
-    ("frontier", {"lead": "anthropic:x", "static": "openrouter:a/b"}, {}, None),
+    ("frontier", {"lead": "anthropic:x", "static": "local:qwen3:8b"}, {}, D1_MIXED),
+    # `*` bound too: every role not named would otherwise inherit the install's local model.
+    ("frontier", {"lead": "anthropic:x", "static": "openrouter:a/b", "*": "anthropic:x"}, {},
+     None),
+    ("frontier", {"lead": "anthropic:x"}, {}, D1_MIXED),
     ("hybrid", {"lead": "anthropic:x", "static": "local:qwen3:8b"}, {}, None),
-    ("hybrid", {"lead": "anthropic:x"}, {"lead": "local:qwen3:8b"}, "D4"),
-    ("frontier", {"lead": "anthropic:x"}, {"lead": "openrouter:a/b"}, None),
+    ("hybrid", {"lead": "anthropic:x"}, {"lead": "local:qwen3:8b"}, D4_FAMILY),
+    ("frontier", {"lead": "anthropic:x", "*": "anthropic:y"}, {"lead": "openrouter:a/b"}, None),
     ("local_only", {"static": "local:qwen3:8b"}, {"static": "local:qwen3:14b"}, None),
 ])
-def test_validation_follows_the_install_profile(fake_rm, restored, profile, binding, fallbacks,
+def test_validation_follows_the_install_profile(rm_spy, restored, profile, binding, fallbacks,
                                                 error):
     _install(operating_profile=profile)
     before = dict(config.SETTINGS.role_models)
@@ -300,43 +232,34 @@ def test_validation_follows_the_install_profile(fake_rm, restored, profile, bind
             config.apply_runtime(role_models=binding, role_fallbacks=fallbacks)
         assert any(error in m for m in exc.value.messages)
         assert config.SETTINGS.role_models == before        # the running settings are kept
-    assert fake_rm.calls[-1][3] == profile                  # checked against the install's
+    assert rm_spy.calls[-1][3] == profile                  # checked against the install's
 
 
-def test_hybrid_warns_for_a_code_reading_role_on_the_cloud(fake_rm, restored):
+def test_hybrid_warns_for_a_code_reading_role_on_the_cloud(rm_spy, restored):
     _install(operating_profile="hybrid")
     config.apply_runtime(role_models={"static": "anthropic:claude-sonnet-4-5",
                                       "recon": "local:qwen3:8b"})
     cur = config.current_settings()
     assert cur["role_models_errors"] == []
-    assert any(D2_WARNING in w and w.startswith("static") for w in cur["role_models_warnings"])
+    assert any(D2_WARNING in w and "the static role" in w for w in cur["role_models_warnings"])
 
 
-def test_two_local_models_on_loopback_warn_about_memory(fake_rm, restored):
+def test_two_local_models_on_loopback_warn_about_memory(rm_spy, restored):
     _install(operating_profile="local_only")
     config.apply_runtime(role_models={"lead": "local:qwen3:8b", "static": "local:qwen3:14b"})
     assert any(MEMORY_WARNING in w for w in config.current_settings()["role_models_warnings"])
 
 
-def test_without_the_resolver_a_binding_is_refused(no_rm, restored):
-    _install(operating_profile="frontier")
-    with pytest.raises(config.RoleBindingRejected) as exc:
-        config.apply_runtime(role_models={"lead": "anthropic:x"})
-    assert exc.value.messages == [settings_mod.ROLE_MODELS_UNAVAILABLE]
-    config.apply_runtime(role_models={})                    # binding nothing is always fine
-    assert config.SETTINGS.role_binding_problems() == []
-
-
-def test_a_resolver_that_fails_does_not_pass_the_binding(fake_rm, monkeypatch, restored):
+def test_a_resolver_that_fails_does_not_pass_the_binding(rm_spy, monkeypatch, restored):
     def boom(*a):
         raise RuntimeError("x")
-    monkeypatch.setattr(fake_rm, "validate", boom)
+    monkeypatch.setattr(rm_spy.module, "validate", boom)
     errors, _w = settings_mod.role_binding_check({"lead": "anthropic:x"}, {}, "frontier")
     assert errors and "could not be checked" in errors[0]
 
 
 # =========================================================================== 3. POST /api/settings
-def test_the_settings_route_sets_reports_and_persists_the_binding(fake_rm, api, tmp_path):
+def test_the_settings_route_sets_reports_and_persists_the_binding(rm_spy, api, tmp_path):
     _install(operating_profile="hybrid")
     r = api.post("/api/settings", json={
         "role_models": {"lead": "anthropic:claude-sonnet-4-5", "static": "local:qwen3:8b"},
@@ -352,34 +275,40 @@ def test_the_settings_route_sets_reports_and_persists_the_binding(fake_rm, api, 
     assert reloaded.role_fallbacks == {"lead": "openrouter:anthropic/claude-sonnet-4.5"}
 
 
-def test_the_settings_route_answers_422_with_the_messages(fake_rm, api):
+def test_the_settings_route_answers_422_with_the_messages(rm_spy, api):
     _install(operating_profile="local_only")
     before = dict(config.SETTINGS.role_models)
     r = api.post("/api/settings", json={"role_models": {"lead": "anthropic:x"}})
     assert r.status_code == 422
     detail = r.json()["detail"]
-    assert isinstance(detail, list) and any("refused under local_only" in m for m in detail)
+    assert isinstance(detail, list) and any(LOCAL_ONLY_REFUSAL in m for m in detail)
     assert config.SETTINGS.role_models == before
     r = api.post("/api/settings", json={"role_models": {f"r{i}": "inherit" for i in range(40)}})
     assert r.status_code == 422 and any("at most 32" in m for m in r.json()["detail"])
 
 
-def test_a_cloud_binding_on_the_install_is_audited_as_a_relaxation(fake_rm, api):
+def test_a_cloud_binding_on_the_install_is_audited_as_a_relaxation(rm_spy, api):
     _install(operating_profile="frontier")
-    r = api.post("/api/settings", json={"role_models": {"lead": "anthropic:claude-x",
-                                                        "static": "anthropic:claude-y"}})
+    binding = {"lead": "anthropic:claude-x", "static": "anthropic:claude-y",
+               "*": "anthropic:claude-w"}
+    r = api.post("/api/settings", json={"role_models": binding})
     assert r.status_code == 200, r.text
     entry = _audits("settings.write")[0]
     blob = json.dumps(entry)
-    assert entry["role_models_keys"] == ["lead", "static"]
-    assert entry["role_models_sha256"] == settings_mod.binding_digest(
-        {"lead": "anthropic:claude-x", "static": "anthropic:claude-y"})
-    assert entry["role_models_adds_cloud"] == ["lead", "static"]
+    assert entry["role_models_keys"] == ["*", "lead", "static"]
+    assert entry["role_models_sha256"] == settings_mod.binding_digest(binding)
+    assert entry["role_models_adds_cloud"] == ["*", "lead", "static"]
     assert entry["relaxation"] is True and entry["authorised_by"] == "settings:write"
     assert "claude-x" not in blob and "claude-y" not in blob   # keys and digest, no value
     # Same family, other model: no key newly on the cloud, no relaxation.
-    api.post("/api/settings", json={"role_models": {"lead": "anthropic:claude-z"}})
+    r = api.post("/api/settings", json={"role_models": {**binding, "lead": "anthropic:claude-z"}})
+    assert r.status_code == 200, r.text
     assert "relaxation" not in _audits("settings.write")[0]
+    # Under the real rules a cloud lead with the rest on the install's local model mixes (D1):
+    # refused, and the running binding is kept.
+    r = api.post("/api/settings", json={"role_models": {"lead": "anthropic:claude-x"}})
+    assert r.status_code == 422 and any(D1_MIXED in m for m in r.json()["detail"])
+    assert config.SETTINGS.role_models["*"] == "anthropic:claude-w"
 
 
 # =========================================================================== 4. project override
@@ -387,7 +316,7 @@ def _project(api, name="ms24"):
     return api.post("/api/projects", json={"name": name}).json()["id"]
 
 
-def test_the_override_is_set_served_persisted_reloaded_and_cleared(fake_rm, api):
+def test_the_override_is_set_served_persisted_reloaded_and_cleared(rm_spy, api):
     from reforge.server import store
     _install(operating_profile="hybrid", role_models={"lead": "anthropic:claude-sonnet-4-5"})
     pid = _project(api)
@@ -430,7 +359,7 @@ def test_the_override_is_set_served_persisted_reloaded_and_cleared(fake_rm, api)
     ({"clear": "yes"}, "clear must be true or false"),
     ([1, 2], "must be a JSON object"),
 ])
-def test_an_invalid_override_answers_422_with_messages(fake_rm, api, body, needle):
+def test_an_invalid_override_answers_422_with_messages(rm_spy, api, body, needle):
     pid = _project(api)
     r = api.put(f"/api/projects/{pid}/model_settings", json=body)
     assert r.status_code == 422, r.text
@@ -440,7 +369,7 @@ def test_an_invalid_override_answers_422_with_messages(fake_rm, api, body, needl
     assert _audits("project.model_settings", pid)[0]["outcome"] == "refused"
 
 
-def test_the_override_is_checked_under_the_profile_it_would_run_on(fake_rm, api):
+def test_the_override_is_checked_under_the_profile_it_would_run_on(rm_spy, api):
     """A project that narrows to local_only while the install binds the lead to the cloud: the
     install's binding would be in force, so the rules refuse it until the project overrides
     the binding too."""
@@ -448,8 +377,8 @@ def test_the_override_is_checked_under_the_profile_it_would_run_on(fake_rm, api)
     pid = _project(api)
     r = api.put(f"/api/projects/{pid}/model_settings", json={"operating_profile": "local_only"})
     assert r.status_code == 422
-    assert any("refused under local_only" in m for m in r.json()["detail"])
-    assert fake_rm.calls[-1][3] == "local_only"
+    assert any(LOCAL_ONLY_REFUSAL in m for m in r.json()["detail"])
+    assert rm_spy.calls[-1][3] == "local_only"
     r = api.put(f"/api/projects/{pid}/model_settings",
                 json={"operating_profile": "local_only", "role_models": {}})
     assert r.status_code == 200, r.text
@@ -457,14 +386,14 @@ def test_the_override_is_checked_under_the_profile_it_would_run_on(fake_rm, api)
     _install(operating_profile="frontier")
     r = api.put(f"/api/projects/{pid}/model_settings",
                 json={"role_models": {"lead": "anthropic:x", "static": "local:m"}})
-    assert r.status_code == 422 and any("D1" in m for m in r.json()["detail"])
+    assert r.status_code == 422 and any(D1_MIXED in m for m in r.json()["detail"])
     r = api.put(f"/api/projects/{pid}/model_settings",
                 json={"role_models": {"lead": "anthropic:x"},
                       "role_fallbacks": {"lead": "local:m"}})
-    assert r.status_code == 422 and any("D4" in m for m in r.json()["detail"])
+    assert r.status_code == 422 and any(D4_FAMILY in m for m in r.json()["detail"])
 
 
-def test_a_project_hybrid_warns_for_a_code_role_on_the_cloud(fake_rm, api):
+def test_a_project_hybrid_warns_for_a_code_role_on_the_cloud(rm_spy, api):
     _install(operating_profile="local_only")
     pid = _project(api)
     r = api.put(f"/api/projects/{pid}/model_settings",
@@ -474,20 +403,21 @@ def test_a_project_hybrid_warns_for_a_code_role_on_the_cloud(fake_rm, api):
     assert any(D2_WARNING in w for w in r.json()["warnings"]) and r.json()["errors"] == []
 
 
-def test_a_project_profile_wider_than_the_install_is_an_audited_relaxation(fake_rm, api):
+def test_a_project_profile_wider_than_the_install_is_an_audited_relaxation(rm_spy, api):
     _install(operating_profile="local_only")
     pid = _project(api)
     r = api.put(f"/api/projects/{pid}/model_settings",
                 json={"operating_profile": "frontier",
-                      "role_models": {"lead": "anthropic:claude-q"}})
+                      "role_models": {"lead": "anthropic:claude-q", "*": "anthropic:claude-r"}})
     assert r.status_code == 200, r.text
     entry = _audits("project.model_settings", pid)[0]
     assert entry["outcome"] == "ok" and entry["relaxation"] is True
     assert entry["authorised_by"] == "settings:write"
     assert entry["profile_wider_than_install"] is True
     assert (entry["profile"], entry["install_profile"]) == ("frontier", "local_only")
-    assert entry["role_models_keys"] == ["lead"] and entry["role_models_adds_cloud"] == ["lead"]
-    assert "claude-q" not in json.dumps(entry)
+    assert entry["role_models_keys"] == ["*", "lead"]
+    assert entry["role_models_adds_cloud"] == ["*", "lead"]
+    assert "claude-q" not in json.dumps(entry) and "claude-r" not in json.dumps(entry)
     # Narrowing is not a relaxation; clearing a narrower override widens again, and says so.
     _install(operating_profile="hybrid")
     api.put(f"/api/projects/{pid}/model_settings", json={"operating_profile": "local_only",
@@ -498,7 +428,7 @@ def test_a_project_profile_wider_than_the_install_is_an_audited_relaxation(fake_
     assert cleared["clear"] is True and cleared["profile_wider_than_before"] is True
 
 
-def test_a_team_install_never_lets_a_project_reach_frontier(fake_rm, api, monkeypatch):
+def test_a_team_install_never_lets_a_project_reach_frontier(rm_spy, api, monkeypatch):
     pid = _project(api)
     for name in ("DEPLOYMENT_PROFILE", "IDENTITY_PROVIDER"):        # restored after the test
         monkeypatch.setattr(config, name, getattr(config, name))
@@ -531,7 +461,7 @@ def test_the_routes_are_declared_with_their_permissions():
     assert route_policy.lookup("DELETE", "/api/projects/{pid}/model_settings") == (False, None)
 
 
-def test_an_analyst_reads_but_cannot_write_the_override(fake_rm, api):
+def test_an_analyst_reads_but_cannot_write_the_override(rm_spy, api):
     pid = _project(api)
     with _As(Role.ANALYST, "local-operator"):
         assert api.get(f"/api/projects/{pid}/model_settings").status_code == 200
@@ -544,12 +474,23 @@ def test_an_analyst_reads_but_cannot_write_the_override(fake_rm, api):
     assert api.get(f"/api/projects/{pid}/model_settings").json()["project"] is None
 
 
-def test_a_non_member_gets_404_and_a_bad_id_too(fake_rm, api, monkeypatch):
+def test_a_non_member_gets_404_and_a_bad_id_too(rm_spy, api, monkeypatch):
     monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
     with _As(Role.ANALYST, "alice"):
         pid = _project(api, "alice24")
     with _As(Role.ANALYST, "mallory"):
         assert api.get(f"/api/projects/{pid}/model_settings").status_code == 404
+    # A write from a non-member that holds settings:write (an administrator without the
+    # cross-project permissions) is the same 404: no existence oracle, nothing written.
+    writer = _As(Role.ADMINISTRATOR, "mallory")
+    writer.principal = Principal(subject="mallory", roles=frozenset({Role.ADMINISTRATOR}),
+                                 withheld=frozenset({Permission.PROJECT_SHARE,
+                                                     Permission.PROJECT_DELETE}))
+    with writer as who:
+        assert who.can(Permission.SETTINGS_WRITE)
+        r = api.put(f"/api/projects/{pid}/model_settings", json={"operating_profile": "hybrid"})
+        assert r.status_code == 404, r.text
+    assert api.get(f"/api/projects/{pid}/model_settings").json()["project"] is None
     assert api.get("/api/projects/..%2fx/model_settings").status_code == 404
 
 
@@ -590,7 +531,7 @@ def test_a_new_project_has_no_override_and_round_trips():
 
 
 # =========================================================================== 7. GET /api/roles
-def test_the_roles_payload_names_origin_hash_code_reading_and_binding(fake_rm, api):
+def test_the_roles_payload_names_origin_hash_code_reading_and_binding(rm_spy, api):
     _install(operating_profile="hybrid", role_models={"static": "anthropic:claude-sonnet-4-5",
                                                       "*": "local:qwen3:8b"},
              role_fallbacks={"static": "openrouter:anthropic/claude-sonnet-4.5"})
@@ -605,18 +546,14 @@ def test_the_roles_payload_names_origin_hash_code_reading_and_binding(fake_rm, a
     assert roles["artifacts"]["code_reading"] is False
     assert roles["deployment"]["code_reading"] is False
     assert roles["static"]["binding"]["provider"] == "anthropic"
-    assert roles["static"]["binding"]["fallback"] == {
+    fb = roles["static"]["binding"]["fallback"]
+    assert {k: fb[k] for k in ("provider", "model", "class")} == {
         "provider": "openrouter", "model": "anthropic/claude-sonnet-4.5", "class": "cloud"}
+    assert all(r["bindable"] for r in roles.values())
     assert roles["recon"]["binding"]["model"] == "qwen3:8b"     # the `*` binding
 
 
-def test_the_roles_payload_without_a_resolver_has_no_binding(no_rm, api):
-    roles = api.get("/api/roles").json()["roles"]
-    assert roles and all(r["binding"] is None for r in roles)
-    assert all(r["sha256"] and r["origin"] for r in roles)
-
-
-def test_a_role_file_cannot_bind_itself(fake_rm, api, tmp_path):
+def test_a_role_file_cannot_bind_itself(rm_spy, api, tmp_path):
     """Only settings bind: a `model:` line in a role's front matter changes nothing."""
     own = tmp_path / "roles"
     own.mkdir()
@@ -656,7 +593,7 @@ def _repro(md: str) -> str:
     return sec[:sec.index("\n## ", 5)] if "\n## " in sec[5:] else sec
 
 
-def test_reproducibility_names_profile_source_roles_and_fallbacks_fired(fake_rm, restored):
+def test_reproducibility_names_profile_source_roles_and_fallbacks_fired(rm_spy, restored):
     _install(operating_profile="local_only")
     s = _bound_session()
     mb = report_pt.reproducibility(s)["model_binding"]
@@ -684,7 +621,7 @@ def test_reproducibility_names_profile_source_roles_and_fallbacks_fired(fake_rm,
 
 
 def test_the_full_report_carries_the_binding_and_the_scope_says_the_projects_profile(
-        fake_rm, restored):
+        rm_spy, restored):
     _install(operating_profile="frontier")
     s = _bound_session("rp24full")
     md = report_pt._deterministic(s)
@@ -694,7 +631,7 @@ def test_the_full_report_carries_the_binding_and_the_scope_says_the_projects_pro
             "override of the install setting)") in md
 
 
-def test_an_unbound_project_says_inherit_and_keeps_its_fingerprint(fake_rm, restored):
+def test_an_unbound_project_says_inherit_and_keeps_its_fingerprint(rm_spy, restored):
     _install(operating_profile="hybrid")
     s = Session("rp24none", "none")
     before = report_pt._analysis_config_fingerprint()["fingerprint"]
@@ -705,7 +642,7 @@ def test_an_unbound_project_says_inherit_and_keeps_its_fingerprint(fake_rm, rest
     assert "**Model per role**" not in md and "Fallbacks that fired" not in md
 
 
-def test_a_binding_changes_the_fingerprint(fake_rm, restored, monkeypatch):
+def test_a_binding_changes_the_fingerprint(rm_spy, restored, monkeypatch):
     _install(operating_profile="hybrid", llm_provider="local")
     s = Session("rp24fp", "fp")
     plain = report_pt._analysis_config_fingerprint(s)
@@ -716,7 +653,7 @@ def test_a_binding_changes_the_fingerprint(fake_rm, restored, monkeypatch):
     assert bound["fingerprint"] != plain["fingerprint"]
 
 
-def test_configured_fallbacks_that_never_fired_are_said(fake_rm, restored):
+def test_configured_fallbacks_that_never_fired_are_said(rm_spy, restored):
     _install(operating_profile="frontier",
              role_models={"lead": "anthropic:x"}, role_fallbacks={"lead": "anthropic:y"})
     s = Session("rp24nofire", "x")
@@ -725,7 +662,7 @@ def test_configured_fallbacks_that_never_fired_are_said(fake_rm, restored):
     assert "(source: install setting)" in md
 
 
-def test_hostile_stored_text_is_not_printed(fake_rm, restored):
+def test_hostile_stored_text_is_not_printed(rm_spy, restored):
     _install(operating_profile="hybrid")
     s = _bound_session("rp24xss")
     s.llm_usage.append({"ts": 4.0, "provider": "openrouter" + PAYLOAD, "model": PAYLOAD,
@@ -740,7 +677,7 @@ def test_hostile_stored_text_is_not_printed(fake_rm, restored):
 
 
 # =========================================================================== 9. raw export
-def test_the_raw_export_names_the_binding_and_the_fallbacks(fake_rm, restored):
+def test_the_raw_export_names_the_binding_and_the_fallbacks(rm_spy, restored):
     _install(operating_profile="local_only")
     s = _bound_session("rx24")
     md = raw_export.build_markdown(s)
@@ -759,7 +696,7 @@ def test_the_raw_export_names_the_binding_and_the_fallbacks(fake_rm, restored):
     json.dumps(bundle)
 
 
-def test_an_unbound_project_with_no_usage_adds_no_usage_section(fake_rm, restored):
+def test_an_unbound_project_with_no_usage_adds_no_usage_section(rm_spy, restored):
     _install(operating_profile="hybrid")
     md = raw_export.build_markdown(Session("rx24none", "none"))
     assert "## 10. LLM usage" not in md
@@ -810,7 +747,7 @@ def test_the_real_resolver_has_the_contract_shape_and_rules(restored):
     assert {"provider", "model", "class", "fallback", "ref", "source"} <= set(r)
 
 
-def test_the_support_bundle_names_the_providers_never_the_models(fake_rm, restored):
+def test_the_support_bundle_names_the_providers_never_the_models(rm_spy, restored):
     from reforge import support_bundle
     _install(operating_profile="frontier", role_models={"lead": "anthropic:claude-private-x",
                                                         "*": "inherit"})

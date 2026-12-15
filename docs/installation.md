@@ -805,8 +805,11 @@ lowercase letters, digits, `_` or `-`); at most 32 keys per setting. A reference
 - `anthropic:<model>`, e.g. `anthropic:claude-sonnet-4-5`;
 - `openrouter:<model>`, e.g. `openrouter:anthropic/claude-sonnet-4.5`.
 
-The model part is letters, digits and `. _ : / @ + -`, at most 120 characters. Both settings
-default to `{}`: every role inherits. In the settings file:
+The model part is letters, digits and `. _ : / @ + -`, at most 120 characters, and never a URL:
+a scheme (`://`) or a `user:password@` part is refused, and a stored one is masked wherever a
+reference is shown. Both settings default to `{}`: every role inherits. A role file named `lead`
+or `*` is ignored (those are keys), and a role whose name is outside the key grammar runs on the
+`*` binding: the Team & models screen disables its fields and says so. In the settings file:
 
 ```json
 {
@@ -851,8 +854,14 @@ Two different `local:` models on a loopback endpoint are allowed with a warning:
 reloads a model on this machine, which on a 16 GB laptop is slow.
 
 `GET /api/settings` shows the binding with `role_models_errors` and `role_models_warnings`. A
-binding in the settings file that no longer holds (the profile changed) is reported there, not
-dropped, and every call it would make is refused at call time.
+change through the API of the provider, a model, `local_base_url` or `local_model_hosts` under a
+binding is checked like the binding itself, and refused with 422 if the binding would no longer
+hold. A binding in the settings file that no longer holds (the file was edited, the profile
+changed) is reported there, not dropped. At call time: the model gateway refuses every request
+the profile does not permit; a turn whose binding mixes local and cloud outside `hybrid` (D1) is
+refused before anything is sent, with a message naming the keys and their classes; a fallback of
+the other family is never used. A binding wins over the model picked for one message, and the
+run says so.
 
 ### A project's own settings
 
@@ -875,7 +884,15 @@ removes it. The override is checked under the profile it would run on: a project
 
 - The binding never widens egress. The model gateway decides every request by its endpoint under
   the project's profile, and refuses whatever a binding asks that the profile does not permit: the
-  settings check gives a clear message, the gateway is the control.
+  settings check gives a clear message, the gateway is the control. The project's profile governs
+  every model call made for it, outside a turn too (report enrichment, local assist, the strings
+  reclassify), and every answer the external harness reads of it; a harness route that names no
+  project is decided under the narrowest of the install's profile and every project's override.
+  A request that reaches the gateway with no project bound, above metadata and off this machine,
+  is refused.
+- A cloud lead under `hybrid` never receives code from a role: a role's report and ReTrace's
+  listings (`project_status`, `findings_review`) are shaped for it, and a role that read
+  decompiler, disassembly or bytes output hands such a lead only the evidence ids it cites.
 - A project profile wider than the install's (install `local_only`, project `frontier`) is a
   relaxation: only `settings:write` can set it, and the audit records it as one
   (`relaxation`, `authorised_by: settings:write`). So is a binding that newly sends a role to a

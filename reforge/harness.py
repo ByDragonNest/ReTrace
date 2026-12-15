@@ -274,6 +274,27 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/jobs/{job_id}"): (DERIVED, False),
 }
 
+#: Routes without a project in their path whose answer carries no project's data: ReTrace's own
+#: catalogue and the uniform 404 (it repeats the path the caller sent). They are decided under
+#: the install's profile. Every other route without a project (the project list, the egress
+#: ledger, metrics, jobs) may carry any project's data: it is decided under the narrowest of
+#: the install's profile and every project's override (`server._harness_scope`).
+NO_PROJECT_DATA = frozenset({
+    ("GET", "/api/graph/neo4j/status"),
+    ("GET", "/api/playbooks"),
+    ("GET", "/api/playbooks/for-module/{module}"),
+    ("GET", "/api/report/template"),
+    ("GET", "/api/roles"),
+    ("GET", "/api/servers"),
+    ("GET", "/api/tools"),
+    ("POST", "/api/session/logout"),
+    ("GET", "/api/{rest:path}"),
+    ("POST", "/api/{rest:path}"),
+    ("PUT", "/api/{rest:path}"),
+    ("PATCH", "/api/{rest:path}"),
+    ("DELETE", "/api/{rest:path}"),
+})
+
 #: `GET .../evidence?view=summary` (what `retrace_mcp` asks for): id, tool, summary, location and
 #: agent, no excerpt. Its least class is "findings"; a summary that carries code or a long list
 #: still classifies higher.

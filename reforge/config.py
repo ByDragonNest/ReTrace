@@ -574,6 +574,9 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
     `role_models` / `role_fallbacks` (ADR 0009): raise `RoleBindingRejected`, and keep the running
     settings, when the binding is out of shape or does not hold under the install's operating
     profile (`role_models.validate`: D1 mixing, D4 fallback family, cloud under local_only).
+    The same check runs when the provider, a model, `local_base_url`, `local_model_hosts` or the
+    deployment profile changes under a binding: the change is refused if the binding would no
+    longer hold.
     """
     global SETTINGS, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, OPENROUTER_KEY_IN_STORE
     if anthropic_api_key is not None:
@@ -632,10 +635,6 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
         # raised, which is exactly how a bad settings change becomes a silent relaxation.
         candidate = _settings_mod.Settings(
             **{**SETTINGS.model_dump(), **update})
-        if role_models is not None or role_fallbacks is not None:
-            errors = candidate.role_binding_problems()
-            if errors:
-                raise RoleBindingRejected(errors)
         if refuse_unusable_endpoint and candidate.operating_profile == "local_only":
             problem = candidate.local_endpoint_problem()
             if problem:
@@ -648,8 +647,27 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
                     f"local_model_hosts: {', '.join(broad)} is a broad or public network, refused "
                     f"on a {candidate.deployment_profile} install. Declare the lab machines "
                     "themselves, or a private range of /16 (IPv6 /48) or narrower.")
+        previous = SETTINGS
         SETTINGS = candidate
+        _export()
+        if _BINDING_INPUTS & set(update) and (candidate.role_models or candidate.role_fallbacks):
+            # The binding is checked as it would run: a new binding, or a new provider, model or
+            # local endpoint under the one in force, can make it mix families (D1) or send a
+            # role off the machine. Checked on the exported configuration, then undone.
+            errors = candidate.role_binding_problems()
+            if errors:
+                SETTINGS = previous
+                _export()
+                raise RoleBindingRejected(errors)
+        return
     _export()
+
+
+#: The settings a model binding's classes depend on: a change of any of them re-checks the
+#: install's binding (`apply_runtime`).
+_BINDING_INPUTS = frozenset({"role_models", "role_fallbacks", "llm_provider", "anthropic_model",
+                             "local_model", "openrouter_model", "local_base_url",
+                             "local_model_hosts", "deployment_profile"})
 
 
 class RoleBindingRejected(ValueError):

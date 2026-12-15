@@ -2480,8 +2480,43 @@ def _int_arg(value: Any, default: int) -> int:
         return default
 
 
+def _shaped_listing(session: Session, name: str, text: str, wrap) -> str:
+    """One of ReTrace's listings (`project_status`, `findings_review`) as the model reading it
+    may receive it: titles and role summaries are a model's words after reading the target, so
+    for a model the profile keeps code from (a cloud model under `hybrid`) code-shaped lines are
+    elided and recorded (`model_gateway.shape_for_lead`, kind "listing"); for any other, as it
+    is. The reader is the agent running now (`session._turn_ctx`: a role's while it runs)."""
+    ctx = getattr(session, "_turn_ctx", None) or {}
+    body, _info = model_gateway.shape_for_lead(
+        text, llm=ctx.get("llm"), provider=str(ctx.get("provider_name") or ""),
+        model=str(ctx.get("model_name") or ""), cfg=config, role=name,
+        project_id=str(getattr(session, "id", "") or ""), wrap=wrap, kind="listing")
+    return body
+
+
 READ_EVIDENCE_LEAD_REFUSAL = ("read_evidence is not a team lead's tool: delegate to the role that "
                               "should read the record, naming its evidence id.")
+
+
+def _evidence_withheld(session, rec: dict[str, Any]) -> str:
+    """Why the model reading now may not have this record, "" when it may: the record came from
+    a tool whose output it is never offered (`model_gateway.withheld_tool`, the same rule as the
+    tool menu), or its stored text is a class the profile keeps from it. Refused up front: a page
+    of it in the history would refuse every later request of the turn."""
+    ctx = getattr(session, "_turn_ctx", None) or {}
+    provider, llm = str(ctx.get("provider_name") or ""), ctx.get("llm")
+    if not provider and llm is None:
+        return ""
+    tool = str(rec.get("tool_name") or rec.get("source") or "")
+    cls = model_gateway.tool_output_class(tool)
+    if cls is None:
+        text, _complete = _stored_output(session, rec)
+        cls = model_gateway.classify_target(str(text or ""), by_size=False)
+    if not model_gateway.withholds(config, provider, cls, llm):
+        return ""
+    return (f"{rec.get('id')} holds {cls.value.replace('_', ' ')}, which the operating profile "
+            "does not let this model receive, so it is not shown. Cite the id; a role on a "
+            "local model can read it.")
 
 
 def read_evidence(session, args: dict[str, Any]) -> tuple:
@@ -2511,6 +2546,9 @@ def read_evidence(session, args: dict[str, Any]) -> tuple:
     why = _team.evidence_allowed(session, rec)
     if why:
         return why, True
+    withheld = _evidence_withheld(session, rec)
+    if withheld:
+        return withheld, True
     grep = args.get("grep")
     grep = "" if grep is None else str(grep)
     if len(grep) > READ_GREP_MAX_CHARS:
@@ -4829,8 +4867,10 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
             route = (await asyncio.to_thread(lead_queue_note, session)).strip()
         except Exception:  # noqa: BLE001 - the status stands without it
             route = ""
-        return {"id": tc.id, "content": (route + "\n" if route else "") + frame_untrusted(
-                    "project_status", status, session=session),
+        body = _shaped_listing(session, "project_status", status,
+                               lambda text: frame_untrusted("project_status", text,
+                                                            session=session))
+        return {"id": tc.id, "content": (route + "\n" if route else "") + body,
                 "is_error": False}
 
     if tc.name == "findings_review":
@@ -4839,8 +4879,10 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         head = (f"{n} finding(s). Engine verdicts are advice; the cited ids are what you can "
                 "check with your tools.\n" if n else "")
         # Titles and locations are written by a model or an analyzer after reading the target.
-        body = frame_untrusted("findings_review", findings_review(session), max_chars=_REVIEW_FRAME,
-                               session=session)
+        body = _shaped_listing(session, "findings_review", findings_review(session),
+                               lambda text: frame_untrusted("findings_review", text,
+                                                            max_chars=_REVIEW_FRAME,
+                                                            session=session))
         await session.emit("tool_result", tool="findings_review", text=f"{n} finding(s) listed",
                            is_error=False, meta=True)
         return {"id": tc.id, "content": head + body, "is_error": False}
@@ -5288,13 +5330,27 @@ def _debuggee_gone(session: Session, server: str) -> bool:
     return server in (getattr(session, "_dyn_block", None) or {}) or _gate.gone(rec.get("reading"))
 
 
-def llm_first_active() -> bool:
-    """True when the model, not the deterministic engine, should create the findings."""
+def llm_first_active(session: Session | None = None) -> bool:
+    """True when the model, not the deterministic engine, should create the findings: under the
+    profile in force for `session` (its project's override, else the install's; the bound
+    session's when none is given), and when the model this project's agent runs on is available
+    (`role_models.resolve`: the `lead` key in team mode, `*` in single)."""
     if str(getattr(config, "FINDING_AUTHORITY", "llm")).lower() != "llm":
         return False
-    if getattr(config, "OPERATING_PROFILE", "") == "offline_deterministic":
+    if session is None:
+        session = model_gateway.bound_session()
+    profile = (model_gateway.profile_for(session, config) if session is not None
+               else model_gateway.active_profile(config))
+    if profile is model_gateway.Profile.OFFLINE_DETERMINISTIC:
         return False
     try:
+        if session is not None:
+            from . import role_models
+            from . import team as _team_mod
+            key = "lead" if _team_mod.effective_mode(session) == "team" else "*"
+            res = role_models.resolve(session, key)
+            if res.get("source") != "install":
+                return bool(get_llm(res["provider"], res["model"]).available)
         return bool(get_llm(None).available)
     except Exception:  # noqa: BLE001
         return False
@@ -5367,7 +5423,8 @@ async def _ensure_static(session: Session) -> None:
     if session.static_stopped:
         await session.emit("note", text=static_analysis.stopped_note(res))
     added = 0
-    llm_first = llm_first_active()
+    with model_gateway.session_scope(session):
+        llm_first = llm_first_active()
     for f in res.get("findings", []):
         # Attach a deterministic evidence object so even offline findings are traceable.
         ev = evidence.make(source="static_analysis", tool_name="static_analysis",
@@ -6038,11 +6095,37 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     # The operator's binding (`role_models`, ADR 0009): the lead runs on the `lead` key's model,
     # a single agent on `*`'s; unbound, on the turn's model as before (the install's, or the one
     # picked for this message). A binding wins over a per-message pick.
+    from . import role_models as _role_models
     from . import team as _team_mod
+    turn_mode = _team_mod.effective_mode(session, agent_mode)
+    agent_word = "lead" if turn_mode == "team" else "agent"
+    mixed = ""
+    try:
+        mixed = _role_models.mixing_problem(session)
+    except Exception as exc:  # noqa: BLE001 - a binding that cannot be checked does not run
+        mixed = f"the model settings could not be checked ({type(exc).__name__})"
+    if mixed:
+        # D1 at run time: the binding was saved under another profile, provider or endpoint.
+        # Nothing is sent; the analyst is told which keys and classes, never a reference.
+        log.warning("[%s] turn refused: the model binding mixes families", session.id)
+        await session.emit("error", text=(
+            "This project's model settings cannot run: " + mixed + ". Fix them in Team & "
+            "models (bind every key to one family, or use the hybrid profile)."))
+        session.busy = False
+        session.turn_request = None
+        await session.emit("done")
+        return
     turn_model = {"llm": llm, "provider_name": provider_name, "model_name": model_name}
     bound = bound_ctx(session, {**turn_model, "turn_model": dict(turn_model)},
-                      "lead" if _team_mod.effective_mode(session, agent_mode) == "team" else "*")
+                      "lead" if turn_mode == "team" else "*")
     llm, provider_name, model_name = bound["llm"], bound["provider_name"], bound["model_name"]
+    if route_provider and (bound.get("binding") or {}).get("source") in ("role", "default") \
+            and (provider_name, model_name) != (turn_model["provider_name"],
+                                                turn_model["model_name"]):
+        # The analyst picked a model for this message; the operator's binding decides.
+        await session.emit("note", text=(
+            f"The model picked for this message is not used: this project's model settings "
+            f"bind the {agent_word} to {provider_name} ({model_name})."))
     if not llm.available:
         log.warning("[%s] no LLM configured", session.id)
         if getattr(session, "leads", None):
@@ -6054,8 +6137,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
             # never replaced by another model.
             problem = getattr(llm, "problem", None)
             text = (f"The {provider_name} model this project's model settings bind the "
-                    f"{'lead' if getattr(session, 'agent_mode', '') == 'team' else 'agent'} to "
-                    "is not available"
+                    f"{agent_word} to is not available"
                     + (f": {problem()}" if callable(problem) else ".")
                     + " Fix it in the model settings, or bind another model.")
         else:

@@ -30,20 +30,39 @@ from typing import Any
 
 log = logging.getLogger("reforge")
 
+# The grammar of a binding, here and nowhere else: settings, the routes, the report and the
+# export import it.
 INHERIT = "inherit"
-#: The keys every binding may use besides the role names of `team.load_roles()`.
+#: The keys every binding may use besides the role names of `team.load_roles()`. Neither may be
+#: a role's own name (`team._parse` refuses a role file named either).
 ROLE_KEYS = ("lead", "*")
 PROVIDERS = ("local", "anthropic", "openrouter")
+#: Providers whose references are always cloud. What a `local:` reference is (loopback, lab or
+#: an undeclared host) is decided by its endpoint (`ref_class`), never by its name.
+CLOUD_PROVIDERS = ("anthropic", "openrouter")
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,120}$")
-_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+#: A role name as a binding key: a lowercase letter, then up to 31 lowercase letters, digits,
+#: `_` or `-`. A role whose name is outside it runs on `*` and cannot be bound on its own.
+KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+#: A reference (contract section 1): `inherit`, or `<provider>:<model>`.
+REF_RE = re.compile(r"^(?:inherit|(?:local|anthropic|openrouter):[A-Za-z0-9._:/@+-]{1,120})$")
+#: What a model name never needs and a URL with credentials has: a scheme, or `user:pass@`.
+#: Refused in a reference and masked wherever one is shown (`show_ref`).
+CREDENTIAL_RE = re.compile(r"://|[^:/@]+:[^@/]*@")
+#: The most keys one binding may hold: `lead`, `*` and the roles.
+MAX_KEYS = 32
+#: The operating profiles, narrowest first.
 PROFILES = ("offline_deterministic", "local_only", "hybrid", "frontier")
+REF_GRAMMAR = ("inherit, local:<model>, anthropic:<model> or openrouter:<model>, the model "
+               "part letters, digits and . _ : / @ + -, at most 120 characters, with no "
+               "scheme (://) and no user:password@")
 
 CLASS_LOCAL, CLASS_LAB, CLASS_CLOUD = "local", "lab", "cloud"
 #: The two families D1 and D4 speak of: own compute (local and lab) and cloud.
 FAMILY_OWN, FAMILY_CLOUD = "local", "cloud"
 
 #: Roles that read code by their job, whatever their servers (D2).
-CODE_READING_ROLES = frozenset({"static", "dynamic", "reconstruct", "validator"})
+CODE_READING_ROLES = ("static", "dynamic", "reconstruct", "validator")
 #: What `warnings` says of a cloud model on a code-reading role under `hybrid` (D2).
 CODE_WARNING = "the role will not see decompiler or disassembly output"
 #: What `warnings` says when two different local models share this machine.
@@ -63,11 +82,38 @@ def parse(ref: str) -> tuple[str, str] | None:
     if text == INHERIT:
         return None
     provider, sep, model = text.partition(":")
-    if not sep or provider not in PROVIDERS or not MODEL_RE.fullmatch(model):
+    if (not sep or provider not in PROVIDERS or not MODEL_RE.fullmatch(model)
+            or CREDENTIAL_RE.search(model)):
         # The text is never quoted back: the grammar admits `user:pass@host`-shaped strings.
-        raise BadReference("not a model reference (inherit, local:<model>, anthropic:<model> "
-                           "or openrouter:<model>)")
+        raise BadReference(f"not a model reference ({REF_GRAMMAR})")
     return provider, model
+
+
+def is_ref(ref: Any) -> bool:
+    """Whether `ref` is a reference exactly as written (no surrounding space)."""
+    try:
+        parse(ref)
+    except BadReference:
+        return False
+    return True
+
+
+def is_key(key: Any) -> bool:
+    """Whether `key` is a binding key exactly as written: `lead`, `*` or a role name."""
+    return isinstance(key, str) and (key in ROLE_KEYS or bool(KEY_RE.match(key)))
+
+
+def show_ref(ref: Any) -> str:
+    """A reference as a screen, the report or the export prints it: "" for anything that is not
+    one, and a scheme or a `user:password@` part masked (a value stored before they were
+    refused)."""
+    text = str(ref or "").strip()
+    if not REF_RE.match(text):
+        return ""
+    provider, _sep, model = text.partition(":")
+    if model and CREDENTIAL_RE.search(model):
+        return f"{provider}:[credentials masked]"
+    return text
 
 
 def _show(ref: Any) -> str:
@@ -337,7 +383,7 @@ def _check_maps(bindings: Any, fallbacks: Any, errors: list[str]) -> tuple[dict,
             continue
         clean: dict[str, str] = {}
         for k, v in value.items():
-            if not isinstance(k, str) or (k.strip() != "*" and not _KEY_RE.match(k.strip())):
+            if not isinstance(k, str) or not is_key(k.strip()):
                 errors.append(f"{label}: a key is not a role name (lead, * or a role name)")
                 continue
             if not isinstance(v, str):
@@ -399,6 +445,43 @@ def _where(provider: str, cfg) -> str:
     return ep.destination
 
 
+def _mixing(rows: list[dict[str, Any]], prof: str) -> str:
+    """D1: outside `hybrid`, the message naming the keys of each family and their classes when
+    the rows mix own compute and cloud; "" when they do not. Never a reference."""
+    if prof == "hybrid":
+        return ""
+    fams: dict[str, list[str]] = {}
+    for row in rows:
+        if row["provider"] != "none":
+            fams.setdefault(family(row["class"]), []).append(f"{row['key']} ({row['class']})")
+        fb = row["fallback"]
+        if fb and fb["provider"] != "none":
+            fams.setdefault(family(fb["class"]), []).append(
+                f"fallback of {row['key']} ({fb['class']})")
+    if len(fams) < 2:
+        return ""
+    own = ", ".join(fams.get(FAMILY_OWN, [])[:6])
+    cloud = ", ".join(fams.get(FAMILY_CLOUD, [])[:6])
+    return (f"under {prof} a run is all local or all cloud, never mixed: "
+            f"local: {own}; cloud: {cloud}")
+
+
+def mixing_problem(session, cfg=None) -> str:
+    """D1 at run time: the message when the binding in force for `session` (`effective`) mixes
+    own compute and cloud outside `hybrid`, "" when it does not. A turn is refused on it: the
+    install's binding may have been saved under another profile, endpoint or provider."""
+    cfg = _cfg(cfg)
+    eff = effective(session, cfg)
+    errors: list[str] = []
+    bindings, fallbacks = _check_maps(eff["role_models"], eff["role_fallbacks"], errors)
+    bindings = _refs_parse("role_models", bindings, [])
+    fallbacks = _refs_parse("role_fallbacks", fallbacks, [])
+    if not bindings and not fallbacks:
+        return ""
+    rows = _effective_rows(bindings, fallbacks, _roles(), cfg)
+    return _mixing(rows, str(eff["profile"]))
+
+
 def validate(bindings: dict, fallbacks: dict, profile: str, cfg=None) -> list[str]:
     """Why this binding may not be saved under `profile`; [] when it may.
 
@@ -438,20 +521,9 @@ def validate(bindings: dict, fallbacks: dict, profile: str, cfg=None) -> list[st
                                   f"{prof} sends nothing off this machine")
 
     rows = _effective_rows(bindings, fallbacks, roles, cfg)
-    if prof != "hybrid":
-        fams: dict[str, list[str]] = {}
-        for row in rows:
-            if row["provider"] != "none":
-                fams.setdefault(family(row["class"]), []).append(f"{row['key']} ({row['class']})")
-            fb = row["fallback"]
-            if fb and fb["provider"] != "none":
-                fams.setdefault(family(fb["class"]), []).append(
-                    f"fallback of {row['key']} ({fb['class']})")
-        if len(fams) > 1:
-            own = ", ".join(fams.get(FAMILY_OWN, [])[:6])
-            cloud = ", ".join(fams.get(FAMILY_CLOUD, [])[:6])
-            errors.append(f"under {prof} a run is all local or all cloud, never mixed: "
-                          f"local: {own}; cloud: {cloud}")
+    mixed = _mixing(rows, prof)
+    if mixed:
+        errors.append(mixed)
     for row in rows:
         fb = row["fallback"]
         if fb and fb["provider"] != "none" and row["provider"] != "none" \
