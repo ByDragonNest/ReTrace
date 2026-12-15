@@ -868,6 +868,7 @@ const READY_KIND = {
   capped: "Status lowered", no_confirmed: "Nothing confirmed",
   coverage_limit: "Coverage limit", scope_limit: "Scope limit", truncated: "Truncated output",
   hardening: "Hardening", runtime_pending: "Runtime check pending",
+  model_settled: "Settled by the AI model only",
 };
 /* Blocking reasons in the order the headline names them. */
 const READY_BLOCK_ORDER = ["not_examined", "runtime_pending", "contested", "dispute", "unjudged", "no_evidence", "no_location"];

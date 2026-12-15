@@ -977,26 +977,19 @@ def test_a_static_project_has_no_runtime_tool(monkeypatch):
     assert readiness.runtime_tools(s) == []
 
 
-def test_runtime_tools_read_the_latest_run_and_the_enabled_catalogue(monkeypatch, tmp_path):
+def test_runtime_tools_read_only_the_latest_runs_connected_servers(monkeypatch, tmp_path):
     s = _report_session()
     state = tmp_path / "servers_state.json"
-    state.write_text(json.dumps({"frida": False, "fuzz": False, "x64dbg": False}))
+    state.write_text(json.dumps({"fuzz": True, "frida": True, "x64dbg": True}))
     monkeypatch.setattr(config, "SERVERS_STATE_FILE", state)
     monkeypatch.setattr(config, "load_server_config",
-                        lambda: {"frida": {}, "fuzz": {}, "x64dbg": {"platforms": ["windows"]},
-                                 "ghidra": {}})
-    assert readiness.runtime_tools(s) == [], "configured but disabled in the Servers panel"
+                        lambda: {"frida": {}, "fuzz": {}, "x64dbg": {}, "ghidra": {}})
+    assert readiness.runtime_tools(s) == [], "configured and enabled is not connected"
     s.agent_runs = [{"servers": [{"server": "frida", "state": "connected"}]},
                     {"servers": [{"server": "x64dbg", "state": "connected"},
                                  {"server": "fuzz", "state": "offline"},
                                  {"server": "ghidra", "state": "connected"}]}]
     assert readiness.runtime_tools(s) == ["x64dbg"], "the latest run only, runtime servers only"
-    state.write_text(json.dumps({"fuzz": True}))
-    s.agent_runs = []
-    assert readiness.runtime_tools(s) == ["frida", "fuzz"], \
-        "enabled by default on this platform, or by the operator"
-    monkeypatch.setattr(config, "load_server_config", lambda: 1 / 0)
-    assert readiness.runtime_tools(s) == [], "an unreadable catalogue configures nothing"
 
 
 def test_a_blocked_or_lower_entry_does_not_block(monkeypatch, runtime_tool):

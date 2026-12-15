@@ -105,7 +105,6 @@ findings) on every call the workflow judges, for a view that does not depend on 
 """
 from __future__ import annotations
 
-import json
 import threading
 from collections import OrderedDict
 from typing import Any
@@ -457,10 +456,10 @@ def runtime_pending(ledger: Any) -> list[dict[str, Any]] | None:
 
 
 def runtime_tools(session) -> list[str]:
-    """The runtime servers available to this project, sorted: none for a static project; else
-    those connected in its latest single-agent run, and those this ReTrace has configured and
-    enabled (the catalogue and the Servers panel, as the server starts them). Never raises: a
-    catalogue or state file that cannot be read adds nothing."""
+    """The runtime servers this project actually had: none for a static project; else those
+    connected in its latest single-agent run. A server that is only configured does not count
+    (lead decision, batch 22): the default catalogue ships frida and fuzz everywhere, and a
+    configured-but-never-connected tool would make every fresh project undeliverable."""
     from . import execution
     if execution.normalise_mode(getattr(session, "mode", "auto")) == execution.STATIC_MODE:
         return []
@@ -472,19 +471,6 @@ def runtime_tools(session) -> list[str]:
                 name = str(row.get("server") or "").lower()
                 if name in RUNTIME_SERVERS:
                     names.add(name)
-    try:
-        from . import config
-        from .mcp_host import platform_supported
-        catalogue = config.load_server_config()
-        state: dict[str, Any] = {}
-        if config.SERVERS_STATE_FILE.is_file():
-            loaded = json.loads(config.SERVERS_STATE_FILE.read_text(encoding="utf-8"))
-            state = loaded if isinstance(loaded, dict) else {}
-        for name, spec in catalogue.items():
-            if name in RUNTIME_SERVERS and state.get(name, platform_supported(spec)):
-                names.add(name)
-    except Exception:  # noqa: BLE001 - an unreadable catalogue configures nothing
-        pass
     return sorted(names)
 
 
