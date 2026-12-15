@@ -191,6 +191,57 @@ def _default_path_for(session: Any, qualified: str) -> str:
     return target
 
 
+#: Said before the tool's answer when ReTrace put a real path in place of a placeholder or of a
+#: missing file to start (batch 21). Names no file: the model may be off the analyst's compute.
+PLACEHOLDER_NOTE = ("(ReTrace put the project's file in place of the placeholder or the missing "
+                    "file to start: the target's run copy under its original name, or the "
+                    "target.)\n")
+
+
+async def fill_placeholders(session: Any, qualified: str, args: dict[str, Any],
+                            schema: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+    """(arguments, whether a path was put in). An argument (or a list item) that is exactly
+    `<project target>` or `<run copy>` (`llm_context.TARGET_PLACEHOLDER`, `RUN_PLACEHOLDER`) gets
+    the real path: what a model off the analyst's compute is shown instead of one. The file a
+    call starts (its manifest's `run_file_arg`, frida's `target`, fuzz triage's `binary`, not an
+    attach), when missing or a placeholder, is the run copy under the original name, else the
+    target: a program that reads its own name runs as it would for the client. A missing one is
+    filled only where the tool's `schema` takes it, and never in a static project (the gate
+    refuses the run there, and says why)."""
+    target = str(getattr(session, "target_path", "") or "")
+    if not target or not isinstance(args, dict):
+        return args, False
+    holders = (llm_context.TARGET_PLACEHOLDER, llm_context.RUN_PLACEHOLDER)
+    spec = _run_spec(qualified)
+    run_arg = spec["arg"] if spec["arg"] and not attaches(qualified, args) else ""
+    props = (schema or {}).get("properties") if isinstance(schema, dict) else None
+    if run_arg and run_arg not in args and (
+            (isinstance(props, dict) and run_arg not in props)
+            or execution.normalise_mode(getattr(session, "mode", None))
+            == execution.STATIC_MODE):
+        run_arg = ""
+    value = args.get(run_arg) if run_arg else None
+    starts = bool(run_arg) and (value is None or (isinstance(value, str)
+                                                  and value.strip() in ("",) + holders))
+
+    def named(v: Any) -> bool:
+        return isinstance(v, str) and v.strip() in holders
+    if not starts and not any(named(v) or (isinstance(v, list) and any(map(named, v)))
+                              for v in args.values()):
+        return args, False
+    run = await ensure_run_target(session) or target
+
+    def real(v: Any) -> Any:
+        if not named(v):
+            return v
+        return run if v.strip() == llm_context.RUN_PLACEHOLDER else target
+    out = {k: ([real(x) for x in v] if isinstance(v, list) else real(v)) for k, v in args.items()}
+    if starts:
+        out[run_arg] = run
+    log.info("[%s] project path put in for %s", session.id, qualified)
+    return out, True
+
+
 def _fill_default_path(args: dict[str, Any], schema: dict[str, Any],
                        default_path: str) -> tuple[dict[str, Any], bool]:
     """(arguments, whether `path` was filled in): `default_path` goes in only when the tool's
@@ -630,6 +681,14 @@ def settlement_tools(session: Session, tools: list[dict[str, Any]]) -> list[dict
             if n in names or not lead and n in spec]
 
 
+def drop_settlement(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`messages` without ReTrace's settlement instructions: a thread that goes on after one (a
+    resumed role, the next turn) is not at its last step."""
+    texts = (SETTLE_STEP_TEXT, SETTLE_TIME_TEXT)
+    return [m for m in messages
+            if not (isinstance(m, dict) and m.get("role") == "user" and m.get("content") in texts)]
+
+
 def settlement_text(kind: str) -> str:
     """ReTrace's instruction for the settlement step (fixed text)."""
     return SETTLE_TIME_TEXT if kind == "time" else SETTLE_STEP_TEXT
@@ -786,6 +845,36 @@ def dynamic_intent(session: Session) -> bool:
     return any(q.partition("__")[0] in _DEBUGGER_SERVERS
                and not _tr.ALWAYS_ON_RE.match(q.partition("__")[2])
                for q in getattr(session, "loaded_tools", ()) or ())
+
+
+def _model_local(llm, provider: str) -> bool:
+    """The gateway's own answer: a `local` provider at a loopback or declared lab endpoint."""
+    try:
+        return bool(model_gateway.is_own_compute(llm, provider, config))
+    except Exception:  # noqa: BLE001 - unknown is not local
+        return False
+
+
+#: Servers whose first call makes the run copy (`ensure_run_target`): they run the target.
+_RUN_COPY_SERVERS = ("x64dbg", "frida")
+
+
+async def ensure_run_target(session: Session) -> str:
+    """The run copy of the target (`artifacts.run_copy`), made once per turn when the run turns
+    to the debugger or Frida (`dynamic_intent`, or their first call): `session.run_target`, ""
+    when there is none. Never in a static project, which never runs the target."""
+    if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
+        return ""
+    if getattr(session, "_run_target_checked", False):
+        return str(getattr(session, "run_target", "") or "")
+    session._run_target_checked = True
+    from . import artifacts as _artifacts
+    try:
+        session.run_target = await asyncio.to_thread(_artifacts.run_copy, session)
+    except Exception as exc:  # noqa: BLE001 - the target's own path still serves
+        log.warning("[%s] run copy not made (%s)", session.id, type(exc).__name__)
+        session.run_target = ""
+    return session.run_target
 
 
 def _pins(session: Session, candidates) -> list[str]:
@@ -3107,6 +3196,10 @@ def host_call_meta(session: Any, qualified: str, args: dict[str, Any],
     target = str(getattr(session, "target_path", "") or "")
     if target:
         record["target"] = os.path.realpath(target)
+    run_target = str(getattr(session, "run_target", "") or "")
+    if run_target:
+        # The run copy under the original name (batch 21), the other file this project may run.
+        record["run_target"] = os.path.realpath(run_target)
     path, _why = run_file(session, qualified, args)
     if path:
         approved = approved or {}
@@ -3651,7 +3744,10 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # Evidence object (Phase 1.2): successful tool output becomes a traceable, ID'd record;
     # the full raw output is stored outside the prompt and referenced.
     eid = None
-    seen = _seen_output(session, qualified, args, out_text) if not is_err else None
+    # Only a read can be "the same as before": a run, a write or a debugger step that prints
+    # "ok" twice did something both times (fix round: a second DebugRun was refused as a copy).
+    seen = (_seen_output(session, qualified, args, out_text)
+            if not is_err and rclass in _READ_CLASSES else None)
     if seen:
         # The same call (paging and timeouts aside) answered exactly this before: the model is
         # pointed at that record instead of being shown it again, and nothing new is stored
@@ -3698,9 +3794,14 @@ DUPLICATE_OUTPUT = ("Same output as {eid}, which you already have: this call add
                     "Cite {eid}; read_evidence reads it again. Do not repeat the call.\n")
 
 
-def _output_key(qualified: str, args: Any, out_text: str) -> tuple[str, str, str]:
+def _output_key(session: Session, qualified: str, args: Any,
+                out_text: str) -> tuple[str, str, int, str]:
+    """A read's identity: the tool, its arguments less paging, how many calls have changed the
+    server since (a read after a run observes again, even when it sees the same), the output."""
     import hashlib
-    return (qualified, call_signature(qualified, without_paging(args)),
+    changes = int((getattr(session, "_server_changes", None) or {}).get(
+        qualified.partition("__")[0], 0))
+    return (qualified, call_signature(qualified, without_paging(args)), changes,
             hashlib.sha256(out_text.encode("utf-8", "surrogatepass")).hexdigest())
 
 
@@ -3710,7 +3811,7 @@ def _seen_output(session: Session, qualified: str, args: Any, out_text: str) -> 
     if not out_text.strip():
         return None
     eid = (getattr(session, "_seen_outputs", None) or {}).get(
-        _output_key(qualified, args, out_text))
+        _output_key(session, qualified, args, out_text))
     if eid and any(str(e.get("id")) == eid for e in getattr(session, "evidence", None) or []):
         return eid
     return None
@@ -3723,7 +3824,7 @@ def _remember_output(session: Session, qualified: str, args: Any, out_text: str,
     store = getattr(session, "_seen_outputs", None)
     if not isinstance(store, dict):
         store = session._seen_outputs = {}
-    store.setdefault(_output_key(qualified, args, out_text), eid)
+    store.setdefault(_output_key(session, qualified, args, out_text), eid)
 
 
 # ---- Pause for the operator: wait_for_reload (W2-12) ------------------------------------------
@@ -3745,17 +3846,50 @@ def reload_kind(args: dict[str, Any]) -> str:
 
 
 def _note_debugger_reading(session: Session, host, qualified: str, res: dict[str, Any]) -> None:
-    """Remember what the model's own state or exit-wait call answered, until the next call to
-    that debugger: `probe_debuggee` reads it when ReTrace may not ask the debugger itself (a read
-    needs approval in this safety mode). Only the verdict is kept, never the output."""
+    """Remember what a model's call on the debugger said about the debuggee, until the next call
+    to that debugger: `probe_debuggee` reads it when ReTrace may not ask the debugger itself (a
+    read needs approval in this safety mode), and the target-state gate keeps it as its reading
+    (`_note_state_reading`). Only the verdict is kept, never the output.
+
+    A reading is the state tool's answer; an exit-wait or WaitForBreak answer (or a server's
+    refusal, "... (debuggee state: X)") that says the debuggee is gone; and a WaitForBreak reply
+    whose `debuggee` block shows it alive. Any other call on the debugger makes the last one
+    stale."""
     from . import dbg_state
     from . import tool_registry as _tr
     state_tool = _tr.state_tool_in(getattr(host, "tools", None) or {})
     if not state_tool:
         return
-    if qualified in _tr.debugger_reading_tools(state_tool):
-        session._dbg_reading = dbg_state.read_state_tool(res, qualified.partition("__")[2])
-    elif qualified.partition("__")[0] == state_tool.partition("__")[0]:
+    server, _sep, bare = qualified.partition("__")
+    if server != state_tool.partition("__")[0]:
+        return
+    res = res if isinstance(res, dict) else {}
+    waits = qualified in _tr.debugger_reading_tools(state_tool) or bare in _gate.WAIT_READERS
+    target = None
+    if res.get("is_error"):
+        target = _gate.state_from_refusal(res.get("text"))
+    elif waits:
+        target = _gate.read_target(res)
+    if qualified == state_tool and not res.get("is_error"):
+        _note_state_reading(session, state_tool, res, target)
+    elif target is not None and _gate.gone(target):
+        _note_state_reading(session, state_tool, res, target)
+    verdict = (dbg_state.read_state_tool(res, bare)
+               if qualified == state_tool or bare == "x64dbg_wait_for_exit" else None)
+    if (target is not None and _gate.gone(target)
+            and (verdict or {}).get("state") != dbg_state.TERMINATED):
+        who = bare if bare in _gate.WAIT_READERS or qualified == state_tool else "the debugger"
+        session._dbg_reading = {"state": dbg_state.TERMINATED, "debugger_state": target["state"],
+                                "alive": False,
+                                "reason": _GONE_REASON[target["state"]].replace(
+                                    "the debugger", who, 1)}
+    elif verdict is not None:
+        session._dbg_reading = verdict
+    elif bare == "WaitForBreak" and target is not None and target.get("alive"):
+        session._dbg_reading = {"state": dbg_state.RUNNING, "debugger_state": target["state"],
+                                "alive": True, "reason": "WaitForBreak reports the debuggee "
+                                                         f"{target['state']}"}
+    else:
         session._dbg_reading = None          # the debugger did something since: read it again
 
 
@@ -3792,8 +3926,8 @@ async def probe_debuggee(session: Session, host, registry) -> dict[str, Any]:
         checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
         if checked["executed"]:
             verdict = dbg_state.read_state_tool(checked["raw"])
-            # The batch-21 contract's own words: `no_debuggee` and `terminated` are an exit as
-            # much as `terminated_confirmed` was; the reading also feeds the target-state gate.
+            # The batch-21 contract: `no_debuggee` (and `terminated`, from the wait tools) is an
+            # exit; the reading also feeds the target-state gate.
             target = _note_state_reading(session, state_tool, checked["raw"])
             if _gate.gone(target) and verdict.get("state") != dbg_state.TERMINATED:
                 verdict = {"state": dbg_state.TERMINATED, "reason": _GONE_REASON[target["state"]]}
@@ -3813,8 +3947,8 @@ async def probe_debuggee(session: Session, host, registry) -> dict[str, Any]:
 
 
 #: wait_for_reload's reason for the batch-21 exit states (fixed text).
-_GONE_REASON = {"no_debuggee": "x64dbg_state reports no debuggee loaded",
-                "terminated": "x64dbg_state reports the debuggee has terminated"}
+_GONE_REASON = {"no_debuggee": "the debugger reports no debuggee loaded",
+                "terminated": "the debugger reports the debuggee has terminated"}
 
 
 # ---- The target-state gate (batch 21) ---------------------------------------------------------
@@ -3837,6 +3971,7 @@ def begin_run(session: Session) -> None:
     session._dup_sigs = set()
     session._dup_counts = {}
     session._server_changes = {}
+    session._seen_outputs = {}          # keyed on the server changes counted from zero above
     reset_target_gate(session)
 
 
@@ -3870,24 +4005,48 @@ def project_sha256(session: Session) -> str:
     return sha
 
 
-def _note_state_reading(session: Session, state_tool: str, raw: Any) -> dict[str, Any]:
+def _note_state_reading(session: Session, state_tool: str, raw: Any,
+                        reading: dict[str, Any] | None = None) -> dict[str, Any]:
     """Keep what an `x64dbg_state` answer (the host's probe or the model's own call) says, as the
     gate's reading for the current debugger epoch. A live debuggee that is the project's target
     reopens the debugger's dynamic tools and forgets the calls that failed for good there (the
     server's state changed); a reading that would be refused pauses them."""
     server = state_tool.partition("__")[0]
-    reading = _gate.read_target(raw)
-    verdict, key = _gate.decide(reading, project_sha256(session))
+    reading = reading if reading is not None else _gate.read_target(raw)
+    verdict, key = _gate.decide(reading, project_sha256(session), project_is_library(session))
     epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
     _gate_store(session, "_target_reading")[server] = {
         "reading": reading, "verdict": verdict, "key": key, "epoch": epoch, "warned": False}
     blocks = _gate_store(session, "_dyn_block")
     if verdict == _gate.REFUSE:
-        blocks[server] = key
+        if key in _gate.BLOCKING:
+            blocks[server] = key
+        # `unknown` refuses the call at hand only: the next gated call asks again.
     elif server in blocks:
         del blocks[server]
         _repeat.forget_server(session, server)
     return reading
+
+
+def project_is_library(session: Session) -> bool:
+    """Whether the project's target is a library a host process loads (`artifacts.is_library`),
+    read once per target file."""
+    target = str(getattr(session, "target_path", "") or "")
+    if not target:
+        return False
+    cached = getattr(session, "_library_cache", None)
+    if isinstance(cached, tuple) and cached[0] == target:
+        return cached[1]
+    from . import artifacts
+    try:
+        from .engine import grounding as _grounding
+        img = _grounding.image_map(target, str(getattr(session, "id", "") or ""))
+        lib = (bool(img.library or _grounding.macho_library(target)) if img is not None
+               else artifacts.is_library(target, getattr(session, "target_name", "") or ""))
+    except Exception:  # noqa: BLE001 - the header read alone decides
+        lib = artifacts.is_library(target, getattr(session, "target_name", "") or "")
+    session._library_cache = (target, lib)
+    return lib
 
 
 def _target_gate_applies(session: Session, host, registry, qualified: str) -> str:
@@ -3913,22 +4072,25 @@ def _tool_risk(host, registry, qualified: str) -> str:
         return rclass
 
 
-async def _target_gate(session: Session, host, registry, qualified: str) -> tuple[str, str]:
-    """(refusal, warning) before a gated debugger call (`debuggee_gate`): ("", "") to run it,
-    ("", warning) to run it with ReTrace's warning before the result, (refusal, "") to refuse.
+async def _target_gate(session: Session, host, registry,
+                       qualified: str) -> tuple[str, str, bool]:
+    """(refusal, warning, blocking) before a gated debugger call (`debuggee_gate`): ("", "", _)
+    to run it, ("", warning, _) to run it with ReTrace's warning before the result, (refusal, "",
+    blocking) to refuse; `blocking` when the refusal pauses the debugger's gated tools.
 
     The reading must be one taken in this turn after the debugger last ran; without one, ReTrace
     takes it (`x64dbg_state` is a read, called as a probe: no approval, no evidence). A refusal
-    pauses the debugger's gated calls until a reading shows the target alive."""
+    for no debuggee, an ended one or another file pauses the debugger's gated calls until a
+    reading shows the target alive; an `unknown` state refuses this call only."""
     from . import team as _team
     state_tool = _target_gate_applies(session, host, registry, qualified)
     if not state_tool or not _team.tool_allowed(session, state_tool):
-        return "", ""
+        return "", "", False
     server = state_tool.partition("__")[0]
     blocked = _gate_store(session, "_dyn_block").get(server)
     if blocked:
         return (_gate.BLOCKED.format(why=_gate.WHY.get(blocked, _gate.WHY["unknown"]))
-                + _target_block(session)), ""
+                + _target_block(session)), "", True
     epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
     rec = _gate_store(session, "_target_reading").get(server)
     if not rec or rec.get("epoch") != epoch:
@@ -3951,12 +4113,15 @@ async def _target_gate(session: Session, host, registry, qualified: str) -> tupl
     verdict, key = rec.get("verdict"), rec.get("key", "")
     if verdict == _gate.REFUSE:
         log.info("[%s] ✋ %s refused at the target-state gate (%s)", session.id, qualified, key)
-        return (_gate.REFUSAL.format(why=_gate.WHY.get(key, _gate.WHY["unknown"]))
-                + _target_block(session)), ""
+        why = _gate.WHY.get(key, _gate.WHY["unknown"])
+        if key not in _gate.BLOCKING:
+            _gate_store(session, "_target_reading").pop(server, None)   # ask again next time
+            return _gate.UNKNOWN_REFUSAL.format(why=why), "", False
+        return _gate.REFUSAL.format(why=why) + _target_block(session), "", True
     if verdict == _gate.WARN and not rec.get("warned"):
         rec["warned"] = True
-        return "", _gate.WARNINGS.get(key, "")
-    return "", ""
+        return "", _gate.WARNINGS.get(key, ""), False
+    return "", "", False
 
 
 def _target_block(session: Session) -> str:
@@ -3970,16 +4135,13 @@ def _target_block(session: Session) -> str:
 def _note_debugger_call(session: Session, host, registry, qualified: str,
                         out: dict[str, Any]) -> None:
     """After a call on the debugger: a run makes the last reading stale (the next gated call reads
-    the state again); the model's own `x64dbg_state` answer is a reading."""
+    the state again). What a call said about the debuggee is noted with its result
+    (`_note_debugger_reading`)."""
     from . import tool_registry as _tr
     state_tool = _tr.state_tool_in((getattr(host, "tools", None) if host is not None else None)
                                    or {})
-    if not state_tool or not out.get("executed"):
-        return
-    if qualified == state_tool:
-        if isinstance(out.get("raw"), dict):
-            _note_state_reading(session, qualified, out["raw"])
-        return
+    if not state_tool or not out.get("executed") or qualified == state_tool:
+        return                   # readings are noted with the result (`_note_debugger_reading`)
     server, _sep, bare = qualified.partition("__")
     if server != state_tool.partition("__")[0]:
         return
@@ -4042,8 +4204,8 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
                     session.note_tools([check["tool"]])     # in the next step's list
                 refusal = (f"Not paused yet: the exit is not confirmed ({check['reason']}). A "
                            "timeout, missed breakpoint or empty read is not an exit. Call "
-                           "x64dbg_state: running or paused means continue; "
-                           "terminated_confirmed means call wait_for_reload again. If the "
+                           "x64dbg_state: running or paused means continue; no_debuggee, or "
+                           "terminated from the wait tools, means call wait_for_reload again. If the "
                            "debugger does not answer, call wait_for_reload again and say so. If "
                            "the operator must act instead, use kind=operator_action.")
         if refusal:
@@ -4520,6 +4682,7 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
 
     qualified = registry.qualified_for(tc.name) if registry is not None else tc.name
     defaulted = False
+    schema: dict[str, Any] | None = None
     try:
         schema = registry.spec(qualified).get("input_schema", {})
         fixed = _remap_args(args, schema)
@@ -4535,9 +4698,12 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
                      qualified)
     except (KeyError, AttributeError):
         pass
-    refusal, warning = await _target_gate(session, host, registry, qualified)
+    if qualified.partition("__")[0] in _RUN_COPY_SERVERS:
+        await ensure_run_target(session)          # the first debugger or Frida call makes it
+    args, placed = await fill_placeholders(session, qualified, args, schema)
+    refusal, warning, blocking = await _target_gate(session, host, registry, qualified)
     if refusal:
-        out = _refused(refusal, target_gate=True)
+        out = _refused(refusal, target_gate=blocking)
         session.log_tool(qualified, args, refusal, True, None, refused="target_state")
         await session.emit("tool_result", tool=qualified, is_error=True, text=refusal)
     else:
@@ -4552,6 +4718,8 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         content = warning + content
     if defaulted and out.get("executed", True):
         content = PATH_DEFAULT_NOTE + content
+    if placed and out.get("executed", True):
+        content = PLACEHOLDER_NOTE + content
     return {"id": tc.id, "content": content, "is_error": out["is_error"],
             "cut": out.get("cut", False)}
 
@@ -4929,6 +5097,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         # The repeat counts are the run's, the lead's and every role's together (batch 21): a
         # role delegated again must not get a fresh allowance for the same calls.
         begin_run(session)
+        session.messages[:] = drop_settlement(session.messages)   # an earlier turn's last step
         session._time_settled = False       # the time limit's settlement step has run
         session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
         session._exec_denials = 0           # denied runs of the target, lead and roles together
@@ -4944,6 +5113,8 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         # The end of that time is kept for the settlement step (`_settlement_due`).
         session._settle_grace = min(SETTLE_GRACE_S, minutes * 60 * SETTLE_GRACE_SHARE)
     for step in _steps(max_steps):
+        if not getattr(session, "_run_target_checked", True) and dynamic_intent(session):
+            await ensure_run_target(session)      # the run turned to the debugger
         if getattr(session, "_budget_refusal", None) is not None:
             break                           # a role hit the ceiling: the analyst was told
         if _time_up(session) or getattr(session, "_time_settled", False):
@@ -4956,6 +5127,9 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             await session.emit("assistant_end")
             break
         t_step = time.perf_counter()
+        # Whether this model runs on the analyst's own compute (loopback or a declared lab
+        # host): only then does it see the target's paths and original name (batch 21).
+        session._model_local = _model_local(llm, provider_name)
         # The model's real budget (W2-8): what the local server serves, or the configured cloud
         # context. It sizes this step's view and the cap on each tool result.
         budget = llm_context.budget_for(provider_name, llm, session=session)
@@ -5222,15 +5396,10 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     plan = _intent.for_mode(mode)
     session.mode_tools = resolve_mode_tools(registry, mode, session=session)
     session.debugger_pins = resolve_debugger_pins(registry, session=session)
-    # The target under its original name, for the debugger and Frida (batch 21); never made
-    # for a static project, which never runs the target.
+    # The target under its original name, for the debugger and Frida (batch 21): made when the
+    # run turns to them (`ensure_run_target`), never for a static project.
     session.run_target = ""
-    if execution.normalise_mode(mode) != execution.STATIC_MODE:
-        from . import artifacts as _artifacts
-        try:
-            session.run_target = await asyncio.to_thread(_artifacts.run_copy, session)
-        except Exception as exc:  # noqa: BLE001 - the target's own path still serves
-            log.warning("[%s] run copy not made (%s)", session.id, type(exc).__name__)
+    session._run_target_checked = False
     session.last_search = []
 
     cost_aware = getattr(config, "COST_AWARE_TOOL_LOADING", True)
@@ -5240,6 +5409,8 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         det = {"intent": plan["intent"], "queries": plan["queries"], "reason": plan["reason"]}
     # The operator asked for the debugger in this turn: its core stays in a capped list.
     session._dynamic_intent = det["intent"] == _intent.DYNAMIC_ANALYSIS
+    if dynamic_intent(session):
+        await ensure_run_target(session)
     ordered: list[str] = []
     if not cost_aware and first_turn:
         # Legacy behaviour, opt-in: load the broad PRELOAD_QUERIES set.

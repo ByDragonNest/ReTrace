@@ -253,8 +253,12 @@ def project_status(session) -> str:
     lines: list[str] = []
     prof = getattr(session, "target_profile", None) or {}
     if prof:
-        lines.append(f"Target: {prof.get('file') or session.target_path} "
-                     f"({prof.get('format', '?')} {prof.get('arch', '?')})")
+        # A model off the analyst's own compute gets no file name (a target set by path keeps
+        # its original one): `target_path_lines` gives it the placeholder (batch 21).
+        shown = (prof.get('file') or session.target_path
+                 if getattr(session, "_model_local", False)
+                 else agent.llm_context.TARGET_PLACEHOLDER)
+        lines.append(f"Target: {shown} ({prof.get('format', '?')} {prof.get('arch', '?')})")
     # Absolute paths (batch 21): a tool that runs or attaches to the target needs the file, not
     # its name; the run copy carries the program's original name (`artifacts.run_copy`).
     lines.extend(agent.llm_context.target_path_lines(session))
@@ -378,7 +382,10 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     # the function a static role's decompile missed).
     saved_failures = dict(getattr(session, "_call_failures", {}) or {})
     # A thread saved by an older version could start with a result whose call was cut away.
-    thread = (agent.llm_context.paired(list(session.role_threads.get(role_name, [])))[0]
+    # The settlement instruction of an earlier delegation ("your last step") is not true of a
+    # resumed one (batch 21).
+    thread = (agent.drop_settlement(
+        agent.llm_context.paired(list(session.role_threads.get(role_name, [])))[0])
               if resume else [])
     original, chain = _paused_task(session, role_name) if resume else (None, False)
     fresh_head = ""

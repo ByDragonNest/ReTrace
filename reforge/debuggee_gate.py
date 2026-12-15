@@ -22,8 +22,10 @@ import json
 import re
 from typing import Any
 
-#: `x64dbg_state`'s `state` values (the server contract of batch 21), and the older names the
-#: same server used before it (`terminated_confirmed`; `timeout` was never an exit).
+#: The `state` values of the server contract of batch 21: `x64dbg_state` answers paused, running,
+#: no_debuggee or unknown; `terminated` comes only from the wait tools (`WaitForBreak`,
+#: `x64dbg_wait_for_exit`), and `x64dbg_wait_for_exit` also answers `timeout` (never an exit).
+#: The older name the same server used for an exit (`terminated_confirmed`) is mapped.
 STATES = ("paused", "running", "no_debuggee", "terminated", "unknown")
 ALIVE = ("paused", "running")
 _LEGACY = {"terminated_confirmed": "terminated", "timeout": "unknown"}
@@ -43,6 +45,11 @@ DEBUGGEE_READS = frozenset({
 #: Calls after which an earlier state reading is stale: everything that runs the debuggee, and
 #: the two controls the manifest classes as reads although they change the process's state.
 STATE_CHANGERS = frozenset({"DebugStop", "DebugPause"})
+#: The wait tools: an answer of theirs that says the debuggee is gone is a reading too.
+WAIT_READERS = frozenset({"WaitForBreak", "x64dbg_wait_for_exit"})
+#: Refusals that pause the debugger's gated tools until a reading shows the target alive. An
+#: `unknown` state refuses only the call at hand: the next gated call asks the debugger again.
+BLOCKING = frozenset({"no_debuggee", "terminated", "missing_file", "other_file"})
 
 OK, WARN, REFUSE = "ok", "warn", "refuse"
 
@@ -63,6 +70,12 @@ REFUSAL = ("Not run: {why}. ReTrace runs no debugger call on a process it cannot
            "a message\", and next_plan saying what you will check once it is loaded. A tool "
            "failure is not a finding: put what is left to check in the concerned finding's "
            "missing_validation_steps.")
+#: A state the debugger did not confirm: this call only, nothing is paused.
+UNKNOWN_REFUSAL = ("Not run: {why}. ReTrace runs no debugger call on a process it cannot confirm "
+                   "is this project's target. Call x64dbg_state: paused or running with the "
+                   "project target means go on; no_debuggee means call wait_for_reload with "
+                   "kind=\"operator_action\" so the operator loads the project target in x64dbg. "
+                   "A tool failure is not a finding.")
 #: Every later call while the tools are paused.
 BLOCKED = ("Not run: the debugger's dynamic tools are paused ({why}, from ReTrace's last "
            "x64dbg_state reading). Call wait_for_reload with kind=\"operator_action\" so the "
@@ -82,7 +95,12 @@ WARNINGS = {
                  "debugger did not report which file it is debugging.)\n"),
     "no_project_hash": ("(ReTrace could not verify that x64dbg is debugging this project's "
                         "target: the project's own SHA-256 is not known.)\n"),
+    "host_process": ("(x64dbg's main image is not this project's target, which is a library: you "
+                     "are debugging through a host process. Confirm the target module is loaded "
+                     "(GetModuleList) before you rely on this result.)\n"),
 }
+#: A server's refusal ends with the state it saw: "<reason> (debuggee state: X)".
+_REFUSAL_STATE = re.compile(r"\(debuggee state: ([a-z_]{1,20})\)\s*$")
 
 
 def _as_obj(result: Any) -> dict[str, Any] | None:
@@ -95,18 +113,22 @@ def _as_obj(result: Any) -> dict[str, Any] | None:
 
 
 def read_target(result: Any) -> dict[str, Any]:
-    """Read an `x64dbg_state` answer: {state, alive, pid, image}.
+    """Read an `x64dbg_state` answer, or the `"debuggee"` block a runtime reply opens with:
+    {state, alive, pid, image}.
 
     `state` is one of STATES (an older server's names are mapped; anything else, a failed call or
     output that is not the tool's JSON is `unknown`). `image` is {path, exists, sha256, size} as
     reported, or None when the server reported none; `sha256` is a lower-case hex digest,
-    UNVERIFIED, or None. Only the tool's own top-level fields are read."""
+    UNVERIFIED (the server says `verified: "unverified"`, or the digest is not one), or None.
+    Only the tool's own top-level fields are read."""
     unknown = {"state": "unknown", "alive": None, "pid": None, "image": None}
     if isinstance(result, dict) and (result.get("is_error") or result.get("timeout")):
         return unknown
     obj = _as_obj(result)
     if obj is None:
         return unknown
+    if "state" not in obj and isinstance(obj.get("debuggee"), dict):
+        obj = obj["debuggee"]
     raw = obj.get("state")
     state = str(raw).strip().lower() if isinstance(raw, str) else ""
     state = _LEGACY.get(state, state)
@@ -124,6 +146,8 @@ def read_target(result: Any) -> dict[str, Any]:
         sha = str(sha).strip().lower() if isinstance(sha, str) else None
         if sha is not None and not _SHA256.fullmatch(sha):
             sha = UNVERIFIED
+        if img.get("verified") == UNVERIFIED:
+            sha = UNVERIFIED
         size = img.get("size")
         image = {"path": str(img["path"]) if isinstance(img.get("path"), str) else None,
                  "exists": img.get("exists") if isinstance(img.get("exists"), bool) else None,
@@ -132,8 +156,21 @@ def read_target(result: Any) -> dict[str, Any]:
     return {"state": state, "alive": state in ALIVE, "pid": pid, "image": image}
 
 
-def decide(reading: dict[str, Any], project_sha256: str = "") -> tuple[str, str]:
-    """(OK | WARN | REFUSE, key). REFUSE keys are in WHY, WARN keys in WARNINGS."""
+def state_from_refusal(text: Any) -> dict[str, Any] | None:
+    """The reading a server's refusal carries ("<reason> (debuggee state: X)"), or None."""
+    m = _REFUSAL_STATE.search(str(text or ""))
+    if not m:
+        return None
+    state = _LEGACY.get(m.group(1), m.group(1))
+    state = state if state in STATES else "unknown"
+    return {"state": state, "alive": state in ALIVE, "pid": None, "image": None}
+
+
+def decide(reading: dict[str, Any], project_sha256: str = "",
+           library: bool = False) -> tuple[str, str]:
+    """(OK | WARN | REFUSE, key). REFUSE keys are in WHY, WARN keys in WARNINGS. For a library
+    target (`library`), the debugger's main image is the host process that loads it: a hash that
+    differs is a warning to check the module, not a refusal."""
     state = reading.get("state")
     if state not in ALIVE:
         return REFUSE, state if state in WHY else "unknown"
@@ -149,7 +186,7 @@ def decide(reading: dict[str, Any], project_sha256: str = "") -> tuple[str, str]
     if not _SHA256.fullmatch(project):
         return WARN, "no_project_hash"
     if sha != project:
-        return REFUSE, "other_file"
+        return (WARN, "host_process") if library else (REFUSE, "other_file")
     return OK, ""
 
 

@@ -817,15 +817,45 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
                                               max_chars=WM_FRAME_CHARS, session=session)
 
 
+#: What a model that is not on the analyst's own compute (loopback or a declared lab host) is
+#: shown instead of the target's paths: an absolute path names the analyst's machine, the
+#: client's folders, and the file's original name. The host puts the real path back in place
+#: of an argument that is exactly one of these (`agent.fill_placeholders`).
+TARGET_PLACEHOLDER = "<project target>"
+RUN_PLACEHOLDER = "<run copy>"
+
+
+def _target_kind(session: Any) -> str:
+    prof = getattr(session, "target_profile", None) or {}
+    kind = " ".join(str(prof.get(k)) for k in ("format", "arch") if prof.get(k)) or "unknown type"
+    sha = str(prof.get("sha256") or "")
+    return f"{_SAFE_KIND.sub('_', kind)[:40]}, SHA-256 {sha if _SHA_RE.fullmatch(sha) else 'unknown'}"
+
+
+_SAFE_KIND = re.compile(r"[^A-Za-z0-9 _.+-]")
+_SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
 def target_path_lines(session: Any) -> list[str]:
     """The target's absolute path, and its run copy under the program's original name when it
-    has one (`artifacts.run_copy`, set on the session as `run_target` for a run that may use the
-    debugger): data lines, framed by the caller (the name is the uploader's)."""
+    has one (`artifacts.run_copy`, set on the session as `run_target` once the run turns to the
+    debugger or Frida): data lines, framed by the caller (the name is the uploader's).
+
+    For a model off the analyst's own compute (`session._model_local` false, the default) the
+    paths are placeholders with the file's type and SHA-256: the host substitutes them."""
     out: list[str] = []
     target = str(getattr(session, "target_path", "") or "")
+    run = str(getattr(session, "run_target", "") or "")
+    if not getattr(session, "_model_local", False):
+        if target:
+            out.append(f"Target file: {TARGET_PLACEHOLDER} ({_target_kind(session)}). Pass "
+                       f"{TARGET_PLACEHOLDER} as a path argument: ReTrace puts in the real path.")
+        if run and run != target:
+            out.append(f"Run copy under the program's original name, for x64dbg, Frida or a "
+                       f"launch: {RUN_PLACEHOLDER} (same file).")
+        return out
     if target:
         out.append(f"Target file (absolute path): {_clip(target, 300)}")
-    run = str(getattr(session, "run_target", "") or "")
     if run and run != target:
         out.append("Run copy under the program's original name, for x64dbg, Frida or a launch: "
                    + _clip(run, 300))
@@ -914,8 +944,9 @@ def untracked_dataflow_lines(session: Any) -> list[str]:
 
 
 def unfiled_addresses(session: Any, limit: int = 5) -> list[str]:
-    """Addresses a finding's text names (description, evidence, missing steps; rejected findings
-    included) that no finding is located at: the candidates a model described and never filed.
+    """Addresses a model's finding's text names (description, evidence, missing steps; rejected
+    findings included) that no finding is located at, outside the target's data sections: the
+    candidates a model described and never filed.
     Only `0x` values of at least 0x10000 count (a buffer size or an offset is not a call site).
     In ReTrace's own `0x` form, at most `limit`."""
     located: set[int] = set()
@@ -925,6 +956,8 @@ def unfiled_addresses(session: Any, limit: int = 5) -> list[str]:
             continue
         located.update(v for v in (_address_value(a) for a in
                                    _ADDRESS.findall(str(f.get("location") or ""))) if v)
+        if f.get("origin") != "llm":
+            continue                 # what an analyzer or the analyst wrote is not a lead lost
         text = " ".join(str(f.get(k) or "") for k in ("description", "evidence", "plain"))
         text += " " + " ".join(str(x) for x in f.get("missing_validation_steps") or []
                                if isinstance(x, str))
@@ -932,7 +965,23 @@ def unfiled_addresses(session: Any, limit: int = 5) -> list[str]:
             v = _address_value(a)
             if v is not None and v >= 0x10000 and v not in named:
                 named.append(v)
-    return [hex(v) for v in named if v not in located][:limit]
+    data = _data_address(session)
+    return [hex(v) for v in named if v not in located and not data(v)][:limit]
+
+
+def _data_address(session: Any):
+    """A test: is an address inside a section of the target that holds no code (a global
+    buffer, a string table)? Only when the image map knows the sections; else nothing is."""
+    try:
+        from .engine import grounding as _grounding
+        img = _grounding.image_map(str(getattr(session, "target_path", "") or ""),
+                                   str(getattr(session, "id", "") or ""))
+    except Exception:  # noqa: BLE001 - no map: no address is ruled out
+        img = None
+    regions = [r for r in getattr(img, "regions", ()) or () if r.kind != "header"]
+    if not regions:
+        return lambda _v: False
+    return lambda v: any(r.start <= v < r.end and not r.executable for r in regions)
 
 
 def safe_tool_label(name: Any) -> str:
