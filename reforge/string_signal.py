@@ -159,9 +159,15 @@ def _is_host(s: str) -> bool:
     return False
 
 
+#: Characters of a string `classify` reads (fix round): some category patterns (the e-mail one,
+#: the host name) are quadratic in the worst case, and "a." * 50000 took 22 seconds. A string
+#: longer than this is classified by its start, as the UI's mirror does.
+MAX_CLASSIFY = 2048
+
+
 def classify(s: str) -> str:
     """Deterministic static category for a string (mirror of the UI's strKindStatic)."""
-    x = (s or "")
+    x = (s or "")[:MAX_CLASSIFY]
     for kind, rx in _RX:
         if rx.search(x):
             return kind

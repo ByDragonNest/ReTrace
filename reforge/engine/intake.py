@@ -49,6 +49,7 @@ from typing import Any
 
 from .. import evidence as _ev
 from . import adapter, llm_safety
+from . import dedup as _dedup
 from . import rejection as _rejection
 from . import schema as _schema
 from . import status as st
@@ -132,9 +133,27 @@ _STACK_WORDS = re.compile(r"\bstack\b|\blocal (?:buffer|array|variable)s?\b|\blo
                           r"\ba[uc]Stack_?[0-9a-f]*\b|\[(?:e|r)bp ?- ?|\[(?:e|r)sp ?\+ ?", re.I)
 _HEAP_WORDS = re.compile(r"\bheap\b|\b(?:malloc|calloc|realloc|HeapAlloc|LocalAlloc|"
                          r"GlobalAlloc|VirtualAlloc|operator new)\b", re.I)
-_GLOBAL_WORDS = re.compile(r"\bglobal (?:buffer|array|variable|storage)s?\b|\bstatic "
-                           r"(?:buffer|array|storage)s?\b|(?<![\w.])\.(?:bss|data)\b|"
-                           r"\bDAT_[0-9a-f]+\b|\bg_[A-Za-z]\w*", re.I)
+_GLOBAL_PHRASE = re.compile(r"\bglobal (?:buffer|array|variable|storage)s?\b|\bstatic "
+                            r"(?:buffer|array|storage)s?\b|(?<![\w.])\.(?:bss|data)\b", re.I)
+#: A global symbol (Ghidra's `DAT_…`, a `g_` name) counts only where the finding writes to it: the
+#: first argument of a call, or after "into", "to", "at", "overwrites" and the like. Named as the
+#: SOURCE (`strcpy(local_108, DAT_00403000)`, "copies g_config into a stack buffer") it says
+#: nothing about where the overflowed buffer lives (fix round).
+_GLOBAL_DEST = re.compile(
+    r"(?:\(\s*&?\s*|\b(?:into|to|onto|in|at|overwrites?|overflows?|destination|dst|target)\s+"
+    r"(?:the\s+|a\s+)?(?:global\s+|static\s+)?(?:buffer\s+|array\s+|variable\s+)?)"
+    r"(?:DAT_[0-9a-f]+\b|g_[A-Za-z]\w*)", re.I)
+
+
+class _GlobalWords:
+    """`search` like a pattern: a global phrase, or a global symbol in a destination position."""
+
+    @staticmethod
+    def search(text: str) -> Any:
+        return _GLOBAL_PHRASE.search(text) or _GLOBAL_DEST.search(text)
+
+
+_GLOBAL_WORDS = _GlobalWords()
 #: The region each CWE names, and the CWE a contradicted one becomes.
 _REGION_CWE = {121: "stack", 122: "heap"}
 _REGION_WORDS = {"stack": _STACK_WORDS, "heap": _HEAP_WORDS, "global": _GLOBAL_WORDS}
@@ -265,7 +284,7 @@ _ADMISSION_FIELDS = (
     "origin_history", "model_dispute", "schema_version", "admitted_at", "updated_at",
     "produced_by_tool", "produced_by_tool_version", "blocked_enrichment",
     "unresolved_evidence_refs", "migrated_from_legacy", "admission_error",
-    "cvss_justified", "cvss_score", "cvss_error", _rejection.FIELD,
+    "cvss_justified", "cvss_score", "cvss_error", _rejection.FIELD, _dedup.CWE_IDENTITY,
 )
 #: The admission-owned fields that would grant authority if believed; supplying one is recorded.
 #: The CVSS ones are recomputed on every review (`schema.enrich_risk`, `adapter.review`), so a
@@ -793,9 +812,11 @@ def admit(candidate: dict[str, Any], *, origin: str,
                             f"{cwe if isinstance(cwe, str) else ', '.join(cwe)} (only the CWE "
                             "ids were kept)")
             merged["cwe"] = cwe
-        merged["cwe"], region_note = region_cwe(merged["cwe"], merged)
-        if region_note:
-            rejected.append(region_note)
+        if origin == ORIGIN_LLM:
+            # Only a model's CWE (fix round): an analyst's or an analyzer's is kept as written.
+            merged["cwe"], region_note = region_cwe(merged["cwe"], merged)
+            if region_note:
+                rejected.append(region_note)
     if "cvss_rationale" in merged:
         rationale, notes = cvss_rationale(merged.pop("cvss_rationale"))
         if rationale:
@@ -983,6 +1004,16 @@ def admit(candidate: dict[str, Any], *, origin: str,
             merged["status"], capped_note = _provenance_cap(declared, prov, unresolved, known,
                                                             merged.get("evidence_refs") or [])
 
+    # The CWE the id is computed with (fix round): the prior's while its owner moves the CWE within
+    # the family (CWE-121 restated as CWE-787 keeps its id); the finding's own CWE otherwise.
+    anchor = (prior or {}).get(_dedup.CWE_IDENTITY) or (prior or {}).get("cwe")
+    if (prior is not None and owner == prior_origin and anchor not in (None, "", [])
+            and _dedup.cwe_family(_dedup._cwe_number(anchor))
+            == _dedup.cwe_family(_dedup._cwe_number(merged.get("cwe")))
+            and _dedup._cwe_number(merged.get("cwe")) is not None):
+        merged[_dedup.CWE_IDENTITY] = f"CWE-{_dedup._cwe_number(anchor)}"
+    else:
+        merged.pop(_dedup.CWE_IDENTITY, None)
     # A held rejection (batch 21, `engine.rejection`) is reviewed as the rejection it is while
     # no write states a status; a write that does (the model's next verdict, an analyst's
     # decision) replaces it.

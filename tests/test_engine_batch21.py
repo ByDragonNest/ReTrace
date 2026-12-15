@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 import pytest
 
@@ -166,6 +167,30 @@ def test_disassembly_and_decompiled_calls_count():
                                                       ("lstrcpy", "")}
 
 
+def test_a_literal_or_a_comment_naming_a_sink_is_no_call():
+    """Fix round: a target string "CreateProcessA(" in decompiled code, a char literal, a C or a
+    listing comment naming the sink cannot hold a rejection; the same line's real call still
+    counts."""
+    s = Session("b21", "b21")
+    s.add_evidence(evidence.make("ghidra", "dec", "void FUN_00401100(void)\n{\n"
+                                 '  puts("CreateProcessA(cmd) failed");\n'
+                                 "  /* CreateProcessA(x) */ log('C');  // CreateProcessA(y)\n}",
+                                 tool_name="ghidra__decompile_function",
+                                 location={"function": "FUN_00401100"}))
+    s.add_evidence(evidence.make("ghidra", "disasm", "004010c6: PUSH 0x403000 ; "
+                                 "CALL CreateProcessA in the original source",
+                                 tool_name="ghidra__disassemble",
+                                 location={"function": "FUN_004010c0"}))
+    known = evidence.index(s.evidence)
+    assert rejection.call_sites(known, ["createprocess"]) == []
+    s.add_evidence(evidence.make("ghidra", "dec", "void FUN_00401200(char *c)\n{\n"
+                                 '  CreateProcessA(0,c,0,0,0,0,0,0,"CreateProcessA(",0);\n}',
+                                 tool_name="ghidra__decompile_function",
+                                 location={"function": "FUN_00401200"}))
+    known = evidence.index(s.evidence)
+    assert [x.function for x in rejection.call_sites(known, ["createprocess"])] == ["FUN_00401200"]
+
+
 def test_the_cwe_names_the_class_when_the_finding_names_no_sink(authority):
     s = Session("b21", "b21")
     _xref(s, "CreateProcessA", ["From 00401234 in FUN_00401000 [COMPUTED_CALL]"])
@@ -302,27 +327,36 @@ def _id(cwe, **kw):
                              "location": "FUN_00401000 @ 0x00401234", **kw}, "sha")
 
 
-def test_a_cwe_family_is_one_identity():
-    assert len({_id(c) for c in ("CWE-120", "CWE-121", "CWE-122", "CWE-787", "CWE-119")}) == 1
-    assert _id("CWE-125") != _id("CWE-787")
-    paths = {dedup.finding_id({"title": "Traversal in FUN_1", "cwe": c, "location": "FUN_1"})
-             for c in ("CWE-22", "CWE-23", "CWE-36")}
-    assert len(paths) == 1
-    cmds = {dedup.finding_id({"title": "Injection in FUN_1", "cwe": c, "location": "FUN_1"})
-            for c in ("CWE-77", "CWE-78", "CWE-88")}
-    assert len(cmds) == 1
+def _old_id(f, sha="sha"):
+    """The id the code before batch 21 gave a finding: its own CWE in the key."""
+    m = re.search(r"cwe-?(\d+)", str(f.get("cwe") or ""), re.I)
+    parts = [sha, dedup._root_cause(f), dedup._component(f), dedup._location(f),
+             f"cwe-{m.group(1)}" if m else ""]
+    return "F-" + hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
 
 
-def test_the_family_key_keeps_the_ids_of_its_key_member():
-    """A finding stored under the family's key member keeps the id it was given before."""
-    f = {"title": "Overflow in FUN_00401000", "cwe": "CWE-787",
-         "location": "FUN_00401000 @ 0x00401234"}
-    parts = ["sha", dedup._root_cause(f), dedup._component(f), dedup._location(f), "cwe-787"]
-    old = "F-" + hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
-    assert dedup.finding_id(f, "sha") == old
+@pytest.mark.parametrize("cwe", ["CWE-119", "CWE-120", "CWE-121", "CWE-122", "CWE-787",
+                                 "CWE-22", "CWE-36", "CWE-77", "CWE-426", "CWE-427", "CWE-259",
+                                 "CWE-798", "CWE-125"])
+def test_every_stored_id_keeps_resolving(cwe):
+    """Fix round: the family is not the identity, so a finding stored under any member keeps
+    the id it was given before batch 21, and the report view shows that id."""
+    f = {"title": "Overflow in FUN_00401000", "cwe": cwe, "location": "FUN_00401000 @ 0x00401234"}
+    assert dedup.finding_id(f, "sha") == _old_id(f)
+    assert dedup.deduplicate([dict(f)], "sha")[0]["id"] == _old_id(f)
+
+
+def test_the_family_key_is_shared_by_its_members():
+    assert len({dedup.finding_id({"title": "Overflow in FUN_1", "cwe": c, "location": "FUN_1"},
+                                 family=True)
+                for c in ("CWE-120", "CWE-121", "CWE-122", "CWE-787", "CWE-119")}) == 1
+    assert len({dedup.finding_id({"title": "Traversal in FUN_1", "cwe": c, "location": "FUN_1"},
+                                 family=True) for c in ("CWE-22", "CWE-23", "CWE-36")}) == 1
+    assert dedup.cwe_family("CWE-125") == 125
 
 
 def test_a_model_moving_cwe_within_a_family_updates_one_report_entry():
+    """A restatement (another title, the same evidence or none of its own) is merged."""
     from reforge import report_pt
     s = Session("b21", "b21")
     base = {"title": "Stack overflow in FUN_00401000", "severity": "HIGH",
@@ -331,9 +365,59 @@ def test_a_model_moving_cwe_within_a_family_updates_one_report_entry():
     s.add_finding(dict(base, cwe="CWE-121"), origin=intake.ORIGIN_LLM)
     s.add_finding(dict(base, title="Buffer overflow in FUN_00401000", cwe="CWE-787"),
                   origin=intake.ORIGIN_LLM)
-    assert len(s.findings) == 2                       # two records (title differs) ...
-    assert s.findings[0]["id"] == s.findings[1]["id"]  # ... one identity
-    assert len(report_pt.report_view(s)["findings"]) == 1
+    assert len(s.findings) == 2
+    assert s.findings[0]["id"] == _old_id(s.findings[0], "")
+    view = report_pt.report_view(s)["findings"]
+    assert len(view) == 1 and view[0]["id"] == s.findings[0]["id"]
+
+
+def test_an_update_by_the_owner_within_the_family_keeps_the_id(monkeypatch):
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")    # the model's write sets its CWE
+    s = Session("b21", "b21")
+    base = {"title": "Stack overflow in FUN_00401000", "severity": "HIGH",
+            "status": "HYPOTHESIS", "location": "FUN_00401000 @ 0x00401234",
+            "description": "strcpy into a local buffer."}
+    s.add_finding(dict(base, cwe="CWE-121"), origin=intake.ORIGIN_LLM)
+    first = s.findings[0]["id"]
+    s.add_finding(dict(base, cwe="CWE-787"), origin=intake.ORIGIN_LLM)
+    assert len(s.findings) == 1 and s.findings[0]["cwe"] == "CWE-787"
+    assert s.findings[0]["id"] == first
+    s.add_finding(dict(base, cwe="CWE-125"), origin=intake.ORIGIN_LLM)   # another family
+    assert s.findings[0]["id"] != first
+    # A candidate cannot choose the identity.
+    s2 = Session("b21b", "b21b")
+    s2.add_finding(dict(base, cwe="CWE-787", cwe_identity="CWE-121"), origin=intake.ORIGIN_LLM)
+    assert s2.findings[0]["id"] == _old_id(dict(base, cwe="CWE-787"), "")
+    assert "cwe_identity" not in s2.findings[0]
+
+
+def _ev_id(s, text):
+    return s.add_evidence(evidence.make("ghidra", "dec", text, tool_name="ghidra__decompile_function"))
+
+
+@pytest.mark.parametrize("a,b", [("CWE-121", "CWE-122"), ("CWE-22", "CWE-36")])
+def test_two_findings_with_their_own_evidence_stay_apart(a, b):
+    """Reviewers' NOTE-1: a stack and a heap overflow in one function, or a CWE-22 and a CWE-36,
+    each from its own records, are two findings."""
+    from reforge import report_pt
+    s = Session("b21", "b21")
+    e1, e2 = _ev_id(s, "FUN_00401000: strcpy(local_108, p)"), _ev_id(s, "FUN_00401000: memcpy(q, p, n)")
+    for cwe, ref, title in ((a, e1, "First defect in FUN_00401000"),
+                            (b, e2, "Second defect in FUN_00401000")):
+        s.add_finding({"title": title, "severity": "HIGH", "status": "HYPOTHESIS", "cwe": cwe,
+                       "location": "FUN_00401000 @ 0x00401234", "evidence_refs": [ref],
+                       "root_cause": "memory-corruption", "description": "a defect"},
+                      origin=intake.ORIGIN_LLM)
+    view = report_pt.report_view(s)["findings"]
+    assert len(view) == 2
+    assert {v["id"] for v in view} == {f["id"] for f in s.findings}
+
+
+def test_another_owners_family_member_stays_apart():
+    f1 = {"title": "Overflow in FUN_1", "cwe": "CWE-121", "location": "FUN_1", "origin": "llm",
+          "status": "HYPOTHESIS", "severity": "HIGH"}
+    f2 = dict(f1, cwe="CWE-787", origin="static_analysis")
+    assert len(dedup.deduplicate([f1, f2])) == 2
 
 
 @pytest.mark.parametrize("cwe,text,want", [
@@ -356,6 +440,32 @@ def test_a_region_cwe_follows_the_region_the_finding_names(cwe, text, want):
     assert noted is (want != cwe)
 
 
+@pytest.mark.parametrize("cwe,text,want", [
+    # A global named only as the source says nothing about the destination's region.
+    ("CWE-122", "strcpy(local_108, DAT_00403000) copies the config into a stack buffer", "CWE-121"),
+    ("CWE-121", "memcpy copies g_config into a heap block from malloc", "CWE-122"),
+    ("CWE-121", "strcpy(local_108, DAT_00403000) overflows the stack buffer", "CWE-121"),
+    # Written to, it does.
+    ("CWE-121", "lstrcpyA(g_name, argv[1]) has no bound", "CWE-787"),
+    ("CWE-121", "the copy overflows into DAT_00403000", "CWE-787"),
+])
+def test_a_global_counts_only_as_the_destination(cwe, text, want):
+    s = Session("b21", "b21")
+    s.add_finding({"title": "Overflow", "severity": "HIGH", "status": "HYPOTHESIS", "cwe": cwe,
+                   "location": "FUN_00401000", "description": text}, origin=intake.ORIGIN_LLM)
+    assert s.findings[-1]["cwe"] == want
+
+
+@pytest.mark.parametrize("origin", [intake.ORIGIN_HUMAN, "static_analysis"])
+def test_an_analyst_or_analyzer_cwe_is_kept_as_written(origin):
+    s = Session("b21", "b21")
+    s.add_finding({"title": "Overflow", "severity": "HIGH", "status": "HYPOTHESIS",
+                   "cwe": "CWE-121", "location": "FUN_00401000",
+                   "description": "wsprintfA copies argv into a global buffer at DAT_00403000"},
+                  origin=origin)
+    assert s.findings[-1]["cwe"] == "CWE-121"
+
+
 # =========================================================================== 5. evidence dedup
 def test_same_output_at_two_addresses_is_two_records():
     s = Session("b21", "b21")
@@ -372,10 +482,10 @@ def test_same_output_at_two_addresses_is_two_records():
 
 # =========================================================================== 6. workflow
 def _lead(s, refs=(), status="HYPOTHESIS", severity="HIGH"):
-    eid = s.add_evidence(evidence.make("ghidra", "dec", "FUN_00414878 calls strcpy(dst, p)",
+    eid = s.add_evidence(evidence.make("ghidra", "dec", "FUN_00401200 calls strcpy(dst, p)",
                                        tool_name="ghidra__decompile_function"))
-    s.add_finding({"title": "Stack overflow in FUN_00414878", "severity": severity,
-                   "location": "FUN_00414878 @ 0x00414890", "cwe": "CWE-121",
+    s.add_finding({"title": "Stack overflow in FUN_00401200", "severity": severity,
+                   "location": "FUN_00401200 @ 0x00401234", "cwe": "CWE-121",
                    "status": status, "description": "strcpy of the packet",
                    "evidence_refs": [eid, *refs]}, origin=intake.ORIGIN_LLM)
     return s.findings[-1]
@@ -387,8 +497,14 @@ def _done(s, key):
 
 
 def _break_record():
+    """A BreakAndInspect stop in the x64dbg server's reply shape (batch 21): the `debuggee` header
+    the server writes when it verified the debuggee paused, the breakpoint it set, where cip
+    stopped (the same address) and `hit` true."""
     return evidence.make("x64dbg", "x64dbg__BreakAndInspect: hit",
-                         json.dumps({"hit": True, "stopped_at": "0x414890",
+                         json.dumps({"debuggee": {"state": "paused", "pid": 4242,
+                                                  "image": {"path": "C:\\lab\\target.exe"}},
+                                     "breakpoint": "0x401234", "hit": True,
+                                     "stopped_at": "0x401234",
                                      "arguments": [{"index": 1, "value": "0x100"}]}),
                          tool_name="x64dbg__BreakAndInspect")
 

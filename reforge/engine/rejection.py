@@ -18,6 +18,13 @@ until an analyst decides:
   (name the sink, the function or the address the rejection is about): the model rejected what
   it says it has not checked.
 
+The hold is triggered by WORDING: the claim that a symbol is not called is recognised by its
+phrasing ("dead import", "never called", "no xrefs to"), and a rejection phrased otherwise is
+not checked for call evidence. It is a prompt for an analyst, never a verdict: the finding
+stays open (HYPOTHESIS) until an analyst rejects or accepts it. Only code counts as a call: a
+string or char literal and a comment are removed from each line first, so a target string
+"CreateProcessA(" in decompiled code or a listing comment naming a sink holds nothing.
+
 What the engine saw is said in fixed wording: ReTrace's evidence ids, addresses it formatted and
 the canonical sink name from its own sink list. A function name read from the target stays in
 `detail`, never in the reason or the note the model is shown.
@@ -200,6 +207,18 @@ def _xref_sites(ref: str, rec: Mapping[str, Any], canon: str, text: str) -> list
 
 
 _CALL_EXPR = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]{1,63})\s*\(")
+#: What is not code in a line (fix round): a string or char literal and a comment. A target's
+#: string "CreateProcessA(" in decompiled code, or a listing comment naming a sink, is the
+#: target's text, not a call, and must not hold a rejection.
+_C_NOISE = re.compile(r'"(?:\\.|[^"\\])*"?|\'(?:\\.|[^\'\\]){0,8}\'|/\*.*?(?:\*/|$)|//.*$')
+_LISTING_COMMENT = re.compile(r";.*$")
+
+
+def _code_only(line: str, decompiled: bool) -> str:
+    """`line` without its literals and comments (a listing's `;` comments too; in C `;` ends a
+    statement)."""
+    line = _C_NOISE.sub(" ", line)
+    return line if decompiled else _LISTING_COMMENT.sub(" ", line)
 
 
 def _line_sites(ref: str, rec: Mapping[str, Any], wanted: set[str], text: str,
@@ -212,7 +231,8 @@ def _line_sites(ref: str, rec: Mapping[str, Any], wanted: set[str], text: str,
     loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
     own_name = str(loc.get("function") or "")
     own = _canon(own_name) if own_name else ""
-    for line in _lines(text):
+    for raw in _lines(text):
+        line = _code_only(raw, decompiled)
         hits = _words_canon(line, wanted)
         if not hits:
             continue

@@ -614,16 +614,24 @@ _ESCAPED_BREAKS = re.compile(r"(?:\\[rnt])+")
 #: A value that is a literal, not a credential (`{"token": null}`, `"auth": false`): never masked.
 _LITERAL_VALUE = re.compile(r"(?i)(?:null|none|nil|true|false)\Z")
 #: Keys whose word also names an everyday thing (a Frida session, an auth step, a PIN prompt, a
-#: signature, a pass over the code): behind them a sentence is prose, not a credential. Not
-#: `password`, `passphrase` or `secret`: a passphrase is words (`correct horse battery staple`).
+#: signature): behind them a tool's status or error sentence (`Frida session: failed to attach
+#: to process 1234 because it was not found`) is prose, not a credential (batch 21). Only such a
+#: sentence: one that opens with a status or error phrase (`_STATUS_START`) and names no
+#: credential (`_CRED_NOUN`); any other value is masked whole, as before (`pin: the default pin
+#: is 4711 …`, `auth: the shared secret is correct horse battery staple …`).
 _PROSE_KEY = re.compile(r"(?i)(?:session(?:[_.\-]?(?:id|key|token))?|sessid|auth|token|pin|sig|"
                         r"(?<![A-Za-z0-9])pass|(?-i:(?<=[a-z0-9])Pass))\Z")
+_STATUS_START = re.compile(
+    r"(?i)[ \t]*(?:failed|failure|fail(?:s|ing)?|not|no|none|unable|cannot|can't|could not|"
+    r"couldn't|error|errors|expired|invalid|missing|unknown|timed out|timeout|denied|refused|"
+    r"closed|lost|already|unavailable|disconnected|terminated|detached)(?![A-Za-z0-9_'\-])")
+#: A credential named inside the sentence: it may be telling the value (`… the password is …`).
+_CRED_NOUN = re.compile(r"(?i)(?<![A-Za-z0-9])(?:pass(?:word|wd|phrase|code)?|pwd|secrets?|"
+                        r"credentials?|keys?|pins?|tokens?|hmac|apikey|login|cookie)(?![A-Za-z0-9])")
 #: Function words: a sentence holds several, a passphrase or a token does not.
 _FUNCTION_WORDS = frozenset(
     "a an the to of in on at by for from with without because is are was were be been not no "
     "it its this that and or but as into than then when while there".split())
-#: A first word of a sentence that is plainly a word, not a secret (`failed`, `Please`).
-_PLAIN_WORD = re.compile(r"[A-Za-z][a-z]*[.,:;!?]?\Z")
 #: A word inside such a sentence that still looks generated: 16 characters or more with a digit
 #: and a letter, or 12 or more with a digit, an upper- and a lower-case letter. An address
 #: (`0x00401234`), a PID or a word is none.
@@ -633,14 +641,13 @@ _WORD_SPAN = re.compile(r"(?P<mask>" + _MASK_TOKEN + r")|\S+")
 
 
 def _prose_spans(key: str, value: str) -> list[tuple[int, int]] | None:
-    """For a value behind a `_PROSE_KEY` key that reads as a sentence (more than four words, or
-    longer than 64 characters with spaces, and two function words or more): the spans of it that
-    are still credentials, to mask one by one; an empty list when there are none. Such a span is
-    the first word when it is no plain word (`PIN: 4711 was rejected by the device`), and any word
-    that looks generated (`session: the 5f2b9c0e7a1d4c3b8e6f session expired because …`). None
-    when the value is no sentence, or the key is not such a key: the value is masked whole, as
-    before."""
-    if not _PROSE_KEY.search(key.strip("\\\"'` \t")):
+    """For a value behind a `_PROSE_KEY` key that is a tool's status or error sentence: it opens
+    with a status or error phrase (`_STATUS_START`), names no credential (`_CRED_NOUN`), has more
+    than four words or more than 64 characters, and two function words or more. Returns the spans
+    of it that still look generated, to mask one by one (an empty list when there are none), or
+    None when the value is no such sentence: then it is masked whole, as before. A mask already
+    in the sentence is one word and stays as it is (idempotence)."""
+    if not _PROSE_KEY.search(key.strip("\\\"'` \t")) or not _STATUS_START.match(value):
         return None
     tokens = list(_WORD_SPAN.finditer(value))
     if any(t.group("mask") and not _MASK_END.match(value, t.end()) for t in tokens):
@@ -648,18 +655,18 @@ def _prose_spans(key: str, value: str) -> list[tuple[int, int]] | None:
     words = [t.group() for t in tokens if not t.group("mask")]
     if len(tokens) < 2 or not (len(tokens) > 4 or len(value) > 64):
         return None
+    if any(_CRED_NOUN.search(w) for w in words):
+        return None
     if len({w.strip(".,;:!?()").lower() for w in words} & _FUNCTION_WORDS) < 2:
         return None
     spans = []
-    for i, w in enumerate(tokens):
+    for w in tokens:
         if w.group("mask"):
             continue                                 # kept as it is: idempotent
         ws, we = w.span()
         while we > ws and value[we - 1] in ".,;:!?)":
             we -= 1                                  # the sentence's punctuation stays
-        word = value[ws:we]
-        if (i == 0 and len(word) >= _MIN_VALUE and not _PLAIN_WORD.match(word)) \
-                or _GENERATED_WORD.match(word):
+        if _GENERATED_WORD.match(value, ws, we):
             spans.append((ws, we))
     return spans
 
@@ -1211,6 +1218,10 @@ _MAT_STRONG = re.compile(
     r"(?:[a-z0-9]*?(?:key|keys|secrets?|tokens?|salt|hmac|passw(?:or)?d?|pwd|credentials?|"
     r"passphrase)|(?:jwt|hmac|oauth|api|key)?(?:sign|signing|validation|decryption|machine|oauth|"
     r"auth))" + _MAT_TAIL + r"\Z")
+_MAT_PREPOSITIONS = frozenset(("at", "in", "from", "to", "for", "on", "under"))
+#: Label words that make `signature` a request signature (a header or a query parameter).
+_MAT_SIGNED = frozenset(("x", "amz", "goog", "hub", "webhook", "hmac", "request", "sas", "api",
+                         "oauth", "jwt", "slack", "stripe", "ms"))
 #: Words that end in "key" and name no key material (`subkey` and `hkey` are in `_MAT_EXCLUDE`).
 _MAT_NOT_KEY = re.compile(r"(?:mon|don|tur|hot|hoc|joc|whis)keys?\Z")
 _MAT_EXACT = re.compile(r"(?:aes|des|3des|tdes|iv|rc4)\d*\Z")
@@ -1244,13 +1255,17 @@ def _sub_material(m: re.Match, orig: str, ctx: _Ctx) -> str | None:
     label = _words(m.group("label"))
     if "subkey" in "".join(label):
         return None                                  # `lpSubKey`: a registry path, split by case
-    # Behind a separator the word before the label counts (`AES key: …`); behind a space alone
-    # only the label does: in `signing key at /Users/…` the label is `at`.
-    spaced = not any(c in ":=" for c in norm[m.end("label"):m.start("v")])
-    own = label if spaced else label + _words(" ".join(before.split()[-1:]))
+    # A value right after a preposition is a place, not the key (`signing key at /Users/…`).
+    if len(label) == 1 and label[0] in _MAT_PREPOSITIONS:
+        return None
+    # The word before the label counts too (`AES key: …`, `the signing key is …`, `IV is …`).
+    own = label + _words(" ".join(before.split()[-1:]))
     if not any(_MAT_EXACT.match(w) or (_MAT_STRONG.match(w) and not _MAT_NOT_KEY.match(w))
                for w in own):
-        return None
+        # `X-Signature`, `X-Amz-Signature`, `X-Hub-Signature-256`: a request signature header or
+        # parameter; a bare `signature` (a function's) is none.
+        if not ("signature" in label and _MAT_SIGNED.intersection(label)):
+            return None
     return _sub_values(m, orig, ctx)
 
 
