@@ -5,14 +5,16 @@ a repeatable procedure: the tools/steps to run, the recommended order, the safet
 the expected outputs, the minimum validation criteria, the system prompt and whether it requires
 dynamic actions.
 
-PyYAML is preferred but optional: without it, `.json` playbooks still load and a minimal parser
-is attempted for `.yaml`. No hard dependency.
+PyYAML is a core dependency (pyproject.toml); `.json` playbooks load through it, or as JSON when
+YAML cannot read them.
 """
 import json
 import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+import yaml
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent / "playbooks"
 log = logging.getLogger("reforge.playbook")
@@ -30,81 +32,16 @@ VALID_MODULES = {
 
 
 def _load_yaml(text: str) -> Dict[str, Any]:
+    """A playbook file's content. PyYAML is a core dependency (pyproject.toml), so there is no
+    hand-written fallback parser: one used to half-read malformed YAML into a playbook."""
     try:
-        import yaml  # type: ignore
         return yaml.safe_load(text) or {}
-    except Exception:
-        # Minimal fallback: try JSON (some playbooks may be .json).
+    except yaml.YAMLError as exc:
+        # A `.json` playbook that YAML 1.1 cannot read (a tab, a `\/` escape) is still JSON.
         try:
-            return json.loads(text)
-        except Exception:
-            return _load_yaml_minimal(text)
-
-
-def _scalar(value: str) -> Any:
-    value = value.strip()
-    if not value:
-        return ""
-    if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
-        return value[1:-1]
-    if value.lower() in {"true", "false"}:
-        return value.lower() == "true"
-    if value.startswith("[") and value.endswith("]"):
-        inner = value[1:-1].strip()
-        if not inner:
-            return []
-        return [_scalar(x.strip()) for x in inner.split(",")]
-    return value
-
-
-def _load_yaml_minimal(text: str) -> Dict[str, Any]:
-    """Small YAML subset used by bundled playbooks when PyYAML is unavailable."""
-    data: Dict[str, Any] = {}
-    active_key: Optional[str] = None
-    multiline_key: Optional[str] = None
-    multiline: List[str] = []
-
-    def flush_multiline() -> None:
-        nonlocal multiline_key, multiline
-        if multiline_key:
-            data[multiline_key] = " ".join(x.strip() for x in multiline).strip()
-            multiline_key = None
-            multiline = []
-
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        line = raw.strip()
-        if multiline_key and indent > 0:
-            multiline.append(line)
-            continue
-        flush_multiline()
-        if indent == 0 and ":" in line:
-            key, value = line.split(":", 1)
-            key = key.strip()
-            value = value.strip()
-            active_key = key
-            if value in {">", "|"}:
-                multiline_key = key
-                multiline = []
-            elif value:
-                data[key] = _scalar(value)
-            else:
-                data[key] = {}
-            continue
-        if active_key and indent > 0 and line.startswith("- "):
-            if not isinstance(data.get(active_key), list):
-                data[active_key] = []
-            data[active_key].append(_scalar(line[2:]))
-            continue
-        if active_key and indent > 0 and ":" in line:
-            if not isinstance(data.get(active_key), dict):
-                data[active_key] = {}
-            key, value = line.split(":", 1)
-            data[active_key][key.strip()] = _scalar(value.strip())
-    flush_multiline()
-    return data
+            return json.loads(text) or {}
+        except ValueError:
+            raise exc from None
 
 
 def _validate(pb: Dict[str, Any], source: str) -> List[str]:
@@ -272,23 +209,5 @@ def delete_custom(playbook_id: str) -> bool:
 
 
 def _dump_yaml(pb: Dict[str, Any]) -> str:
-    """Serialize a playbook to YAML (PyYAML if present, else a deterministic minimal writer)."""
-    try:
-        import yaml  # type: ignore
-        return yaml.safe_dump(pb, allow_unicode=True, sort_keys=False)
-    except Exception:
-        lines: List[str] = []
-        for k, v in pb.items():
-            if isinstance(v, list):
-                lines.append(f"{k}:")
-                for item in v:
-                    lines.append(f"  - {json.dumps(item, ensure_ascii=False)}")
-            elif isinstance(v, dict):
-                lines.append(f"{k}:")
-                for ik, iv in v.items():
-                    lines.append(f"  {ik}: {json.dumps(iv, ensure_ascii=False)}")
-            elif isinstance(v, bool):
-                lines.append(f"{k}: {'true' if v else 'false'}")
-            else:
-                lines.append(f"{k}: {json.dumps(v, ensure_ascii=False)}")
-        return "\n".join(lines) + "\n"
+    """Serialize a playbook to YAML."""
+    return yaml.safe_dump(pb, allow_unicode=True, sort_keys=False)

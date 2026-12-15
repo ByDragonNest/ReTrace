@@ -1,14 +1,16 @@
-"""ReTrace analysis engine (v61): evidence-gated, deduplicated, claim-verified vulnerability
-analysis and reporting. See the module docstrings for the mapping to the specification sections.
+"""ReTrace analysis engine: evidence-gated, deduplicated, claim-verified vulnerability analysis
+and reporting. See the module docstrings for the mapping to the specification sections.
 
-The engine is deterministic and LLM-independent by default: the LLM can only enrich narrative
-(stage F) and every enriched claim is verified (stage G) before the report is built (stage H).
+Every finding enters through `intake.admit()` (ADR 0002, as amended; ADR 0007). Under the default
+`finding_authority = llm` the model decides its own findings' status, severity and CVSS and the
+engine's verdict is attached as advice; under `deterministic` the engine decides and the model may
+only enrich prose, with every enriched claim verified.
 """
-from . import (adapter, antifp, claims, crypto, cvss, dedup, evidence_gate, ghidra_strategy,
-               grounding, llm_safety, pipeline, schema, secrets, status, tools)
+from . import (adapter, antifp, claims, cvss, dedup, evidence_gate, grounding, llm_safety, schema,
+               secrets, status)
 
 __all__ = [
-    "status", "schema", "dedup", "evidence_gate", "tools", "secrets", "crypto",
-    "antifp", "claims", "llm_safety", "ghidra_strategy", "pipeline", "adapter", "cvss",
+    "status", "schema", "dedup", "evidence_gate", "secrets",
+    "antifp", "claims", "llm_safety", "adapter", "cvss",
     "grounding",
 ]

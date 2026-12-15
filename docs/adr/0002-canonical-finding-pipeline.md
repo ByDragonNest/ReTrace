@@ -2,6 +2,14 @@
 
 **Status:** accepted · **Date:** 2026-10-13 · **Closes:** P1-7, P1-8
 
+> **Amended 2026-12-15 (decision 1).** The single write path was built as `engine/intake.admit()`,
+> not as `engine/pipeline.py`: every finding (the model's `add_finding`, the external bridge, every
+> deterministic analyzer, an analyst's decision) enters through `admit()`. `engine/pipeline.py`
+> never gained a caller and was removed, with `engine.tools`, `engine.ghidra_strategy` and
+> `engine.crypto`, which also had none. Where decision 1 below names `engine/pipeline.py`, read
+> `engine/intake.admit()`. ADR 0006 and ADR 0007 amend the authority rules; the text below is kept
+> as decided.
+
 ## Context
 Two finding models coexist: `reforge/findings.py` (the lattice the application uses) and
 `reforge/engine/` (the canonical model). The canonical model runs only inside
