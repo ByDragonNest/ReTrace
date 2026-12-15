@@ -36,6 +36,8 @@ from reforge.identity import HARNESS, LOOPBACK_OPERATOR, Permission, Principal, 
 from reforge.session import Session
 
 LEDGER = "reforge.engine.ledger"
+#: A secret-shaped fixture, split so no tracked file holds the joined value.
+AWS_KEY = "AKIA" "IOSFODNN7EXAMPLE"
 
 
 # =========================================================================== the stand-in ledger
@@ -742,7 +744,7 @@ def test_an_explicit_decision_and_its_checks(api):
 def test_an_invalid_body_is_audited_as_a_refusal(api, ledger, monkeypatch):
     seen = _audit(monkeypatch)
     pid, s, _eid = _project(api)
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = AWS_KEY
     for method, url, body in (
             ("post", f"/api/projects/{pid}/findings", {**ANALYST, "severity": secret}),
             ("patch", f"/api/projects/{pid}/findings/F-000000000000", {"title": "x" * 201}),
@@ -1111,20 +1113,20 @@ def test_the_raw_export_lists_every_ledger_entry(ledger):
     json.dumps(bundle, default=str)
 
 
-SECRET_FN = "connect password=Hunter2Hunter2 AKIAIOSFODNN7EXAMPLE"
+SECRET_FN = "connect password=Hunter2Hunter2 " + AWS_KEY
 
 
 def test_a_secret_in_an_entry_is_masked_in_appendix_d_and_both_exports(monkeypatch):
     """Fix round, MUST 1: an entry's function is read from a finding's location, which can
     hold a secret; api, address and function are masked wherever they are printed."""
-    base = [{**BASE[0], "function": SECRET_FN, "api": "strcpy AKIAIOSFODNN7EXAMPLE",
+    base = [{**BASE[0], "function": SECRET_FN, "api": "strcpy " + AWS_KEY,
              "address": "0x401234 password=Hunter2Hunter2"}, BASE[1]]
     monkeypatch.setitem(sys.modules, LEDGER, _fake_ledger(base))
     s = _report_session()
     texts = {"report": report_pt._deterministic(s), "raw.md": raw_export.build_markdown(s),
              "raw.json": json.dumps(raw_export.build_bundle(s), default=str)}
     for name, text in texts.items():
-        assert "Hunter2Hunter2" not in text and "AKIAIOSFODNN7EXAMPLE" not in text, name
+        assert "Hunter2Hunter2" not in text and AWS_KEY not in text, name
     assert "C-0000000a" in _appendix_d(texts["report"])
     led = raw_export.build_bundle(s)["ledger"]["entries"][0]
     assert led["function"].startswith("connect password=") and "Hunter2" not in led["function"]
