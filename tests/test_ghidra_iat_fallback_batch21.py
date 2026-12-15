@@ -73,7 +73,7 @@ class Plugin:
             return _Resp(200, "\n".join(lines[int(params["offset"]):
                                              int(params["offset"]) + int(params["limit"])]))
         if path == "disassemble_function":
-            for entry, rows in self.disasm.items():
+            for _entry, rows in self.disasm.items():
                 if any(r.startswith(params["address"] + ":") for r in rows):
                     return _Resp(200, "\n".join(rows))
             return _Resp(200, f"No function found at or containing address {params['address']}")
