@@ -4424,7 +4424,7 @@ async function submitReview(body, idx){
    confirmed status still needs cited evidence: the form enables CONFIRMED_* only once a record is
    picked, and a 422 `detail` from the server is shown in the form, as text. The bounds below are
    the server's: title 200 characters, each text 8000, at most 20 evidence records. */
-const AF_MAX = {title:200, text:8000, location:200, cwe:20, refs:20};
+const AF_MAX = {title:200, text:8000, location:300, cwe:12, refs:20};
 const AF_SEVERITIES = ["CRITICAL","HIGH","MEDIUM","LOW","INFO"];
 const AF_STATUSES = ["HYPOTHESIS","CONFIRMED_STATIC","CONFIRMED_DYNAMIC","REJECTED"];
 const AF_STATUS_LABEL = {HYPOTHESIS:"Hypothesis", CONFIRMED_STATIC:"Confirmed (static)",
@@ -4435,7 +4435,23 @@ const AF_TEXTS = [["description","Technical analysis","What the defect is and ho
 const AF_EV_SHOWN = 60;
 let _af = null;      // the open form: {mode, idx, orig, refs, errors, serverError, busy, query, note}
 
-function isAnalystFinding(f){ return String((f && f.origin) || "") === "human"; }
+/* Who wrote it and who may rewrite it, as the server says (`written_by_the_analyst`,
+   `editable_by_you`); a server without the flags is read from the origin. */
+function isAnalystFinding(f){
+  if(f && typeof f.written_by_the_analyst === "boolean") return f.written_by_the_analyst;
+  return String((f && f.origin) || "") === "human";
+}
+function editableByYou(f){
+  if(f && typeof f.editable_by_you === "boolean") return f.editable_by_you;
+  return isAnalystFinding(f);
+}
+/* The records an edit cannot drop: those the stored finding already cites. Removing one is a
+   decision with a reason ("Remove as wrongly cited" in the case file); the server refuses it
+   here with `evidence_removal`. */
+function afCited(st){
+  return st && st.mode === "edit" && st.orig && Array.isArray(st.orig.evidence_refs)
+    ? st.orig.evidence_refs.map(String) : [];
+}
 function afIsConfirmed(status){ return /^CONFIRMED_/.test(String(status || "")); }
 /* The form's starting values: a new finding, or the stored one as it is. */
 function afValuesOf(f){
@@ -4493,9 +4509,9 @@ function findingFormBody(values, orig){
   ["title","severity","cwe","location","description","impact","recommendation"].forEach(k => {
     if(v[k] !== was[k]) body[k] = v[k];
   });
-  const sameRefs = v.evidence_refs.length === was.evidence_refs.length
-    && v.evidence_refs.every(r => was.evidence_refs.includes(r));
-  if(!sameRefs) body.evidence_refs = v.evidence_refs;
+  // Cited ids stay: an edit only adds (removing one is a decision, see afCited).
+  const refs = [...was.evidence_refs, ...v.evidence_refs.filter(r => !was.evidence_refs.includes(r))];
+  if(refs.length !== was.evidence_refs.length) body.evidence_refs = refs;
   if(v.status && v.status !== String(orig.status || "").toUpperCase()) body.status = v.status;
   return Object.keys(body).length ? body : null;
 }
@@ -4512,12 +4528,17 @@ function afEvidenceMatches(query){
 }
 function afPickedHtml(st){
   if(!st.refs.length) return `<p class="af-none">No evidence record picked. The finding stays a hypothesis until one supports it.</p>`;
+  const cited = afCited(st);
   return `<ul class="af-picked">${st.refs.map(id => {
     const e = evidenceById(id);
-    return `<li class="af-chip"><span class="mono">${esc(id)}</span>`
+    return `<li class="af-chip${cited.includes(id) ? " af-chip-cited" : ""}"><span class="mono">${esc(id)}</span>`
       + (e ? `<span class="af-chip-sum">${esc(firstLine(e.summary || e.tool_name || ""))}</span>` : `<span class="af-chip-sum">not in this tab's evidence list</span>`)
-      + `<button class="af-chip-x" type="button" data-af-unpick="${esc(id)}" aria-label="${esc("Remove " + id)}" title="${esc("Remove " + id)}">${icon("close")}</button></li>`;
-  }).join("")}</ul>`;
+      + (cited.includes(id)
+        ? `<span class="af-chip-k" title="Cited already: to remove it, use Remove as wrongly cited in the case file's Evidence section">cited</span>`
+        : `<button class="af-chip-x" type="button" data-af-unpick="${esc(id)}" aria-label="${esc("Remove " + id)}" title="${esc("Remove " + id)}">${icon("close")}</button>`)
+      + `</li>`;
+  }).join("")}</ul>`
+    + (cited.length ? `<p class="af-hint">Records the finding already cites stay cited here. To remove one, use “Remove as wrongly cited” in the case file's Evidence section: it is a decision with a reason.</p>` : "");
 }
 function afOptionsHtml(st){
   if(evidenceLoadError) return apiErrorHtml("Evidence records could not be loaded, so none can be picked.", evidenceLoadError);
@@ -4526,10 +4547,11 @@ function afOptionsHtml(st){
   const hits = afEvidenceMatches(st.query);
   if(!hits.length) return `<p class="af-none">No evidence record matches “${esc(st.query)}”.</p>`;
   const full = st.refs.length >= AF_MAX.refs;
+  const cited = afCited(st);
   const shown = hits.slice(0, AF_EV_SHOWN);
   return `<ul class="af-opts">${shown.map(e => {
-    const id = String(e.id), on = st.refs.includes(id);
-    return `<li><label class="af-opt${on ? " on" : ""}"><input type="checkbox" data-af-pick="${esc(id)}"${on ? " checked" : ""}${full && !on ? " disabled" : ""}>`
+    const id = String(e.id), on = st.refs.includes(id), fixed = cited.includes(id);
+    return `<li><label class="af-opt${on ? " on" : ""}"${fixed ? ` title="Cited already: use Remove as wrongly cited in the case file"` : ""}><input type="checkbox" data-af-pick="${esc(id)}"${on ? " checked" : ""}${(full && !on) || fixed ? " disabled" : ""}>`
       + `<span class="af-opt-id mono">${esc(id)}</span><span class="af-opt-sum">${esc(afEvidenceText(e))}</span></label></li>`;
   }).join("")}</ul>`
     + (hits.length > shown.length ? `<p class="af-none">Showing ${shown.length} of ${hits.length}. Narrow the search to see the rest.</p>` : "");
@@ -4618,7 +4640,7 @@ function findingFormHtml(st){
   if(st.mode === "decide") return decisionFormHtml(st);
   const v = st.values, e = st.errors || {};
   const edit = st.mode === "edit";
-  const modelOwned = edit && !isAnalystFinding(st.orig);
+  const modelOwned = edit && !editableByYou(st.orig);
   const sev = AF_SEVERITIES.map(s => `<option value="${s}"${v.severity === s ? " selected" : ""}>${s}</option>`).join("");
   return `<form class="af-form" id="afForm" novalidate>
     ${modelOwned ? `<p class="af-owner" role="note">Your edit is recorded as the analyst's decision. The finding was written by ${esc(statusSetBy(st.orig).replace(/^set by /, ""))}; after your edit the AI model can only propose changes to it, which you apply or dismiss.</p>` : ""}
@@ -4703,6 +4725,7 @@ function afShowErrors(root, errors){
 /* What a refused write means, in the form. A 422 carries the server's own sentence. */
 function afErrorText(e){
   if(!(e instanceof ApiError)) return String((e && e.message) || e);
+  if(e.code === "evidence_removal") return "The server refused it: a cited record cannot be removed by an edit. Use “Remove as wrongly cited” in the case file's Evidence section, with a reason.";
   if(e.status === 422) return "The server refused it: " + (e.message || "the finding is not valid.");
   if(e.code === "project_busy") return "The agent is working on this project. Try again when the turn ends.";
   if(e.code === "not_the_analysts_finding" || e.message === "not_the_analysts_finding")
@@ -4718,7 +4741,7 @@ function openFindingForm(idx){
   const orig = idx == null ? null : findingsData[idx];
   if(idx != null && !orig) return;
   const values = afValuesOf(orig);
-  const mode = !orig ? "new" : isAnalystFinding(orig) ? "edit" : "decide";
+  const mode = !orig ? "new" : editableByYou(orig) ? "edit" : "decide";
   _af = {mode, idx:orig ? idx : null, orig, values, refs:values.evidence_refs.slice(),
     status:mode === "decide" ? "" : values.status, reason:"", errors:{}, serverError:"", busy:false,
     query:"", note:"", pid:sessionId};
@@ -4751,7 +4774,7 @@ function bindFindingForm(body){
     if(t && t.dataset && t.dataset.afPick != null){
       const id = t.dataset.afPick;
       if(t.checked){ if(!st.refs.includes(id) && st.refs.length < AF_MAX.refs) st.refs.push(id); }
-      else st.refs = st.refs.filter(r => r !== id);
+      else if(!afCited(st).includes(id)) st.refs = st.refs.filter(r => r !== id);
       afRefsChanged(body, st);
       const again = body.querySelector(`[data-af-pick="${CSS.escape(id)}"]`); if(again) again.focus();
     }else if(t && t.id === "afStatus") st.status = t.value;
@@ -4785,6 +4808,7 @@ function bindFindingForm(body){
     const x = e.target.closest("[data-af-unpick]");
     if(!x) return;
     const id = x.dataset.afUnpick;
+    if(afCited(st).includes(id)) return;
     st.refs = st.refs.filter(r => r !== id);
     afRefsChanged(body, st);
     const search = body.querySelector("#afEvSearch"); if(search) search.focus();
@@ -4811,6 +4835,9 @@ async function submitFindingForm(body){
     if(first){ first.focus(); return; }
     payload = findingFormBody(values, st.orig);
   }
+  // The edit lands on the version the analyst read, or the server answers 409 finding_changed.
+  const seen = st.orig ? Number(st.orig.updated_at) : NaN;
+  if(payload && st.mode !== "new" && Number.isFinite(seen) && seen > 0) payload.seen_updated_at = seen;
   if(!payload){
     st.note = "Nothing changed: there is nothing to save.";
     const note = body.querySelector("#afNote"); if(note) note.textContent = st.note;
@@ -4873,7 +4900,7 @@ function analystBadgeHtml(f){
 }
 /* Edit, in the case file's header. Another author's finding says what the edit means. */
 function caseEditHtml(f){
-  const other = !isAnalystFinding(f);
+  const other = !editableByYou(f);
   return `<span class="cf-edit">${other ? `<span class="cf-edit-note" id="cfEditNote">Your edit is recorded as the analyst's decision</span>` : ""}`
     + `<button class="btn-sm" type="button" id="cfEdit"${other ? ` aria-describedby="cfEditNote" title="Not written by an analyst: you decide its status, with a reason"` : ` title="Edit the finding you wrote"`}>${icon("pencil")}Edit</button></span>`;
 }
@@ -4989,15 +5016,16 @@ function ledgerRowHtml(e){
   </tr>${open ? `<tr class="led-form-row"><td colspan="9">${ledgerFormHtml(e)}</td></tr>` : ""}`;
 }
 function ledgerQueueRowHtml(e){
-  const open = _ledger.form && _ledger.form.id === e.id && _ledger.form.where === "queue";
-  const where = [e.address, e.function].filter(Boolean).map(String);
+  const where = e.outcome === "open" || e.outcome === "needs_runtime" ? "queue" : "model";
+  const open = _ledger.form && _ledger.form.id === e.id && _ledger.form.where === where;
+  const at = [e.address, e.function].filter(Boolean).map(String);
   return `<li class="led-q-row">
     <div class="led-q-main">
       ${ledgerSevHtml(e)}${ledgerApiHtml(e)}
-      ${where.length ? `<span class="mono led-q-where">${esc(where.join(" in "))}</span>` : ""}
+      ${at.length ? `<span class="mono led-q-where">${esc(at.join(" in "))}</span>` : ""}
       <span class="led-q-f">finding ${ledgerFindingHtml(e)}</span>
       ${ledgerOutcomeHtml(e.outcome)}
-      <button class="btn-sm" type="button" data-led-set="${esc(e.id)}" data-led-where="queue" aria-expanded="${open ? "true" : "false"}" aria-label="${esc("Set the outcome of " + e.id)}">Set outcome</button>
+      <button class="btn-sm" type="button" data-led-set="${esc(e.id)}" data-led-where="${where}" aria-expanded="${open ? "true" : "false"}" aria-label="${esc("Set the outcome of " + e.id)}">Set outcome</button>
     </div>
     ${e.reason ? `<p class="led-q-reason">${esc(e.reason)}</p>` : ""}
     ${open ? ledgerFormHtml(e) : ""}
@@ -5043,7 +5071,7 @@ function ledgerBody(outcome, reason, refsText){
   const refs = [];
   String(refsText || "").split(/[\s,;]+/).map(x => x.trim()).filter(Boolean)
     .forEach(x => { if(!refs.includes(x)) refs.push(x); });
-  const bad = refs.filter(x => !/^E-[A-Za-z0-9_-]{1,40}$/.test(x));
+  const bad = refs.filter(x => !/^E-[A-Za-z0-9_-]{1,36}$/.test(x));
   if(bad.length) return {error:`Not an evidence id: ${bad.join(", ")}. Evidence ids look like E-0012.`};
   if(refs.length > AF_MAX.refs) return {error:`At most ${AF_MAX.refs} evidence ids.`};
   const body = {outcome:o, reason:r};
@@ -5063,13 +5091,23 @@ function ledgerHtml(){
   const f = L.filter;
   let html = "";
   if(L.error) html += apiErrorHtml("The last refresh failed; this is the previous answer.", L.error);
+  const block = ledgerBlock(L.data);
+  const modelOnly = ledgerModelSettled(entries);
   html += `<section class="led-queue${queue.length ? "" : " led-queue-empty"}" aria-labelledby="ledQueueH">
     <div class="led-head"><h3 class="leads-h" id="ledQueueH">Runtime queue <span class="cf-h-n${queue.length ? " led-n-gate" : ""}">${queue.length}</span></h3>
     <p class="leads-sub">${queue.length
       ? "Call sites that need a debugger run before they can be settled: marked as needing runtime, or open under a high or critical finding not confirmed at runtime. The exploitability phase is done when this queue is empty."
       : "Nothing waits for a runtime check."}</p></div>
+    ${queue.length && block ? `<p class="led-block" role="note"><span class="led-block-k">Blocked for the whole project</span> ${esc(block)} Each item below waits on this: lift the block and run the checks, or record a blocked outcome with this reason.</p>` : ""}
     ${queue.length ? `<ul class="led-q">${queue.map(ledgerQueueRowHtml).join("")}</ul>` : ""}
   </section>`;
+  if(modelOnly.length){
+    html += `<section class="led-model" aria-labelledby="ledModelH">
+      <div class="led-head"><h3 class="leads-h" id="ledModelH">High and critical, settled by the AI model only <span class="cf-h-n">${modelOnly.length}</span></h3>
+      <p class="leads-sub">No analyst has looked at these outcomes. The report says so; confirm each one, or record your own with a reason.</p></div>
+      <ul class="led-q">${modelOnly.map(ledgerQueueRowHtml).join("")}</ul>
+    </section>`;
+  }
   html += `<div class="led-counts" role="group" aria-label="Filter by outcome">
     <span class="led-total"><strong class="mono">${total}</strong> entr${total === 1 ? "y" : "ies"}</span>
     ${LEDGER_OUTCOMES.map(o => `<button class="led-count" type="button" data-led-outcome="${o}" aria-pressed="${f.outcome === o ? "true" : "false"}">`
@@ -5096,8 +5134,28 @@ function ledgerHtml(){
         <th scope="col"><span class="sr-only">Action</span></th></tr></thead>
       <tbody>${shown.map(ledgerRowHtml).join("")}</tbody></table></div>`;
   }
+  const omitted = Number(L.data.summary && L.data.summary.omitted) || 0;
+  if(omitted) html += `<p class="led-empty">${omitted} more entr${omitted === 1 ? "y is" : "ies are"} not listed: the ledger lists the queued entries first, up to its limit.</p>`;
   html += `<p class="leads-msg" role="status" aria-live="polite">${esc(L.msg || "")}</p>`;
   return html;
+}
+/* Why nothing in this project can be checked at runtime (a static project, no runtime tool, the
+   operator's denial, the target-state gate), or "". Every queued item carries the same block;
+   it is said once. */
+function ledgerBlock(data){
+  const s = data && data.summary && typeof data.summary.blocked === "string" ? data.summary.blocked : "";
+  if(s) return s;
+  const q = (data && Array.isArray(data.runtime_queue)) ? data.runtime_queue : [];
+  const hit = q.find(e => e && typeof e.blocked === "string" && e.blocked);
+  return hit ? hit.blocked : "";
+}
+/* HIGH and CRITICAL entries whose outcome only the AI model decided (`decided_by` "llm", settled:
+   not open, not waiting for runtime). The ledger payload carries no list of its own; derived
+   from the entries it lists. */
+function ledgerModelSettled(entries){
+  return (entries || []).filter(e => e && e.decided_by === "llm"
+    && ["HIGH", "CRITICAL"].includes(String(e.severity || "").toUpperCase())
+    && !["open", "needs_runtime"].includes(e.outcome));
 }
 function renderLedger(){
   const box = $("#ledgerBody"); if(!box) return;

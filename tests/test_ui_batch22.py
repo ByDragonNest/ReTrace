@@ -57,7 +57,8 @@ _BASE = "\n".join(_block(s) for s in (
     "function preRejectionStatus(", "function outcomeText(",
     # batch 22
     "const AF_MAX", "const AF_SEVERITIES", "const AF_STATUSES", "const AF_STATUS_LABEL",
-    "const AF_TEXTS", "const AF_EV_SHOWN", "function isAnalystFinding(", "function afIsConfirmed(",
+    "const AF_TEXTS", "const AF_EV_SHOWN", "function isAnalystFinding(", "function editableByYou(", "function afCited(",
+    "function afIsConfirmed(",
     "function afValuesOf(", "function afNormal(", "function findingFormErrors(",
     "function findingFormBody(", "function afEvidenceText(", "function afEvidenceMatches(",
     "function afPickedHtml(", "function afOptionsHtml(", "function afStatusOptionsHtml(",
@@ -73,6 +74,7 @@ _BASE = "\n".join(_block(s) for s in (
     "function ledgerMatches(", "function ledgerFindingHtml(", "function ledgerSevHtml(",
     "function ledgerApiHtml(", "function ledgerRowHtml(", "function ledgerQueueRowHtml(",
     "function ledgerFormHtml(", "function ledgerBody(", "function ledgerHtml(",
+    "function ledgerBlock(", "function ledgerModelSettled(",
     "function ledgerEntry(", "async function submitLedgerOutcome(",
 ))
 
@@ -143,7 +145,7 @@ process.stdout.write(JSON.stringify({
   badCwe: e({cwe:"121"}),
   longText: e({impact:"y".repeat(8001)}),
   text8000: e({impact:"y".repeat(8000)}),
-  longLocation: e({location:"z".repeat(201)}),
+  longLocation: e({location:"z".repeat(301)}), location300: e({location:"z".repeat(300)}),
   refs21: e({evidence_refs:Array.from({length:21}, (_, i) => "E-" + String(i).padStart(4, "0"))}),
   refs20: e({evidence_refs:Array.from({length:20}, (_, i) => "E-" + String(i).padStart(4, "0"))}),
   confirmedNoRefs: e({evidence_refs:[]}),
@@ -160,7 +162,7 @@ process.stdout.write(JSON.stringify({
     assert set(out["noSeverity"]) == {"severity"} and set(out["badSeverity"]) == {"severity"}
     assert set(out["badCwe"]) == {"cwe"}
     assert set(out["longText"]) == {"impact"} and "8000" in out["longText"]["impact"]
-    assert set(out["longLocation"]) == {"location"}
+    assert set(out["longLocation"]) == {"location"} and out["location300"] == {}
     assert set(out["refs21"]) == {"evidence_refs"} and "20" in out["refs21"]["evidence_refs"]
     assert "evidence record" in out["confirmedNoRefs"]["status"]
     assert set(out["dynamicNoRefs"]) == {"status"} and out["hypothesisNoRefs"] == {}
@@ -204,6 +206,7 @@ process.stdout.write(JSON.stringify({
   title: findingFormBody({...v, title:"Overflow in FUN_1 "}, orig),
   cleared: findingFormBody({...v, cwe:""}, orig),
   refs: findingFormBody({...v, evidence_refs:["E-0001"]}, orig),
+  added: findingFormBody({...v, evidence_refs:["E-0003"]}, orig),
   status: findingFormBody({...v, status:"CONFIRMED_STATIC"}, orig),
   keep: findingFormBody({...afValuesOf(observation), severity:"MEDIUM"}, observation),
 }));
@@ -212,7 +215,10 @@ process.stdout.write(JSON.stringify({
     assert out["same"] is None and out["reordered"] is None
     assert out["title"] == {"title": "Overflow in FUN_1"}
     assert out["cleared"] == {"cwe": ""}
-    assert out["refs"] == {"evidence_refs": ["E-0001"]}
+    # A cited id is never dropped by an edit (the server refuses it: `evidence_removal`); an
+    # addition sends the cited ids and the new one.
+    assert out["refs"] is None
+    assert out["added"] == {"evidence_refs": ["E-0001", "E-0002", "E-0003"]}
     assert out["status"] == {"status": "CONFIRMED_STATIC"}
     assert out["keep"] == {"severity": "MEDIUM"}, "a kept status is not sent"
 
@@ -239,7 +245,7 @@ process.stdout.write(JSON.stringify({none, picked}));
         assert {"afTitle", "afSeverity", "afCwe", "afLocation", "afDescription", "afImpact",
                 "afRecommendation", "afEvSearch", "afStatus"} <= set(ids)
         for i in ids:
-            assert f'<label class="af-label' in html and f'for="{i}"' in html, i
+            assert '<label class="af-label' in html and f'for="{i}"' in html, i
         # The server's bounds.
         assert re.search(r'id="afTitle"[^>]*maxlength="200"', html)
         for t in ("afDescription", "afImpact", "afRecommendation"):
@@ -692,3 +698,150 @@ _ledger.form = {id:"C-00000001", where:"table", outcome:"refuted", reason:"const
 (async () => { await submitLedgerOutcome(); process.stdout.write(JSON.stringify(_ledger.form.error)); })();
 """)
     assert out == "This entry is no longer in the ledger. Refresh the list."
+
+
+# =========================================================================== fix round
+@needs_node
+def test_the_servers_flags_decide_the_badge_and_which_form_opens():
+    out = _node(r"""
+/* The server's flags win over the origin: an analyst's finding another analyst wrote is
+   decided, not rewritten; a finding the flags call the analyst's is badged as such. */
+const mine = {title:"t", origin:"human", status:"HYPOTHESIS", written_by_the_analyst:true, editable_by_you:true};
+const colleague = {title:"t", origin:"human", status:"HYPOTHESIS", written_by_the_analyst:true, editable_by_you:false};
+const model = {title:"t", origin:"llm", status:"HYPOTHESIS", written_by_the_analyst:false, editable_by_you:false};
+const mode = (f) => editableByYou(f) ? "edit" : "decide";
+const st = (f) => ({mode:mode(f), orig:f, values:afValuesOf(f), refs:[], status:"HYPOTHESIS", reason:"",
+  errors:{}, serverError:"", busy:false, query:"", note:""});
+process.stdout.write(JSON.stringify({
+  modes: [mine, colleague, model].map(mode),
+  badges: [mine, colleague, model].map(analystBadgeHtml),
+  colleagueForm: findingFormHtml(st(colleague)), colleagueEdit: caseEditHtml(colleague),
+  mineEdit: caseEditHtml(mine),
+  fallback: [editableByYou({origin:"human"}), editableByYou({origin:"llm"})],
+}));
+""")
+    assert out["modes"] == ["edit", "decide", "decide"]
+    assert "written by the analyst" in out["badges"][0] and "written by the analyst" in out["badges"][1]
+    assert out["badges"][2] == ""
+    assert 'id="afTitle"' not in out["colleagueForm"] and 'id="afReason"' in out["colleagueForm"]
+    assert "analyst's decision" in out["colleagueEdit"] and "analyst's decision" not in out["mineEdit"]
+    assert out["fallback"] == [True, False]
+    assert "editableByYou(orig)" in _block("function openFindingForm(")
+
+
+@needs_node
+def test_an_edit_cannot_unpick_a_cited_record_and_says_where_to_remove_it():
+    out = _node(r"""
+evidenceData = [{id:"E-0001", summary:"decompile FUN_1"}, {id:"E-0002", summary:"xrefs"}];
+const orig = {id:"F-1", title:"t", severity:"HIGH", evidence_refs:["E-0001"], status:"HYPOTHESIS",
+  editable_by_you:true, updated_at:1700000000.5};
+const st = {mode:"edit", orig, values:afValuesOf(orig), refs:["E-0001","E-0002"], status:"HYPOTHESIS",
+  errors:{}, serverError:"", busy:false, query:"", note:"", pid:"P1"};
+const fresh = {mode:"new", orig:null, values:afValuesOf(null), refs:["E-0001"], status:"HYPOTHESIS",
+  errors:{}, serverError:"", busy:false, query:"", note:""};
+const err = new ApiError(422, "evidence_removal", "Removing a cited evidence id is a decision", "PATCH", "/x");
+routes["PATCH /api/projects/P1/findings/F-1"] = {status:200, body:JSON.stringify({finding:orig})};
+(async () => {
+  _af = {...st, idx:0};
+  await submitFindingForm(fakeBody({afTitle:"t", afSeverity:"CRITICAL", afCwe:"", afLocation:"",
+    afDescription:"", afImpact:"", afRecommendation:"", afStatus:"HYPOTHESIS"}));
+  process.stdout.write(JSON.stringify({picked: afPickedHtml(st), opts: afOptionsHtml(st),
+    freshPicked: afPickedHtml(fresh), freshOpts: afOptionsHtml(fresh), msg: afErrorText(err), sent}));
+})();
+""")
+    picked, opts = out["picked"], out["opts"]
+    # The cited record has no remove button; the one picked in this edit has.
+    assert 'data-af-unpick="E-0001"' not in picked and 'data-af-unpick="E-0002"' in picked
+    assert "af-chip-cited" in picked and "Remove as wrongly cited" in picked
+    assert re.search(r'data-af-pick="E-0001" checked disabled', opts)
+    assert not re.search(r'data-af-pick="E-0002"[^>]*disabled', opts)
+    # A new finding has nothing cited yet: everything can be unpicked.
+    assert 'data-af-unpick="E-0001"' in out["freshPicked"] and "Remove as wrongly cited" not in out["freshPicked"]
+    assert not re.search(r'data-af-pick="E-0001"[^>]*disabled', out["freshOpts"])
+    assert "Remove as wrongly cited" in out["msg"]
+    # The edit is pinned to the version the analyst read and keeps the cited id.
+    assert out["sent"][0]["body"] == {"severity": "CRITICAL", "evidence_refs": ["E-0001", "E-0002"],
+                                      "seen_updated_at": 1700000000.5}
+
+
+@needs_node
+def test_the_ledger_says_the_projects_block_once_and_lists_what_only_the_model_settled():
+    data = json.loads(json.dumps(_LEDGER))
+    block = "This project is static: nothing runs the target. " + PAYLOAD
+    q = dict(data["entries"][0], blocked=block)
+    q2 = dict(q, id="C-00000009", api="memcpy")
+    data["runtime_queue"] = [q, q2]
+    data["summary"]["blocked"] = block
+    settled = {"id": "C-00000010", "kind": "callsite", "api": "sprintf", "address": "0x00405000",
+               "function": "FUN_00405000", "finding_id": "F-1", "severity": "HIGH",
+               "outcome": "refuted", "reason": "constant format", "evidence_refs": [],
+               "decided_by": "llm", "updated_at": 4.0}
+    low = dict(settled, id="C-00000011", severity="LOW")
+    data["entries"] += [settled, low]
+    data["summary"]["omitted"] = 3
+    out = _node("const DATA = %s;\n" % json.dumps(data) + r"""
+findingsData.push({id:"F-1", title:"Stack overflow", location:"FUN_00401200", status:"HYPOTHESIS"});
+_ledger = {forSession:"P1", data:DATA, error:null, loading:false, filter:{q:"", outcome:"", by:""}, form:null, msg:""};
+const html = ledgerHtml();
+_ledger.form = {id:"C-00000010", where:"model", outcome:"refuted", reason:"", refs:"", busy:false, error:""};
+const formed = ledgerHtml();
+_ledger.data = {...DATA, runtime_queue:[], summary:{...DATA.summary, blocked:""}};
+_ledger.form = null;
+const none = ledgerHtml();
+process.stdout.write(JSON.stringify({html, formed, none, fromItems: ledgerBlock({runtime_queue:DATA.runtime_queue})}));
+""")
+    html = out["html"]
+    assert html.count("Blocked for the whole project") == 1
+    assert "<img" not in html and "&lt;img src=x" in html
+    assert "This project is static" in out["fromItems"]
+    assert "settled by the AI model only" in html
+    model = html[html.index('id="ledModelH"'):html.index('class="led-counts"')]
+    assert 'data-led-set="C-00000010" data-led-where="model"' in model
+    assert "C-00000011" not in model, "a LOW entry is not listed among the high and critical"
+    assert "C-00000001" not in model, "a queued entry is listed in the queue, not here"
+    assert "3 more entries are not listed" in html
+    assert out["formed"].count('id="ledReason"') == 1
+    assert "Blocked for the whole project" not in out["none"]
+
+
+@needs_node
+def test_the_headline_names_the_project_blockers_it_has():
+    out = json.loads(subprocess.run([NODE, "-e", "\n".join(
+        _ablock(s) for s in ("const READY_KIND", "const READY_BLOCK_ORDER",
+                             "function readinessKinds(", "function readinessHeadline(")) + r"""
+const item = (k) => ({finding_id:null, reasons:[{kind:k, label:READY_KIND[k], message:"m"}]});
+const rd = (items, f, byKind, adv) => ({state:"blocked", blocking:[...items, ...Array(f).fill({finding_id:"F-1", reasons:[]})],
+  counts:{blocking:items.length + f, advisory:adv || 0, project_blocking:items.length, by_kind:byKind}});
+const counts = (p, byKind) => ({state:"blocked", counts:{blocking:p, advisory:0, project_blocking:p, by_kind:byKind}});
+process.stdout.write(JSON.stringify({
+  ne: readinessHeadline(rd([item("not_examined")], 0, {not_examined:1})),
+  rt: readinessHeadline(rd([item("runtime_pending")], 0, {runtime_pending:1})),
+  both: readinessHeadline(rd([item("not_examined"), item("runtime_pending")], 2, {not_examined:1, runtime_pending:1, contested:2}), true),
+  countsOnly: readinessHeadline(counts(1, {runtime_pending:1})),
+  advisoryRt: readinessKinds({contested:1, runtime_pending:1}, rd([], 1, {contested:1, runtime_pending:1}, 1)),
+  advisoryRtCounts: readinessKinds({not_examined:1, runtime_pending:1}, counts(1, {not_examined:1, runtime_pending:1})),
+  order: READY_BLOCK_ORDER,
+}));
+"""], capture_output=True, text=True, timeout=30).stdout)
+    assert out["ne"] == "The assessment itself blocks delivery: no code of the target was examined"
+    assert out["rt"] == ("The assessment itself blocks delivery: high or critical call sites still "
+                         "wait for a runtime check")
+    assert "no code of the target was examined" not in out["rt"]
+    assert out["both"] == ("The assessment itself (no code of the target was examined; high or "
+                           "critical call sites still wait for a runtime check) and 2 findings "
+                           "still block delivery")
+    assert out["countsOnly"].endswith("high or critical call sites still wait for a runtime check")
+    # runtime_pending is advisory when no runtime tool can run the check: not named as blocking.
+    assert out["advisoryRt"] == "1 contested"
+    assert out["advisoryRtCounts"] == "1 not examined"
+    assert out["order"][:2] == ["not_examined", "runtime_pending"]
+
+
+ASSESS_JS = (WEB / "assessment.js").read_text(encoding="utf-8")
+
+
+def _ablock(start: str) -> str:
+    i = ASSESS_JS.index(start)
+    if start.startswith("function"):
+        return ASSESS_JS[i:ASSESS_JS.index("\n}\n", i) + 3]
+    return ASSESS_JS[i:ASSESS_JS.index(";\n", i) + 2]

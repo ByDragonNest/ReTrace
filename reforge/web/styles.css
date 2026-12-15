@@ -2827,3 +2827,14 @@ textarea.af-text{height:auto;min-height:64px;padding:var(--sp-2) var(--sp-3);lin
 .hero-cs-v{color:var(--text);font-weight:600}
 .hero-cs-gate{color:var(--gate);font-weight:600}
 @media (max-width:460px){.hero-cs{border-top:0}}
+
+/* the project's runtime block, said once; the model-settled list; a cited record in an edit */
+.led-block{margin:var(--sp-3) 0 0;padding:var(--sp-2) var(--sp-3);font-size:var(--fs-sm);
+  line-height:var(--lh-relaxed);color:var(--text);background:var(--deny-soft);
+  border:1px solid var(--deny-line);border-radius:var(--r-md)}
+.led-block-k{font-weight:650;color:var(--deny);margin-right:var(--sp-1)}
+.led-model{padding:var(--sp-4);background:var(--surface);border:1px solid var(--line);
+  border-left:2px solid var(--tone-unknown);border-radius:var(--r-md)}
+.af-chip.af-chip-cited{border-color:var(--line-strong);background:var(--surface-2)}
+.af-chip-cited .mono{color:var(--text)}
+.af-chip-k{font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);padding:0 var(--sp-2) 0 0}
