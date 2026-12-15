@@ -109,7 +109,10 @@ def test_a_refuted_finding_is_under_refuted_and_never_a_bare_severity(authority)
     assert block.startswith("#### Refuted 1: Hardcoded password")
     assert "- **Status:** `REJECTED` (reported, report view)" in block
     assert "- **Bucket:** refuted hypothesis (not a vulnerability); report section 7C.1" in block
-    assert "**Refuted by:** analyst. **Reason:** Turned out to be a UI label." in block
+    # The analyst wrote and refuted it: labelled as the analyst's wherever its origin is shown
+    # (batch 22).
+    assert ("**Refuted by:** analyst (written by the analyst). **Reason (written by the "
+            "analyst):** Turned out to be a UI label.") in block
     assert "- **CVSS in the client report:** Not applicable (refuted)" in block
     # No severity-first heading anywhere, and the title heads no entry outside 2C.
     assert not re.search(r"^#+ \[(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]", md, re.M)

@@ -410,7 +410,7 @@ def _finding_md(f: dict[str, Any], bucket: str, n: int, rv: dict[str, Any],
     from . import findings as fx
     from .engine import status as _st
     model = rp._is_model(f)
-    who = " (written by the AI model)" if model else ""
+    who = rp._writer_suffix(f)
     section = rv["sections"].get(str(f.get("id")), "7D" if bucket == "observations" else "")
     L = [_h(4, f"{_HEAD_LABEL[bucket]} {n}: {rp._title(f)}{' (model)' if model else ''}"), "\n"]
     L.append(_kv("Finding id", rp._code(f.get("id")) or "none"))
@@ -434,7 +434,7 @@ def _finding_md(f: dict[str, Any], bucket: str, n: int, rv: dict[str, Any],
     L.append("- " + rp._engine_review_line(f) + "\n")
     if f.get("status_capped_note"):
         L.append(_kv("Status capped", rp._neutral(f["status_capped_note"])))
-    by = f"{rp._origin_label(f.get('origin'))} ({rp._code(f.get('origin')) or 'no origin'})"
+    by = f"{rp.author_label(f)} ({rp._code(f.get('origin')) or 'no origin'})"
     tool = rp._code(f.get("produced_by_tool"))
     if tool:
         ver = rp._id_text(f.get("produced_by_tool_version"), 30)
@@ -461,6 +461,10 @@ def _finding_md(f: dict[str, Any], bucket: str, n: int, rv: dict[str, Any],
     L.append(_kv("Evidence ids", rp._ids(refs) or "none cited"))
     if refs:
         L.append(_kv("Evidence", "; ".join(rp._evidence_items(refs, index))))
+    quotes = rp.runtime_quotes(f)
+    if quotes:
+        L.append(_kv(rp.RUNTIME_QUOTES_LABEL, "; ".join(
+            f"{q['evidence_id']}: \"{rp._quote_text(q['text'])}\"" for q in quotes)))
     if f.get("unresolved_evidence_refs"):
         L.append(_kv("Cited ids not found in the evidence store",
                      rp._ids(f["unresolved_evidence_refs"]) or "unreadable ids"))
@@ -546,7 +550,74 @@ def _findings_md(session, rv: dict[str, Any]) -> list[str]:
             L.append("_(none)_\n\n")
         for n, f in enumerate(rv[bucket], 1):
             L += _finding_md(f, bucket, n, rv, index, by_id)
+    L += _ledger_md(rp.ledger_data(session), rp.project_fp_key(session))
     return L
+
+
+#: The hand-off's words for the call-site ledger (batch 22).
+LEDGER_HEAD = "2E. Call-site outcomes (the call-site ledger)"
+LEDGER_INTRO = ("Every dangerous-sink call site ReTrace located and every open HIGH or CRITICAL "
+                "lead, with its outcome: open, needs a runtime check, confirmed, refuted, "
+                "blocked (could not be checked, with the reason) or not applicable. The client "
+                "report's Appendix D prints the counts, the runtime queue and the blocked "
+                "entries; this lists every entry. A reason is labelled with its writer: the AI "
+                "model's passes the unsupported-claim filter, the analyst's is as written, the "
+                "engine's is ReTrace's fixed wording.")
+
+
+def _ledger_md(data: dict[str, Any] | None, key: Any) -> list[str]:
+    """Section 2E: every ledger entry, then the runtime queue's ids. [] when this build has no
+    ledger; the client report's limit sentence when it could not be read."""
+    if data is None:
+        return []
+    L = [_h(3, LEDGER_HEAD)]
+    if data.get("error"):
+        return L + ["\n" + rp.LEDGER_UNREADABLE + "\n\n"]
+    entries = data.get("entries") or []
+    by = (data.get("summary") or {}).get("by_outcome") or {}
+    L.append("\n" + LEDGER_INTRO + " Counts: " + "; ".join(
+        f"{rp.LEDGER_OUTCOME_LABEL[o].lower()}: {int(by.get(o) or 0)}"
+        for o in rp.LEDGER_OUTCOMES) + f"; total: {len(entries)}.\n\n")
+    rows = []
+    for e in entries:
+        sev = rp._band(e.get("severity")) if e.get("severity") else ""
+        rows.append([rp._id_text(e.get("id"), 20) or "?",
+                     "lead" if e.get("kind") == "lead" else "call site",
+                     rp._ledger_where(e), rp._id_text(e.get("finding_id"), 60) or "—",
+                     sev or "—", rp.LEDGER_OUTCOME_LABEL.get(str(e.get("outcome") or ""),
+                                                            "unknown outcome"),
+                     rp.LEDGER_DECIDER_LABEL.get(str(e.get("decided_by") or ""), "—"),
+                     rp._when(e.get("updated_at")) or "—", rp.ledger_reason(e, key),
+                     rp._ids(e.get("evidence_refs")) or "none"])
+    L.append(_table(["entry", "kind", "where", "finding", "severity", "outcome", "decided by",
+                     "updated", "reason", "evidence"], rows))
+    queue = [rp._id_text(e.get("id"), 20) for e in data.get("runtime_queue") or []]
+    L.append(_kv(f"Runtime queue ({len(queue)})", ", ".join(q for q in queue if q) or "empty"))
+    return L + ["\n"]
+
+
+def _ledger_json(data: dict[str, Any] | None, key: Any) -> dict[str, Any] | None:
+    """The ledger as data: every entry as stored by the ledger (its reason masked, and labelled
+    with its writer), the runtime queue's ids and the counts. None when this build has no
+    ledger; {"error": ...} when it could not be read."""
+    if data is None:
+        return None
+    if data.get("error"):
+        return {"error": rp.LEDGER_UNREADABLE}
+    entries = []
+    for e in data.get("entries") or []:
+        out = {k: e.get(k) for k in ("id", "kind", "api", "address", "function", "finding_id",
+                                      "severity", "outcome", "decided_by", "updated_at")}
+        out["evidence_refs"] = [str(r) for r in _list(e.get("evidence_refs"))]
+        out["reason"] = rp.redact_text(str(e.get("reason") or ""), key)
+        out["reason_written_by"] = {"llm": "the AI model (not verified)",
+                                    "analyst": "the analyst",
+                                    "engine": "ReTrace's engine"}.get(
+            str(e.get("decided_by") or ""), "not recorded")
+        entries.append(out)
+    return {"entries": entries,
+            "runtime_queue": [str(e.get("id") or "") for e in data.get("runtime_queue") or []],
+            "summary": data.get("summary")}
 
 
 # ------------------------------------------------------------------ evidence (Markdown)
@@ -1142,7 +1213,8 @@ def _finding_json(f: dict[str, Any], bucket: str, rv: dict[str, Any]) -> dict[st
         "deterministic_review": dr or None,
         "engine_review": rp._engine_review_line(f),
         "origin": f.get("origin") or None,
-        "origin_label": rp._origin_label(f.get("origin")),
+        "origin_label": rp.author_label(f),
+        "written_by_the_analyst": rp._is_analyst(f),
         "origin_history": _list(f.get("origin_history")),
         "produced_by_tool": f.get("produced_by_tool") or None,
         "produced_by_tool_version": f.get("produced_by_tool_version") or None,
@@ -1158,6 +1230,10 @@ def _finding_json(f: dict[str, Any], bucket: str, rv: dict[str, Any]) -> dict[st
         "vuln_type": f.get("vuln_type"),
         "evidence_refs": [str(r) for r in _list(f.get("evidence_refs"))],
         "unresolved_evidence_refs": [str(r) for r in _list(f.get("unresolved_evidence_refs"))],
+        # Admission's verified quotes of the cited host runtime records (batch 22): exact text.
+        "runtime_quotes_verified": {"label": rp.RUNTIME_QUOTES_LABEL,
+                                    "quotes": rp.runtime_quotes(f)} if rp.runtime_quotes(f)
+        else None,
         "model_dispute": _dispute_json(f),
         # The analyst's decision (W3-2): who, when, what and why, as admission stored it, with
         # secret-looking values in the reason masked on the view (`report_pt.redact_view`).
@@ -1265,6 +1341,16 @@ def build_bundle(session) -> dict[str, Any]:
                   "llm_usage is the model use on record: calls (one per agent step), tokens, "
                   "estimated_cost_usd (null when no call carries a price; local_calls and "
                   "unpriced_calls are not priced), overall and by_role. "
+                  "ledger is the call-site ledger (null when this ReTrace has none): every "
+                  "located dangerous-sink call site and open HIGH or CRITICAL lead with its "
+                  "outcome (open, needs_runtime, confirmed, refuted, blocked, not_applicable), "
+                  "who decided it (decided_by: engine, llm or analyst) and the reason as its "
+                  "writer stored it (reason_written_by; the AI model's is not verified), the "
+                  "runtime queue's ids and the counts. runtime_quotes_verified on a finding are "
+                  "verbatim quotes of the cited host runtime records, each checked by ReTrace "
+                  "against the record's stored output when the finding was recorded; the words "
+                  "are the tool's output. origin_label reads 'analyst (written by the analyst)' "
+                  "for a finding the analyst created and still owns (written_by_the_analyst). "
                   f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
                   "output, given exactly."),
         "target": {"path": getattr(session, "target_path", None),
@@ -1277,6 +1363,7 @@ def build_bundle(session) -> dict[str, Any]:
         "severity": rv["severity"],
         "risk": rv["risk"],
         "buckets": {b: [_finding_json(f, b, rv) for f in rv[b]] for b in rp.BUCKETS},
+        "ledger": _ledger_json(rp.ledger_data(session), rp.project_fp_key(session)),
         "evidence": [_evidence_json(e, cited, ctx)
                      for e in getattr(session, "evidence", None) or [] if isinstance(e, dict)],
         "timeline": timeline(session, rp.project_fp_key(session)),

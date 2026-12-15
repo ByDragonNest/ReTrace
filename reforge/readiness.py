@@ -47,6 +47,12 @@ Blocking:
   so the report's risk reads NOT ASSESSED; delivering it as an assessment would present a
   header scan as one. It blocks with or without findings.
 
+  Project level, batch 22: ``runtime_pending``: HIGH or CRITICAL entries remain in the call-site
+  ledger's runtime queue (`engine.ledger.runtime_queue`) with no blocked reason. Static analysis
+  could not settle them and nobody ran the check or said why it cannot run; the report would
+  deliver an unsettled call site as if it were settled. One item with a count; a ledger that
+  cannot be read blocks too (said as such), since "nothing pending" cannot be known.
+
   Not blocking, on purpose: a confirmed finding the engine agrees with and no analyst reviewed
   (in practice, an analyzer's confirmation or one backed by a runtime record ReTrace observed).
   The model owns judgement and ReTrace owns provenance (ADR 0007); requiring a person on every
@@ -101,12 +107,12 @@ from typing import Any
 _FOCUS = {"unjudged": "review", "contested": "verdict", "dispute": "review",
           "no_evidence": "evidence", "no_location": "location"}
 #: Blocking reasons, in the order a row lists them.
-BLOCKING_KINDS = ("not_examined", "contested", "dispute", "unjudged", "no_evidence",
-                  "no_location")
+BLOCKING_KINDS = ("not_examined", "runtime_pending", "contested", "dispute", "unjudged",
+                  "no_evidence", "no_location")
 ADVISORY_KINDS = ("decided_over_engine", "unreviewed", "capped", "no_confirmed",
                   "coverage_limit", "scope_limit", "truncated", "hardening")
 #: Each reason's name as every surface prints it (the SPA's rows, the warnings' `msg`).
-LABEL = {"not_examined": "Not examined",
+LABEL = {"not_examined": "Not examined", "runtime_pending": "Runtime check pending",
          "contested": "Contested", "dispute": "Model proposal", "unjudged": "Not judged",
          "no_evidence": "No evidence", "no_location": "No location",
          "decided_over_engine": "Decided over the engine", "unreviewed": "Not reviewed",
@@ -195,7 +201,7 @@ def _reasons(f: dict[str, Any], bucket: str, known: set) -> dict[str, list[dict[
     from .engine import adapter as _adapter
     from .engine import intake as _intake
     from .engine import status as _st
-    from .report_pt import _band, _origin_label
+    from .report_pt import _band, author_label
 
     blocking: list[dict[str, str]] = []
     advisory: list[dict[str, str]] = []
@@ -235,7 +241,7 @@ def _reasons(f: dict[str, Any], bucket: str, known: set) -> dict[str, list[dict[
         advise("decided_over_engine", "Decided by an analyst over the engine's objection: the "
                                       "report prints both.")
     elif bucket == "confirmed" and not decided and not disagrees:
-        author = _origin_label(f.get("origin"))
+        author = author_label(f)
         advise("unreviewed", f"Confirmed by the {author}, and the engine agrees. No analyst "
                              "has reviewed it: the report prints it without a reviewer.")
     if f.get("status_capped_note"):
@@ -407,6 +413,41 @@ def scope_message(session, cov: Any = _READ) -> str:
                   else "")
 
 
+#: Severity bands whose call sites must not be left in the runtime queue at delivery.
+RUNTIME_BLOCKING_BANDS = ("CRITICAL", "HIGH")
+
+
+def runtime_pending(ledger: Any) -> list[dict[str, Any]] | None:
+    """The runtime-queue entries that block delivery: HIGH or CRITICAL, and no blocked reason
+    recorded (an entry whose outcome is "blocked" says why it could not be checked; contract §1
+    leaves those out of the queue, and they are left out here too). None when the ledger could
+    not be read; [] when this build has no ledger."""
+    if ledger is None:
+        return []
+    if not isinstance(ledger, dict) or ledger.get("error"):
+        return None
+    return [e for e in ledger.get("runtime_queue") or []
+            if isinstance(e, dict) and e.get("outcome") != "blocked"
+            and str(e.get("severity") or "").strip().upper() in RUNTIME_BLOCKING_BANDS]
+
+
+def runtime_pending_message(pending: list[dict[str, Any]] | None) -> str:
+    """The ``runtime_pending`` blocker in ReTrace's fixed words and a count (no API, function or
+    reason is quoted: the report's Appendix D and the ledger view list them)."""
+    if pending is None:
+        return ("ReTrace could not read the call-site ledger, so it cannot tell whether HIGH or "
+                "CRITICAL call sites still wait for a runtime check. Open the call-site outcomes "
+                "and check them before delivery.")
+    n = len(pending)
+    what = _plural(n, "HIGH or CRITICAL call site or lead waits",
+                   "HIGH or CRITICAL call sites or leads wait")
+    return (f"{what} for a runtime check (the call-site ledger's runtime queue), with no reason "
+            f"recorded why {'it' if n == 1 else 'they'} cannot be checked. Run the check under "
+            "the debugger, or record an outcome for each: refuted with evidence, blocked with "
+            "the reason (no debugger, the operator denied it, a static project), or not "
+            "applicable.")
+
+
 # --------------------------------------------------------------------------- the memo
 #: Projects whose report view is kept (least recently used first out).
 MEMO_MAX = 16
@@ -529,14 +570,16 @@ def blocking_count(session, rv: dict[str, Any] | None = None) -> int:
 
 # --------------------------------------------------------------------------- the list
 def compute(session, rv: dict[str, Any] | None = None,
-            coverage: Any = _READ) -> dict[str, Any]:
+            coverage: Any = _READ, ledger: Any = _READ) -> dict[str, Any]:
     """Readiness for delivery of one project, from its report view (`rv`; read through the memo
     when not given). `coverage`, when given, is `report_pt.analysis_coverage(session)` already
     read by the caller (None: it could not be read); else it is read here. The scope advice is
     never memoised: the memo holds the report view and its finding part only (`view_key`), and
     the analysis coverage (the investigation log, the run records, the role reports) is read
     on every call, so a denied check, a server that went offline or a check that ran since
-    changes the list at once, with the report view still read from the memo. Returns:
+    changes the list at once, with the report view still read from the memo. The call-site
+    ledger (`ledger`: `report_pt.ledger_data(session)` already read by the caller, else read
+    here) is read on every call too, outside the memo, for the same reason. Returns:
 
       state       "blocked" (a blocking item), "empty" (no finding recorded) or "ready"
       counts      {"blocking": blocking items: findings with at least one blocking reason,
@@ -559,10 +602,23 @@ def compute(session, rv: dict[str, Any] | None = None,
     by_kind = dict(part["by_kind"])
     counts = rv.get("counts") or {}
     project: list[dict[str, Any]] = []
+    project_blocking: list[dict[str, Any]] = []
     if rv.get("not_assessed"):
-        item = _project_item("not_examined", not_examined_message(session), blocking=True)
-        blocking.insert(0, item)
-        by_kind["not_examined"] = by_kind.get("not_examined", 0) + 1
+        project_blocking.append(_project_item("not_examined", not_examined_message(session),
+                                              blocking=True))
+    if ledger is _READ:
+        from .report_pt import ledger_data
+        ledger = ledger_data(session)
+    pending = runtime_pending(ledger)
+    if pending is None or pending:
+        # Batch 22: a HIGH or CRITICAL call site that only a runtime check can settle is not
+        # delivered as if it were settled. One project-level item, as `not_examined`.
+        project_blocking.append(_project_item("runtime_pending", runtime_pending_message(pending),
+                                              blocking=True))
+    for item in project_blocking:
+        kind = item["reasons"][0]["kind"]
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    blocking[:0] = project_blocking
     if not rv.get("confirmed") and rv.get("unconfirmed"):
         project.append(_project_item("no_confirmed", "No confirmed vulnerability: the report "
                                      "will contain unconfirmed leads and observations only."))

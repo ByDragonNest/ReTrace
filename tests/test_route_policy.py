@@ -683,12 +683,17 @@ def test_the_harness_write_surface_is_pinned():
     reachable = sorted((m, p) for (m, p), pol in route_policy.ROUTE_PERMISSIONS.items()
                        if pol != route_policy.PUBLIC and Permission(pol) in HARNESS_PERMISSIONS
                        and m != "GET")
+    # Batch 22 (deliberate): the analyst's edit and the analyst's call-site outcome are
+    # `finding:write` at the gate (contract §4); their handlers refuse the harness, which never
+    # writes as the analyst (`test_analyst_findings_and_ledger.py` pins that refusal).
     assert reachable == [
+        ("PATCH", "/api/projects/{pid}/findings/{fid}"),
         ("POST", "/api/egress/harness"),
         ("POST", "/api/projects/{pid}/agent-tools/{name}"),
         ("POST", "/api/projects/{pid}/evidence"),
         ("POST", "/api/projects/{pid}/findings"),
         ("POST", "/api/projects/{pid}/leads/promote"),
+        ("POST", "/api/projects/{pid}/ledger/{entry_id}"),
         ("POST", "/api/session/logout"),
     ]
 

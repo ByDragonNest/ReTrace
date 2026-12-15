@@ -485,7 +485,10 @@ def snapshot(session) -> dict[str, Any]:
     from . import readiness as _readiness
     # The analysis coverage is read once, for the scope panel and the readiness advice.
     limits = scope_limits(session, rv)
-    ready = _readiness.compute(session, rv, coverage=limits["analysis_coverage"])
+    # The call-site ledger (batch 22), read once for the readiness list and the counts below.
+    from .report_pt import ledger_data
+    ledger = ledger_data(session)
+    ready = _readiness.compute(session, rv, coverage=limits["analysis_coverage"], ledger=ledger)
     phases = workflow.guidance(session, rv, ready["counts"]["blocking"])
     cov = coverage(session, buckets, phases)
 
@@ -542,6 +545,10 @@ def snapshot(session) -> dict[str, Any]:
         "workflow": phases,
         # What blocks delivery, counted as the Reports view counts it (`readiness.summary`).
         "readiness": _readiness.summary(ready),
+        # The call-site outcomes (Appendix D of the report), as counts: None when this build
+        # has no ledger, {"error": true} when it could not be read.
+        "call_sites": (None if ledger is None else {"error": True} if ledger.get("error")
+                       else dict(ledger["summary"])),
         "next_actions": next_actions(session, buckets, surface, cov,
                                      not_assessed=bool(rv.get("not_assessed"))),
         # What the assessment examined (`report_pt.examination`): the report's "What was
