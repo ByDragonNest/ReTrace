@@ -53,18 +53,22 @@ _BASE = "\n".join(_block(s) for s in (
     "function apiErrorHtml(", "function findingStatusLabel(", "function findingKey(",
     "function localizeFindingText(", "function firstLine(", "function evidenceById(",
     "function evidenceLocationText(", "const ANALYZER_LABEL", "function statusSetBy(",
-    "function findingIndexByRef(", "const SEV_ORDER",
+    "function findingIndexByRef(", "const SEV_ORDER", "function isRejected(",
+    "function preRejectionStatus(", "function outcomeText(",
     # batch 22
     "const AF_MAX", "const AF_SEVERITIES", "const AF_STATUSES", "const AF_STATUS_LABEL",
     "const AF_TEXTS", "const AF_EV_SHOWN", "function isAnalystFinding(", "function afIsConfirmed(",
     "function afValuesOf(", "function afNormal(", "function findingFormErrors(",
     "function findingFormBody(", "function afEvidenceText(", "function afEvidenceMatches(",
     "function afPickedHtml(", "function afOptionsHtml(", "function afStatusOptionsHtml(",
+    "const AF_REASON_MIN", "function afDecisions(", "function decisionFormErrors(",
+    "function decisionFormBody(", "function decideAuthor(", "function decisionFormHtml(",
+    "function afOutcomeText(",
     "function afFieldHtml(", "function findingFormHtml(", "function afReadForm(",
     "function afRefsChanged(", "function afShowErrors(", "function afErrorText(",
     "async function submitFindingForm(", "function analystBadgeHtml(", "function caseEditHtml(",
     "function runtimeQuotesHtml(",
-    "const LEDGER_OUTCOMES", "const LEDGER_LABEL", "const LEDGER_BY", "const LEDGER_REASON_MAX",
+    "const LEDGER_OUTCOMES", "const LEDGER_LABEL", "const LEDGER_BY", "const LEDGER_REASON_MIN",
     "let _ledger =", "function ledgerOutcomeHtml(", "function ledgerByHtml(", "function ledgerCounts(",
     "function ledgerMatches(", "function ledgerFindingHtml(", "function ledgerSevHtml(",
     "function ledgerApiHtml(", "function ledgerRowHtml(", "function ledgerQueueRowHtml(",
@@ -96,7 +100,7 @@ function fakeBody(values) {
   const els = {};
   Object.entries(values).forEach(([id, v]) => { els[id] = el(id, v); });
   ["afNote", "afServerErr", "afSubmit", "afPicked", "afOpts", "afEvCount", "afEvErr"].forEach(id => { els[id] = els[id] || el(id); });
-  for (const k of ["afTitle","afSeverity","afCwe","afLocation","afDescription","afImpact","afRecommendation","afStatus"]) {
+  for (const k of ["afTitle","afSeverity","afCwe","afLocation","afDescription","afImpact","afRecommendation","afStatus","afReason"]) {
     els[k + "Err"] = els[k + "Err"] || el(k + "Err");
   }
   return {els, html: "", set innerHTML(v) { this.html = v; }, get innerHTML() { return this.html; },
@@ -106,7 +110,8 @@ const modal = {hidden: false};
 function $(sel) { return sel === "#findingFormModal" ? modal : null; }
 function bindFindingForm() {}
 function staleFindingAux() {}
-let refreshed = 0, opened = [], ledgerLoads = 0, rendered = 0;
+let refreshed = 0, opened = [], ledgerLoads = 0, rendered = 0, _rv = null;
+function rvFresh(idx) { return {idx}; }
 async function refreshFindingsFromServer() { refreshed++; }
 async function openFindingRef(ref) { opened.push(ref); return true; }
 async function loadLedger() { ledgerLoads++; }
@@ -283,8 +288,8 @@ def test_another_authors_finding_says_what_an_edit_means():
     out = _node(r"""
 const model = {title:"t", origin:"llm", status_authority:"llm", status:"HYPOTHESIS"};
 const human = {title:"t", origin:"human", status:"HYPOTHESIS"};
-const st = (f) => ({mode:"edit", orig:f, values:afValuesOf(f), refs:[], status:"HYPOTHESIS", errors:{},
-  serverError:"", busy:false, query:"", note:""});
+const st = (f) => ({mode:isAnalystFinding(f) ? "edit" : "decide", orig:f, values:afValuesOf(f), refs:[],
+  status:"HYPOTHESIS", reason:"", errors:{}, serverError:"", busy:false, query:"", note:""});
 process.stdout.write(JSON.stringify({
   modelEdit: caseEditHtml(model), humanEdit: caseEditHtml(human),
   modelForm: findingFormHtml(st(model)), humanForm: findingFormHtml(st(human)),
@@ -296,6 +301,9 @@ process.stdout.write(JSON.stringify({
     assert "analyst's decision" not in out["humanEdit"] and 'id="cfEdit"' in out["humanEdit"]
     assert "Your edit is recorded as the analyst's decision" in out["modelForm"]
     assert "analyst's decision" not in out["humanForm"]
+    # Another author's finding gets a decision form: no field of the finding can be typed in.
+    assert 'id="afTitle"' not in out["modelForm"] and 'id="afReason"' in out["modelForm"]
+    assert 'id="afTitle"' in out["humanForm"] and 'id="afReason"' not in out["humanForm"]
     assert out["modelBadge"] == "" and "written by the analyst" in out["humanBadge"]
     assert "analystBadgeHtml(f)" in _block("function findingCardHTML(")
     shell = _block("async function openFinding(")
@@ -338,7 +346,7 @@ routes["POST /api/projects/P1/findings"] = {status:422, body:JSON.stringify({det
 def test_an_edit_is_patched_to_the_finding_and_an_invalid_form_sends_nothing():
     out = _node(r"""
 const orig = {id:"F-5ee6/x", title:"Overflow", severity:"HIGH", cwe:"CWE-121", location:"FUN_1",
-  evidence_refs:["E-0001"], status:"HYPOTHESIS", origin:"llm"};
+  evidence_refs:["E-0001"], status:"HYPOTHESIS", origin:"human"};
 const fields = (over) => fakeBody({afTitle:"Overflow", afSeverity:"HIGH", afCwe:"CWE-121", afLocation:"FUN_1",
   afDescription:"", afImpact:"", afRecommendation:"", afStatus:"HYPOTHESIS", ...over});
 const state = () => ({mode:"edit", idx:0, orig, values:afValuesOf(orig), refs:["E-0001"], status:"HYPOTHESIS",
@@ -470,17 +478,19 @@ def test_an_outcome_needs_a_reason_and_well_formed_evidence_ids():
     out = _node(r"""
 process.stdout.write(JSON.stringify({
   ok: ledgerBody("refuted", "  constant format string  ", "E-0012, E-0013 E-0012"),
-  noRefs: ledgerBody("blocked", "no debugger", ""),
+  noRefs: ledgerBody("blocked", "no debugger connected", ""),
+  short: ledgerBody("blocked", " too short ", ""),
   noReason: ledgerBody("blocked", "   ", ""),
   badOutcome: ledgerBody("fixed", "x", ""),
-  badId: ledgerBody("refuted", "x", "E-0012, <b>"),
+  badId: ledgerBody("refuted", "bounded by sizeof(dst)", "E-0012, <b>"),
   long: ledgerBody("refuted", "x".repeat(2001), ""),
 }));
 """)
     assert out["ok"] == {"body": {"outcome": "refuted", "reason": "constant format string",
                                   "evidence_refs": ["E-0012", "E-0013"]}}
-    assert out["noRefs"] == {"body": {"outcome": "blocked", "reason": "no debugger"}}
-    assert "reason is required" in out["noReason"]["error"]
+    assert out["noRefs"] == {"body": {"outcome": "blocked", "reason": "no debugger connected"}}
+    assert "at least 10 characters" in out["noReason"]["error"]
+    assert "at least 10 characters" in out["short"]["error"]
     assert "Choose an outcome" in out["badOutcome"]["error"]
     assert "Not an evidence id" in out["badId"]["error"]
     assert "2000" in out["long"]["error"]
@@ -600,3 +610,85 @@ def test_the_new_styles_use_tokens_only():
     assert not re.search(r"rgba?\(", block), "a colour outside the tokens"
     for tone in ("--gate", "--ok", "--deny", "--tone-unknown"):
         assert f"var({tone})" in block, tone
+
+
+# =========================================================================== decisions (operator22)
+@needs_node
+def test_another_authors_finding_is_decided_by_status_and_reason_only():
+    out = _node(r"""
+const open = {id:"F-7", title:"Overflow", location:"FUN_1", severity:"HIGH", status:"CONFIRMED_STATIC", origin:"llm",
+  evidence_refs:["E-0001"]};
+const rejected = {id:"F-8", title:"x", status:"REJECTED", origin:"static_analysis",
+  analyst_review:{decision:"reject", previous_status:"PROBABLE"}};
+const state = (f) => ({mode:"decide", idx:0, orig:f, values:afValuesOf(f), refs:[], status:"", reason:"",
+  errors:{}, serverError:"", busy:false, query:"", note:"", pid:"P1"});
+routes["PATCH /api/projects/P1/findings/F-7"] = {status:200, body:JSON.stringify({finding:{...open, status:"REJECTED"},
+  outcome:{decision:"reject", status:"REJECTED"}, changed:["status"], ignored_fields:[]})};
+(async () => {
+  const res = {
+    open: afDecisions(open).map(d => d.status), rejected: afDecisions(rejected).map(d => d.status),
+    none: decisionFormErrors({status:"", reason:"short"}, open),
+    other: decisionFormErrors({status:"HYPOTHESIS", reason:"a reason that is long enough"}, open),
+    ok: decisionFormErrors({status:"REJECTED", reason:"a reason that is long enough"}, open),
+    rejectedHtml: findingFormHtml(state(rejected)),
+  };
+  const bad = fakeBody({afReason:"too short"}); bad.els.afDecide0 = el("afDecide0");
+  _af = state(open); await submitFindingForm(bad);
+  res.badSent = sent.length; res.badFocus = bad.els.afDecide0.focused;
+  res.badReason = bad.els.afReasonErr ? bad.els.afReasonErr.textContent : null;
+  const good = fakeBody({afReason:"  Constant format string in every caller.  "}); good.els.afDecide0 = el("afDecide0");
+  _af = state(open); _af.status = "REJECTED"; await submitFindingForm(good);
+  res.sent = sent;
+  process.stdout.write(JSON.stringify(res));
+})();
+""")
+    assert out["open"] == ["CONFIRMED_STATIC", "REJECTED"]
+    assert out["rejected"] == ["REJECTED", "PROBABLE"], "the pre-rejection status reopens"
+    assert set(out["none"]) == {"status", "reason"}
+    assert set(out["other"]) == {"status"}, "only accept, reject or reopen"
+    assert out["ok"] == {}
+    assert "Reopen it (probable)" in out["rejectedHtml"] and 'name="afDecision"' in out["rejectedHtml"]
+    assert '<label class="af-label" for="afReason">Reason</label>' in out["rejectedHtml"]
+    assert re.search(r'id="afReason"[^>]*maxlength="2000"', out["rejectedHtml"])
+    assert out["badSent"] == 0 and out["badFocus"] is True and "at least 10" in out["badReason"]
+    assert out["sent"] == [{"method": "PATCH", "path": "/api/projects/P1/findings/F-7",
+                            "body": {"status": "REJECTED",
+                                     "reason": "Constant format string in every caller."}}]
+
+
+@needs_node
+def test_409s_and_the_outcome_say_what_the_server_did():
+    out = _node(r"""
+(async () => {
+  const res = {};
+  for (const [k, body] of [["notAnalyst", {detail:"not_the_analysts_finding"}],
+                           ["notAnalystCode", {error:{code:"not_the_analysts_finding", message:"x"}}],
+                           ["duplicate", {detail:"A finding with this title and location exists: F-3."}],
+                           ["busy", {error:{code:"project_busy", message:"busy"}}]]) {
+    routes["POST /f"] = {status:409, body:JSON.stringify(body)};
+    try { await api("/f", {json:{}}); } catch (e) { res[k] = afErrorText(e); }
+  }
+  res.created = afOutcomeText("new", {outcome:{status:"HYPOTHESIS", capped:true, capped_note:"no record shows the sink"},
+    ignored_fields:["cvss"]}, {status:"HYPOTHESIS"});
+  res.edited = afOutcomeText("edit", {outcome:{}, changed:["title","severity"], ignored_fields:[]}, {status:"HYPOTHESIS"});
+  res.decided = afOutcomeText("decide", {outcome:{decision:"reject", status:"REJECTED"}}, {status:"REJECTED"});
+  process.stdout.write(JSON.stringify(res));
+})();
+""")
+    assert "not written by an analyst" in out["notAnalyst"] and "not written by an analyst" in out["notAnalystCode"]
+    assert out["duplicate"] == "The server refused it: A finding with this title and location exists: F-3."
+    assert "agent is working" in out["busy"]
+    assert out["created"] == ("Finding recorded. Status hypothesis. The evidence gate holds the status "
+                              "there: no record shows the sink. Not taken by the server: cvss.")
+    assert out["edited"] == "Changes saved. Status hypothesis. Changed: title, severity."
+    assert out["decided"].startswith("Rejected.")
+
+
+@needs_node
+def test_a_vanished_ledger_entry_says_so():
+    out = _ledger_node(r"""
+routes["POST /api/projects/P1/ledger/C-00000001"] = {status:404, body:JSON.stringify({error:{code:"not_found", message:"no such entry"}})};
+_ledger.form = {id:"C-00000001", where:"table", outcome:"refuted", reason:"constant format string", refs:"", busy:false, error:""};
+(async () => { await submitLedgerOutcome(); process.stdout.write(JSON.stringify(_ledger.form.error)); })();
+""")
+    assert out == "This entry is no longer in the ledger. Refresh the list."

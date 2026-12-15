@@ -182,8 +182,28 @@ function heroHtml(snap) {
                  + "surface is where to look, not a count of defects.",
                  `${snap.attack_surface.sinks.length} sink classes · ${(snap.attack_surface.sources || []).length} input sources`)}
       ${readinessTileHtml(snap.readiness)}
+      ${callSitesRowHtml(snap.call_sites)}
     </div>
   </section>`;
+}
+
+/* The call-site ledger in one line under the tiles (batch 22): how many call sites, how many wait
+   for a runtime check, how many are settled. One click opens the Call-site outcomes tab. */
+function callSitesRowHtml(cs) {
+  if (!cs || typeof cs !== "object" || !Number(cs.total)) return "";
+  const by = cs.by_outcome || {};
+  const n = (k) => Number(by[k]) || 0;
+  const queue = Number(cs.runtime_queue) || 0;
+  const settled = n("confirmed") + n("refuted") + n("not_applicable");
+  const parts = [
+    `<span class="hero-cs-v mono">${esc(String(Number(cs.total)))}</span> call sites and leads`,
+    queue ? `<span class="hero-cs-gate"><span class="mono">${queue}</span> waiting for a runtime check</span>` : "none waiting for a runtime check",
+    `<span class="mono">${n("open")}</span> open`,
+    n("blocked") ? `<span class="mono">${n("blocked")}</span> blocked` : "",
+    `<span class="mono">${settled}</span> settled`,
+  ].filter(Boolean);
+  return `<button class="hero-cs" type="button" data-ledger-open title="Open the call-site outcomes: the runtime queue, then every call site with its outcome">
+    <span class="tile-k">Call sites</span><span class="hero-cs-line">${parts.join(" · ")}</span>${icon("arrow-right")}</button>`;
 }
 
 /* The readiness tile (W3-4): the same blocking count the Reports view and the report preview
@@ -260,6 +280,11 @@ function nextActionsHtml(snap) {
 }
 
 document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-ledger-open]")) {
+    switchTab("findings");
+    if (typeof showFindingsTab === "function") showFindingsTab("ledger", true);
+    return;
+  }
   const btn = e.target.closest("[data-action-view]");
   if (!btn) return;
   const prompt = btn.dataset.actionPrompt;
@@ -842,7 +867,7 @@ const READY_KIND = {
   decided_over_engine: "Decided over the engine", unreviewed: "Not reviewed",
   capped: "Status lowered", no_confirmed: "Nothing confirmed",
   coverage_limit: "Coverage limit", scope_limit: "Scope limit", truncated: "Truncated output",
-  hardening: "Hardening",
+  hardening: "Hardening", runtime_pending: "Runtime check pending",
 };
 /* Blocking reasons in the order the headline names them. */
 const READY_BLOCK_ORDER = ["not_examined", "contested", "dispute", "unjudged", "no_evidence", "no_location"];

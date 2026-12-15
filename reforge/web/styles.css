@@ -2801,3 +2801,29 @@ textarea.af-text{height:auto;min-height:64px;padding:var(--sp-2) var(--sp-3);lin
 .led-form-grid{display:grid;grid-template-columns:minmax(160px,220px) minmax(0,1fr);gap:var(--sp-3)}
 @media (max-width:640px){.led-form-grid{grid-template-columns:minmax(0,1fr)}}
 .led-empty{font-size:var(--fs-sm);color:var(--muted);margin:0}
+
+/* the decision form on another author's finding: what it is, read-only; a choice; a reason */
+.af-ro{margin-top:0;padding:var(--sp-3) var(--sp-4);background:var(--surface-2);
+  border:1px solid var(--line-soft);border-radius:var(--r-md)}
+.af-decide{border:0;display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+.af-decide > legend{margin-bottom:var(--sp-2)}
+.af-decide-opt{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--sp-3);align-items:start;
+  padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-md);
+  background:var(--surface);cursor:pointer}
+.af-decide-opt:hover{border-color:var(--line-strong);background:var(--surface-2)}
+.af-decide-opt:has(input:checked){border-color:var(--accent);background:var(--accent-soft)}
+.af-decide-opt input{margin-top:2px}
+.af-decide-text{display:flex;flex-direction:column;gap:2px}
+.af-decide-label{font-size:var(--fs-sm);font-weight:600;color:var(--text)}
+
+/* the Overview's call-site line: a full-width row of the metric strip */
+.hero-tiles > .hero-tile:nth-child(4){border-right:0}
+.hero-cs{grid-column:1 / -1;display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap;
+  padding:var(--sp-3) var(--sp-4);background:var(--surface);border-top:1px solid var(--line);
+  text-align:left;color:var(--muted);font-size:var(--fs-sm)}
+.hero-cs:hover{background:var(--surface-2)}
+.hero-cs .ic{margin-left:auto;color:var(--faint)}
+.hero-cs-line{min-width:0}
+.hero-cs-v{color:var(--text);font-weight:600}
+.hero-cs-gate{color:var(--gate);font-weight:600}
+@media (max-width:460px){.hero-cs{border-top:0}}

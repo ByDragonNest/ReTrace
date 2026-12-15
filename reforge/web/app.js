@@ -4417,8 +4417,10 @@ async function submitReview(body, idx){
 
 /* ---------- analyst-authored findings (batch 22) ----------
    "New finding" in the Findings view and "Edit" in a case file open one form. A new finding is
-   POSTed to /api/projects/{pid}/findings; an edit PATCHes /api/projects/{pid}/findings/{fid} with
-   only the fields that changed. Both go through admission on the server (origin `human`), so a
+   POSTed to /api/projects/{pid}/findings; an edit of the analyst's own finding PATCHes
+   /api/projects/{pid}/findings/{fid} with only the fields that changed. A finding the AI model or
+   an analyzer wrote is not the analyst's to rewrite: its "Edit" is a decision on its status (keep
+   it, reject it, reopen it) with a reason of 10 characters or more, PATCHed as {status, reason}. Both go through admission on the server (origin `human`), so a
    confirmed status still needs cited evidence: the form enables CONFIRMED_* only once a record is
    picked, and a 422 `detail` from the server is shown in the form, as text. The bounds below are
    the server's: title 200 characters, each text 8000, at most 20 evidence records. */
@@ -4541,6 +4543,68 @@ function afStatusOptionsHtml(st){
       return `<option value="${s}"${cur === s ? " selected" : ""}${off ? " disabled" : ""}>${esc(AF_STATUS_LABEL[s] + (off ? " (pick evidence first)" : ""))}</option>`;
     }).join("");
 }
+const AF_REASON_MIN = 10, AF_REASON_MAX = 2000;
+/* The decisions open on another author's finding: the server reads the status sent. The current
+   status accepts it, REJECTED rejects it, the status it had before a rejection reopens it. */
+function afDecisions(f){
+  const st = String((f && f.status) || "").toUpperCase();
+  if(st === "REJECTED"){
+    const pre = preRejectionStatus(f) || "HYPOTHESIS";
+    return [{status:"REJECTED", label:"Confirm the rejection", hint:"It stays in Refuted in the report."},
+      {status:pre, label:`Reopen it (${findingStatusLabel(pre)})`, hint:"It returns to the status it had before the rejection, re-checked against the evidence."}];
+  }
+  return [{status:st || "HYPOTHESIS", label:`Accept it as stated (${findingStatusLabel(st) || "not set"})`, hint:"The status does not change; your acceptance is recorded."},
+    {status:"REJECTED", label:"Reject it as a false positive", hint:"It moves to Refuted in the report, with your reason."}];
+}
+function decisionFormErrors(values, f){
+  const e = {};
+  const allowed = afDecisions(f).map(d => d.status);
+  if(!allowed.includes(String(values.status || ""))) e.status = "Choose a decision.";
+  const n = String(values.reason || "").trim().length;
+  if(n < AF_REASON_MIN) e.reason = `A reason of at least ${AF_REASON_MIN} characters is required (now ${n}).`;
+  else if(n > AF_REASON_MAX) e.reason = `At most ${AF_REASON_MAX} characters (now ${n}).`;
+  return e;
+}
+function decisionFormBody(values){
+  return {status:String(values.status), reason:String(values.reason || "").trim()};
+}
+function decideAuthor(f){
+  const o = String((f && f.origin) || "");
+  return o === "llm" ? "the AI model" : (ANALYZER_LABEL[o] || "an analyzer").replace(/^set by /, "");
+}
+function decisionFormHtml(st){
+  const f = st.orig, e = st.errors || {};
+  const decisions = afDecisions(f);
+  const n = String(st.reason || "").trim().length;
+  const rejecting = st.status === "REJECTED" && String(f.status || "").toUpperCase() !== "REJECTED";
+  return `<form class="af-form" id="afForm" novalidate>
+    <p class="af-owner" role="note">Your edit is recorded as the analyst's decision. This finding was written by ${esc(decideAuthor(f))}, not by an analyst: you decide its status, with a reason; its other fields stay as its author wrote them.</p>
+    <dl class="kv-grid af-ro">
+      <dt>Title</dt><dd>${esc(localizeFindingText(f.title || ""))}</dd>
+      <dt>Severity</dt><dd class="mono">${esc(String(f.severity || "INFO").toUpperCase())}</dd>
+      ${f.cwe ? `<dt>CWE</dt><dd class="mono">${esc(f.cwe)}</dd>` : ""}
+      <dt>Location</dt><dd class="mono">${esc(f.location || "not resolved")}</dd>
+      <dt>Status now</dt><dd>${esc(findingStatusLabel(f.status) || "not set")}</dd>
+    </dl>
+    <fieldset class="af-decide" aria-describedby="afStatusErr">
+      <legend class="af-label">Decision</legend>
+      ${decisions.map((d, i) => `<label class="af-decide-opt"><input type="radio" name="afDecision" id="afDecide${i}" value="${esc(d.status)}" data-af-decide${st.status === d.status ? " checked" : ""}${e.status && i === 0 ? ` aria-invalid="true"` : ""}>`
+        + `<span class="af-decide-text"><span class="af-decide-label">${esc(d.label)}</span><span class="af-hint">${esc(d.hint)}</span></span></label>`).join("")}
+      <p class="af-err" id="afStatusErr"${e.status ? "" : " hidden"}>${esc(e.status || "")}</p>
+    </fieldset>
+    <div class="af-field"><label class="af-label" for="afReason">Reason</label>
+      <textarea id="afReason" class="field-in af-text" rows="3" maxlength="${AF_REASON_MAX}" aria-describedby="afReasonHint${e.reason ? " afReasonErr" : ""}"${e.reason ? ` aria-invalid="true"` : ""} placeholder="Why? This text appears in the report next to the decision.">${esc(st.reason || "")}</textarea>
+      <p class="af-hint" id="afReasonHint"><span id="afReasonCount">${n < AF_REASON_MIN ? `${n} / ${AF_REASON_MIN} characters minimum` : `${n} characters`}</span></p>
+      <p class="af-err" id="afReasonErr"${e.reason ? "" : " hidden"}>${esc(e.reason || "")}</p></div>
+    <p class="af-note" id="afNote" role="status" aria-live="polite">${esc(st.note || "")}</p>
+    ${st.serverError ? `<div class="rv-msg" role="alert" id="afServerErr">${esc(st.serverError)}</div>` : ""}
+    <div class="af-foot">
+      <span class="af-keys"><kbd>Ctrl</kbd> or <kbd>⌘</kbd> + <kbd>Enter</kbd> to record · <kbd>Esc</kbd> to cancel</span>
+      <button class="btn-sm" type="button" id="afCancel"${st.busy ? " disabled" : ""}>Cancel</button>
+      <button class="${rejecting ? "btn no" : "solid-btn"}" type="submit" id="afSubmit"${st.busy ? " disabled" : ""}>${esc(st.busy ? "Recording…" : "Record decision")}</button>
+    </div>
+  </form>`;
+}
 /* One labelled field; its error, when there is one, is named by aria-describedby. */
 function afFieldHtml(id, label, control, err, hint){
   const errId = id + "Err", hintId = id + "Hint";
@@ -4551,6 +4615,7 @@ function afFieldHtml(id, label, control, err, hint){
     + `<p class="af-err" id="${errId}"${err ? "" : " hidden"}>${esc(err || "")}</p></div>`;
 }
 function findingFormHtml(st){
+  if(st.mode === "decide") return decisionFormHtml(st);
   const v = st.values, e = st.errors || {};
   const edit = st.mode === "edit";
   const modelOwned = edit && !isAnalystFinding(st.orig);
@@ -4614,19 +4679,23 @@ function afRefsChanged(root, st){
 function afShowErrors(root, errors){
   const ids = {title:"afTitle", severity:"afSeverity", cwe:"afCwe", location:"afLocation",
     description:"afDescription", impact:"afImpact", recommendation:"afRecommendation", status:"afStatus",
-    evidence_refs:"afEvSearch"};
+    evidence_refs:"afEvSearch", reason:"afReason"};
+  // The decision form's status is a radio group: its first choice takes the focus.
+  const radios = !root.querySelector("#afStatus") && root.querySelector("#afDecide0");
+  if(radios) ids.status = "afDecide0";
   let first = null;
   Object.entries(ids).forEach(([k, id]) => {
     const ctl = root.querySelector("#" + id);
-    const err = root.querySelector("#" + (k === "evidence_refs" ? "afEvErr" : id + "Err"));
+    const err = root.querySelector("#" + (k === "evidence_refs" ? "afEvErr" : k === "status" ? "afStatusErr" : id + "Err"));
     const msg = errors[k] || "";
     if(err){ err.textContent = msg; err.hidden = !msg; }
-    if(ctl && k !== "evidence_refs"){
+    if(ctl && k !== "evidence_refs" && id !== "afDecide0"){
       if(msg) ctl.setAttribute("aria-invalid", "true"); else ctl.removeAttribute("aria-invalid");
       const hint = root.querySelector("#" + id + "Hint");
       const by = [hint ? id + "Hint" : "", msg ? id + "Err" : ""].filter(Boolean).join(" ");
       if(by) ctl.setAttribute("aria-describedby", by); else ctl.removeAttribute("aria-describedby");
     }
+    if(ctl && id === "afDecide0"){ if(msg) ctl.setAttribute("aria-invalid", "true"); else ctl.removeAttribute("aria-invalid"); }
     if(msg && !first) first = ctl;
   });
   return first;
@@ -4635,7 +4704,10 @@ function afShowErrors(root, errors){
 function afErrorText(e){
   if(!(e instanceof ApiError)) return String((e && e.message) || e);
   if(e.status === 422) return "The server refused it: " + (e.message || "the finding is not valid.");
-  if(e.code === "project_busy" || e.status === 409) return "The agent is working on this project. Try again when the turn ends.";
+  if(e.code === "project_busy") return "The agent is working on this project. Try again when the turn ends.";
+  if(e.code === "not_the_analysts_finding" || e.message === "not_the_analysts_finding")
+    return "This finding was not written by an analyst: only its status can be decided, with a reason. Close the form and reopen the case file.";
+  if(e.status === 409) return "The server refused it: " + (e.message || "it conflicts with a finding already recorded.");
   if(e.code === "session_required") return apiErrorText(e);
   if(e.status === 403) return "Your role cannot write findings (finding:write).";
   if(e.status === 404) return "This finding is no longer in the project. Reload the project.";
@@ -4646,16 +4718,19 @@ function openFindingForm(idx){
   const orig = idx == null ? null : findingsData[idx];
   if(idx != null && !orig) return;
   const values = afValuesOf(orig);
-  _af = {mode:orig ? "edit" : "new", idx:orig ? idx : null, orig, values, refs:values.evidence_refs.slice(),
-    status:values.status, errors:{}, serverError:"", busy:false, query:"", note:"", pid:sessionId};
+  const mode = !orig ? "new" : isAnalystFinding(orig) ? "edit" : "decide";
+  _af = {mode, idx:orig ? idx : null, orig, values, refs:values.evidence_refs.slice(),
+    status:mode === "decide" ? "" : values.status, reason:"", errors:{}, serverError:"", busy:false,
+    query:"", note:"", pid:sessionId};
   const modal = $("#findingFormModal"), body = $("#findingFormBody"), title = $("#findingFormTitle");
   if(!modal || !body) return;
-  if(title) title.textContent = orig ? "Edit finding" : "New finding";
+  if(title) title.textContent = mode === "new" ? "New finding" : mode === "edit" ? "Edit finding" : "Decide on this finding";
   modal.__opener = document.activeElement;
   body.innerHTML = findingFormHtml(_af);
   modal.hidden = false;
   bindFindingForm(body);
-  const first = body.querySelector("#afTitle"); if(first) first.focus();
+  const first = body.querySelector(mode === "decide" ? "#afDecide0" : "#afTitle"); if(first) first.focus();
+  if(mode === "decide") return;
   // The picker lists the project's evidence ids: read them once if this tab has none yet.
   if(!(evidenceData || []).length && !evidenceLoadError && !_evLoading){
     _evLoading = true;
@@ -4680,9 +4755,20 @@ function bindFindingForm(body){
       afRefsChanged(body, st);
       const again = body.querySelector(`[data-af-pick="${CSS.escape(id)}"]`); if(again) again.focus();
     }else if(t && t.id === "afStatus") st.status = t.value;
+    else if(t && t.dataset && t.dataset.afDecide != null){
+      st.status = t.value;
+      // Rejecting is the destructive choice: the button says so in its weight.
+      const submit = body.querySelector("#afSubmit");
+      if(submit) submit.className = st.status === "REJECTED" && String(st.orig.status || "").toUpperCase() !== "REJECTED" ? "btn no" : "solid-btn";
+    }
   });
   form.addEventListener("input", (e) => {
     const t = e.target;
+    if(t && t.id === "afReason"){
+      st.reason = t.value;
+      const n = t.value.trim().length, c = body.querySelector("#afReasonCount");
+      if(c) c.textContent = n < AF_REASON_MIN ? `${n} / ${AF_REASON_MIN} characters minimum` : `${n} characters`;
+    }
     if(t && t.id === "afEvSearch"){
       st.query = t.value;
       const opts = body.querySelector("#afOpts"); if(opts) opts.innerHTML = afOptionsHtml(st);
@@ -4690,7 +4776,8 @@ function bindFindingForm(body){
     }
     // A field being corrected loses its error as soon as it is valid.
     if(t && t.id && st.errors && Object.keys(st.errors).length){
-      st.errors = findingFormErrors(afReadForm(body, st), st.mode === "edit");
+      st.errors = st.mode === "decide" ? decisionFormErrors({status:st.status, reason:st.reason}, st.orig)
+        : findingFormErrors(afReadForm(body, st), st.mode === "edit");
       afShowErrors(body, st.errors);
     }
   });
@@ -4707,12 +4794,23 @@ function bindFindingForm(body){
 }
 async function submitFindingForm(body){
   const st = _af; if(!st || st.busy) return;
-  const values = afReadForm(body, st);
-  st.values = values; st.status = values.status;
-  st.errors = findingFormErrors(values, st.mode === "edit");
-  const first = afShowErrors(body, st.errors);
-  if(first){ first.focus(); return; }
-  const payload = findingFormBody(values, st.orig);
+  let payload;
+  if(st.mode === "decide"){
+    const reason = body.querySelector("#afReason");
+    if(reason) st.reason = reason.value;
+    const values = {status:st.status, reason:st.reason};
+    st.errors = decisionFormErrors(values, st.orig);
+    const first = afShowErrors(body, st.errors);
+    if(first){ first.focus(); return; }
+    payload = decisionFormBody(values);
+  }else{
+    const values = afReadForm(body, st);
+    st.values = values; st.status = values.status;
+    st.errors = findingFormErrors(values, st.mode === "edit");
+    const first = afShowErrors(body, st.errors);
+    if(first){ first.focus(); return; }
+    payload = findingFormBody(values, st.orig);
+  }
   if(!payload){
     st.note = "Nothing changed: there is nothing to save.";
     const note = body.querySelector("#afNote"); if(note) note.textContent = st.note;
@@ -4724,7 +4822,7 @@ async function submitFindingForm(body){
   body.innerHTML = findingFormHtml(st); bindFindingForm(body);
   let r;
   try{
-    r = st.mode === "edit"
+    r = st.mode !== "new"
       ? await api(`/api/projects/${pid}/findings/${encodeURIComponent(st.orig.id || "")}`, {method:"PATCH", json:payload})
       : await api(`/api/projects/${pid}/findings`, {json:payload});
   }catch(e){
@@ -4744,7 +4842,29 @@ async function submitFindingForm(body){
   await refreshFindingsFromServer().catch(() => {});
   if(sessionId !== pid) return;
   if(_ledger.forSession === pid) loadLedger(true);
-  if(saved) openFindingRef({key:findingKey(saved), id:saved.id}, null, false);
+  if(!saved) return;
+  // What the server did is said at the top of the case file, like a review decision.
+  const ref = {key:findingKey(saved), id:saved.id};
+  const at = findingIndexByRef(ref);
+  if(at != null) _rv = Object.assign(rvFresh(at), {done:{text:afOutcomeText(st.mode, r, saved), capped:!!(r.outcome && r.outcome.capped)}});
+  openFindingRef(ref, null, false);
+}
+/* One sentence on what the write did: the status it holds now, what changed, what the server did
+   not take. */
+function afOutcomeText(mode, r, saved){
+  const o = (r && r.outcome && typeof r.outcome === "object") ? r.outcome : {};
+  const st = String(o.status || (saved && saved.status) || "").toUpperCase();
+  let text;
+  if(mode === "decide" && o.decision) text = outcomeText(o, saved || {});
+  else if(mode === "decide") text = `Decision recorded. Status ${findingStatusLabel(st) || "not set"}.`;
+  else if(mode === "new") text = `Finding recorded. Status ${findingStatusLabel(st) || "not set"}.`;
+  else text = `Changes saved. Status ${findingStatusLabel(st) || "not set"}.`;
+  if(!(mode === "decide" && o.decision) && o.capped) text += " The evidence gate holds the status there" + (o.capped_note ? `: ${o.capped_note}.` : ".");
+  const changed = Array.isArray(r && r.changed) ? r.changed.map(String) : [];
+  if(mode === "edit" && changed.length) text += ` Changed: ${changed.join(", ")}.`;
+  const ignored = Array.isArray(r && r.ignored_fields) ? r.ignored_fields.map(String) : [];
+  if(ignored.length) text += ` Not taken by the server: ${ignored.join(", ")}.`;
+  return text;
 }
 /* The "written by the analyst" badge: the list row and the case file. */
 function analystBadgeHtml(f){
@@ -4755,7 +4875,7 @@ function analystBadgeHtml(f){
 function caseEditHtml(f){
   const other = !isAnalystFinding(f);
   return `<span class="cf-edit">${other ? `<span class="cf-edit-note" id="cfEditNote">Your edit is recorded as the analyst's decision</span>` : ""}`
-    + `<button class="btn-sm" type="button" id="cfEdit"${other ? ` aria-describedby="cfEditNote"` : ""}>${icon("pencil")}Edit</button></span>`;
+    + `<button class="btn-sm" type="button" id="cfEdit"${other ? ` aria-describedby="cfEditNote" title="Not written by an analyst: you decide its status, with a reason"` : ` title="Edit the finding you wrote"`}>${icon("pencil")}Edit</button></span>`;
 }
 
 /* ---------- verbatim runtime quotes (batch 22) ----------
@@ -4806,7 +4926,7 @@ const LEDGER_OUTCOMES = ["open","needs_runtime","confirmed","refuted","blocked",
 const LEDGER_LABEL = {open:"open", needs_runtime:"needs runtime", confirmed:"confirmed", refuted:"refuted",
   blocked:"blocked", not_applicable:"not applicable"};
 const LEDGER_BY = {engine:"engine", llm:"AI model", analyst:"analyst"};
-const LEDGER_REASON_MAX = 2000;
+const LEDGER_REASON_MIN = 10, LEDGER_REASON_MAX = 2000;
 let _ledger = {forSession:null, data:null, error:null, loading:false,
   filter:{q:"", outcome:"", by:""}, form:null, msg:""};
 
@@ -4904,12 +5024,12 @@ function ledgerFormHtml(e){
     </div>
     <div class="af-field"><label class="af-label" for="ledReason">Reason</label>
       <textarea id="ledReason" class="field-in rv-reason" rows="2" maxlength="${LEDGER_REASON_MAX}" aria-describedby="ledReasonHint" placeholder="Why this outcome? A blocked outcome says what stopped the check.">${esc(st.reason || "")}</textarea>
-      <p class="af-hint" id="ledReasonHint">Required. Recorded with your outcome, as yours.</p></div>
+      <p class="af-hint" id="ledReasonHint">Required, ${LEDGER_REASON_MIN} to ${LEDGER_REASON_MAX} characters. Recorded with your outcome, as yours.</p></div>
     ${st.error ? `<div class="rv-msg" role="alert">${esc(st.error)}</div>` : ""}
     <div class="rv-form-foot">
-      <span class="rv-count" id="ledCount">${n ? `${n} characters` : "A reason is required"}</span>
+      <span class="rv-count" id="ledCount">${n < LEDGER_REASON_MIN ? `${n} / ${LEDGER_REASON_MIN} characters minimum` : `${n} characters`}</span>
       <button class="btn-sm" type="button" id="ledCancel"${st.busy ? " disabled" : ""}>Cancel</button>
-      <button class="solid-btn" type="submit" id="ledSubmit"${st.busy || !n ? " disabled" : ""}>${esc(st.busy ? "Recording…" : "Record outcome")}</button>
+      <button class="solid-btn" type="submit" id="ledSubmit"${st.busy || n < LEDGER_REASON_MIN ? " disabled" : ""}>${esc(st.busy ? "Recording…" : "Record outcome")}</button>
     </div>
   </form>`;
 }
@@ -4918,7 +5038,7 @@ function ledgerBody(outcome, reason, refsText){
   const o = String(outcome || "");
   if(!LEDGER_OUTCOMES.includes(o)) return {error:"Choose an outcome."};
   const r = String(reason || "").trim();
-  if(!r) return {error:"A reason is required."};
+  if(r.length < LEDGER_REASON_MIN) return {error:`A reason of at least ${LEDGER_REASON_MIN} characters is required.`};
   if(r.length > LEDGER_REASON_MAX) return {error:`At most ${LEDGER_REASON_MAX} characters in the reason.`};
   const refs = [];
   String(refsText || "").split(/[\s,;]+/).map(x => x.trim()).filter(Boolean)
@@ -5069,8 +5189,8 @@ function bindLedger(box){
   if(reason) reason.addEventListener("input", () => {
     st.reason = reason.value;
     const n = reason.value.trim().length;
-    const c = form.querySelector("#ledCount"); if(c) c.textContent = n ? `${n} characters` : "A reason is required";
-    const s = form.querySelector("#ledSubmit"); if(s) s.disabled = !n || st.busy;
+    const c = form.querySelector("#ledCount"); if(c) c.textContent = n < LEDGER_REASON_MIN ? `${n} / ${LEDGER_REASON_MIN} characters minimum` : `${n} characters`;
+    const s = form.querySelector("#ledSubmit"); if(s) s.disabled = n < LEDGER_REASON_MIN || st.busy;
   });
   form.addEventListener("keydown", (e) => {
     if(e.key === "Enter" && (e.ctrlKey || e.metaKey)){ e.preventDefault(); submitLedgerOutcome(); }
@@ -5102,6 +5222,8 @@ async function submitLedgerOutcome(){
       ? "The server refused this outcome: " + (e.message || "not valid for this entry.")
       : e instanceof ApiError && (e.code === "project_busy" || e.status === 409)
         ? "The agent is working on this project. Try again when the turn ends."
+      : e instanceof ApiError && e.status === 404
+        ? "This entry is no longer in the ledger. Refresh the list."
         : e instanceof ApiError && e.code === "session_required" ? apiErrorText(e)
         : "Not recorded: " + apiErrorText(e);
     renderLedger();
