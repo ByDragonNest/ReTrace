@@ -88,8 +88,14 @@ retrace = "reforge.__main__:main"
 Documentation = "https://github.com/ByDragonNest/ReTrace/tree/main/docs"
 
 [tool.setuptools.packages.find]
-include = ["reforge*"]
-exclude = ["tests*", "servers*", "mcp_servers*", "benchmarks*", "projects*", "workspace*", "sessions*", "jobs*"]
+# `servers` ships too: the packaged catalogue (reforge/mcp.servers.default.json) names its scripts
+# as `servers/<name>.py`, resolved against the directory that holds `reforge` (`config.ROOT`,
+# site-packages in a wheel install), and `servers/_reforge_locator.py` finds `reforge` as that
+# directory's sibling. Without it a wheel install had a catalogue and no servers, not even the
+# Ghidra bridge. `servers` is a directory of scripts with no __init__.py: it is found as a
+# namespace package (the default here) and only its own .py files are taken, no subdirectory.
+include = ["reforge*", "servers"]
+exclude = ["tests*", "mcp_servers*", "benchmarks*", "projects*", "workspace*", "sessions*", "jobs*"]
 
 [tool.setuptools.package-data]
 # The SPA lives inside the package so `pip install .` produces a self-contained wheel: an install
