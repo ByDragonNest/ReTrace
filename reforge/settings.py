@@ -46,6 +46,9 @@ NEVER_MIGRATED = frozenset({
     "safety_mode", "allow_outside_workspace", "auth_required", "auth_trust_localhost",
     "operating_profile", "unmanifested_risk_floor", "cors_allow_origins", "external_roots",
     "approval_timeout_minutes", "allowed_hosts", "openrouter_data_policy", "allow_unbounded_runs",
+    # A model per role (ADR 0009): a binding can send a role's work to a cloud provider, so a
+    # configuration that is partly unreadable does not get to apply one (`_relaxes`).
+    "role_models", "role_fallbacks",
 })
 
 # The value a SECURITY setting takes when its configured value cannot be read (W25-3, R2-18). The
@@ -88,6 +91,10 @@ FAIL_CLOSED_VALUES: dict[str, Any] = {
     # An unreadable key-cache lifetime takes the shortest one: a key the provider withdraws is
     # then trusted for the least time (`oidc_jwks_ttl_s`).
     "oidc_jwks_ttl_s": 30,
+    # An unreadable model binding binds nothing: every role inherits the install's one model,
+    # which the operator chose and the operating profile already governs (ADR 0009).
+    "role_models": {},
+    "role_fallbacks": {},
 }
 
 
@@ -347,6 +354,31 @@ class Settings(BaseModel):
                     "Checked BEFORE a request goes out. A budget only checked afterwards is an "
                     "invoice, not a limit. The figure is estimated locally from the model's price "
                     "list, because the provider's actual number arrives too late to enforce.")
+
+    # ---- model per role (ADR 0009, owner decisions D1-D4) ---------------------------------------
+    role_models: dict[str, str] = Field(
+        default_factory=dict,
+        description="The model each team role runs on, as {key: reference}. Keys: `lead`, `*` "
+                    "(every role not named) or a role name. A reference is `inherit` (the `*` "
+                    "binding, else the install's one model), `local:<model>`, "
+                    "`anthropic:<model>` or `openrouter:<model>`. Empty, the default, means "
+                    "every role inherits.\n\n"
+                    "Only this setting (and a project's override of it) binds a role to a "
+                    "model: a role file cannot, and the lead cannot choose. It never widens "
+                    "egress: under `local_only` and `offline_deterministic` a cloud reference "
+                    "is refused; outside `hybrid` one binding is all local (or lab) or all "
+                    "cloud (D1); under `hybrid` a cloud model on a code-reading role is allowed "
+                    "with a warning, and that role does not see decompiler or disassembly "
+                    "output (D2). The model gateway still decides every request. At most "
+                    "32 keys. A safety setting: never migrated, and a partly unreadable "
+                    "configuration does not apply one that adds a cloud reference.")
+    role_fallbacks: dict[str, str] = Field(
+        default_factory=dict,
+        description="The model a role retries on once when its own fails before answering "
+                    "(connection error, timeout, 429, 5xx), as {key: reference}, keys and "
+                    "references as in `role_models`. Only within the same class family as the "
+                    "primary (local or lab to local or lab, cloud to cloud: D4); the report "
+                    "names the model that answered. Empty, the default: no fallback.")
 
     # ---- retention -----------------------------------------------------------------------------
     retention_days: int = Field(
@@ -633,6 +665,33 @@ class Settings(BaseModel):
                 "local_model_hosts: ignored %s", ", ".join(repr(d) for d in dropped))
         return kept
 
+    @field_validator("role_models", "role_fallbacks", mode="before")
+    @classmethod
+    def _binding_shape(cls, v: Any, info: ValidationInfo) -> Any:
+        """A binding in shape (`binding_problems`), or a raise: an unreadable binding is a
+        security setting that falls back to `{}` (FAIL_CLOSED_VALUES), every role inheriting.
+        Whether the references suit the operating profile is `role_binding_problems`."""
+        problems = binding_problems(v, info.field_name or "role_models")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return normalise_binding(v)
+
+    def role_binding_problems(self, profile: str | None = None) -> list[str]:
+        """Why the install's model binding does not hold under `profile` (default: the
+        operating profile), from `role_models.validate`; [] when it does.
+
+        Reported, not raised, as `local_endpoint_problem`: raising would make `load()` drop the
+        whole configuration to its defaults. The refusal itself happens at call time (the
+        resolver and the model gateway); a write through the API is refused at once
+        (`config.apply_runtime`)."""
+        return role_binding_check(self.role_models, self.role_fallbacks,
+                                  profile or self.operating_profile)[0]
+
+    def role_binding_warnings(self, profile: str | None = None) -> list[str]:
+        """`role_models.warnings` for the install's binding (non-blocking notes)."""
+        return role_binding_check(self.role_models, self.role_fallbacks,
+                                  profile or self.operating_profile)[1]
+
     def local_model_hosts_warning(self) -> str:
         """"" unless a declared network is broad (see `broad_model_hosts`). A workstation keeps
         it and is warned; `team` drops it (`_harden_for_profile`)."""
@@ -853,8 +912,147 @@ _QUIET: contextvars.ContextVar[bool] = contextvars.ContextVar("reforge_settings_
                                                                 default=False)
 
 
+# ------------------------------------------------------------------------------ model per role
+#: The most keys one binding (`role_models`, `role_fallbacks`) may hold: `lead`, `*` and the roles.
+ROLE_BINDING_MAX_KEYS = 32
+#: A role name as a binding key. `lead` and `*` are keys too.
+ROLE_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+#: A model reference (contract §1): `inherit`, or `<provider>:<model>`.
+ROLE_REF_RE = re.compile(r"^(?:inherit|(?:local|anthropic|openrouter):[A-Za-z0-9._:/@+-]{1,120})$")
+#: Providers whose references are always cloud: whatever a `local:` reference is (loopback or a
+#: lab host) is decided by its endpoint (`role_models.ref_class`), never here.
+CLOUD_REF_PROVIDERS = ("anthropic", "openrouter")
+#: The operating profiles, narrowest first (`_EGRESS_RANK`).
+OPERATING_PROFILES = ("offline_deterministic", "local_only", "hybrid", "frontier")
+#: Roles that read code whatever their file says (contract §1, D2), and the servers whose output is
+#: decompiled code or disassembly (`model_gateway.CODE_OUTPUT_TOOLS` come from them).
+CODE_READING_ROLES = ("static", "dynamic", "reconstruct", "validator")
+CODE_SERVERS = ("ghidra", "x64dbg")
+_REF_GRAMMAR = ("inherit, local:<model>, anthropic:<model> or openrouter:<model>, the model "
+                "part letters, digits and . _ : / @ + -, at most 120 characters")
+
+
+def _binding_key_ok(key: Any) -> bool:
+    return isinstance(key, str) and (key.strip() in ("lead", "*")
+                                     or bool(ROLE_KEY_RE.match(key.strip())))
+
+
+def binding_problems(value: Any, field: str = "role_models") -> list[str]:
+    """Why `value` is not a model binding, [] when it is: an object of at most
+    ROLE_BINDING_MAX_KEYS keys (`lead`, `*` or a role name) to references (ROLE_REF_RE). A
+    reference is never quoted back (the grammar allows `user:pass@host`-shaped text); a key only
+    when it is in the key grammar."""
+    if value is None:
+        return []
+    if not isinstance(value, dict):
+        return [f"{field} must be an object of key: reference"]
+    problems: list[str] = []
+    if len(value) > ROLE_BINDING_MAX_KEYS:
+        problems.append(f"{field} has {len(value)} keys; at most {ROLE_BINDING_MAX_KEYS}")
+        return problems
+    for n, (key, ref) in enumerate(value.items(), 1):
+        if not _binding_key_ok(key):
+            problems.append(f"{field}: key {n} is not lead, * or a role name (a lowercase "
+                            "letter, then up to 31 lowercase letters, digits, _ or -)")
+            continue
+        if not isinstance(ref, str) or not ROLE_REF_RE.match(ref.strip()):
+            problems.append(f"{field}[{key.strip()}] is not a model reference ({_REF_GRAMMAR})")
+    keys = [k.strip() for k in value if isinstance(k, str)]
+    if len(set(keys)) != len(keys):
+        problems.append(f"{field} names a key twice")
+    return problems
+
+
+def normalise_binding(value: Any) -> dict[str, str]:
+    """A binding in shape (`binding_problems` found nothing), keys and references stripped."""
+    if not value:
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in value.items()}
+
+
+def ref_provider(ref: Any) -> str:
+    """The provider a reference names ("" for `inherit` or text that is not a reference)."""
+    text = str(ref or "").strip()
+    if not ROLE_REF_RE.match(text) or text == "inherit":
+        return ""
+    return text.split(":", 1)[0]
+
+
+def ref_is_cloud(ref: Any) -> bool:
+    """Whether a reference names a cloud provider. A `local:` reference is never cloud here."""
+    return ref_provider(ref) in CLOUD_REF_PROVIDERS
+
+
+def binding_relaxes(new: Any, old: Any) -> list[str]:
+    """The keys `new` binds to a cloud provider that `old` did not bind to one: a binding change
+    that adds cloud references is a relaxation of egress, handled like one (audited as such,
+    and never applied from a partly unreadable configuration, `_relaxes`)."""
+    new = new if isinstance(new, dict) else {}
+    old = old if isinstance(old, dict) else {}
+    return sorted(str(k) for k, ref in new.items()
+                  if ref_is_cloud(ref) and not ref_is_cloud(old.get(k)))
+
+
+def binding_digest(value: Any) -> str:
+    """SHA-256 of a binding's canonical JSON: what the audit records instead of the values."""
+    import hashlib
+
+    canonical = json.dumps(value if isinstance(value, dict) else {}, sort_keys=True,
+                           separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def profile_relaxes(profile: Any, than: Any) -> bool:
+    """Whether operating profile `profile` lets more leave the machine than `than`. A value that
+    cannot be ranked counts as relaxing: it is not known to be safe."""
+    return _EGRESS_RANK.get(str(profile), 99) > _EGRESS_RANK.get(str(than), 0)
+
+
+def role_reads_code(role: dict[str, Any] | None) -> bool:
+    """Whether a role reads code (D2): a built-in code-reading role by name, or any role with a
+    decompiler or debugger server, whose tools return decompiled code or disassembly."""
+    if not isinstance(role, dict):
+        return False
+    if str(role.get("name") or "") in CODE_READING_ROLES:
+        return True
+    return any(str(s) in CODE_SERVERS for s in role.get("servers") or [])
+
+
+def _role_models_module():
+    """`reforge.role_models` (contract §1), imported lazily; None when this build has none."""
+    try:
+        from . import role_models
+    except ImportError:
+        return None
+    return role_models
+
+
+ROLE_MODELS_UNAVAILABLE = ("a model per role is not available in this build of ReTrace; remove "
+                           "role_models and role_fallbacks")
+
+
+def role_binding_check(bindings: Any, fallbacks: Any, profile: str) -> tuple[list[str], list[str]]:
+    """(errors, warnings) of a binding under `profile`, from `role_models.validate` and
+    `role_models.warnings`. An empty binding holds under every profile. Fails closed: without
+    the module, or when the check itself fails, a non-empty binding is an error."""
+    bindings = bindings if isinstance(bindings, dict) else {}
+    fallbacks = fallbacks if isinstance(fallbacks, dict) else {}
+    if not bindings and not fallbacks:
+        return [], []
+    rm = _role_models_module()
+    if rm is None:
+        return [ROLE_MODELS_UNAVAILABLE], []
+    try:
+        errors = [str(e) for e in rm.validate(dict(bindings), dict(fallbacks), str(profile)) or []]
+        notes = [str(w) for w in rm.warnings(dict(bindings), dict(fallbacks), str(profile)) or []]
+    except Exception as exc:  # noqa: BLE001 - a check that fails must not pass the binding
+        log.warning("role binding check failed: %s", type(exc).__name__)
+        return [f"the model binding could not be checked ({type(exc).__name__})"], []
+    return errors, notes
+
+
 # ------------------------------------------------------------------------------ model hosts
-_HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOSTNAME =re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
                        r"(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$")
 
 
@@ -1016,6 +1214,15 @@ def _coerce(field: str, raw: str) -> Any:
         return int(raw)
     if annotation is float:
         return float(raw)
+    if field in ("role_models", "role_fallbacks"):
+        # A JSON object, as `retrace config show` prints it: REFORGE_ROLE_MODELS='{"lead": ...}'.
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            raise ValueError("expected a JSON object of key: reference") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("expected a JSON object of key: reference")
+        return parsed
     if annotation == list[str]:
         text = raw.strip()
         if text.startswith("["):
@@ -1306,6 +1513,11 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
         return bool(value) and not bool(default)
     if field == "auth_required":
         return not bool(value) and bool(default)
+    if field in ("role_models", "role_fallbacks"):
+        # A binding that sends a role to a cloud provider the default (`{}`) does not.
+        if not isinstance(value, dict):
+            return bool(value)
+        return bool(binding_relaxes(value, default))
     if field in ("cors_allow_origins", "external_roots", "allowed_hosts"):
         # An origin allowed to call the API, or a directory opened to analysis, that the default
         # does not already allow.

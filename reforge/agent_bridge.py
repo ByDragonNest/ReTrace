@@ -493,8 +493,8 @@ async def list_roles(request: Request):
     from . import team
     from .server import require
     require(request, Permission.PROJECT_READ)
-    return {"roles": [{k: r[k] for k in ("name", "description", "servers", "max_steps")}
-                      for r in team.load_roles().values()]}
+    from .server import role_entry
+    return {"roles": [role_entry(r) for r in team.load_roles().values()]}
 
 
 def register(app) -> None:

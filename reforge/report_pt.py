@@ -1251,12 +1251,10 @@ def examination(session) -> dict[str, Any]:
       other_calls    tool calls that ran and are not code-level (listings, ReTrace's own tools)
       model          [(provider, model, calls)]: the model's investigation calls (`_agent_turns`)
       model_text     the transcript or a finding holds the model's text
-      profile        the operating profile in force
+      profile        the operating profile in force for this project (`effective_profile`)
       sinks          the dangerous sinks of the attack surface; `traced` and `untraced` split
                      them (`_traced_sinks`)
     """
-    from . import config
-    from . import model_gateway as _mg
     log = [e for e in getattr(session, "investigation_log", None) or [] if _ran(e)]
     code: Counter = Counter(str(e.get("tool")) for e in _code_calls(session))
     logged = set(code)
@@ -1282,7 +1280,7 @@ def examination(session) -> dict[str, Any]:
         "model": [(p, m, n) for (p, m), n in sorted(turns.items())],
         "model_text": _model_spoke(session) or any(
             isinstance(f, dict) and _is_model(f) for f in getattr(session, "findings", None) or []),
-        "profile": _mg.active_profile(config).value,
+        "profile": effective_profile(session)[0],
         "sinks": sinks,
         "traced": [s for s in sinks if s in traced],
         "untraced": [s for s in sinks if s not in traced],
@@ -1902,10 +1900,11 @@ def reproducibility(session: Session) -> dict[str, Any]:
         "artifact_size": prof.get("size"),
         "tools": tools,
         "prompts": prompt_versions,
-        "analysis_config": _analysis_config_fingerprint(),
+        "analysis_config": _analysis_config_fingerprint(session),
         "step_limits": _step_limits(session),
         "roles": _roles_used(session),
         "model_use": _model_use(session),
+        "model_binding": model_binding(session),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     }
 
@@ -1927,7 +1926,8 @@ def _roles_used(session: Session) -> list[dict[str, Any]]:
             continue
         origin = str(rep.get("role_origin") or "")
         sha = str(rep.get("role_sha256") or "").lower()
-        key = (_ident(rep.get("role"), 40) or "?",
+        # A role name in a plain table cell: the role grammar's characters only (`_who_text`).
+        key = (_who_text(rep.get("role")),
                origin if origin in _ROLE_ORIGINS else ROLE_ORIGIN_UNRECORDED,
                sha if _HEX64.fullmatch(sha) else "")
         seen[key] = seen.get(key, 0) + 1
@@ -1954,6 +1954,144 @@ def _model_use(session: Session) -> list[dict[str, Any]]:
             for name, t in sorted(by_role.items(), key=lambda kv: (kv[0] != "lead", kv[0]))]
 
 
+#: Where the setting in force came from, in the report's words (`role_models.effective`).
+SOURCE_TEXT = {"project": "project override", "install": "install setting"}
+#: A model reference the report prints (`settings.ROLE_REF_RE`); anything else is not printed.
+_REF_TEXT = _re.compile(r"^(?:inherit|(?:local|anthropic|openrouter):[A-Za-z0-9._:/@+-]{1,120})$")
+#: The class of a resolved reference (`role_models.ref_class`), and the providers it names.
+_CLASSES = ("local", "lab", "cloud")
+_REF_PROVIDERS = ("local", "anthropic", "openrouter")
+
+
+def _ref_text(ref: Any) -> str:
+    text = str(ref or "").strip()
+    return text if _REF_TEXT.match(text) else ""
+
+
+def _effective_settings(session: Any) -> dict[str, Any]:
+    """`role_models.effective(session)` (through `session.effective_model_settings`); {} when it
+    cannot be read (logged): the report still renders, and says the profile from the gateway."""
+    from .session import effective_model_settings
+    try:
+        eff = effective_model_settings(session)
+    except Exception:  # noqa: BLE001 - a report must not fail on the binding
+        import logging
+        logging.getLogger(__name__).exception("report: the model settings could not be read")
+        return {}
+    return eff if isinstance(eff, dict) else {}
+
+
+def effective_profile(session: Any) -> tuple[str, str]:
+    """(the operating profile in force for this project, "project" or "install"): a project's
+    override decides its egress (ADR 0009, D3), else the install's profile."""
+    from . import config
+    from . import model_gateway as _mg
+    from . import settings as _settings
+    eff = _effective_settings(session)
+    profile = str(eff.get("profile") or "")
+    source = (eff.get("source") or {}).get("profile") if isinstance(eff.get("source"), dict) \
+        else None
+    if source == "project" and profile in _settings.OPERATING_PROFILES:
+        return profile, "project"
+    # The install's profile as the model gateway reads it.
+    return _mg.active_profile(config).value, "install"
+
+
+def _resolved(session: Any, role: str) -> dict[str, Any] | None:
+    """What `role_models.resolve(session, role)` gives, reduced to printable identifiers:
+    {provider, model, class, fallback: {provider, model, class} | None}. None without the
+    resolver or when it cannot resolve the role."""
+    from . import settings as _settings
+    rm = _settings._role_models_module()
+    if rm is None:
+        return None
+    try:
+        r = rm.resolve(session, role)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(r, dict):
+        return None
+
+    def shape(d: Any) -> dict[str, str] | None:
+        if not isinstance(d, dict) or d.get("provider") not in _REF_PROVIDERS:
+            return None
+        cls = str(d.get("class") or "")
+        return {"provider": d["provider"],
+                "model": _re.sub(r"[^A-Za-z0-9._:/@+-]", "", str(d.get("model") or ""))[:120],
+                "class": cls if cls in _CLASSES else ""}
+    out = shape(r)
+    if out is None:
+        return None
+    out["fallback"] = shape(r.get("fallback"))
+    return out
+
+
+def _fallback_from_text(value: Any) -> str:
+    """The model a call fell back FROM, as a usage row records it (`fallback_from`): a
+    {provider, model} object or a reference."""
+    from . import llm_cost
+    if isinstance(value, dict):
+        return llm_cost.model_label(value.get("provider"), value.get("model"))
+    ref = _ref_text(value)
+    if ref and ref != "inherit":
+        provider, model = ref.split(":", 1)
+        return llm_cost.model_label(provider, model)
+    return "not recorded"
+
+
+def fallbacks_fired(session: Any) -> list[dict[str, Any]]:
+    """Every fallback that fired (D4), from the usage rows that carry `fallback_from`: by role,
+    the model that failed and the model that answered, with the calls. The answer is the
+    fallback's; the report names it."""
+    from . import llm_cost
+    seen: dict[tuple[str, str, str], int] = {}
+    for u in getattr(session, "llm_usage", None) or []:
+        if not isinstance(u, dict) or not u.get("fallback_from"):
+            continue
+        key = (_who_text(u.get("role") or "single"), _fallback_from_text(u["fallback_from"]),
+               llm_cost.model_label(u.get("provider"), u.get("model")))
+        seen[key] = seen.get(key, 0) + 1
+    return [{"role": r, "failed": f, "answered_by": a, "calls": n}
+            for (r, f, a), n in seen.items()]
+
+
+def model_binding(session: Any) -> dict[str, Any]:
+    """The model settings in force for this project when the report is generated (ADR 0009): the
+    operating profile and where it came from (the project's override or the install), and per
+    role (`lead`, `*`, every bound role and every role a delegation ran) its reference, its
+    fallback and what it resolves to; and every fallback that fired. The binding is today's: which
+    model each call went to is recorded per call (`model_use`)."""
+    from . import settings as _settings
+    eff = _effective_settings(session)
+    profile, profile_source = effective_profile(session)
+    source = eff.get("source") if isinstance(eff.get("source"), dict) else {}
+    bindings = eff.get("role_models") if isinstance(eff.get("role_models"), dict) else {}
+    fallbacks = eff.get("role_fallbacks") if isinstance(eff.get("role_fallbacks"), dict) else {}
+    keys = ["lead", "*"]
+    keys += sorted(k for k in set(bindings) | set(fallbacks)
+                   if isinstance(k, str) and k not in keys and _settings._binding_key_ok(k))
+    for rep in getattr(session, "role_reports", None) or []:
+        name = _ident(rep.get("role"), 32) if isinstance(rep, dict) else ""
+        if name and name not in keys and _settings.ROLE_KEY_RE.match(name):
+            keys.append(name)
+    roles = []
+    for key in keys:
+        ref = _ref_text(bindings.get(key)) or ("inherit" if bindings.get(key) is None
+                                               else "unreadable")
+        fallback = fallbacks.get(key)
+        roles.append({"role": key, "reference": ref,
+                      "fallback": (_ref_text(fallback) or "unreadable") if fallback else "",
+                      "resolves_to": None if key == "*" else _resolved(session, key)})
+    return {"profile": profile, "profile_source": profile_source,
+            "role_models_source": "project" if source.get("role_models") == "project"
+            else "install",
+            "role_fallbacks_source": "project" if source.get("role_fallbacks") == "project"
+            else "install",
+            "bound": bool(bindings or fallbacks),
+            "roles": roles,
+            "fallbacks_fired": fallbacks_fired(session)}
+
+
 def _step_limits(session: Session) -> list[str]:
     """The step limit each recorded run had: "single: 40 (2 runs)", "static: none", in the
     order first seen. A run recorded before limits were kept is not listed."""
@@ -1973,18 +2111,29 @@ def _step_limits(session: Session) -> list[str]:
             for who, limits in seen.items()]
 
 
-def _analysis_config_fingerprint() -> dict[str, Any]:
+def _analysis_config_fingerprint(session: Any = None) -> dict[str, Any]:
     """The configuration that can change a RESULT, plus a hash of it.
 
     Only settings that affect analysis: a different port or log level must not look like a
     different analysis. The hash is for comparing two reports at a glance; the values are listed
-    so a difference can be explained rather than merely detected.
+    so a difference can be explained rather than merely detected. With a project (`session`),
+    its effective operating profile (a project override decides it, ADR 0009 D3) and, when one
+    is bound, its model per role: both change which model saw what.
     """
     import hashlib
 
     from . import config
     from . import model_gateway as _mg
     profile = _mg.active_profile(config).value
+    binding: dict[str, Any] = {}
+    if session is not None:
+        profile = effective_profile(session)[0]
+        eff = _effective_settings(session)
+        for key in ("role_models", "role_fallbacks"):
+            value = eff.get(key)
+            if isinstance(value, dict) and value:
+                binding[key] = {str(k): _ref_text(v) or "unreadable"
+                                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
     provider = str(getattr(config, "LLM_PROVIDER", "") or "")
     # No model in force (no provider, or a profile that calls none): no model name either. The
     # configured default name ("claude-sonnet-4-5" with provider "none") was never called.
@@ -2004,6 +2153,8 @@ def _analysis_config_fingerprint() -> dict[str, Any]:
         relevant.update(max_agent_steps=getattr(config, "MAX_AGENT_STEPS", None),
                         prompt_profile=getattr(config, "PROMPT_PROFILE", None),
                         max_run_minutes=getattr(config, "MAX_RUN_MINUTES", None))
+        # Only when bound: a project with no binding keeps the fingerprint it always had.
+        relevant.update(binding)
     blob = json.dumps(relevant, sort_keys=True, default=str)
     relevant["fingerprint"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
     return relevant
@@ -2037,8 +2188,11 @@ def _reproducibility_section(session: Session) -> list[str]:
                else ("on" if cfg["report_use_llm_enrichment"] else "off")),
           _row("Step limit per run", "; ".join(data.get("step_limits") or [])
                or "not recorded"),
+          *_binding_rows(data.get("model_binding")),
           f"| Generated | {data['generated_at']} |", ""]
     L += _model_use_table(data.get("model_use") or [])
+    L += _binding_table(data.get("model_binding"))
+    L += _fallbacks_table(data.get("model_binding"))
     L += _roles_table(data.get("roles") or [])
     if data["tools"]:
         # Tool names reach this table from finding records (a bridge writer names its own).
@@ -2053,6 +2207,75 @@ def _reproducibility_section(session: Session) -> list[str]:
               for name, ver in sorted(data["prompts"].items())]
         L.append("")
     return L
+
+
+def _binding_rows(mb: Any) -> list[str]:
+    """The reproducibility rows on the operating profile in force and the model per role."""
+    if not isinstance(mb, dict):
+        return []
+    rows = [_row("Operating profile in force",
+                 f"{_ident(mb.get('profile'), 40)} (source: "
+                 f"{SOURCE_TEXT.get(mb.get('profile_source'), 'install setting')})")]
+    if not mb.get("bound"):
+        rows.append(_row("Model per role", "none bound: every role, and the lead, inherits the "
+                                           "install's model"))
+    else:
+        rows.append(_row("Model per role",
+                         f"bound by the {SOURCE_TEXT.get(mb.get('role_models_source'))} "
+                         f"(fallbacks: {SOURCE_TEXT.get(mb.get('role_fallbacks_source'))}); "
+                         "see the table below"))
+    return rows
+
+
+def _resolved_text(r: Any) -> str:
+    from . import llm_cost
+    if not isinstance(r, dict):
+        return "not resolved"
+    text = llm_cost.model_label(r.get("provider"), r.get("model"))
+    return f"{text} ({r['class']})" if r.get("class") else text
+
+
+def _binding_table(mb: Any) -> list[str]:
+    """The model per role in force when the report was generated: each key's reference and
+    fallback as configured, and what it resolves to. Only when something is bound."""
+    if not isinstance(mb, dict) or not mb.get("bound"):
+        return []
+    L = ["**Model per role** (the binding in force when this report was generated, from the "
+         f"{SOURCE_TEXT.get(mb.get('role_models_source'))}; `*` is every role not named; "
+         "which model each call actually went to is recorded per call, under Model use by "
+         "role)", "",
+         "| role | reference | fallback | resolves to |", "|---|---|---|---|"]
+    for r in mb.get("roles") or []:
+        if not isinstance(r, dict):
+            continue
+        resolved = "" if r.get("role") == "*" else _resolved_text(r.get("resolves_to"))
+        fb = r.get("resolves_to", {}) or {}
+        if r.get("fallback") and isinstance(fb, dict) and fb.get("fallback"):
+            resolved += f"; fallback {_resolved_text(fb['fallback'])}"
+        L.append(_row(_code(_ident(r.get("role"), 40)), _code(_ref_text(r.get("reference")))
+                      or "unreadable",
+                      _code(_ref_text(r.get("fallback"))) if r.get("fallback") else "none",
+                      resolved or "—"))
+    return L + [""]
+
+
+def _fallbacks_table(mb: Any) -> list[str]:
+    """Every fallback that fired (D4): the role, the model that failed and the model that
+    answered in its place. Said as "none" when fallbacks are configured and none fired."""
+    if not isinstance(mb, dict):
+        return []
+    fired = [f for f in mb.get("fallbacks_fired") or [] if isinstance(f, dict)]
+    configured = any(isinstance(r, dict) and r.get("fallback") for r in mb.get("roles") or [])
+    if not fired:
+        return (["**Fallbacks that fired**: none. Every recorded call was answered by the model "
+                 "it was sent to first.", ""] if configured else [])
+    L = ["**Fallbacks that fired** (a call that failed on its model before any answer and was "
+         "answered by the role's fallback, of the same class; the answer is the fallback "
+         "model's)", "", "| role | model that failed | model that answered | calls |",
+         "|---|---|---|---|"]
+    L += [_row(_who_text(f.get("role")), f.get("failed"), f.get("answered_by"),
+               f.get("calls") or 0) for f in fired]
+    return L + [""]
 
 
 def _who_text(name: Any) -> str:
@@ -2183,12 +2406,11 @@ def model_use(session: Session) -> dict[str, Any]:
     are those recorded with it when it was made (`session.llm_usage`, `llm_cost.usage_entry`);
     agents and AI-model text come from the findings and evidence.
 
-    Returns {profile, profile_meaning, calls: [{provider, model, n, where, profiles}],
+    Returns {profile, profile_source ("project" when the project's override decides it, else
+    "install"), profile_meaning, calls: [{provider, model, n, where, profiles}],
     external_agents: [names], model_findings: n, conversation: bool}.
     """
-    from . import config
-    from . import model_gateway as _mg
-    profile = _mg.active_profile(config).value
+    profile, source = effective_profile(session)
     counts: Counter = Counter()
     profiles: dict[tuple, set] = {}
     for u in getattr(session, "llm_usage", None) or []:
@@ -2209,6 +2431,7 @@ def model_use(session: Session) -> dict[str, Any]:
         agents = ["agent"]
     return {
         "profile": profile,
+        "profile_source": source,
         "profile_meaning": _PROFILE_MEANING.get(profile, "unknown profile"),
         "calls": calls,
         "external_agents": agents,
@@ -2225,8 +2448,11 @@ def _model_use_rows(session: Session, enrichment: Any = None) -> list[str]:
     the records show it. `enrichment` is the usage row of the call that drafted the report's
     AI-assisted sections, when there is one (W1-10 review C1)."""
     mu = model_use(session)
+    # A project's own profile is said as such (ADR 0009, D3): it decided this project's egress.
+    own = " (this project's override of the install setting)" \
+        if mu.get("profile_source") == "project" else ""
     rows = [_row("Operating profile (when this report was generated)",
-                 f"{mu['profile']}: {mu['profile_meaning']}")]
+                 f"{mu['profile']}{own}: {mu['profile_meaning']}")]
     for c in mu["calls"]:
         under = (f" under the {', '.join(c['profiles'])} profile" if c["profiles"] else "")
         rows.append(_row("Model calls recorded",

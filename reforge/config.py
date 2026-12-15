@@ -385,6 +385,8 @@ def _export() -> None:
         AUTH_REQUIRED=s.auth_required,
         AUTH_TRUST_LOCALHOST=s.auth_trust_localhost,
         OPERATING_PROFILE=s.operating_profile,
+        ROLE_MODELS=dict(s.role_models),
+        ROLE_FALLBACKS=dict(s.role_fallbacks),
         PROJECT_BUDGET_USD=s.project_budget_usd,
         RETENTION_DAYS=s.retention_days,
         BACKUP_RETENTION_COUNT=s.backup_retention_count,
@@ -484,6 +486,8 @@ CORS_ALLOW_ORIGINS: list = list(SETTINGS.cors_allow_origins)
 ALLOWED_HOSTS: list = list(SETTINGS.allowed_hosts)
 RATE_LIMIT_PER_MINUTE: int = SETTINGS.rate_limit_per_minute
 OPERATING_PROFILE: str = SETTINGS.operating_profile
+ROLE_MODELS: dict = dict(SETTINGS.role_models)
+ROLE_FALLBACKS: dict = dict(SETTINGS.role_fallbacks)
 PROJECT_BUDGET_USD: float = SETTINGS.project_budget_usd
 RETENTION_DAYS: int = SETTINGS.retention_days
 BACKUP_RETENTION_COUNT: int = SETTINGS.backup_retention_count
@@ -561,11 +565,15 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
                   refuse_unusable_endpoint: bool = False, analyst_name=None,
                   openrouter_model=None, openrouter_api_key=None, openrouter_data_policy=None,
                   prompt_profile=None, max_agent_steps=None, team_role_max_steps=None,
-                  max_run_minutes=None) -> None:
+                  max_run_minutes=None, role_models=None, role_fallbacks=None) -> None:
     """Update settings for the running process. Validation and profile hardening still apply.
 
     `refuse_unusable_endpoint`: raise ValueError, and keep the running settings, when the change
     leaves a local model endpoint the `local_only` profile would refuse at every call.
+
+    `role_models` / `role_fallbacks` (ADR 0009): raise `RoleBindingRejected`, and keep the running
+    settings, when the binding is out of shape or does not hold under the install's operating
+    profile (`role_models.validate`: D1 mixing, D4 fallback family, cloud under local_only).
     """
     global SETTINGS, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, OPENROUTER_KEY_IN_STORE
     if anthropic_api_key is not None:
@@ -580,9 +588,16 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
                         ("prompt_profile", prompt_profile),
                         ("max_agent_steps", max_agent_steps),
                         ("team_role_max_steps", team_role_max_steps),
-                        ("max_run_minutes", max_run_minutes)):
+                        ("max_run_minutes", max_run_minutes),
+                        ("role_models", role_models),
+                        ("role_fallbacks", role_fallbacks)):
         if value is not None:
             update[name] = value
+    for name in ("role_models", "role_fallbacks"):
+        if name in update:
+            shape = _settings_mod.binding_problems(update[name], name)
+            if shape:
+                raise RoleBindingRejected(shape)
     if update.get("team_role_max_steps") == -1:
         update["team_role_max_steps"] = None      # back to each role's own limit
     if provider is not None:
@@ -617,6 +632,10 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
         # raised, which is exactly how a bad settings change becomes a silent relaxation.
         candidate = _settings_mod.Settings(
             **{**SETTINGS.model_dump(), **update})
+        if role_models is not None or role_fallbacks is not None:
+            errors = candidate.role_binding_problems()
+            if errors:
+                raise RoleBindingRejected(errors)
         if refuse_unusable_endpoint and candidate.operating_profile == "local_only":
             problem = candidate.local_endpoint_problem()
             if problem:
@@ -631,6 +650,15 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
                     "themselves, or a private range of /16 (IPv6 /48) or narrower.")
         SETTINGS = candidate
     _export()
+
+
+class RoleBindingRejected(ValueError):
+    """A model binding refused: the messages, one per problem (`POST /api/settings` answers
+    422 `{"detail": messages}`)."""
+
+    def __init__(self, messages: list[str]):
+        self.messages = [str(m) for m in messages if str(m)] or ["the model binding is invalid"]
+        super().__init__("; ".join(self.messages))
 
 
 def persist_settings(values: dict[str, Any]) -> Path:
@@ -653,7 +681,8 @@ def persist_settings(values: dict[str, Any]) -> Path:
               "openrouter_model": "openrouter_model",
               "openrouter_data_policy": "openrouter_data_policy",
               "prompt_profile": "prompt_profile", "max_agent_steps": "max_agent_steps",
-              "team_role_max_steps": "team_role_max_steps", "max_run_minutes": "max_run_minutes"}
+              "team_role_max_steps": "team_role_max_steps", "max_run_minutes": "max_run_minutes",
+              "role_models": "role_models", "role_fallbacks": "role_fallbacks"}
     update = {keymap[k]: v for k, v in values.items() if k in keymap and v is not None}
     if update:
         apply_runtime(**{k: v for k, v in values.items()
@@ -662,7 +691,7 @@ def persist_settings(values: dict[str, Any]) -> Path:
                                   "deployment_profile", "analyst_name", "openrouter_model",
                                   "openrouter_data_policy", "prompt_profile",
                                   "max_agent_steps", "team_role_max_steps",
-                                  "max_run_minutes")})
+                                  "max_run_minutes", "role_models", "role_fallbacks")})
         if "analyst_name" in update:
             update["analyst_name"] = SETTINGS.analyst_name      # the validated one-line form
         if "local_model_hosts" in update:
@@ -672,6 +701,9 @@ def persist_settings(values: dict[str, Any]) -> Path:
             update["team_role_max_steps"] = SETTINGS.team_role_max_steps   # -1 read as unset
         if "max_run_minutes" in update:
             update["max_run_minutes"] = SETTINGS.max_run_minutes   # as validation left it
+        for name in ("role_models", "role_fallbacks"):
+            if name in update:
+                update[name] = dict(getattr(SETTINGS, name))       # the normalised binding
         globals()["SETTINGS"] = SETTINGS.model_copy(update=update)
         _export()
     return SETTINGS.save(STATE_ROOT)
@@ -712,6 +744,12 @@ def current_settings() -> dict[str, Any]:
         "local_endpoint_problem": s.local_endpoint_problem(),
         "local_model_hosts_warning": s.local_model_hosts_warning(),
         "operating_profile": s.operating_profile,
+        # A model per role (ADR 0009): the install's binding, and what `role_models.validate`
+        # and `role_models.warnings` say of it under the operating profile.
+        "role_models": dict(s.role_models),
+        "role_fallbacks": dict(s.role_fallbacks),
+        "role_models_errors": s.role_binding_problems(),
+        "role_models_warnings": s.role_binding_warnings(),
         "require_approval": s.require_approval,
         "safety_mode": s.safety_mode,
         "auth_required": s.auth_required,

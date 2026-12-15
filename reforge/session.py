@@ -263,6 +263,11 @@ class Session:
         #: `knowledge.note_miss`): the keys only, bounded; the raw export lists them.
         self.checklist_misses: dict[str, Any] = {"keys": {}, "malformed": 0, "dropped": 0}
         self.agent_mode: str | None = None               # None = settings default (single|team)
+        #: The project's override of the install's model settings (ADR 0009, D3), or None:
+        #: {"operating_profile", "role_models", "role_fallbacks"}, each None when not overridden.
+        #: Written by `PUT /api/projects/{pid}/model_settings` only; read through
+        #: `role_models.effective(session)`. Sanitised on load (`load_model_settings`).
+        self.model_settings: dict[str, Any] | None = None
         self.role_reports: list[dict[str, Any]] = []        # what each delegated role handed back
         #: One record per single-agent turn: when it started and the state of every catalogued
         #: MCP server then (`team.run_server_report`), so the report can state which tools a
@@ -1068,6 +1073,7 @@ class Session:
             "leads": self.leads, "ledger_outcomes": dict(self.ledger_outcomes or {}),
             "checklist_misses": self.checklist_misses,
             "agent_mode": self.agent_mode,
+            "model_settings": load_model_settings(self.model_settings),
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
             "agent_runs": self.agent_runs[-AGENT_RUNS_KEPT:],
             "llm_usage": self.llm_usage,
@@ -1185,6 +1191,8 @@ class Session:
         from . import knowledge as _knowledge
         s.checklist_misses = _knowledge.load_misses(d.get("checklist_misses"))
         s.agent_mode = d.get("agent_mode")
+        # The stored row is not trusted to be in shape: what cannot be read fails closed.
+        s.model_settings = load_model_settings(d.get("model_settings"))
         s.role_reports = list(d.get("role_reports", []) or [])
         s.agent_runs = [r for r in (d.get("agent_runs") or []) if isinstance(r, dict)
                         ][-AGENT_RUNS_KEPT:]
@@ -1196,6 +1204,77 @@ class Session:
                           if isinstance(meta, dict) else {})
         return s
 
+
+
+MODEL_SETTINGS_KEYS = ("operating_profile", "role_models", "role_fallbacks")
+
+
+def load_model_settings(raw: Any) -> dict[str, Any] | None:
+    """A project's model settings override in shape, or None when there is none.
+
+    Each of MODEL_SETTINGS_KEYS is None (not overridden) or a valid value. What is present and
+    cannot be read fails closed, as the install's settings do (`settings.FAIL_CLOSED_VALUES`):
+    an operating profile becomes `local_only`, a binding `{}` (every role inherits). Whether the
+    binding holds under the profile is not decided here (the install may have changed since it
+    was written): `GET /api/projects/{pid}/model_settings` reports it, the resolver and the model
+    gateway refuse at call time."""
+    import logging
+
+    from . import settings as _settings
+
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {k: None for k in MODEL_SETTINGS_KEYS}
+    profile = raw.get("operating_profile")
+    if profile is not None:
+        if profile in _settings.OPERATING_PROFILES:
+            out["operating_profile"] = profile
+        else:
+            logging.getLogger("reforge.session").warning(
+                "a project's stored operating profile could not be read; it is local_only")
+            out["operating_profile"] = _settings.FAIL_CLOSED_VALUES["operating_profile"]
+    for key in ("role_models", "role_fallbacks"):
+        value = raw.get(key)
+        if value is None:
+            continue
+        if _settings.binding_problems(value, key):
+            logging.getLogger("reforge.session").warning(
+                "a project's stored %s could not be read; it binds nothing", key)
+            out[key] = {}
+        else:
+            out[key] = _settings.normalise_binding(value)
+    return out if any(v is not None for v in out.values()) else None
+
+
+def install_model_settings() -> dict[str, Any]:
+    """The install's model settings, in the shape of a project's override: the operating profile
+    as the model gateway reads it (`model_gateway.active_profile`), the bindings as exported."""
+    from . import model_gateway
+    return {"operating_profile": model_gateway.active_profile(config).value,
+            "role_models": dict(getattr(config, "ROLE_MODELS", None) or {}),
+            "role_fallbacks": dict(getattr(config, "ROLE_FALLBACKS", None) or {})}
+
+
+def effective_model_settings(session: Any) -> dict[str, Any]:
+    """`role_models.effective(session)` (contract §1): {"profile", "role_models",
+    "role_fallbacks", "source": {"profile": "install"|"project", ...}}.
+
+    Without that module (a build before batch 24's resolver), the same view from the override and
+    the install, a project value winning field by field, so the routes and the report still
+    answer; every non-empty binding is then refused (`settings.role_binding_check`)."""
+    from . import settings as _settings
+    rm = _settings._role_models_module()
+    if rm is not None:
+        return rm.effective(session)
+    install = install_model_settings()
+    project = load_model_settings(getattr(session, "model_settings", None)) or {}
+    view: dict[str, Any] = {"source": {}}
+    for key, out in (("operating_profile", "profile"), ("role_models", "role_models"),
+                     ("role_fallbacks", "role_fallbacks")):
+        own = project.get(key)
+        view[out] = own if own is not None else install[key]
+        view["source"][out] = "project" if own is not None else "install"
+    return view
 
 
 def ownerless_projects_restricted() -> bool:
