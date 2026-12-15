@@ -544,6 +544,16 @@ function usageSummaryFromRows(rows){
   if(hasCost) out.estimated_cost_usd = cost;
   return out;
 }
+// Who the cost is for and what kind of figure it is: Anthropic's is estimated from token counts,
+// OpenRouter's is the cost it reported for the call, or an estimate from its published prices.
+const _PROVIDER_LABEL={anthropic:"Claude API", openrouter:"OpenRouter"};
+function costLabel(last){
+  const who=_PROVIDER_LABEL[(last&&last.provider)||""]||"Model API";
+  const how=(last&&last.cost_note)==="provider_reported"?"as reported by OpenRouter"
+    :(last&&last.cost_note)==="provider_price_estimate"?"estimated from OpenRouter's published prices"
+    :"estimated";
+  return {who, how};
+}
 function renderUsage(summary, last){
   summary = summary || {};
   const badge = $("#costBadge"); if(!badge) return;
@@ -555,12 +565,13 @@ function renderUsage(summary, last){
   const outTok = Number(summary.output_tokens||0).toLocaleString(nf);
   badge.hidden=false;
   badge.innerHTML = cost!=null
-    ? `Claude&nbsp;<b>${esc(fmtUsd(cost))}</b>`
+    ? `${esc(costLabel(last).who.replace(" API",""))}&nbsp;<b>${esc(fmtUsd(cost))}</b>`
     : `LLM&nbsp;<b>${calls}</b>&nbsp;${"calls"}`;
   badge.title = `${calls} calls · ${inTok} input tokens · ${outTok} output tokens`;
   if(last && last.estimated_cost_usd!=null){
     const u=last.usage||{};
-    addNote(`Claude API: ${fmtUsd(last.estimated_cost_usd)} estimated (${Number(u.input_tokens||0).toLocaleString(nf)} input tokens, ${Number(u.output_tokens||0).toLocaleString(nf)} output tokens). Project total: ${fmtUsd(cost)}.`);
+    const {who, how}=costLabel(last);
+    addNote(`${who}: ${fmtUsd(last.estimated_cost_usd)} ${how} (${Number(u.input_tokens||0).toLocaleString(nf)} input tokens, ${Number(u.output_tokens||0).toLocaleString(nf)} output tokens). Project total: ${fmtUsd(cost)}.`);
   }
 }
 
@@ -5532,13 +5543,16 @@ function ensureAnalystNameField(){
 function stepsWarning(budget){
   const n=v=>{const t=String(v??"").trim(); return t===""?null:Number(t);};
   const off=[n($("#setMaxSteps").value), n($("#setRoleSteps").value)].some(v=>v===0);
-  const w=$("#setStepsWarn"); w.hidden=!off;
-  w.textContent=off?("With no step limit, runs continue until the model stops, the budget runs out or you stop them."
-    +(budget>0?"":" No spend ceiling is set: set project_budget_usd.")):"";
+  const noTime=n($("#setRunMinutes").value)===0;
+  const w=$("#setStepsWarn"); w.hidden=!(off||noTime);
+  w.textContent=(off?"With no step limit, runs continue until the model stops, the time limit or the budget ends them, or you stop them.":"")
+    +(noTime?(budget>0?" No time limit: the spend ceiling is what ends a run.":" No time limit needs a spend ceiling (project_budget_usd); without one the time limit stays at 240 minutes."):"")
+    +((off||noTime)&&!(budget>0)?" No spend ceiling is set: set project_budget_usd.":"");
 }
 let _setBudget=0;
 $("#setMaxSteps").addEventListener("input",()=>stepsWarning(_setBudget));
 $("#setRoleSteps").addEventListener("input",()=>stepsWarning(_setBudget));
+$("#setRunMinutes").addEventListener("input",()=>stepsWarning(_setBudget));
 $("#settingsBtn").addEventListener("click",async()=>{
   const s=await (await fetch("/api/settings")).json();
   ensureLocalHostsField();
@@ -5553,6 +5567,7 @@ $("#settingsBtn").addEventListener("click",async()=>{
   $("#setOrKey").placeholder=s.has_openrouter_key?(s.openrouter_key_masked||"•••• (set)"):"sk-or-…";
   $("#setOrPolicy").value=s.openrouter_data_policy||"zdr"; $("#setPromptProfile").value=s.prompt_profile||"auto";
   $("#setMaxSteps").value=s.max_agent_steps??""; $("#setRoleSteps").value=s.team_role_max_steps??"";
+  $("#setRunMinutes").value=s.max_run_minutes??"";
   _setBudget=Number(s.project_budget_usd)||0; stepsWarning(_setBudget);
   const sm=document.querySelector(`input[name=safety][value="${s.safety_mode||"assisted"}"]`); if(sm) sm.checked=true;
   showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning].filter(Boolean).join(" "), "", s.project_budget_problem); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
@@ -5570,7 +5585,8 @@ $("#saveSettings").addEventListener("click",async()=>{
     openrouter_model:$("#setOrModel").value.trim()||null,openrouter_api_key:$("#setOrKey").value||null,
     openrouter_data_policy:$("#setOrPolicy").value||null,prompt_profile:$("#setPromptProfile").value||null,
     max_agent_steps:$("#setMaxSteps").value.trim()===""?null:Number($("#setMaxSteps").value),
-    team_role_max_steps:$("#setRoleSteps").value.trim()===""?-1:Number($("#setRoleSteps").value)};
+    team_role_max_steps:$("#setRoleSteps").value.trim()===""?-1:Number($("#setRoleSteps").value),
+    max_run_minutes:$("#setRunMinutes").value.trim()===""?null:Number($("#setRunMinutes").value)};
   $("#saveSettings").textContent="Applying…"; $("#saveSettings").disabled=true;
   try{ const resp=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const r=await resp.json().catch(()=>({}));

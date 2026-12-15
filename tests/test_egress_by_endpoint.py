@@ -65,11 +65,13 @@ def _local(monkeypatch, url, hosts=(), profile="frontier"):
 
 
 def _history(user=f"Check this config: {SECRET}"):
-    """A secret in the operator turn, in the model's own call arguments and in a tool result."""
+    """A secret in the operator turn, in the model's own call arguments and in a tool result.
+    The tool is a metadata one: a decompiler's result is code by provenance (batch 20) and
+    would be refused under `hybrid` whatever it says."""
     return [
         {"role": "user", "content": user},
         {"role": "assistant", "text": "", "tool_calls": [
-            {"id": "c1", "name": "ghidra__decompile_function", "input": {"name": SECRET}}]},
+            {"id": "c1", "name": "ghidra__list_data_items", "input": {"name": SECRET}}]},
         {"role": "tool", "results": [{"id": "c1", "content": f"token = {SECRET}"}]},
     ]
 

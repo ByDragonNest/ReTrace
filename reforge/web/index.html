@@ -613,7 +613,8 @@
         </select></div>
         <div class="field"><label for="setMaxSteps">Step limit</label><input id="setMaxSteps" type="number" min="0" step="1" placeholder="40"></div>
         <div class="field"><label for="setRoleSteps">Team role step limit</label><input id="setRoleSteps" type="number" min="0" step="1" placeholder="each role's own"></div>
-        <span class="faint-note">0 = no limit. Leave the team role limit empty to keep each role's own.</span>
+        <div class="field"><label for="setRunMinutes">Time limit per run (minutes)</label><input id="setRunMinutes" type="number" min="0" step="1" placeholder="240"></div>
+        <span class="faint-note">0 = no limit. Leave the team role limit empty to keep each role's own. No time limit needs a spend ceiling.</span>
         <p id="setStepsWarn" class="set-msg" role="status" hidden></p>
       </div>
       <div class="set-section">

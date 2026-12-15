@@ -19,6 +19,7 @@ from . import static_analysis
 from .llm import ToolCall, get_llm
 from . import llm as _llm_mod
 from . import llm_context
+from . import model_gateway
 from . import llm_repeat as _repeat
 from .knowledge import get_kb
 from . import knowledge as _kb
@@ -529,6 +530,35 @@ def _stall_guard(provider: str | None, max_steps: int) -> bool:
     return _compact(provider) or not max_steps or max_steps <= 0
 
 
+def _progressed(session: Session, findings_before: int, evidence_before: int,
+                calls_before: int, max_steps: int) -> bool:
+    """Whether a step moved the investigation: a new finding, or new evidence recorded. With a
+    step limit, a not-seen-before call counts too (the limit ends a run that only varies its
+    arguments). Without one, it does not: a model paging through the same output with a new
+    offset each time would otherwise never stall, and the stall guard is what ends such a run."""
+    if len(session.findings) > findings_before or len(session.evidence or []) > evidence_before:
+        return True
+    return bool(max_steps and max_steps > 0) and len(session._call_counts) > calls_before
+
+
+def _stall_message(provider: str | None, steps: int) -> str:
+    """What the analyst reads when the stall guard ends a turn: what happened and what to do,
+    worded for the model in use."""
+    # "repetitive loop with no progress" is read by the eval harness (evals/harness.py).
+    text = (f"\n(Analysis stopped: a repetitive loop with no progress, {steps} steps in a row "
+            "that added no evidence and no finding. Send a message with a narrower question or "
+            "the next function to look at to continue.")
+    if _compact(provider):
+        text += " A small model loops more often: a larger model may get further."
+    return text + ")"
+
+
+def _time_up(session: Session) -> bool:
+    """The turn's `max_run_minutes` deadline has passed (set when the turn starts)."""
+    deadline = getattr(session, "_run_deadline", None)
+    return deadline is not None and time.monotonic() > deadline
+
+
 def _steps(max_steps: int):
     """Step numbers 1, 2, ... up to `max_steps`, or without end when it is 0 (no limit)."""
     import itertools
@@ -892,6 +922,27 @@ def search_tool_spec(session: Session, registry: ToolRegistry) -> Dict[str, Any]
 
 
 def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
+    """The tools this agent is sent this step (`_menu`), less any whose output the operating
+    profile would never let reach this provider (`model_gateway.withheld_tool`: decompilers,
+    disassemblers, strings dumps and artifact reads under `hybrid` with a cloud model). Offered,
+    one such result would sit in the history and refuse every later request of the turn."""
+    tools = _menu(session, registry, provider)
+    if provider and model_gateway.is_remote(provider):
+        tools = [t for t in tools
+                 if not model_gateway.withheld_tool(config, provider, str(t.get("name") or ""))]
+    return tools
+
+
+#: Said to a cloud model the profile withholds code from (`model_gateway.withholds`).
+WITHHELD_NOTE = ("\n\nThis install's data policy (operating profile `hybrid`) keeps the target's "
+                 "code from you: no decompilation, disassembly, strings dump or artifact bytes is "
+                 "sent, and the tools that return them are not offered. Work from imports, "
+                 "exports, function names, cross-references, call paths, the static summary and "
+                 "findings. Where a conclusion needs the code, say so in the finding and leave "
+                 "it for a local model or the analyst to confirm.")
+
+
+def _menu(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
     from . import team as _team
     if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
         # Team-mode lead: plans and delegates, does not drive the analysis servers itself.
@@ -4350,9 +4401,19 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         # reading from before is stale, and unconfirmed exit claims are counted afresh.
         session._dbg_reading = None
         session._reload_unconfirmed = 0
+        # The turn's wall-clock backstop (`max_run_minutes`), the lead's and its roles' together.
+        minutes = int(getattr(config, "MAX_RUN_MINUTES", 0) or 0)
+        session._run_deadline = (time.monotonic() + minutes * 60) if minutes > 0 else None
     for step in _steps(max_steps):
         if getattr(session, "_budget_refusal", None) is not None:
             break                           # a role hit the ceiling: the analyst was told
+        if _time_up(session):
+            log.warning("[%s] ⏱ stop: the run reached max_run_minutes", session.id)
+            await _delta(f"\n(Analysis stopped: the run reached its time limit of "
+                         f"{int(getattr(config, 'MAX_RUN_MINUTES', 0) or 0)} minutes "
+                         "(max_run_minutes). Send a message to continue from here.)")
+            await session.emit("assistant_end")
+            break
         t_step = time.perf_counter()
         # The model's real budget (W2-8): what the local server serves, or the configured cloud
         # context. It sizes this step's view and the cap on each tool result.
@@ -4379,6 +4440,8 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             sys_prompt = config.system_prompt(p_mode, provider=provider_name)
         if system_prompt is not None:
             sys_prompt = system_prompt(sys_prompt)
+        if budget is not None and budget.target_chars:
+            sys_prompt += WITHHELD_NOTE          # the code tools are not on its menu: say why
         # What the model is sent of the history: complete while it fits, then older results as
         # stubs, a working memory, and whole old steps left out if needed; requests and briefs
         # always stay. `session.messages` itself is never changed (persistence, audit, resume).
@@ -4470,6 +4533,10 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         # It is answered like a call, with an error, instead of a blind nudge: the model reads
         # that nothing was recorded while it still has the evidence in view.
         dropped = list(getattr(result, "dropped_calls", None) or [])
+        # Each call's id unique in the history before anything binds a result to it.
+        _llm_mod.unique_call_ids(list(result.tool_calls) + dropped,
+                                 taken=(str(tc.get("id")) for m in session.messages
+                                        for tc in m.get("tool_calls") or []))
         session.messages.append({"role": "assistant", "text": result.text,
                                  "tool_calls": [{"id": c.id, "name": c.name, "input": c.input}
                                                 for c in list(result.tool_calls) + dropped]})
@@ -4477,6 +4544,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             nudges = 0
             completion_checked = False
             f_before = len(session.findings)
+            e_before = len(session.evidence or [])
             c_before = len(session._call_counts)
             offered = offered_tool_names(session, registry, tools, provider_name)
             t_tools, rows_before = time.perf_counter(), len(session.llm_usage)
@@ -4496,8 +4564,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
                 log.info("[%s] ⏸ turn paused: waiting for the operator to reload the binary", session.id)
                 await session.emit("assistant_end")
                 break
-            # Progress = a new finding was recorded, or a not-seen-before tool call was made.
-            progressed = (len(session.findings) > f_before) or (len(session._call_counts) > c_before)
+            progressed = _progressed(session, f_before, e_before, c_before, max_steps)
             stagnation = 0 if progressed else stagnation + 1
             # Break on stagnation for small (compact-profile) models, and for every model when
             # the turn has no step limit. Otherwise a frontier model's turn runs to its natural
@@ -4506,8 +4573,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
                     and _stall_guard(provider_name, max_steps)):
                 log.warning("[%s] ⟳ stop: %d steps with no progress (repetitive loop)",
                             session.id, stagnation)
-                await _delta("\n(Analysis stopped: a repetitive loop with no progress was detected. "
-                             "With a small local model, the cloud provider or a more capable model works better.)")
+                await _delta(_stall_message(provider_name, stagnation))
                 await session.emit("assistant_end")
                 break
             continue
@@ -4651,10 +4717,8 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
             # report states the ones it did not have as a coverage limit.
             try:
                 # Off the event loop: a server's state can ask a loopback port (Ghidra plugin).
-                session.note_agent_run(await asyncio.to_thread(_team.run_server_report, ctx))
-                if session.agent_runs:
-                    # The step limit this run had (0: none), for the report.
-                    session.agent_runs[-1]["step_limit"] = int(config.MAX_AGENT_STEPS or 0)
+                session.note_agent_run(await asyncio.to_thread(_team.run_server_report, ctx),
+                                       step_limit=int(ctx["max_steps"] or 0))
             except Exception:  # noqa: BLE001 - a coverage record never stops a turn
                 log.debug("[%s] single-agent run record failed", session.id, exc_info=True)
         await session.emit("agent_mode", mode=mode)

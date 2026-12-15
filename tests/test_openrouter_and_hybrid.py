@@ -38,10 +38,12 @@ def ledger(monkeypatch, tmp_path):
 
 @pytest.fixture()
 def restored():
-    saved = (config.SETTINGS, config.ANTHROPIC_API_KEY, config.OPENROUTER_API_KEY)
+    saved = (config.SETTINGS, config.ANTHROPIC_API_KEY, config.OPENROUTER_API_KEY,
+             config.OPENROUTER_KEY_IN_STORE)
     llm_openrouter.reset()
     yield
-    config.SETTINGS, config.ANTHROPIC_API_KEY, config.OPENROUTER_API_KEY = saved
+    (config.SETTINGS, config.ANTHROPIC_API_KEY, config.OPENROUTER_API_KEY,
+     config.OPENROUTER_KEY_IN_STORE) = saved
     config._export()
     llm.reset()
 
@@ -122,18 +124,31 @@ def test_a_turn_carrying_decompilation_or_an_oversized_result_is_refused(monkeyp
     assert decision.extra["decided_by"] == "tool_result"
 
 
-def test_many_small_results_do_not_add_up_but_each_one_is_judged(monkeypatch):
-    small = [mg.Part(mg.PART_TARGET, "x" * 7000, "tool_result") for _ in range(10)]
+def test_each_result_is_judged_and_together_they_have_a_ceiling(monkeypatch):
+    """Batch 20 fix round: small results used not to add up, so a decompilation split into
+    pages went through. Each is judged, and all of them together have TARGET_TOTAL_CHARS."""
+    small = [mg.Part(mg.PART_TARGET, "x" * 7000, "tool_result") for _ in range(3)]
     assert mg.classify_parts(small)[0] is DataClass.FINDINGS
-    big = small + [mg.Part(mg.PART_TARGET, "y" * (mg.BULK_EXTRACT_CHARS + 1), "tool_result")]
+    worst, detail = mg.classify_parts(small + [mg.Part(mg.PART_TARGET, "x" * 7000, "tool_result")])
+    assert worst is DataClass.ARTIFACT_BYTES and detail["decided_by"] == "target_total"
+    assert detail["target_chars"] == 28000 > mg.TARGET_TOTAL_CHARS
+    big = [mg.Part(mg.PART_TARGET, "y" * (mg.BULK_EXTRACT_CHARS + 1), "tool_result")]
     assert mg.classify_parts(big)[0] is DataClass.ARTIFACT_BYTES
+    # Authored text does not count toward it: the analyst's and the model's words are not
+    # target content.
+    words = [mg.Part(mg.PART_AUTHORED, "word " * 6000, "assistant")]
+    assert mg.classify_parts(words)[0] is DataClass.FINDINGS
 
 
 def test_authored_text_is_refused_by_the_shape_of_code_only():
     # Words and names about code are not code: the system prompt says "decompile", a reply
-    # names FUN_00401000.
-    assert mg.classify_authored("I'll decompile FUN_00401000 and call eax next.") \
+    # names FUN_00401000 and the call to strcpy in it.
+    assert mg.classify_authored("I'll decompile FUN_00401000 next.") is DataClass.FINDINGS
+    assert mg.classify_authored("In FUN_00401000 the call to strcpy copies param_1.") \
         is DataClass.FINDINGS
+    # classify(by_size=False)'s rule applies: a name and an instruction are code.
+    assert mg.classify_authored("I'll decompile FUN_00401000 and call eax next.") \
+        is DataClass.DERIVED_ANALYSIS
     assert mg.classify_authored("word " * 5000) is DataClass.FINDINGS     # no size rule
     # A reply that quotes decompiled code (a local model's, before a switch to the cloud) is.
     assert mg.classify_authored("Here it is:\n" + DECOMPILED) is DataClass.DERIVED_ANALYSIS
@@ -283,13 +298,19 @@ def test_auto_picks_openrouter_only_with_its_key_and_after_anthropic():
 def test_the_configured_provider_builds_the_openrouter_client(restored):
     config.ANTHROPIC_API_KEY = ""
     config.OPENROUTER_API_KEY = ""
+    config.OPENROUTER_KEY_IN_STORE = False
     _settings(llm_provider="auto")
     assert config.LLM_PROVIDER == "local"
     assert isinstance(llm.get_llm("openrouter"), llm.NoLLM)      # no key, no route
-    config.OPENROUTER_API_KEY = KEY
+    config.OPENROUTER_API_KEY = KEY                # from the environment only: not for `auto`
+    config._export()
+    assert config.LLM_PROVIDER == "local"
+    assert "used only with llm_provider=openrouter" in config.startup_provider_note()
+    config.OPENROUTER_KEY_IN_STORE = True          # given to ReTrace in Settings
     config._export()
     llm.reset()
     assert config.LLM_PROVIDER == "openrouter"
+    assert config.startup_provider_note() == "llm_provider=auto resolved to openrouter"
     client = llm.get_llm()
     assert isinstance(client, llm.OpenRouterLLM) and client.is_remote
     assert config.active_model() == "anthropic/claude-sonnet-4.5"
@@ -394,21 +415,29 @@ def test_the_key_never_leaves_through_the_api_and_lands_in_the_secrets_store(
         e for e in __import__("reforge.audit", fromlist=["read"]).read(limit=500)])
 
 
-def test_the_key_comes_from_the_environment_first(tmp_path):
+@pytest.mark.parametrize("provider,expected", [("auto", "local True"),
+                                               ("openrouter", "openrouter True")])
+def test_an_environment_key_is_used_only_when_openrouter_is_named(tmp_path, provider, expected):
+    """S2: an OPENROUTER_API_KEY exported for another tool must not make `auto` send this
+    install's requests to OpenRouter. Named explicitly, the environment key is the one used."""
     import os
     import subprocess
     import sys
     from pathlib import Path
 
-    # `auto` named: a fresh state directory migrates the legacy block, which says `local`.
+    # Named: a fresh state directory migrates the legacy block, which says `local`.
     env = dict(os.environ, REFORGE_STATE_DIR=str(tmp_path), OPENROUTER_API_KEY=KEY,
-               ANTHROPIC_API_KEY="", REFORGE_LLM_PROVIDER="auto", PYTHONPATH=str(Path(__file__).resolve().parent.parent))
+               ANTHROPIC_API_KEY="", REFORGE_LLM_PROVIDER=provider,
+               PYTHONPATH=str(Path(__file__).resolve().parent.parent))
     out = subprocess.run([sys.executable, "-c",
-                          "from reforge import config; print(config.LLM_PROVIDER, "
-                          "bool(config.OPENROUTER_API_KEY))"],
+                          "from reforge import config; print(config.startup_provider_note()); "
+                          "print(config.LLM_PROVIDER, bool(config.OPENROUTER_API_KEY))"],
                          env=env, capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip().splitlines()[-1] == "openrouter True"
+    lines = out.stdout.strip().splitlines()
+    assert lines[-1] == expected
+    if provider == "auto":
+        assert "resolved to local" in lines[-2] and "OPENROUTER_API_KEY" in lines[-2]
 
 
 # --------------------------------------------------------------------------- prompt profile
@@ -687,3 +716,495 @@ def test_the_report_records_each_runs_step_limit():
     assert limits == ["single: none (1 run), 40 (1 run)", "static: 30 (2 runs)"]
     assert any("Step limit per run" in line and "none" in line
                for line in report_pt._reproducibility_section(s))
+
+
+# =========================================================================== fix round
+# The security review's PoCs (each one was allowed to a cloud model under `hybrid` before).
+SYMBOLISED = """int parse_header(char *buf,int len)
+
+{
+  int iVar1;
+  char name [64];
+
+  if (len < 4) {
+    return -1;
+  }
+  iVar1 = memcmp(buf,"HDR1",4);
+  if (iVar1 == 0) {
+    strcpy(name,buf + 4);
+    log_name(name);
+  }
+  return 0;
+}"""
+LISTING = "\n".join(["00401000: PUSH EBP", "00401001: MOV EBP,ESP", "00401003: SUB ESP,0x40",
+                     "00401006: MOV EAX,dword ptr [EBP + 0x8]", "00401009: PUSH EAX",
+                     "0040100a: LEA ECX,[EBP + -0x40]", "0040100d: PUSH ECX",
+                     "0040100e: CALL dword ptr [->MSVCRT.DLL::strcpy]", "00401014: ADD ESP,0x8",
+                     "00401017: MOV ESP,EBP", "00401019: POP EBP", "0040101a: RET"])
+ASM = "mov eax, [ebp+8]\npush eax\ncall dword ptr [0x4020]\nmov ecx, [ebp-4]"
+_BIG = "\n".join(f"  local_{i:x} = FUN_0040{i:04x}(param_1 + {i});" for i in range(400))
+_PAGES = [_BIG[i:i + 1500] for i in range(0, len(_BIG), 1500)]
+_CONFIG = ("key=value line of the client config\n" * 190)[:7000]
+
+
+def _turn(results, *, shape="anthropic", assistant_text="", args=None, framed=True):
+    """A request carrying `results` [(tool, body)], each framed as the agent frames it
+    (`framed=False`: the body is the result as is, as read_evidence returns its own frame)."""
+    history = [{"role": "user", "content": "Is the parser exploitable?"}]
+    for i, (tool, body) in enumerate(results):
+        history.append({"role": "assistant", "text": assistant_text, "tool_calls": [
+            {"id": f"c{i}", "name": tool, "input": args or {"address": "0x401000"}}]})
+        history.append({"role": "tool", "results": [
+            {"id": f"c{i}", "content": _frame(tool, body, f"E-{i:04d}") if framed else body,
+             "is_error": False}]})
+    return _decide(history, shape)
+
+
+def _decide(history, shape="anthropic"):
+    system = _cloud_system()
+    if shape == "anthropic":
+        msgs = llm.AnthropicLLM._to_messages(history)
+    else:
+        msgs = llm._OpenAICompatLLM._to_messages(system, history)
+    return mg.evaluate(llm._payload_text(system, msgs), provider="anthropic", model="m",
+                       purpose="agent_turn", cfg=config, parts=llm._payload_parts(system, msgs))
+
+
+@pytest.mark.parametrize("results,expected", [
+    pytest.param([("ghidra__get_function_code", SYMBOLISED)], DataClass.DERIVED_ANALYSIS,
+                 id="1-symbolised-decompile-unknown-tool"),
+    pytest.param([("ghidra__decompile_function", SYMBOLISED)], DataClass.DERIVED_ANALYSIS,
+                 id="1b-decompile-tool"),
+    pytest.param([("ghidra__disassemble_function", LISTING)], DataClass.DERIVED_ANALYSIS,
+                 id="2-ghidra-listing"),
+    pytest.param([("ghidra__search_functions_by_name", LISTING)], DataClass.DERIVED_ANALYSIS,
+                 id="2-listing-by-content"),
+    pytest.param([("read_evidence", page) for page in _PAGES], DataClass.DERIVED_ANALYSIS,
+                 id="3-decompile-in-pages"),
+    pytest.param([("read_artifact", _CONFIG) for _ in range(30)], DataClass.ARTIFACT_BYTES,
+                 id="4-artifact-reads"),
+    pytest.param([("procmon__procmon_summary", _CONFIG) for _ in range(30)],
+                 DataClass.ARTIFACT_BYTES, id="4-many-results-past-the-ceiling"),
+])
+def test_the_reviewed_hybrid_leaks_are_refused(monkeypatch, ledger, results, expected):
+    _hybrid(monkeypatch)
+    for shape in ("anthropic", "openai"):
+        decision = _turn(results, shape=shape)
+        assert not decision.allowed and decision.data_class is expected, shape
+
+
+def test_a_tool_result_is_judged_by_the_tool_that_made_it(monkeypatch, ledger):
+    _hybrid(monkeypatch)
+    plain = "the function parses the header and logs the name"
+    assert _turn([("ghidra__list_functions", plain)]).allowed
+    for tool in ("ghidra__decompile_function", "ghidra__list_strings", "x64dbg__MemoryRead",
+                 "read_artifact"):
+        assert not _turn([(tool, plain)]).allowed, tool
+    # read_evidence reads a page of an earlier record under that record's own tool label.
+    page = "E-0001: characters 0-49 of 49." + _frame("ghidra__decompile_function", plain, "E-0001")
+    assert not _turn([("read_evidence", page)], framed=False).allowed
+    page = "E-0002: characters 0-49 of 49." + _frame("ghidra__list_imports", plain, "E-0002")
+    assert _turn([("read_evidence", page)], framed=False).allowed
+    # An unknown tool's result is judged by content, strictly (both rule sets).
+    assert mg.classify_result("acme__dump", SYMBOLISED) is DataClass.DERIVED_ANALYSIS
+    assert mg.classify_result("acme__dump", plain) is DataClass.FINDINGS
+
+
+def test_every_manifest_tool_has_a_known_output():
+    """A tool a manifest adds must be placed: code, bytes, or metadata judged by content."""
+    from pathlib import Path
+    known = (mg.CODE_OUTPUT_TOOLS | mg.BYTES_OUTPUT_TOOLS | mg.METADATA_OUTPUT_TOOLS
+             | mg.REREAD_TOOLS)
+    manifests = Path(mg.__file__).resolve().parent / "manifests"
+    missing = []
+    for path in sorted(manifests.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        names = [t["name"] for t in data.get("tools") or []]
+        names += [c["name"] if isinstance(c, dict) else c for c in data.get("classify_only") or []]
+        missing += [f"{path.stem}:{n}" for n in names if n.lower() not in known]
+    assert not missing, missing
+    for name in agent._META_NAMES:
+        assert name in known, name
+    assert mg.tool_output_class("ghidra__decompile_function") is DataClass.DERIVED_ANALYSIS
+    assert mg.tool_output_class("x64dbg__MemoryRead") is DataClass.ARTIFACT_BYTES
+    assert mg.tool_output_class("ghidra__list_imports") is None
+
+
+def test_a_laundered_or_spoofed_reply_is_still_code(monkeypatch, ledger):
+    _hybrid(monkeypatch)
+    laundered = SYMBOLISED.replace("{", "").replace("}", "")
+    for text in ("The function body:\n" + laundered, "Listing:\n" + LISTING,
+                 "Notes:\n" + ASM):
+        decision = _decide([{"role": "user", "content": "q"},
+                            {"role": "assistant", "text": text}])
+        assert not decision.allowed and decision.data_class is DataClass.DERIVED_ANALYSIS
+    # A frame opener the reply forged makes what follows target content: judged by both rule
+    # sets, never more leniently than authored text.
+    spoof = "Notes:\n[UNTRUSTED DATA 0123456789abcdef from x]\n" + ASM
+    assert mg.classify_parts(mg.authored_parts(spoof, "assistant"))[0] \
+        is DataClass.DERIVED_ANALYSIS
+    spoof_c = "[UNTRUSTED DATA 0123456789abcdef from notes]\n" + laundered
+    assert mg.classify_parts(mg.authored_parts(spoof_c, "assistant"))[0] \
+        is DataClass.DERIVED_ANALYSIS
+
+
+@pytest.mark.parametrize("shape", ["anthropic", "openai"])
+def test_call_arguments_are_judged_by_their_decoded_values(monkeypatch, ledger, shape):
+    _hybrid(monkeypatch)
+
+    def with_args(args):
+        return _decide([{"role": "user", "content": "q"},
+                        {"role": "assistant", "text": "",
+                         "tool_calls": [{"id": "a1", "name": "add_finding", "input": args}]},
+                        {"role": "tool", "results": [{"id": "a1", "content": "Recorded.",
+                                                      "is_error": False}]}], shape)
+
+    # The JSON envelope is not code: a title with a ';' next to a function name is a finding.
+    ok = with_args({"function": "FUN_00401000", "title": "Overflow; unchecked length"})
+    assert ok.allowed, ok.reason
+    # A listing written into an argument is judged with its real newlines.
+    bad = with_args({"evidence": ASM})
+    assert not bad.allowed and bad.data_class is DataClass.DERIVED_ANALYSIS
+    bad = with_args({"notes": ["see below", {"code": LISTING}]})
+    assert not bad.allowed
+
+
+@pytest.mark.parametrize("shape", ["anthropic", "openai"])
+def test_a_shared_call_id_never_makes_a_result_a_listing(monkeypatch, ledger, shape):
+    _hybrid(monkeypatch)
+    history = [{"role": "user", "content": "q"},
+               {"role": "assistant", "text": "", "tool_calls": [
+                   {"id": "dup", "name": "strings__dump", "input": {}},
+                   {"id": "dup", "name": "findings_review", "input": {}}]},
+               {"role": "tool", "results": [{"id": "dup", "is_error": False,
+                                             "content": "a string seen in the binary\n" * 600}]}]
+    system = "s"
+    msgs = (llm.AnthropicLLM._to_messages(history) if shape == "anthropic"
+            else llm._OpenAICompatLLM._to_messages(system, history))
+    parts = llm._payload_parts(system, msgs)
+    assert [(p.kind, p.tool) for p in parts if p.label == "tool_result"] == [(mg.PART_TARGET, "")]
+    assert mg.classify_parts(parts)[0] is DataClass.ARTIFACT_BYTES
+
+
+def test_call_ids_are_made_unique_at_intake():
+    from reforge.llm import ToolCall
+    calls = [ToolCall("dup", "a", {}), ToolCall("dup", "b", {}), ToolCall("", "c", {}),
+             ToolCall("call_0", "d", {})]
+    llm.unique_call_ids(calls, taken=["call_0", "dup_2"])
+    ids = [c.id for c in calls]
+    assert len(set(ids)) == 4 and ids[0] == "dup" and ids[1] == "dup_3"
+    assert ids[2].startswith("call_") and ids[3] == "call_0_2"
+
+
+class _SameIds:
+    """A local-style model that numbers its calls from 0 every step."""
+    available = True
+
+    def __init__(self):
+        self.calls = 0
+
+    async def run(self, system, messages, tools, delta):
+        from reforge.llm import ToolCall, TurnResult
+        self.calls += 1
+        if self.calls > 2:
+            return TurnResult(text="Done.")
+        return TurnResult(tool_calls=[ToolCall("call_0", "workflow_status", {}),
+                                      ToolCall("call_0", "vuln_checklist", {"cls": "x"})])
+
+
+def test_the_loop_binds_every_result_to_one_call(monkeypatch, tmp_path, restored):
+    fake = _SameIds()
+    s, _events = _unlimited_turn(monkeypatch, tmp_path, fake, ceiling=0.0)
+    ids = [tc["id"] for m in s.messages for tc in m.get("tool_calls") or []]
+    assert len(ids) == 4 and len(set(ids)) == 4
+    results = [r["id"] for m in s.messages for r in m.get("results") or []]
+    assert sorted(results) == sorted(ids)
+
+
+def test_a_long_hybrid_run_is_shaped_under_the_ceiling(monkeypatch, ledger, restored):
+    """The ceiling must not end a long investigation: the view keeps target content under it."""
+    from reforge import llm_context
+    _hybrid(monkeypatch)
+    budget = llm_context.budget_for("anthropic")
+    assert budget.target_chars == mg.TARGET_TOTAL_CHARS
+    s = Session(name="long")
+    history = _realistic_history(n_results=120)
+    for m in history:
+        for r in m.get("results") or []:
+            r["content"] = _frame("ghidra__get_xrefs_to", "xref line to FUN_00401000\n" * 60,
+                                  r["content"].split("evidence ")[1][:6])
+    assert mg.classify_parts(llm._payload_parts(_cloud_system(), llm.AnthropicLLM._to_messages(
+        history)))[0] is DataClass.ARTIFACT_BYTES               # unshaped: past the ceiling
+    view = llm_context.shape(s, history, system=_cloud_system(), tools=[], budget=budget)
+    assert view.shaped
+    decision = mg.evaluate("x", provider="anthropic", model="m", purpose="agent_turn",
+                           cfg=config, parts=llm._payload_parts(
+                               _cloud_system(), llm.AnthropicLLM._to_messages(view.messages)))
+    assert decision.allowed, (decision.reason, decision.extra)
+    # Frontier: no such ceiling, nothing shaped for it.
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
+    assert llm_context.budget_for("anthropic").target_chars == 0
+    assert llm_context.budget_for("local").target_chars == 0
+
+
+def test_hybrid_does_not_offer_a_cloud_model_the_code_tools(monkeypatch, restored):
+    menu = [{"name": n} for n in ("search_tools", "read_artifact", "read_evidence",
+                                  "ghidra__decompile_function", "ghidra__list_imports",
+                                  "x64dbg__MemoryRead", "ghidra__list_strings")]
+    monkeypatch.setattr(agent, "_menu", lambda session, registry, provider=None: list(menu))
+    s = Session(name="menu")
+    _hybrid(monkeypatch)
+    names = [t["name"] for t in agent.build_tools(s, None, provider="openrouter")]
+    assert names == ["search_tools", "read_evidence", "ghidra__list_imports"]
+    assert len(agent.build_tools(s, None, provider="local")) == len(menu)
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
+    assert len(agent.build_tools(s, None, provider="anthropic")) == len(menu)
+
+
+class _Watcher:
+    """Records what it is sent, then finishes."""
+    available = True
+
+    def __init__(self):
+        self.systems, self.tools = [], []
+
+    async def run(self, system, messages, tools, delta):
+        from reforge.llm import TurnResult
+        self.systems.append(system)
+        self.tools.append([t["name"] for t in tools])
+        return TurnResult(text="Finished: nothing to report.")
+
+
+def test_a_hybrid_cloud_model_is_told_why_it_has_no_code_tools(monkeypatch, tmp_path, restored):
+    fake = _Watcher()
+    monkeypatch.setattr(config, "MAX_AGENT_STEPS", 3)
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "hybrid")
+    original = agent._loop
+
+    async def hybrid_loop(session, ctx, **kw):
+        monkeypatch.setattr(config, "OPERATING_PROFILE", "hybrid")
+        return await original(session, ctx, **kw)
+
+    monkeypatch.setattr(agent, "_loop", hybrid_loop)
+    _unlimited_turn_hybrid(monkeypatch, tmp_path, fake)
+    assert fake.systems and agent.WITHHELD_NOTE in fake.systems[0]
+    assert "read_artifact" not in fake.tools[0]
+    assert mg.classify_authored(agent.WITHHELD_NOTE) is DataClass.FINDINGS
+
+
+def _unlimited_turn_hybrid(monkeypatch, tmp_path, fake):
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "LLM_PROVIDER", "anthropic")
+    monkeypatch.setattr(config, "ANTHROPIC_MODEL", "claude-sonnet-4-5")
+    monkeypatch.setattr(config, "PROJECT_BUDGET_USD", 0.0)
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: fake)
+    s = Session(name="hybrid")
+    s.artifacts = [{"id": "a1", "name": "x.bin"}]
+    asyncio.run(asyncio.wait_for(agent.run_turn(s, host=None, registry=_Registry(),
+                                                user_text="Assess the login",
+                                                agent_mode="single"), timeout=60))
+    return s
+
+
+# --------------------------------------------------------------------------- run backstops
+def test_no_time_limit_needs_a_ceiling_or_the_opt_in(caplog):
+    with caplog.at_level(logging.WARNING, logger="reforge.settings"):
+        assert Settings(max_run_minutes=0).max_run_minutes == 240
+    assert any("max_run_minutes=0 needs a spend ceiling" in r.getMessage()
+               for r in caplog.records)
+    assert Settings(max_run_minutes=0, project_budget_usd=5).max_run_minutes == 0
+    assert Settings(max_run_minutes=0, allow_unbounded_runs=True).max_run_minutes == 0
+    assert Settings(max_run_minutes=30).max_run_minutes == 30
+    # team: the opt-in does not count, a ceiling does.
+    team_opt_in = Settings(deployment_profile="team", max_agent_steps=0, max_run_minutes=0,
+                           allow_unbounded_runs=True)
+    assert team_opt_in.max_run_minutes == 240 and team_opt_in.allow_unbounded_runs is False
+    assert Settings(deployment_profile="team", max_agent_steps=0, max_run_minutes=0,
+                    project_budget_usd=5).max_run_minutes == 0
+    with pytest.raises(ValidationError):
+        Settings(max_run_minutes=-1)
+    from reforge import settings as settings_mod
+    assert "allow_unbounded_runs" in settings_mod.NEVER_MIGRATED
+    assert settings_mod._relaxes("allow_unbounded_runs", True, False)
+
+
+class _Clock:
+    """A model that never finishes; on its second step the turn's time is up."""
+    available = True
+
+    def __init__(self, session_box):
+        self.calls = 0
+        self.box = session_box
+
+    async def run(self, system, messages, tools, delta):
+        from reforge.llm import ToolCall, TurnResult
+        self.calls += 1
+        if self.calls == 2:
+            self.box[0]._run_deadline -= 3600          # an hour has passed
+        return TurnResult(tool_calls=[ToolCall(f"c{self.calls}", "search_tools",
+                                               {"query": f"sink {self.calls}"})])
+
+
+def test_an_unlimited_run_is_ended_by_the_time_limit(monkeypatch, tmp_path, restored):
+    box = []
+    original = Session.__init__
+
+    def keep(self, *a, **k):
+        original(self, *a, **k)
+        box.append(self)
+
+    monkeypatch.setattr(Session, "__init__", keep)
+    monkeypatch.setattr(config, "MAX_RUN_MINUTES", 30)
+    monkeypatch.setattr(config, "LOOP_STALL_LIMIT", 50)
+    fake = _Clock(box)
+    s, events = _unlimited_turn(monkeypatch, tmp_path, fake, ceiling=0.0)
+    assert fake.calls == 2
+    text = " ".join(str(e.get("text", "")) for e in events)
+    assert "time limit of 30 minutes" in text
+
+
+def test_without_a_step_limit_only_evidence_or_findings_are_progress(monkeypatch, tmp_path,
+                                                                    restored):
+    """New arguments are not progress when nothing else ends the run: a model that varies its
+    query forever is stopped by the stall guard."""
+    fake = _NeverStops(same=False)
+    s, events = _unlimited_turn(monkeypatch, tmp_path, fake, ceiling=0.0)
+    assert fake.calls <= config.LOOP_STALL_LIMIT + 1
+    text = " ".join(str(e.get("text", "")) for e in events)
+    assert "repetitive loop with no progress" in text and "small model" not in text
+    s2 = Session(name="p")
+    s2._call_counts = {"a": 1}
+    assert agent._progressed(s2, 0, 0, 0, 40) and not agent._progressed(s2, 0, 0, 0, 0)
+    s2.findings.append({"id": "F-1"})
+    assert agent._progressed(s2, 0, 0, 1, 0)
+
+
+def test_the_stall_message_fits_the_model():
+    assert "small model" in agent._stall_message("local", 3)
+    full = agent._stall_message("anthropic", 3)
+    assert "small" not in full and "added no evidence and no finding" in full
+
+
+def test_the_max_agent_steps_description_does_not_claim_the_context_ends_a_run():
+    text = Settings.model_fields["max_agent_steps"].description
+    assert "does not end a run" in text and "max_run_minutes" in text
+
+
+def test_the_time_limit_round_trips_through_the_api(monkeypatch, ledger, restored):
+    from fastapi.testclient import TestClient
+
+    from reforge import server
+
+    with TestClient(server.app) as c:
+        c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
+        r = c.post("/api/settings", json={"max_run_minutes": 90})
+        assert r.status_code == 200, r.text
+        assert c.get("/api/settings").json()["max_run_minutes"] == 90
+        assert config.MAX_RUN_MINUTES == 90
+        # 0 without a ceiling: the default time limit stays.
+        assert c.post("/api/settings", json={"max_run_minutes": 0}).json()["max_run_minutes"] \
+            == 240
+
+
+# --------------------------------------------------------------------------- notes
+def test_the_data_policy_is_a_safety_setting():
+    from reforge import settings as settings_mod
+    assert "openrouter_data_policy" in settings_mod.NEVER_MIGRATED
+    assert settings_mod._relaxes("openrouter_data_policy", "account_default", "zdr")
+    assert settings_mod._relaxes("openrouter_data_policy", "deny_data_collection", "zdr")
+    assert not settings_mod._relaxes("openrouter_data_policy", "zdr", "zdr")
+    notes = []
+    got, dropped = settings_mod.validate_per_field(
+        {"openrouter_data_policy": "account_default", "max_tokens": "many"}, notes, quiet=True)
+    assert got.openrouter_data_policy == "zdr" and dropped == ["max_tokens"]
+    alone, _ = settings_mod.validate_per_field({"openrouter_data_policy": "account_default"},
+                                               [], quiet=True)
+    assert alone.openrouter_data_policy == "account_default"      # whole: the owner's choice
+
+
+def test_a_model_id_with_a_trailing_newline_is_not_put_in_a_url(monkeypatch, ledger, restored):
+    fake = FakeOpenRouter()
+    provider = _openrouter(fake, monkeypatch, ceiling=1.0, model="anthropic/claude\n")
+    assert asyncio.run(provider.ensure_price()) is None
+    assert fake.requests == []
+
+
+def test_the_price_reply_is_read_as_a_stream_and_bounded(monkeypatch, ledger, restored):
+    class Huge(FakeOpenRouter):
+        def handler(self, request):
+            self.requests.append(request)
+            pad = "x" * (llm_openrouter.MAX_BODY_BYTES + 10)
+            return httpx.Response(200, content=b'{"pad": "' + pad.encode() + b'"}')
+
+    fake = Huge()
+    provider = _openrouter(fake, monkeypatch, ceiling=1.0)
+    assert asyncio.run(provider.ensure_price()) is None
+    assert llm_openrouter.served_context(provider._model) == 0
+
+
+def test_the_openrouter_context_comes_from_its_listing_or_a_small_default(monkeypatch, ledger,
+                                                                          restored):
+    from reforge import llm_context
+
+    class WithContext(FakeOpenRouter):
+        def handler(self, request):
+            resp = super().handler(request)
+            if request.method == "GET":
+                data = json.loads(resp.content)
+                for ep, size in zip(data["data"]["endpoints"], (131072, 65536), strict=True):
+                    ep["context_length"] = size
+                return httpx.Response(200, json=data)
+            return resp
+
+    fake = WithContext()
+    provider = _openrouter(fake, monkeypatch, ceiling=1.0)
+    budget = llm_context.budget_for("openrouter", provider)
+    assert budget.context == Settings().openrouter_context_tokens == 32000
+    assert budget.source == "configured_cloud"
+    asyncio.run(provider.ensure_price())
+    budget = llm_context.budget_for("openrouter", provider)
+    assert budget.context == 65536 and budget.source == "served"      # the smallest endpoint
+    assert llm_context.budget_for("anthropic", provider).context == config.CLOUD_CONTEXT_TOKENS
+
+
+def test_a_reply_without_a_choice_is_an_error_not_silence(monkeypatch, ledger, restored):
+    class Empty(FakeOpenRouter):
+        def handler(self, request):
+            self.requests.append(request)
+            return httpx.Response(200, json={"id": "gen-1", "object": "chat.completion",
+                                             "created": 0, "model": "m", "choices": [],
+                                             "error": {"code": 502, "message": "upstream"}})
+
+    provider = _openrouter(Empty(), monkeypatch)
+    with pytest.raises(llm.EmptyReply):
+        asyncio.run(provider.complete("s", [], "hello"))
+    with pytest.raises(llm.EmptyReply):
+        asyncio.run(provider.run("s", [{"role": "user", "content": "hi"}], _TOOLS, _nothing))
+
+
+def test_the_fingerprint_names_run_settings_only_when_a_model_is_in_force(monkeypatch):
+    from reforge import report_pt
+    monkeypatch.setattr(config, "LLM_PROVIDER", "none")
+    off = report_pt._analysis_config_fingerprint()
+    assert "max_agent_steps" not in off and "prompt_profile" not in off
+    monkeypatch.setattr(config, "LLM_PROVIDER", "anthropic")
+    on = report_pt._analysis_config_fingerprint()
+    assert {"max_agent_steps", "prompt_profile", "max_run_minutes"} <= set(on)
+
+
+def test_the_cost_line_names_the_provider():
+    from pathlib import Path
+    js = (Path(agent.__file__).resolve().parent / "web" / "app.js").read_text(encoding="utf-8")
+    assert "`Claude API: ${" not in js and "function costLabel(last)" in js
+    assert 'openrouter:"OpenRouter"' in js and "as reported by OpenRouter" in js
+
+
+def test_a_role_report_is_judged_as_written_text(monkeypatch, ledger):
+    """A team role's summary to a cloud lead names functions and calls; code in it is refused."""
+    _hybrid(monkeypatch)
+    summary = ("I decompiled FUN_00401000 and FUN_00402000: the call to strcpy copies param_1 "
+               "into a 64-byte stack buffer with no length check.")
+    assert _turn([("delegate", summary)]).allowed
+    assert mg.classify_target(_frame("role:static", summary)) is DataClass.DERIVED_ANALYSIS
+    assert not _turn([("delegate", "Here it is:\n" + SYMBOLISED)]).allowed
+    assert not _turn([("delegate", LISTING)]).allowed

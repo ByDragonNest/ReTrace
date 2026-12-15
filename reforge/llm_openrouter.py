@@ -56,10 +56,13 @@ DATA_POLICIES = ("zdr", "deny_data_collection", "account_default")
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 _PRICES: dict[str, tuple[float, dict[str, float] | None]] = {}
+#: model id -> the smallest context length its endpoints serve (from the same listing).
+_CONTEXT: dict[str, int] = {}
 
 
 def reset() -> None:
     _PRICES.clear()
+    _CONTEXT.clear()
 
 
 # --------------------------------------------------------------------------- request body
@@ -230,7 +233,7 @@ async def ensure_price(provider) -> dict[str, float] | None:
 async def _fetch(provider, model: str, config, model_gateway) -> dict[str, float] | None:
     import json
 
-    if not _MODEL_ID.match(model):
+    if not _MODEL_ID.fullmatch(model):
         log.info("OpenRouter price lookup skipped: the model id is not author/slug")
         return None
     base = str(getattr(provider, "_base_url", "") or BASE_URL).rstrip("/")
@@ -243,13 +246,46 @@ async def _fetch(provider, model: str, config, model_gateway) -> dict[str, float
         model_gateway.end_send()
         return None
     key = str(getattr(config, "OPENROUTER_API_KEY", "") or "")
+    body = bytearray()
     try:
         with model_gateway.unmetered():
-            resp = await client.get(url, headers={"Authorization": f"Bearer {key}",
-                                                  "Accept": "application/json"})
+            async with client.stream("GET", url, headers={"Authorization": f"Bearer {key}",
+                                                          "Accept": "application/json"}) as resp:
+                if resp.status_code != 200:
+                    log.info("OpenRouter price lookup: HTTP %s", resp.status_code)
+                    return None
+                # Read as a stream and stopped at the limit: a body is never held whole first.
+                async for chunk in resp.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > MAX_BODY_BYTES:
+                        log.info("OpenRouter price lookup: the reply is over %d bytes",
+                                 MAX_BODY_BYTES)
+                        return None
     finally:
         model_gateway.end_send()
-    if resp.status_code != 200 or len(resp.content) > MAX_BODY_BYTES:
-        log.info("OpenRouter price lookup: HTTP %s", resp.status_code)
-        return None
-    return price_row(json.loads(resp.content.decode("utf-8", "replace")))
+    listing = json.loads(bytes(body).decode("utf-8", "replace"))
+    _CONTEXT[model] = context_tokens(listing)
+    return price_row(listing)
+
+
+def context_tokens(listing: Any) -> int:
+    """The smallest context length any endpoint of the model serves (OpenRouter may route to any
+    of them), or 0 when the listing gives none."""
+    try:
+        endpoints = listing["data"]["endpoints"]
+    except (KeyError, TypeError):
+        return 0
+    sizes = []
+    for ep in endpoints if isinstance(endpoints, list) else []:
+        value = ep.get("context_length") if isinstance(ep, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 \
+                and math.isfinite(value):
+            sizes.append(int(value))
+    return min(sizes) if sizes else 0
+
+
+def served_context(model: str) -> int:
+    """The context length the model's endpoint list gave, while its price row is fresh; else 0
+    (the configured `openrouter_context_tokens` stands)."""
+    model = str(model or "")
+    return int(_CONTEXT.get(model) or 0) if _fresh(model) else 0

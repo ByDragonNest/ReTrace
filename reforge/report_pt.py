@@ -1475,9 +1475,13 @@ def _analysis_config_fingerprint() -> Dict[str, Any]:
         "report_use_llm_enrichment": getattr(config, "REPORT_USE_LLM_ENRICHMENT", None),
         "llm_provider": getattr(config, "LLM_PROVIDER", ""),
         "model": config.active_model() if hasattr(config, "active_model") else "",
-        "max_agent_steps": getattr(config, "MAX_AGENT_STEPS", None),
-        "prompt_profile": getattr(config, "PROMPT_PROFILE", None),
     }
+    if str(getattr(config, "LLM_PROVIDER", "") or "none") != "none":
+        # How the model was run: only when a model is in force, or a deterministic report's
+        # fingerprint would change with settings that played no part in it.
+        relevant.update(max_agent_steps=getattr(config, "MAX_AGENT_STEPS", None),
+                        prompt_profile=getattr(config, "PROMPT_PROFILE", None),
+                        max_run_minutes=getattr(config, "MAX_RUN_MINUTES", None))
     blob = json.dumps(relevant, sort_keys=True, default=str)
     relevant["fingerprint"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
     return relevant

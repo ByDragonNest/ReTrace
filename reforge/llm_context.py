@@ -105,6 +105,10 @@ class Budget:
     reply: int
     result_ceiling: int         # tool_result_max_chars: the operator's ceiling on one result
     chars_per_token: float = LOCAL_CHARS_PER_TOKEN
+    #: Characters of target-derived content (tool results, framed blocks) one request may carry,
+    #: 0 for no such limit: the egress gate's `model_gateway.TARGET_TOTAL_CHARS` when the profile
+    #: withholds code from this provider (`hybrid` and a cloud model). `shape` keeps under it.
+    target_chars: int = 0
 
     @property
     def usable(self) -> int:
@@ -139,9 +143,14 @@ def budget_for(provider: Optional[str], llm: Any = None, cfg: Any = None,
 
     Local: the context the server serves when it has said (`LocalLLM.served_context`, W2-15),
     never more than `local_num_ctx` (what every request asks for); otherwise `local_num_ctx`.
-    Its reply reserve is an eighth of it, at most `max_tokens`. Cloud: `cloud_context_tokens`,
-    less `max_tokens` (the provider reserves exactly that). The token rate is the session's
-    calibrated one for this provider and model when there is one (`calibrate`).
+    Its reply reserve is an eighth of it, at most `max_tokens`. OpenRouter: the context length
+    its endpoint list gave for the model (`OpenRouterLLM.served_context`), else
+    `openrouter_context_tokens`, a conservative figure: the model behind an OpenRouter id may
+    serve far less than a frontier model's 200k. Other cloud providers: `cloud_context_tokens`.
+    A cloud budget's reply reserve is `max_tokens` (the provider reserves exactly that). The
+    token rate is the session's calibrated one for this provider and model when there is one
+    (`calibrate`). Under a profile that withholds code from a cloud provider, `target_chars`
+    carries the egress gate's ceiling on target-derived content.
     """
     if cfg is None:
         from . import config as cfg
@@ -150,17 +159,18 @@ def budget_for(provider: Optional[str], llm: Any = None, cfg: Any = None,
     local = (provider or getattr(cfg, "LLM_PROVIDER", "")) == "local"
     if local:
         context, source = _int(getattr(cfg, "LOCAL_NUM_CTX", 0)), "configured_local"
-        served = 0
-        probe = getattr(llm, "served_context", None) if llm is not None else None
-        if callable(probe):
-            try:
-                served = _int((probe() or {}).get("served"))
-            except Exception:  # noqa: BLE001 - the configured figure stands
-                served = 0
+        served = _served(llm)
         if served and (not context or served < context):
             context, source = served, "served"
         reply = min(max_tokens, context // REPLY_DIVISOR)
         rate = LOCAL_CHARS_PER_TOKEN
+    elif (provider or getattr(cfg, "LLM_PROVIDER", "")) == "openrouter":
+        context, source = _int(getattr(cfg, "OPENROUTER_CONTEXT_TOKENS", 0)), "configured_cloud"
+        served = _served(llm)
+        if served:
+            context, source = served, "served"
+        reply = min(max_tokens, context // 2)
+        rate = CLOUD_CHARS_PER_TOKEN
     else:
         context, source = _int(getattr(cfg, "CLOUD_CONTEXT_TOKENS", 0)), "configured_cloud"
         reply = min(max_tokens, context // 2)
@@ -170,8 +180,24 @@ def budget_for(provider: Optional[str], llm: Any = None, cfg: Any = None,
     calib = session._ctx_calibration if session is not None else None
     if isinstance(calib, dict) and calib.get("key") == _calib_key(provider, cfg):
         rate = min(rate, float(calib.get("chars_per_token") or rate))
+    from . import model_gateway
+    name = provider or getattr(cfg, "LLM_PROVIDER", "")
+    target = (model_gateway.TARGET_TOTAL_CHARS
+              if model_gateway.withholds(cfg, name, model_gateway.DataClass.DERIVED_ANALYSIS)
+              else 0)
     return Budget(context=context, source=source, reply=reply, result_ceiling=ceiling,
-                  chars_per_token=rate)
+                  chars_per_token=rate, target_chars=target)
+
+
+def _served(llm: Any) -> int:
+    """The context the provider says its model serves (`served_context`), 0 when unknown."""
+    probe = getattr(llm, "served_context", None) if llm is not None else None
+    if not callable(probe):
+        return 0
+    try:
+        return _int((probe() or {}).get("served"))
+    except Exception:  # noqa: BLE001 - the configured figure stands
+        return 0
 
 
 def _calib_key(provider: Optional[str], cfg: Any) -> str:
@@ -286,6 +312,17 @@ def _message_chars(m: Dict[str, Any]) -> int:
     for r in m.get("results", []) or []:
         n += len(str(r.get("content") or ""))
     return n
+
+
+def _target_chars(m: Dict[str, Any]) -> int:
+    """Characters of target-derived content in one message, counted as the egress gate counts
+    them (`model_gateway.classify_parts`): every tool result whole, and the untrusted-data frames
+    in what the analyst and the model wrote."""
+    from .model_gateway import framed_chars
+    n = sum(len(str(r.get("content") or "")) for r in m.get("results", []) or [])
+    if isinstance(m.get("content"), str):
+        n += framed_chars(m["content"])
+    return n + framed_chars(str(m.get("text") or ""))
 
 
 def request_chars(system: str, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> int:
@@ -458,7 +495,17 @@ def shape(session: Any, messages: List[Dict[str, Any]], *, system: str,
     est = budget.tokens if budget is not None else tokens
     view = View(messages=messages, budget=budget, full_tokens=est(full), tokens=est(full),
                 hidden=cut_shown, orphans=orphans)
-    if budget is None or est(full) <= SHAPE_FROM * budget.usable:
+    # A second budget, in characters of target content, when the egress gate has one for this
+    # provider (`Budget.target_chars`): a request past it is refused, so it is shaped like one
+    # past the context.
+    cap = budget.target_chars if budget is not None else 0
+    tsizes = [_target_chars(m) for m in messages] if cap else [0] * len(messages)
+    tfixed = 0
+    if cap:
+        from .model_gateway import framed_chars
+        tfixed = framed_chars(system or "")
+    if budget is None or (est(full) <= SHAPE_FROM * budget.usable
+                          and (not cap or tfixed + sum(tsizes) <= SHAPE_FROM * cap)):
         return view
 
     # 1. Older tool results become stubs; the newest stay whole (at least one). A lead's role
@@ -469,6 +516,8 @@ def shape(session: Any, messages: List[Dict[str, Any]], *, system: str,
     slots = [(i, j) for i, m in enumerate(messages) if m.get("role") == "tool"
              for j, _r in enumerate(m.get("results", []) or [])]
     keep, room = set(), budget.keep_chars
+    if cap:
+        room = min(room, int(cap * KEEP_SHARE))
     for i, j in reversed(slots):
         size = len(str(messages[i]["results"][j].get("content") or ""))
         if keep and size > room:
@@ -488,6 +537,8 @@ def shape(session: Any, messages: List[Dict[str, Any]], *, system: str,
             out[i] = {**messages[i], "results": list(messages[i]["results"])}
         out[i]["results"][j] = {**r, "content": text}
         sizes[i] = _message_chars(out[i])
+        if cap:
+            tsizes[i] = _target_chars(out[i])
         stubbed += 1
     view.stubbed = stubbed
     view.hidden = view.hidden or stubbed > 0
@@ -501,17 +552,27 @@ def shape(session: Any, messages: List[Dict[str, Any]], *, system: str,
         floor += 1                           # a stale hint must not orphan a result
     size = fixed + sum(s for k, s in enumerate(sizes)
                        if k >= floor or out[k].get("role") == "user")
+    tsize = tfixed + WM_FRAME_CHARS + sum(t for k, t in enumerate(tsizes)
+                                          if k >= floor or out[k].get("role") == "user")
 
-    def drop_one(at: int) -> int:
-        return 0 if out[at].get("role") == "user" else sizes[at]
+    def drop_one(at: int) -> tuple:
+        if out[at].get("role") == "user":
+            return 0, 0
+        return sizes[at], tsizes[at]
+
+    def over(share: float) -> bool:
+        return (est(size + wm_room) > share * budget.usable
+                or bool(cap) and tsize > share * cap)
 
     wm_room = WM_FRAME_CHARS + 800
-    if est(size + wm_room) > FIT * budget.usable:
-        while floor < first_kept and est(size + wm_room) > REFIT * budget.usable:
-            size -= drop_one(floor)
+    if over(FIT):
+        while floor < first_kept and over(REFIT):
+            d, t = drop_one(floor)
+            size, tsize = size - d, tsize - t
             floor += 1
             while floor < first_kept and out[floor].get("role") == "tool":
-                size -= drop_one(floor)      # never a result without its model turn
+                d, t = drop_one(floor)       # never a result without its model turn
+                size, tsize = size - d, tsize - t
                 floor += 1
     _set_floor(session, messages, floor, budget)
     kept = [m for k, m in enumerate(out) if k >= floor or m.get("role") == "user"]

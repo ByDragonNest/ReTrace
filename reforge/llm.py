@@ -443,38 +443,68 @@ def _payload_text(system: str, messages: List[Dict]) -> str:
 _LISTING_TOOLS = frozenset({"findings_review", "project_status"})
 
 
-def _call_names(messages: List[Dict]) -> Dict[str, str]:
-    """tool-call id -> tool name, from the calls the model made (both providers' shapes)."""
-    names: Dict[str, str] = {}
-    for message in messages or []:
-        content = message.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_use":
-                    names[str(block.get("id") or "")] = str(block.get("name") or "")
-        for call in message.get("tool_calls") or []:
-            fn = (call or {}).get("function") or {}
-            names[str((call or {}).get("id") or "")] = str(fn.get("name") or "")
-    return names
+def _calls_of(message: Dict) -> List[tuple]:
+    """(id, name, arguments) of every call in one assistant message, in either provider's shape.
+    The arguments are the decoded value (a dict), or the raw string when it is not JSON."""
+    out: List[tuple] = []
+    content = message.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                out.append((str(block.get("id") or ""), str(block.get("name") or ""),
+                            block.get("input")))
+    for call in message.get("tool_calls") or []:
+        fn = (call or {}).get("function") or {}
+        raw = fn.get("arguments")
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            args = raw
+        out.append((str((call or {}).get("id") or ""), str(fn.get("name") or ""), args))
+    return out
+
+
+def _string_values(value: Any, out: Optional[List[str]] = None) -> List[str]:
+    """Every string in a JSON-like value, decoded (keys included): what the model WROTE into
+    its call arguments, without the envelope (`{"a": "x; y"}` is not a C block, and a listing
+    written into an argument is judged with its real newlines)."""
+    out = [] if out is None else out
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _string_values(k, out)
+            _string_values(v, out)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _string_values(v, out)
+    elif value is not None:
+        out.append(str(value))
+    return out
 
 
 def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = False):
     """The request as parts for the egress gate (`model_gateway.classify_parts`), in either
     provider's message shape (Anthropic blocks, OpenAI messages).
 
-    Tool results are target content (`PART_TARGET`), each one on its own; ReTrace's findings and
-    status listings are `PART_LISTING`. The system prompt, the analyst's messages and the model's
-    replies and call arguments are authored text (`PART_AUTHORED`), with every untrusted-data
-    frame inside them split out as target content. `target_tail`: the last message is a caller's
-    payload (`complete`, `complete_json`: strings, a local-assist context, findings for the
-    report), classified as target content whole, as it always was."""
+    Tool results are target content (`PART_TARGET`), each one on its own and carrying the name
+    of the tool that produced it (its provenance); ReTrace's findings and status listings are
+    `PART_LISTING`. A result is bound to the call with its id in the assistant message just
+    before it; an id two calls share there names no tool (judged strictly, never a listing).
+    The system prompt, the analyst's messages and the model's replies are authored text
+    (`PART_AUTHORED`), with every untrusted-data frame inside them split out as target content;
+    a call's arguments are authored text as their decoded string values, one per line.
+    `target_tail`: the last message is a caller's payload (`complete`, `complete_json`:
+    strings, a local-assist context, findings for the report), classified as target content
+    whole, as it always was."""
     from .model_gateway import PART_LISTING, PART_TARGET, Part, authored_parts
 
-    names = _call_names(messages)
+    names: Dict[str, str] = {}
 
     def result_part(call_id: Any, text: str) -> "Part":
-        kind = PART_LISTING if names.get(str(call_id or "")) in _LISTING_TOOLS else PART_TARGET
-        return Part(kind, text, "tool_result")
+        tool = names.get(str(call_id or ""), "")
+        kind = PART_LISTING if tool in _LISTING_TOOLS else PART_TARGET
+        return Part(kind, text, "tool_result", tool)
 
     parts = authored_parts(str(system or ""), "system")
     msgs = list(messages or [])
@@ -482,6 +512,13 @@ def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = Fal
     for message in msgs:
         role = str(message.get("role") or "")
         content = message.get("content")
+        calls = _calls_of(message) if role == "assistant" else []
+        if calls:
+            names = {}
+            seen: Dict[str, int] = {}
+            for cid, name, _args in calls:
+                seen[cid] = seen.get(cid, 0) + 1
+                names[cid] = name if seen[cid] == 1 else ""
         if role == "tool":
             parts.append(result_part(message.get("tool_call_id"),
                                      content if isinstance(content, str) else _block_text(content)))
@@ -489,19 +526,37 @@ def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = Fal
             parts.extend(authored_parts(content, role or "message"))
         elif isinstance(content, list):
             for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
+                if not isinstance(block, dict):
+                    parts.extend(authored_parts(str(block), role or "message"))
+                elif block.get("type") == "tool_result":
                     parts.append(result_part(block.get("tool_use_id"), _block_text(block)))
-                else:
+                elif block.get("type") != "tool_use":
                     parts.extend(authored_parts(_block_text(block), role or "message"))
-        for call in message.get("tool_calls") or []:
-            fn = (call or {}).get("function") or {}
-            if isinstance(fn.get("arguments"), str):
-                parts.extend(authored_parts(fn["arguments"], "tool_call"))
+        for _cid, _name, args in calls:
+            parts.extend(authored_parts("\n".join(_string_values(args)), "tool_call"))
     if tail is not None:
         content = tail.get("content")
         parts.append(Part(PART_TARGET, content if isinstance(content, str)
                           else _block_text({"content": content}), "request"))
     return parts
+
+
+def unique_call_ids(calls: List["ToolCall"], taken: Any = ()) -> List["ToolCall"]:
+    """`calls` with every id unique, among themselves and against `taken` (the ids already in the
+    history): a repeated id gets a suffix. A local model may number its calls "call_0" every
+    step, or give two calls one id; a result must bind to exactly one call (its tool decides how
+    the egress gate judges it, and the context view stubs by it). Mutates and returns `calls`."""
+    used = {str(t) for t in taken or ()}
+    for call in calls or []:
+        cid = str(call.id or "") or ("call_" + uuid.uuid4().hex[:8])
+        if cid in used:
+            n = 2
+            while f"{cid}_{n}" in used:
+                n += 1
+            cid = f"{cid}_{n}"
+        call.id = cid
+        used.add(cid)
+    return calls
 
 
 def _redact_value(value: Any, redact) -> Any:
@@ -692,6 +747,22 @@ class AnthropicLLM(BaseLLM):
 
 
 # --------------------------------------------------------------------------
+class EmptyReply(RuntimeError):
+    """An OpenAI-compatible reply with no choice in it (OpenRouter returns one when the upstream
+    provider failed mid-request). Raised, not read as "the model said nothing": an empty answer
+    would end the turn as if the model had finished."""
+
+
+def _first_choice(resp):
+    choices = getattr(resp, "choices", None) or []
+    if not choices or choices[0] is None or getattr(choices[0], "message", None) is None:
+        err = getattr(resp, "error", None)
+        code = err.get("code") if isinstance(err, dict) else None
+        raise EmptyReply("the provider's reply carried no answer"
+                         + (f" (error code {code})" if isinstance(code, int) else ""))
+    return choices[0]
+
+
 class _OpenAICompatLLM(BaseLLM):
     """What every provider speaking the OpenAI chat-completions API shares: the message and tool
     shapes, the egress gate, and the one SDK call a gate decision covers (`_run_sent`,
@@ -772,7 +843,7 @@ class _OpenAICompatLLM(BaseLLM):
                 tools=local_tools or None,
                 tool_choice="auto" if local_tools else None,
                 **kw)
-            choice = resp.choices[0]
+            choice = _first_choice(resp)
             msg = choice.message
             text = msg.content or ""
             # Emit the text as a single delta so the UI still streams it visually.
@@ -843,12 +914,12 @@ class _OpenAICompatLLM(BaseLLM):
                 model=self._model, messages=msgs,
                 response_format={"type": "json_object"}, **opts)
             self.last_usage = self._usage(resp)
-            return _first_json_object(resp.choices[0].message.content or "")
+            return _first_json_object(_first_choice(resp).message.content or "")
         except Exception:
             try:
                 resp = await self._c.chat.completions.create(model=self._model, messages=msgs, **opts)
                 self.last_usage = self._usage(resp)
-                return _first_json_object(resp.choices[0].message.content or "")
+                return _first_json_object(_first_choice(resp).message.content or "")
             except Exception:
                 return {}
 
@@ -978,7 +1049,7 @@ class LocalLLM(_OpenAICompatLLM):
             return text
         llm_ollama.note_openai_endpoint(self, resp)
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
-        return resp.choices[0].message.content or ""
+        return _first_choice(resp).message.content or ""
 
     async def complete_json(self, system, extra_user):
         """Force JSON output via response_format when the endpoint supports it; else fall back.
@@ -1065,6 +1136,12 @@ class OpenRouterLLM(_OpenAICompatLLM):
         from . import llm_openrouter
         return llm_openrouter.normalise_usage(_model_obj_to_dict(getattr(resp, "usage", None)))
 
+    def served_context(self) -> Dict[str, int]:
+        """The context length the model's endpoint list gave (`llm_openrouter.served_context`),
+        0 when no listing was read: `llm_context.budget_for` then uses `openrouter_context_tokens`."""
+        from . import llm_openrouter
+        return {"served": llm_openrouter.served_context(self._model)}
+
     async def ensure_price(self) -> Optional[Dict[str, float]]:
         """The model's price row, fetched once and cached (`llm_openrouter.ensure_price`): what
         the spend ceiling bounds a call with before it is sent."""
@@ -1093,7 +1170,7 @@ class OpenRouterLLM(_OpenAICompatLLM):
         finally:
             end_send()
         self.last_usage = self._usage(resp)
-        return resp.choices[0].message.content or ""
+        return _first_choice(resp).message.content or ""
 
     async def complete_json(self, system, extra_user):
         msgs = self._guarded([{"role": "system", "content": system},

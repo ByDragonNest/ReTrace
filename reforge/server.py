@@ -2665,6 +2665,7 @@ class SettingsIn(BaseModel):
     prompt_profile: str | None = None      # auto | full | compact
     max_agent_steps: int | None = None     # 0 = no limit
     team_role_max_steps: int | None = None  # 0 = no limit, -1 = each role's own
+    max_run_minutes: int | None = None     # 0 = no time limit (needs a spend ceiling)
     local_model: str | None = None
     local_base_url: str | None = None
     local_model_hosts: list[str] | None = None   # lab hosts that count as local (normalised)
@@ -2747,7 +2748,7 @@ async def update_settings(body: SettingsIn, request: Request):
             openrouter_model=body.openrouter_model, openrouter_api_key=body.openrouter_api_key,
             openrouter_data_policy=body.openrouter_data_policy,
             prompt_profile=body.prompt_profile, max_agent_steps=body.max_agent_steps,
-            team_role_max_steps=body.team_role_max_steps,
+            team_role_max_steps=body.team_role_max_steps, max_run_minutes=body.max_run_minutes,
             # Under local_only, a new endpoint that every call would refuse is refused here,
             # with the reason, instead of failing every turn later.
             refuse_unusable_endpoint=(body.local_base_url is not None
@@ -2770,7 +2771,8 @@ async def update_settings(body: SettingsIn, request: Request):
             "openrouter_api_key": body.openrouter_api_key,
             "openrouter_data_policy": body.openrouter_data_policy,
             "prompt_profile": body.prompt_profile, "max_agent_steps": body.max_agent_steps,
-            "team_role_max_steps": body.team_role_max_steps}.items() if v is not None}
+            "team_role_max_steps": body.team_role_max_steps,
+            "max_run_minutes": body.max_run_minutes}.items() if v is not None}
         try:
             # Off the event loop: it writes the settings file and, for a provider key, the
             # secrets store under its lock (`auth.secrets_lock`, bounded wait).
