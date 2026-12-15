@@ -414,10 +414,13 @@ _PLAIN_VALUE = re.compile(r"\A[ \t]*(?:0[xX])?([0-9a-fA-F]{1,16})[ \t]*\Z")
 
 
 def _parse_value(reply: Any) -> int | None:
-    """The number in a Misc/ParseExpression reply (`0x1a2c`), or None: a failure, an error
-    text, anything else."""
+    """The number in a plugin reply that is hex text (`0x1a2c`, or bare hex: Misc/ParseExpression,
+    Memory/GetProtect, RemoteGetProcAddress), or None: a failure, an error text, anything else.
+    A body of digits only (`20`) reaches here as a JSON number (`safe_get` parses JSON first):
+    its digits are still hex text, so `20` is 0x20, never 20 (the way `_memory_read_hex` turns
+    such a reply back into its text). A float (`1e5`) lost its text: unreadable."""
     if isinstance(reply, int) and not isinstance(reply, bool):
-        return reply if reply >= 0 else None
+        return int(str(reply), 16) if reply >= 0 else None
     if not isinstance(reply, str) or _bridge_failure(reply):
         return None
     m = _PLAIN_VALUE.match(reply)
@@ -558,14 +561,36 @@ def _main_module(modules: list[dict[str, Any]]) -> dict[str, Any] | None:
     return exes[0] if len(exes) == 1 else None
 
 
+def _module_at(addr: int | None, modules: list[dict[str, Any]] | None) -> str | None:
+    """The name of the loaded module whose [base, base+size) holds `addr`, or None."""
+    if addr is None or not modules:
+        return None
+    for m in modules:
+        base, size = _vr_hexint(m.get("base")), _vr_hexint(m.get("size"))
+        if base is not None and size and base <= addr < base + size:
+            name = m.get("name") or os.path.basename(str(m.get("path") or "")) or None
+            return _one_line(str(name), 260) if name else None
+    return None
+
+
+#: The only image path form read: a drive-letter path (`C:\\...`), what x64dbg reports for a
+#: local module.
+_DRIVE_PATH = re.compile(r"\A[A-Za-z]:\\")
+
+
 def _image_path_problem(path: str) -> str:
-    """Why the plugin's image path is not read on this machine, or ""."""
+    """Why the plugin's image path is not read on this machine, or "". Only a drive-letter path
+    is read. Anything that starts with a backslash or a slash is refused before any check of the
+    platform's own: a UNC path (`\\\\host\\share`), a device or NT-namespace path (`\\\\?\\`,
+    `\\\\.\\`, `\\??\\UNC\\host\\share`, which `ntpath.isabs` accepts on Python up to 3.12) could
+    open a file on another machine over SMB with this machine's Windows credentials; a POSIX
+    path is not a module x64dbg loaded."""
     if "\x00" in path or len(path) > _IMAGE_PATH_CAP:
         return "the reported path is malformed; it was not read"
-    if path.startswith(("\\\\", "//")):
-        # A network or device path: opening it could reach another machine with this one's
-        # Windows credentials.
-        return "a network or device path; it was not read"
+    if path.startswith(("\\", "/")):
+        return "a network, device or non-drive path; it was not read"
+    if not _DRIVE_PATH.match(path):
+        return "not a drive-letter path (C:\\...); it was not read"
     if not os.path.isabs(path):
         return ("not an absolute path on the machine this bridge runs on (the debugger runs "
                 "elsewhere, e.g. in a VM); it was not read")
@@ -860,7 +885,8 @@ def x64dbg_wait_for_exit(timeout_seconds: int = 10, poll_interval_ms: int = 500)
 #: What x64dbg_state tells the model to do next, per state.
 _STATE_NEXT = {
     "paused": "the debuggee is paused at cip: ReadCallArguments if cip is at a call or a sink's "
-              "entry; DisasmGetInstructionRange or GetCallStack to see where it is.",
+              "entry; DisasmGetInstructionRange or GetCallStack to see where it is; "
+              "GetRegisterDump for the other registers.",
     "running": "the debuggee is running: registers and memory cannot be read consistently. Stop "
                "it at a sink with BreakAndInspect, or DebugPause.",
     "no_debuggee": "x64dbg has no debuggee: nothing is loaded, or the process ended. Dynamic "
@@ -883,7 +909,9 @@ def x64dbg_state(include_threads: Annotated[bool, Field(
     Returns: JSON with `state` (paused, running, no_debuggee or unknown), `is_alive`, `pid`,
     `image` (the main module: `path`, `exists`, `sha256`, `size`, `base`, `verified`: local
     when this machine read the file, unverified otherwise), `confidence`, `evidence` and `next`
-    (what to do now); when paused also `cip` and the registers; threads and modules when asked.
+    (what to do now); when paused also `cip`, `csp` and `cip_module` (the loaded module cip is
+    in, when known); threads and modules when asked. No other register: GetRegisterDump reads
+    them (a sensitive read).
     `paused` needs readable registers; `no_debuggee` needs two probes that agree, and means
     nothing is loaded (never started, or ended); a timeout or empty output is `unknown`, never
     an exit. Check that `image.sha256` is the project target's before trusting a stop.
@@ -901,9 +929,13 @@ def x64dbg_state(include_threads: Annotated[bool, Field(
         "next": _STATE_NEXT.get(str(state), _STATE_NEXT["unknown"]),
     }
     if state == "paused":
+        # Only where it stopped: the rest of the register file can hold the target's data
+        # (pointers, buffer contents), which GetRegisterDump returns behind its own class.
         regs = (verdict.get("raw") or {}).get("registers")
+        csp = _vr_hexint(_vr_reg(regs, "csp", "rsp", "esp")) if isinstance(regs, dict) else None
         out["cip"] = verdict.get("cip")
-        out["registers"] = regs if isinstance(regs, dict) else _register_dump_safe()
+        out["csp"] = hex(csp) if csp is not None else None
+        out["cip_module"] = _module_at(_vr_hexint(verdict.get("cip")), modules)
     if include_threads:
         out["threads"] = _thread_list_safe()
     if include_modules:

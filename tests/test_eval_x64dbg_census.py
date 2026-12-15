@@ -224,9 +224,10 @@ def _plugin(*, debugging=True, running=False, second=_SAME, cip="0x7ff600001000"
         # machine's (a Windows path the bridge does not read off Windows: `unverified`).
         "GetModuleList": [
             dict(_sample(xt.PLUGIN["GetModuleList"][0]), name="target.exe",
-                 base="0x7ff600000000", path="C:\\work\\target.exe"),
+                 base="0x7ff600000000", size="0x10000", path="C:\\work\\target.exe"),
             dict(_sample(xt.PLUGIN["GetModuleList"][0]), name="kernel32.dll",
-                 base="0x7ffb1a000000", path="C:\\Windows\\System32\\kernel32.dll")],
+                 base="0x7ffb1a000000", size="0xc2000",
+                 path="C:\\Windows\\System32\\kernel32.dll")],
         "Misc/ParseExpression?expression=$pid": "0x1a2c",
         "Misc/ParseExpression?expression=mod.main()": "0x7ff600000000",
         "Disasm/GetInstructionRange": _sample(xt.PLUGIN["Disasm/GetInstructionRange"]) * 5,
@@ -353,6 +354,8 @@ def test_the_census_covers_what_the_tools_can_answer(real):
     paused = next(v for v in real["x64dbg_state"] if v["state"] == "paused")
     assert list(paused)[:4] == ["state", "is_alive", "pid", "image"] and paused["pid"] == 0x1a2c
     assert paused["image"]["path"] == "C:\\work\\target.exe"
+    # Where it stopped, not the register file (batch 21 fix round: x64dbg_state is a safe_read).
+    assert paused["cip_module"] == "target.exe" and "registers" not in paused
     for tool in ("BreakAtApiAndInspect", "BreakAndInspect"):
         answers = real[tool]
         assert {v["hit"] for v in answers} == {True, False}

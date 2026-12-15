@@ -1092,14 +1092,47 @@ def _no_refs_by_name(refs: list[str], name: str) -> bool:
     return not lines or (len(lines) == 1 and lines[0].startswith(_NO_REFS))
 
 
+#: The head of the import listing that identifies the program whose listing is cached.
+IMPORT_HEAD = 20
+#: {plugin URL: (the listing's first IMPORT_HEAD lines, the whole listing)}: the import table is
+#: read in full once per program, not on every name that finds no reference.
+_IMPORTS: dict[str, tuple[tuple[str, ...], list[str]]] = {}
+_IMPORTS_LOCK = threading.Lock()
+
+
+def _import_lines() -> list[str] | None:
+    """The plugin's import listing (`<name> -> <address>` lines, at most IMPORT_SCAN_LIMIT), read
+    in full at most once per program: a cheap read of its first IMPORT_HEAD lines tells whether
+    the cached listing is still the open program's (another program has another import table),
+    and only a change reads it all again. None when it cannot be read."""
+    url = ghidra_server_url
+    try:
+        head = tuple(str(x) for x in safe_get("imports", {"offset": 0, "limit": IMPORT_HEAD}))
+        with _IMPORTS_LOCK:
+            cached = _IMPORTS.get(url)
+        if cached is not None and cached[0] == head:
+            return cached[1]
+        if len(head) < IMPORT_HEAD:
+            lines = list(head)
+        else:
+            lines = [str(x) for x in safe_get("imports", {"offset": 0,
+                                                          "limit": IMPORT_SCAN_LIMIT})]
+    except Exception:  # noqa: BLE001 - best effort: the plugin's own answer stands
+        return None
+    if tuple(lines[:IMPORT_HEAD]) != head:
+        return None                       # the program changed between the two reads
+    with _IMPORTS_LOCK:
+        _IMPORTS[url] = (head, lines)
+    return lines
+
+
 def _import_address(name: str) -> str | None:
     """The address list_imports shows for the import `name` (exact name first, else the one
     import whose name matches ignoring case), or None: not an import, several, a listing that
     could not be read or was not read to its end, or an address of an unexpected shape."""
     want = str(name or "").strip()
-    try:
-        lines = safe_get("imports", {"offset": 0, "limit": IMPORT_SCAN_LIMIT})
-    except Exception:  # noqa: BLE001 - best effort: the plugin's own answer stands
+    lines = _import_lines()
+    if lines is None:
         return None
     exact: list[str] = []
     folded: list[str] = []
@@ -1232,24 +1265,91 @@ def find_dangerous_imports() -> list:
     return _catalogue.dangerous_import_lines(imports, IMPORT_SCAN_LIMIT, more)
 
 
+#: Functions disassembled to check that a read of an import-table slot is a call (at most, per
+#: decompile_callers answer), and the instructions after a `mov reg, [slot]` searched for the
+#: `call reg`.
+SLOT_CHECKS = 8
+SLOT_CALL_WINDOW = 12
+_ROW = _re.compile(r"\A\s*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?([0-9a-fA-F]{1,16}):[ \t]+(.*)\Z")
+_MEM_OPERAND = _re.compile(r"\[[^\]]+\]")
+_LOAD = _re.compile(r"\A(?:MOV|MOVQ)\s+([A-Za-z][A-Za-z0-9]{1,4})\s*,\s*.*\[", _re.IGNORECASE)
+
+
+def _instructions(address: str) -> list[tuple[int, str]]:
+    """(address, instruction) rows of the function containing `address`, as the plugin
+    disassembles it (comments cut); [] when it cannot be read."""
+    try:
+        lines = safe_get("disassemble_function", {"address": address, "offset": 0})
+        if plugin_api() != "v2":
+            lines = _one_row_per_instruction(lines)
+    except Exception:  # noqa: BLE001 - unchecked: the read is then not counted as a call
+        return []
+    rows = []
+    for line in lines:
+        m = _ROW.match(str(line))
+        if m:
+            # Ghidra's syntax has no `;`: what follows one is the comment.
+            rows.append((int(m.group(1), 16), m.group(2).split(";", 1)[0].strip()))
+    return rows
+
+
+def _uses_slot_as_call(rows: list[tuple[int, str]], site: int) -> bool:
+    """Whether the instruction at `site`, which reads an import-table slot, makes a call through
+    it: `call [slot]` / `jmp [slot]`, or `mov reg, [slot]` followed (within SLOT_CALL_WINDOW
+    instructions, before `reg` is written again) by `call reg` / `jmp reg`. A plain read of
+    the slot (a pointer compared, stored or passed) is not a call."""
+    at = next((i for i, (a, _t) in enumerate(rows) if a == site), None)
+    if at is None:
+        return False
+    text = rows[at][1]
+    mnemonic = text.split(None, 1)[0].upper() if text else ""
+    if mnemonic in ("CALL", "JMP") and _MEM_OPERAND.search(text):
+        return True
+    load = _LOAD.match(text)
+    if not load:
+        return False
+    reg = load.group(1).lower()
+    for _a, nxt in rows[at + 1:at + 1 + SLOT_CALL_WINDOW]:
+        parts = nxt.split(None, 1)
+        op = parts[0].upper() if parts else ""
+        operands = [o.strip().lower() for o in (parts[1].split(",") if len(parts) > 1 else [])]
+        if op in ("CALL", "JMP") and operands == [reg]:
+            return True
+        if operands and operands[0] == reg and op not in ("CMP", "TEST", "PUSH", "CALL", "JMP"):
+            return False                  # the register is written again: the load is spent
+        if op in ("RET", "JMP"):
+            return False
+    return False
+
+
 def _call_sites(refs: list[str], name: str, slot_reads: bool = False
                 ) -> tuple[list[tuple[str, str]], int]:
     """(call sites `(address, function)`, one per calling function, in order; the references
     skipped) of reference lines to `name`. A CALL or JUMP reference is a call site; pointers
     taken (DATA) and the function's own thunk are skipped. `slot_reads`: the lines are
     references to an import's address and import-table slot (`_refs_through_import`), where a
-    READ, DATA or INDIRECTION from inside a function is the load of the slot before an
-    indirect call, so it counts too; a reference from no function never does."""
+    READ, DATA or INDIRECTION from inside a function counts only when its instruction calls
+    through the slot (`_uses_slot_as_call`: `call [slot]`, or `mov reg, [slot]` then
+    `call reg`), checked by disassembling at most SLOT_CHECKS functions; a reference from no
+    function never counts."""
     sites: list[tuple[str, str]] = []
     seen_funcs = set()
     skipped = 0
+    disassembled: dict[str, list[tuple[int, str]]] = {}
     for line in refs:
         parsed = parse_ref_line(line)
         if parsed is None:
             continue
         addr, func, rtype = parsed
         own_thunk = func and func.lstrip("_").lower() == name.strip().lstrip("_").lower()
-        is_call = "CALL" in rtype or "JUMP" in rtype or (slot_reads and bool(func))
+        is_call = "CALL" in rtype or "JUMP" in rtype
+        if not is_call and slot_reads and func and not own_thunk and func not in seen_funcs:
+            if func not in disassembled and len(disassembled) < SLOT_CHECKS:
+                disassembled[func] = _instructions(addr)
+            try:
+                is_call = _uses_slot_as_call(disassembled.get(func, []), int(addr, 16))
+            except ValueError:
+                is_call = False
         if not is_call or own_thunk:
             skipped += 1
             continue
@@ -1286,8 +1386,8 @@ def decompile_callers(name: FunctionName,
         found = _refs_through_import(name)
         if found is not None:
             # An import called through the import table: its calls reference its address and
-            # its slot, not its name (any reference from a function to the slot is a call
-            # site, `call [slot]` or `mov reg, [slot]` before `call reg`).
+            # its slot, not its name (a read of the slot counts when the code calls through
+            # it: `call [slot]`, or `mov reg, [slot]` before `call reg`).
             through, lines = found
             refs = lines
             sites, skipped = _call_sites(lines, name, slot_reads=True)

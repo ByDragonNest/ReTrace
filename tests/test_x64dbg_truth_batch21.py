@@ -94,9 +94,16 @@ NO_DEBUGGEE = dict(Is_Debugging={"isDebugging": False}, IsDebugActive={"isRunnin
 
 
 @pytest.fixture()
-def x64(monkeypatch):
+def x64(monkeypatch, tmp_path_factory):
     server = _server()
     monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    # The bridge reads only drive-letter paths (`_image_path_problem`); these tests hash real
+    # files in pytest's temporary folder, which this machine names its own way. Only that
+    # folder is let through: the path rules have their own tests below.
+    real = server._image_path_problem
+    root = str(tmp_path_factory.getbasetemp())
+    monkeypatch.setattr(server, "_image_path_problem",
+                        lambda p: "" if p.startswith(root) and "\0" not in p else real(p))
     return server
 
 
@@ -156,7 +163,12 @@ def test_paused_reads_pid_image_and_cip(x64, monkeypatch, tmp_path):
     out = x64.x64dbg_state(include_threads=False)
     assert out["state"] == "paused" and out["is_alive"] is True
     assert out["pid"] == 0x1A2C                       # $pid, not the thread list
-    assert out["cip"] == hex(BP) and out["registers"]["cip"] == hex(BP)
+    # Where it stopped, and nothing more of the register file (GetRegisterDump, a sensitive
+    # read, has the rest: the other registers can hold the target's data).
+    assert out["cip"] == hex(BP) and out["csp"] == hex(STACK)
+    assert out["cip_module"] == "target.exe"
+    assert "registers" not in out and "GetRegisterDump" in out["next"]
+    assert not {"cax", "ccx", "cdx"} & set(json.dumps(out).split('"'))
     image = out["image"]
     assert image == {"path": str(exe), "exists": True,
                      "sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
@@ -471,3 +483,64 @@ def test_state_and_inventory_reads_are_safe_reads_memory_reads_stay_sensitive():
         assert policy.risk_class(f"x64dbg__{tool}") == "sensitive_read", tool
     for tool in ("BreakAndInspect", "BreakAtApiAndInspect", "DebugRun"):
         assert policy.risk_class(f"x64dbg__{tool}") == "dynamic_execution", tool
+
+
+# =========================================================================== bare hex replies
+@pytest.mark.parametrize("reply,value", [
+    (20, 0x20),            # a body "20" reaches the server as the JSON number 20: hex text
+    (1234, 0x1234),
+    (0, 0),
+    ("0x1a2c", 0x1A2C),
+    ("1a2c", 0x1A2C),
+    (" 0X40 ", 0x40),
+    (100000.0, None),      # "1e5": a float lost its text
+    (-1, None),
+    (True, None),
+    ("Error 500: Failed to parse expression", None),
+    ("forty", None),
+])
+def test_plugin_numbers_are_read_as_hex_text(x64, reply, value):
+    assert x64._parse_value(reply) == value
+
+
+def test_bare_hex_pid_main_module_and_protection(x64, monkeypatch):
+    """The plugin answers $pid, mod.main() and Memory/GetProtect as hex text; a digits-only body
+    is parsed as a JSON number by `safe_get` and must still be read as hex."""
+    world = paused_world(**{"Misc/ParseExpression?expression=$pid": 1234,
+                            "Misc/ParseExpression?expression=mod.main()": 400000,
+                            "String/GetAt": {"address": "0x405000", "found": True,
+                                             "string": "helper.exe"},
+                            "Memory/GetProtect": 20})         # PAGE_EXECUTE_READ, not 0x14
+    _use(monkeypatch, x64, world)
+    out = x64.x64dbg_state(include_threads=False)
+    assert out["pid"] == 0x1234
+    assert out["image"]["base"] == hex(MAIN)                  # mod.main() 400000 is 0x400000
+    s = x64.ReadStringSmart("0x405000")
+    assert s["region"] == "image_readonly"                    # 0x20 has no write bit
+    world.replies["Memory/GetProtect"] = 4                    # PAGE_READWRITE
+    assert x64.ReadStringSmart("0x405000")["region"] == "image_writable"
+
+
+# =========================================================================== image path rules
+@pytest.mark.parametrize("path", [
+    "\\??\\UNC\\host\\share\\x.exe",      # ntpath.isabs accepts it up to Python 3.12
+    "\\??\\C:\\work\\x.exe",
+    "\\\\?\\C:\\work\\x.exe",
+    "\\\\?\\UNC\\host\\share\\x.exe",
+    "\\\\.\\PhysicalDrive0",
+    "\\\\host\\share\\x.exe",
+    "\\work\\x.exe",
+    "/x",
+    "//host/share/x.exe",
+    "work\\x.exe",
+    "C:work\\x.exe",
+    "C:/work/x.exe",
+])
+def test_only_a_drive_letter_path_is_read(x64, monkeypatch, path):
+    """Checked with Windows' own path rules (ntpath), as the bridge runs next to x64dbg."""
+    import ntpath
+    real = _server()._image_path_problem
+    monkeypatch.setattr(x64.os.path, "isabs", ntpath.isabs)
+    assert real(path) != "", path
+    assert real("C:\\work\\x.exe") == ""
+

@@ -594,27 +594,37 @@ def install_signal_handlers() -> None:
             signal.signal(sig, _on_terminate)
 
 
+#: What the refusal tells the model to pass instead of a bare name: the host replaces it with the
+#: project target's path. The path itself is never written into a reply, which may go to a
+#: cloud model.
+PROJECT_TARGET = "<project target>"
+
+
 def _bare_name_refusal(target: str) -> str:
     """Why a spawn `target` given as a bare file name is refused, or "".
 
     The model may know the project's target only by its file name ("app.exe"), and a bare name
     resolves against this server's working directory, outside every target root. When the
-    host's per-call record names the project's target and the name is that file's, the refusal
-    gives the absolute path, so the next call can pass it (and the approval card hashes that
-    file). The server never runs the record's target in place of the argument: the file that
-    runs is the one the call names and the operator approved (M3)."""
+    host's per-call record names the project's target, either as stored (`target`, e.g.
+    `A-....bin`) or as the run copy the host prepares (`run_target`, whose file name is the
+    original upload's), and the name is either file's, the call is refused and the model is
+    told to pass the placeholder `<project target>`, which the host fills with the path. No local
+    path is written into the reply. The server never runs the record's target in place of the
+    argument: the file that runs is the one the call names and the operator approved (M3)."""
     name = str(target or "").strip()
     if not name or "/" in name or "\\" in name:
         return ""
     record = host_record() or {}
-    full = record.get("target")
-    if not isinstance(full, str) or not full:
-        return ""
-    if os.path.basename(full.replace("\\", "/")).casefold() != name.casefold():
+    names = set()
+    for key in ("target", "run_target"):
+        full = record.get(key)
+        if isinstance(full, str) and full:
+            names.add(os.path.basename(full.replace("\\", "/")).casefold())
+    if name.casefold() not in names:
         return ""
     return (f"refused: {one_line(name, 200)} is a file name, not a path, so it cannot be "
-            f"checked or run; nothing was run. The project's target is {one_line(full, 600)}: "
-            "call again with `target` set to that absolute path.")
+            "checked or run; nothing was run. It is the project's target: call again with "
+            f"`target` set to {PROJECT_TARGET} (ReTrace fills in the target's path).")
 
 
 def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,

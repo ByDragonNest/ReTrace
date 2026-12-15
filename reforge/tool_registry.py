@@ -82,8 +82,9 @@ def clean_description(text: str) -> str:
 #: turning the check off, which is what happened to the IsDebugging probe.
 DEBUGGER_STATE_TOOL = "x64dbg_state"
 #: The same server's "wait until the process exits" tool. It answers in the state tool's own
-#: fields (`state`, `is_alive`; `terminated_confirmed` only on a confirmed exit), so the model's
-#: approved call of either one counts as a reading of the debuggee (`agent.probe_debuggee`).
+#: fields (`state`, `is_alive`; `no_debuggee` or `terminated` only when the process is gone,
+#: `terminated_confirmed` from servers before batch 21), so the model's call of either one counts
+#: as a reading of the debuggee (`agent.probe_debuggee`). Both are safe_read since batch 21.
 DEBUGGER_EXIT_WAIT_TOOL = "x64dbg_wait_for_exit"
 #: The server that ships the state tool. Another server's tool of that name counts only when its
 #: manifest declares it as a read (W2-12 S-L2): a name alone is any server's to claim.

@@ -390,7 +390,8 @@ def test_decompile_callers_pages_its_callers(monkeypatch):
 
 # --------------------------------------------------------------------------- reply schemas
 _STATE = {"state": "paused", "is_alive": True, "pid": 4242, "confidence": 0.9,
-          "evidence": ["two probes agree"], "cip": "0x401000", "registers": {"rip": "0x401000"},
+          "evidence": ["two probes agree"], "cip": "0x401000", "csp": "0x14fe00",
+          "cip_module": "target.exe",
           "image": {"path": "C:\\work\\target.exe", "exists": None, "sha256": None,
                     "size": None, "base": "0x400000", "verified": "unverified"}}
 _ARGS = {"arch": "x64", "csp": "0x14fe00", "layout": "call_site",
@@ -407,6 +408,8 @@ _ARGS = {"arch": "x64", "csp": "0x14fe00", "layout": "call_site",
      {"state": "terminated_confirmed", "is_alive": False, "pid": None, "image": None}),
     ("x64dbg_state", {"state": "unknown", "is_alive": None, "pid": None, "image": None},
      {k: v for k, v in _STATE.items() if k != "image"}),
+    # Batch 21 fix round: a safe_read answers no register file (GetRegisterDump gates it).
+    ("x64dbg_state", _STATE, {**_STATE, "registers": {"rcx": "0x1000"}}),
     ("ReadCallArguments", _ARGS, {"arch": "x64", "csp": "0x1"}),
     ("ReadCallArguments", _ARGS, {k: v for k, v in _ARGS.items() if k != "layout"}),
     ("BreakAndInspect", {"breakpoint": "0x401000", "hit": "unverified", "stopped_at": None,

@@ -57,8 +57,9 @@ class Plugin:
     """A GhidraMCP 1.x plugin: `xrefs[address]` the references to an address; function_xrefs
     by name finds nothing (no function of that name: an import)."""
 
-    def __init__(self, xrefs, imports=IMPORTS, by_name=""):
+    def __init__(self, xrefs, imports=IMPORTS, by_name="", disasm=None):
         self.xrefs, self.imports, self.by_name = xrefs, imports, by_name
+        self.disasm = DISASM if disasm is None else disasm
         self.calls = []
 
     def get(self, url, params=None, **_kw):
@@ -68,7 +69,14 @@ class Plugin:
         if path == "health":
             return _Resp(404, "")
         if path == "imports":
-            return _Resp(200, self.imports)
+            lines = self.imports.split("\n")
+            return _Resp(200, "\n".join(lines[int(params["offset"]):
+                                             int(params["offset"]) + int(params["limit"])]))
+        if path == "disassemble_function":
+            for entry, rows in self.disasm.items():
+                if any(r.startswith(params["address"] + ":") for r in rows):
+                    return _Resp(200, "\n".join(rows))
+            return _Resp(200, f"No function found at or containing address {params['address']}")
         if path == "function_xrefs":
             return _Resp(200, self.by_name or f"No references found to function: {params['name']}")
         if path == "xrefs_to":
@@ -87,6 +95,14 @@ def bridge(monkeypatch):
     return _bridge()
 
 
+#: The two callers as Ghidra 1.x disassembles them: FUN_00401200 calls through the slot
+#: (`call [slot]`); FUN_00402000 loads it into esi and calls esi two instructions later.
+DISASM = {
+    "00401200": ["00401200: PUSH EBP", "00401230: PUSH 0x0",
+                 "00401234: CALL dword ptr [0x0040a0c0]", "0040123a: RET"],
+    "00402000": ["00402000: PUSH ESI", "00402010: MOV ESI,dword ptr [0x0040a0c0] ; the IAT slot",
+                 "00402016: PUSH 0x0", "00402018: CALL ESI", "0040201a: RET"],
+}
 THROUGH_IAT = {
     EXT: f"From 00401234 in FUN_00401200 [COMPUTED_CALL]\nFrom {SLOT} [DATA]",
     SLOT: "From 00401234 in FUN_00401200 [INDIRECTION]\nFrom 00402010 in FUN_00402000 [READ]",
@@ -186,3 +202,54 @@ def test_the_eval_replica_is_the_bridge(bridge, monkeypatch, xrefs, args):
     monkeypatch.setattr(bridge, "_SESSION", Plugin(xrefs))
     real = bf.listing("\n".join(bridge.get_function_xrefs(**args)).split("\n"))
     assert bf.listing_answer("ghidra__get_function_xrefs", args, _World(xrefs)) == real
+
+
+@pytest.mark.parametrize("rows,counted", [
+    (["00402010: MOV ESI,dword ptr [0x0040a0c0]", "00402016: PUSH 0x0", "00402018: CALL ESI"],
+     True),
+    (["00402010: MOV RAX,qword ptr [0x0040a0c0]", "00402017: CALL RAX"], True),
+    (["00402010: JMP dword ptr [0x0040a0c0]"], True),
+    # A plain read of the slot: compared, stored, passed, or loaded and then overwritten.
+    (["00402010: CMP EAX,dword ptr [0x0040a0c0]", "00402016: CALL EAX"], False),
+    (["00402010: MOV EAX,dword ptr [0x0040a0c0]", "00402015: MOV dword ptr [0x0040b000],EAX",
+      "0040201a: RET"], False),
+    (["00402010: MOV EAX,dword ptr [0x0040a0c0]", "00402015: MOV EAX,0x1",
+      "0040201a: CALL EAX"], False),
+    (["00402010: PUSH dword ptr [0x0040a0c0]", "00402016: CALL 0x00401000"], False),
+    (["00402010: MOV ESI,dword ptr [0x0040a0c0]", "00402016: CALL EDI"], False),
+])
+def test_a_slot_read_counts_only_when_the_code_calls_through_it(bridge, monkeypatch, rows,
+                                                               counted):
+    xrefs = {EXT: f"From {SLOT} [DATA]",
+             SLOT: "From 00402010 in FUN_00402000 [READ]"}
+    monkeypatch.setattr(bridge, "_SESSION", Plugin(xrefs, disasm={"00402000": rows}))
+    out = bridge.decompile_callers.fn("CreateProcessA") if hasattr(
+        bridge.decompile_callers, "fn") else bridge.decompile_callers("CreateProcessA")
+    if counted:
+        assert "FUN_00402000 @ 00402010" in out.split("\n", 1)[0]
+    else:
+        assert out.startswith("No references resolved for the import 'CreateProcessA'")
+
+
+def test_the_import_table_is_read_in_full_once_per_program(bridge, monkeypatch):
+    many = "\n".join([f"Imp{i} -> EXTERNAL:{i + 0x100:08x}" for i in range(40)]
+                     + ["CreateProcessA -> EXTERNAL:00000002"])
+    plugin = Plugin(THROUGH_IAT, imports=many)
+    monkeypatch.setattr(bridge, "_SESSION", plugin)
+    for _ in range(3):
+        assert bridge.get_function_xrefs("CreateProcessA")[0].startswith("(no references by name")
+        bridge.decompile_callers.fn("CreateProcessA") if hasattr(
+            bridge.decompile_callers, "fn") else bridge.decompile_callers("CreateProcessA")
+    full = [p for p, a in plugin.calls if p == "imports" and a["limit"] == bridge.IMPORT_SCAN_LIMIT]
+    head = [p for p, a in plugin.calls if p == "imports" and a["limit"] == bridge.IMPORT_HEAD]
+    assert len(full) == 1 and len(head) == 6
+    # Another program (another import table): read again, and its own addresses are used.
+    plugin.imports = "\n".join([f"Other{i} -> EXTERNAL:{i + 0x900:08x}" for i in range(40)]
+                                + ["CreateProcessA -> EXTERNAL:00000777"])
+    assert bridge.get_function_xrefs("CreateProcessA") == [
+        bridge._import_unresolved("CreateProcessA", "EXTERNAL:00000777")]
+    assert len([p for p, a in plugin.calls
+                if p == "imports" and a["limit"] == bridge.IMPORT_SCAN_LIMIT]) == 2
+    # The slot checks are bounded: at most SLOT_CHECKS functions disassembled per answer.
+    assert bridge.SLOT_CHECKS <= 8 and bridge.IMPORT_REF_CAP == 500
+

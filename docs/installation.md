@@ -557,13 +557,17 @@ execution outright, before any of this.
 
 **Pausing for a reload.** A model's `wait_for_reload` with `kind=process_ended` (also the kind
 when it gives none) is checked with the debugger before the turn pauses: x64dbg's `x64dbg_state`
-reporting the process running or paused refuses the pause, only `terminated_confirmed` confirms
-it, and a timeout or an unknown state is never an exit (the first such claim in a turn is
-refused, the next one pauses and the chat says the exit was not confirmed). ReTrace's own check
-never asks for approval: in `autonomous` mode it reads `x64dbg_state` itself; in `assisted` and
-`safe` modes, where that read needs approval, it is skipped, and the only deterministic check is
-the model's own `x64dbg_state` or `x64dbg_wait_for_exit` result, approved by the operator, read
-since the debugger last acted. `kind=operator_action` (relaunch with new input, a GUI step)
+reporting the process running or paused refuses the pause; `no_debuggee` (two probes agree that
+x64dbg has nothing loaded, and no thread is listed) or `terminated` (from `x64dbg_wait_for_exit`
+or a breakpoint wait that saw the process end) confirms it; a timeout or an `unknown` state is
+never an exit (the first such claim in a turn is refused, the next one pauses and the chat says
+the exit was not confirmed). ReTrace's own check never asks for approval. `x64dbg_state` and
+`x64dbg_wait_for_exit` are `safe_read` tools (they return the state, the process id, the main
+image and where it stopped, `cip` and `csp`, but no register file and no debuggee memory), so
+ReTrace reads `x64dbg_state` itself in every safety mode, without an approval card. Where a
+deployment's policy gates that read anyway, the check is skipped rather than asking, and the
+only deterministic check is the model's own `x64dbg_state` or `x64dbg_wait_for_exit` result,
+read since the debugger last acted. `kind=operator_action` (relaunch with new input, a GUI step)
 pauses without a check.
 
 ## Local model (Ollama or any OpenAI-compatible server)

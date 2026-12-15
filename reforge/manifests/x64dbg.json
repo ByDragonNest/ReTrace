@@ -811,7 +811,6 @@
           },
           "threads": {},
           "modules": {},
-          "registers": {},
           "next": {
             "type": "string"
           },
@@ -820,8 +819,21 @@
               "string",
               "null"
             ]
+          },
+          "csp": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cip_module": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "input_schema": {
         "properties": {

@@ -875,6 +875,15 @@ def _triage_identity(lines: list[str]) -> dict[str, Any] | None:
 
 
 def _x64dbg_identity(text: str) -> dict[str, Any] | None:
+    """The identity of an x64dbg runtime reply: the SHA-256 in its `debuggee.image` header, when
+    the bridge read the file itself (`verified` local, `exists` true), else None.
+
+    What it proves is narrow: the file at the path the PLUGIN reported for the main module
+    (`mod.main()` in its module list) had this content when the bridge hashed it. It does not
+    prove which process x64dbg is debugging: the path is the plugin's word, the file can change
+    between the load and the hash, and nothing ties the module list to the pid. So a mismatch
+    with the target's digest is evidence that another program ran (`intake.identity_bound`
+    only ever lowers on it); a match is never proof that this record observed the target."""
     doc = _as_json(text.strip())
     head = doc.get("debuggee") if doc is not None else None
     image = head.get("image") if isinstance(head, Mapping) else None

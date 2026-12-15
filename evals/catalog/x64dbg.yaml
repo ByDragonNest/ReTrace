@@ -19,7 +19,9 @@ tools:
     Returns: JSON with `state` (paused, running, no_debuggee or unknown), `is_alive`, `pid`,
     `image` (the main module: `path`, `exists`, `sha256`, `size`, `base`, `verified`: local
     when this machine read the file, unverified otherwise), `confidence`, `evidence` and `next`
-    (what to do now); when paused also `cip` and the registers; threads and modules when asked.
+    (what to do now); when paused also `cip`, `csp` and `cip_module` (the loaded module cip is
+    in, when known); threads and modules when asked. No other register: GetRegisterDump reads
+    them (a sensitive read).
     `paused` needs readable registers; `no_debuggee` needs two probes that agree, and means
     nothing is loaded (never started, or ended); a timeout or empty output is `unknown`, never
     an exit. Check that `image.sha256` is the project target's before trusting a stop.
