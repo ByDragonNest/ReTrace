@@ -437,10 +437,13 @@ def review(f: dict[str, Any], *, provenance: dict[str, Any] | None = None,
         if st.rank(g.get("status_ceiling")) < st.rank(engine_status) \
                 or g.get("status_ceiling") == st.REJECTED:
             g["status_ceiling"] = engine_status
-        g["status_reasons"] = [held["reason"]] + [
+        # The reason with the evidence ids first, then the hold's fixed one-line name (batch
+        # 22), which survives the agent's 160-character cut of each reason, so the lead's and
+        # the agent's text can say the engine holds it and why in one line.
+        g["status_reasons"] = [held["reason"], held["name"]] + [
             r for r in g.get("status_reasons") or [] if r != "explicitly rejected"]
         g["status_capped_note"] = _rejection.note(held, engine_status)
-        g[_rejection.FIELD] = {k: held[k] for k in ("kind", "reason", "detail", "refs")}
+        g[_rejection.FIELD] = {k: held[k] for k in ("kind", "name", "reason", "detail", "refs")}
         agrees = False
         applied = True
     g["deterministic_review"] = {

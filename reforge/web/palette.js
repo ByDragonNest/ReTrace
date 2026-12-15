@@ -24,6 +24,10 @@ function paletteCommands() {
   const cmds = [
     go("assessment", "Open assessment overview", "Target profile, risk, next actions"),
     go("findings", "Open findings", "Vulnerability management"),
+    { label: "New finding", hint: "Record a finding you wrote yourself",
+      run: () => { switchTab("findings"); showFindingsTab("list"); openFindingForm(null); } },
+    { label: "Open call-site outcomes", hint: "Every call site with its outcome, the runtime queue first",
+      run: () => { switchTab("findings"); showFindingsTab("ledger", true); } },
     go("posture", "Open security posture", "Mitigations and attack surface"),
     go("graph", "Open Evidence Graph", "Investigate relationships"),
     go("evidence", "Open evidence", "Stored technical proof"),

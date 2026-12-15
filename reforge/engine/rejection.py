@@ -56,6 +56,15 @@ HELD = "HYPOTHESIS"
 FIELD = "rejection_held"
 CALL_EVIDENCE = "call_evidence"
 OPEN_STEPS = "open_steps"
+#: What a held rejection is called, per kind (batch 22): one short fixed line, under the
+#: 160-character cut the agent applies to each engine reason, so the team lead's and the
+#: agent's text can say why the engine holds the rejection without quoting the long reason. It
+#: is the second of the review's reasons (the first stays the reason with the evidence ids) and
+#: opens the status note. The ledger refuses a refutation stored call sites contradict with the
+#: same check (`engine.ledger.record`).
+HELD_CALL_SITES = "rejection held by the engine: stored call sites contradict it"
+HELD_OPEN_STEPS = "rejection held by the engine: its own missing validation steps are still open"
+NAMES = {CALL_EVIDENCE: HELD_CALL_SITES, OPEN_STEPS: HELD_OPEN_STEPS}
 
 #: CWE id -> the sink classes it is about (`grounding.sink_classes`), for a finding that names
 #: no sink itself.
@@ -341,9 +350,10 @@ def objection(f: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]] | Non
               context: Any = None) -> dict[str, Any] | None:
     """Why the engine does not let this rejection stand, or None.
 
-    Returns {"kind", "reason", "detail", "refs"}: `reason` is fixed wording with ReTrace's ids,
-    addresses and canonical sink names only (shown to the model and in the report); `detail`
-    adds what the records name (the calling functions); `refs` the E- ids that show it."""
+    Returns {"kind", "name", "reason", "detail", "refs"}: `name` is the hold's fixed one-line
+    name (`NAMES`); `reason` is fixed wording with ReTrace's ids, addresses and canonical sink
+    names only (shown to the model and in the report); `detail` adds what the records name (the
+    calling functions); `refs` the E- ids that show it."""
     subj = subjects(f)
     words = [w for w, _c in subj]
     classes = frozenset() if subj else cwe_classes(f)
@@ -365,19 +375,31 @@ def objection(f: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]] | Non
                 f"{s.ref}: {s.symbol}" + (f" at {s.address}" if s.address else "")
                 + (f" in {s.function[:120]!r}" if s.function else "") + f" ({s.how})"
                 for s in sites)
-            return {"kind": CALL_EVIDENCE, "reason": reason, "detail": detail, "refs": refs}
+            return {"kind": CALL_EVIDENCE, "name": HELD_CALL_SITES, "reason": reason,
+                    "detail": detail, "refs": refs}
     asked = _open_step(f, subj)
     if asked:
         what = asked if asked != "its location" else "the location it rejects"
         reason = (f"the rejection's own missing_validation_steps still ask about {what}, the "
                   "subject of the rejection: it is not settled")
-        return {"kind": OPEN_STEPS, "reason": reason, "detail": reason, "refs": []}
+        return {"kind": OPEN_STEPS, "name": HELD_OPEN_STEPS, "reason": reason,
+                "detail": reason, "refs": []}
     return None
 
 
+def name_of(obj: Mapping[str, Any] | None) -> str:
+    """The fixed one-line name of a hold (`NAMES`), also for a marker stored before batch 22
+    (which carried no `name`); "" for anything else."""
+    if not isinstance(obj, Mapping):
+        return ""
+    return NAMES.get(str(obj.get("kind") or ""), "")
+
+
 def note(obj: Mapping[str, Any], held: str = HELD) -> str:
-    """The status note of a held rejection (fixed wording)."""
+    """The status note of a held rejection (fixed wording): the hold's name first, then why."""
     settle = ("show why that call does not matter, citing the record" if
               obj.get("kind") == CALL_EVIDENCE else "do those checks first")
-    return (f"declared REJECTED, held at {held}: {obj['reason']}. The finding stays open "
-            f"until an analyst rejects or accepts it; to settle it yourself, {settle}")
+    name = name_of(obj)
+    return (f"declared REJECTED, held at {held}: " + (f"{name}; " if name else "")
+            + f"{obj['reason']}. The finding stays open until an analyst rejects or accepts "
+            f"it; to settle it yourself, {settle}")

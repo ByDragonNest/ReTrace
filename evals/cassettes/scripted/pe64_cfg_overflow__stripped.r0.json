@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "103f66d",
+  "commit": "5b92e1b",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -155,6 +155,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -205,6 +206,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -255,6 +257,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -305,6 +308,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -355,6 +359,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -405,6 +410,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -455,6 +461,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -518,6 +525,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -576,6 +584,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"
@@ -618,6 +627,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status"

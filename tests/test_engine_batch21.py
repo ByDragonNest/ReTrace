@@ -71,9 +71,12 @@ def test_a_dead_import_rejection_with_a_stored_call_is_held(authority):
 
 def test_the_hold_is_visible_to_the_lead_and_the_validator(authority):
     s, f, _ = _held_project()
-    assert "[engine suggests HYPOTHESIS]" in team.project_status(s)
+    # Batch 22: the hold says what holds it, not "[engine suggests HYPOTHESIS]".
+    name = "rejection held by the engine: stored call sites contradict it"
+    assert f"[{name}]" in team.project_status(s)
+    assert "engine suggests" not in team.project_status(s)
     text = agent.findings_review(s)
-    assert "disagrees (the rejection says CreateProcessA is not called" in text
+    assert f"engine: {name} (the rejection says CreateProcessA is not called" in text
     assert "no objection" not in text
 
 

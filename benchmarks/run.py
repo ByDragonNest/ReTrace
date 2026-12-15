@@ -539,6 +539,12 @@ def _print(result: dict[str, Any]) -> None:
                   f"rejection(s) held   near misses held {rv['near_misses_held']}/"
                   f"{rv['rejection_near_misses']}   anti-FP mismatches "
                   f"{rv['antifp_mismatches']}/{rv['antifp_cases']}")
+        if "ledger_cases" in rv:
+            # Batch 22: the call-site ledger's own outcomes, and a model's refutations checked
+            # against the stored call sites.
+            print(f"review ledger outcome mismatches {rv['ledger_mismatches']}/"
+                  f"{rv['ledger_cases']}   refutation errors {rv['ledger_refusal_errors']}/"
+                  f"{rv['ledger_refusal_cases']}")
     lat = s["latency_ms"]
     print(f"latency  total {lat['total']:.1f} ms   p50 {lat['p50']:.2f}   p95 {lat['p95']:.2f}   "
           f"p99 {lat['p99']:.2f}   max {lat['max']:.2f}")
