@@ -243,7 +243,12 @@ def test_model_text_is_labelled_and_cannot_forge_structure(authority):
     assert sum(1 for h in heads if h.startswith("2A. Confirmed")) == 1
     lines = md.splitlines()
     tables = [lines[t.map[0]] for t in _md_tokens(md) if t.type == "table_open"]
-    assert all(t.startswith(("| id | type | label |", "| from | relationship |")) for t in tables)
+    # ReTrace's own tables only: the graph's, and the investigation log's (which lists the
+    # finding's history events by id, never its text).
+    assert all(t.startswith(("| id | type | label |", "| from | relationship |",
+                             "| when | type | detail |")) for t in tables)
+    log = md[md.index("## 9. Investigation log"):]
+    assert "Forged" not in log and "Integer overflow" not in log
 
 
 def test_the_bundle_round_trips_with_the_fields_a_deliverable_needs(authority):

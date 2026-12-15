@@ -126,6 +126,8 @@ def clean_name(value: Any) -> str:
 
 #: How much of a role's brief or the operator's message an approval card or a pause carries (W3-5).
 REQUEST_TEXT_MAX = 300
+#: The longest note an operator may give with an approval decision (`resolve_approval`).
+APPROVAL_NOTE_MAX = 500
 #: Single-agent run records a project keeps (`Session.agent_runs`), as many as role reports.
 AGENT_RUNS_KEPT = 200
 
@@ -389,7 +391,8 @@ class Session:
                                target_identity: dict[str, Any] | None = None,
                                timeout: float | None = None,
                                card_args: Any = None,
-                               payload_keys: list[str] | None = None) -> bool | None:
+                               payload_keys: list[str] | None = None,
+                               decision: dict[str, Any] | None = None) -> bool | None:
         """Pause the turn until the operator decides: True approved, False denied, None when
         nobody answered within `timeout` seconds (W25-4). `card_args`: the arguments as the card
         shows them, when the caller made that copy (`agent.approval_card_args`); otherwise it is
@@ -408,6 +411,12 @@ class Session:
         `timeout` (seconds; None or 0: no limit) bounds the wait for an unattended run. When it
         passes, the card is withdrawn (`approval_expired`), a late click finds nothing to answer
         (`resolve_approval` returns False) and the caller does not run the call.
+
+        `decision`: a dict the caller passes to learn the operator's note (ARTEX "deny with a
+        note"). When the operator answered, its `note` is set to what they typed with the
+        decision (`resolve_approval`, cleaned and bounded), "" when they typed nothing. The
+        note comes only from the operator's answer to this card, never from the call's
+        arguments or from anything the target or a model wrote.
         """
         if payload_keys is None:
             try:
@@ -445,12 +454,17 @@ class Session:
         try:
             await self.emit("awaiting_approval", **card)
             if limit is None:
-                return bool(await fut)
-            try:
-                return bool(await asyncio.wait_for(fut, limit))
-            except asyncio.TimeoutError:
-                await self.emit("approval_expired", approval_id=approval_id, tool=tool)
-                return None
+                answer = bool(await fut)
+            else:
+                try:
+                    answer = bool(await asyncio.wait_for(fut, limit))
+                except asyncio.TimeoutError:
+                    await self.emit("approval_expired", approval_id=approval_id, tool=tool)
+                    return None
+            if decision is not None:
+                decision["note"] = str((self.pending_meta.get(approval_id) or {}).get("note")
+                                       or "")
+            return answer
         finally:
             self.pending.pop(approval_id, None)
             self.pending_meta.pop(approval_id, None)
@@ -510,9 +524,20 @@ class Session:
                 denied.append(approval_id)
         return denied
 
-    def resolve_approval(self, approval_id: str, approved: bool) -> bool:
+    def resolve_approval(self, approval_id: str, approved: bool, note: str = "") -> bool:
+        """Answer an open approval. `note`: the operator's optional plain-text note with the
+        decision ("wrong address, use 0x...", "launch the target first"), which the waiting
+        call hands to the model as the operator's words (`request_approval`'s `decision`).
+        Control and invisible format characters are dropped, whitespace is collapsed to single
+        spaces, and it is cut to `APPROVAL_NOTE_MAX` characters."""
         fut = self.pending.get(approval_id)
         if fut and not fut.done():
+            import unicodedata
+            text = "".join(ch if unicodedata.category(ch)[0] != "C" else " "
+                           for ch in str(note or ""))
+            text = " ".join(text.split())[:APPROVAL_NOTE_MAX].strip()
+            if text and approval_id in self.pending_meta:
+                self.pending_meta[approval_id]["note"] = text
             fut.set_result(approved)
             # Off the list now, not when the waiting turn next runs: a tab that reads the project
             # right after deciding must not be shown the card again (W3-5).

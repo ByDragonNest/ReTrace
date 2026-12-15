@@ -4197,6 +4197,19 @@ function disputeChanges(d){
   if(d.severity) out.push(`severity ${d.from_severity||"?"} → ${d.severity}`);
   return out.join("; ")||"no change";
 }
+/* The model's stated dispute reason (add_finding's dispute_reason, stored on the dispute), quoted
+   and labelled as the AI model's words. Without one (the model left it out, or the dispute
+   predates the field) its reasoning, if any, is in its prose, kept beside the finding as the AI
+   model's text: point there rather than say no reason was given. */
+function disputeReason(f, d){
+  const r=String((d && d.reason)||"").trim();
+  if(r && r!=="no reason given") return `“${r}” (written by the AI model, not verified)`;
+  const e=f && f.model_enrichment;
+  const hasText=!!(e && typeof e==="object" && !Array.isArray(e)
+    && Object.entries(e).some(([k,v])=>typeof v==="string" && v.trim() && k!=="evidence_refs"));
+  return hasText ? "none given as a separate reason; see “The AI model's text (not applied)” on this finding"
+    : "none given";
+}
 function reviewBlockHtml(f, idx){
   const r=f.analyst_review;
   const parts=[];
@@ -4212,7 +4225,7 @@ function reviewBlockHtml(f, idx){
   const d=f.model_dispute;
   if(d){
     parts.push(`<div class="cf-dispute"><span class="cf-review-k">The AI model proposes</span>
-      <span class="cf-review-v">${esc(disputeChanges(d))}. Its reason: ${esc(d.reason||"none given")}.
+      <span class="cf-review-v">${esc(disputeChanges(d))}. Its reason: ${esc(disputeReason(f, d))}.
       Evidence it cites: <span class="mono">${esc((d.evidence_refs||[]).join(", ")||"none")}</span>.
       Not applied: the finding is not the model's to change.</span>
       <span class="rv-actions"><button class="btn-sm" type="button" data-rv="apply_dispute">Apply the change</button>
@@ -4706,9 +4719,19 @@ function renderApproval(e, opts){
 
   const bar=document.createElement("div");
   bar.className="ap-actions";
-  bar.innerHTML=`<button class="ap-btn ap-deny" type="button">Deny</button>`+
-    `<button class="ap-btn ap-approve" type="button">Approve</button>`;
   const id=String(e.approval_id||"");
+  // The operator's optional note goes to the AI model with the decision, as the operator's
+  // words ("wrong address, use 0x…", "launch the target first"). Plain text, one line, at most
+  // APPROVAL_NOTE_MAX characters; both copies of the card (chat, drawer) hold the same note.
+  bar.innerHTML=`<label class="ap-note"><span class="ap-note-label">Note to the AI model (optional)</span>`+
+    `<input class="field-in ap-note-input" type="text" maxlength="${APPROVAL_NOTE_MAX}" autocomplete="off" spellcheck="true" `+
+    `placeholder="e.g. wrong address, use 0x…; launch the target first"></label>`+
+    `<button class="ap-btn ap-deny" type="button">Deny</button>`+
+    `<button class="ap-btn ap-approve" type="button">Approve</button>`;
+  const noteInput=bar.querySelector(".ap-note-input");
+  const held=decisions.approvals.get(id);
+  if(held && held.opnote) noteInput.value=held.opnote;
+  noteInput.addEventListener("input", ()=>setApprovalNote(id, noteInput.value, noteInput));
   bar.querySelector(".ap-approve").addEventListener("click", ()=>decideApproval(id, "approve"));
   bar.querySelector(".ap-deny").addEventListener("click", ()=>decideApproval(id, "deny"));
   card.appendChild(bar);
@@ -4747,7 +4770,8 @@ const APPROVAL_OUTCOMES = {
   closed:     ["no",   "x",     DECISION_CLOSED],
 };
 function decisionsFresh(){
-  // approvals: id -> {e, restored, at, sending, note}; reload: the pause or null; settled: id ->
+  // approvals: id -> {e, restored, at, sending, note, opnote} (note: the card's status line;
+  // opnote: the operator's note to the AI model, sent with the decision); reload: the pause or null; settled: id ->
   // last outcome (later news only moves "approved" forward); inferred: settled ids whose outcome
   // this tab guessed (a refused answer, a list that no longer has them), which the server's own
   // event for the id still overrides; seen: id -> the request, kept after it is settled;
@@ -4796,11 +4820,23 @@ function addPendingApproval(e, restored){
   const id=String((e && e.approval_id) || "");
   if(!id || decisions.approvals.has(id) || decisions.settled.has(id)) return;
   decisions.approvals.set(id, {e, restored:!!restored, at:Number(e.requested_at || e.ts || Date.now()/1000),
-    sending:false, note:""});
+    sending:false, note:"", opnote:""});
   decisions.seen.set(id, e);
   if(!approvalCards(id).chat) renderApproval(e, {restored:!!restored});
   announceDecision("a:"+id, decisionLabel(e));
   renderDecisionSignals();
+}
+/* The operator's note on an open approval, kept with the decision and copied into the other
+   copy of the card (chat or drawer), so either Approve or Deny sends the same note. */
+const APPROVAL_NOTE_MAX = 500;
+function setApprovalNote(id, text, from){
+  const it=decisions.approvals.get(id); if(!it) return;
+  it.opnote=String(text||"").slice(0, APPROVAL_NOTE_MAX);
+  const {chat, drawer}=approvalCards(id);
+  for(const card of [chat, drawer]){
+    const input=card && card.querySelector(".ap-note-input");
+    if(input && input!==from && input.value!==it.opnote) input.value=it.opnote;
+  }
 }
 /* Both copies of a card show the same state: buttons off while the decision is in flight. */
 function paintApproval(id){
@@ -4809,7 +4845,7 @@ function paintApproval(id){
   const text=it.sending ? "Sending decision…" : it.note;
   for(const card of [chat, drawer]){
     if(!card) continue;
-    card.querySelectorAll(".ap-actions button").forEach(b=>{ b.disabled=it.sending; });
+    card.querySelectorAll(".ap-actions button, .ap-actions input").forEach(b=>{ b.disabled=it.sending; });
     const st=card.querySelector(".ap-status");
     if(st){ st.textContent=text; st.hidden=!text; }
   }
@@ -4865,7 +4901,8 @@ async function decideApproval(id, d){
   it.sending=true; it.note=""; paintApproval(id);
   let j;
   try{
-    j=await api("/api/approve", {json:{session_id:pid, approval_id:id, decision:d}});
+    const opnote=String(it.opnote||"").trim();       // bounded where it is typed (setApprovalNote)
+    j=await api("/api/approve", {json:{session_id:pid, approval_id:id, decision:d, ...(opnote ? {note:opnote} : {})}});
   }catch(err){
     if(sessionId!==pid) return;                     // another project was opened meanwhile
     const cur=decisions.approvals.get(id); if(!cur) return;
