@@ -255,7 +255,8 @@ def _gateway():
             sys.path.insert(0, here)
         from _reforge_locator import ensure_reforge
 
-        ensure_reforge()
+        # The outbound gateway masks ReTrace's known secrets: it needs the settings.
+        ensure_reforge(settings=True)
         from reforge import model_gateway, redact
 
         return redact.redact, model_gateway.classify, redact._MASK
