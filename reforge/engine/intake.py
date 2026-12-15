@@ -285,12 +285,124 @@ _ADMISSION_FIELDS = (
     "produced_by_tool", "produced_by_tool_version", "blocked_enrichment",
     "unresolved_evidence_refs", "migrated_from_legacy", "admission_error",
     "cvss_justified", "cvss_score", "cvss_error", _rejection.FIELD, _dedup.CWE_IDENTITY,
+    "runtime_quotes_verified", "runtime_quotes_dropped",
 )
 #: The admission-owned fields that would grant authority if believed; supplying one is recorded.
 #: The CVSS ones are recomputed on every review (`schema.enrich_risk`, `adapter.review`), so a
-#: planted value never stands; it is recorded so the attempt is visible.
+#: planted value never stands; it is recorded so the attempt is visible. A verified runtime
+#: quote reads as ReTrace's own check of the model's words (batch 22).
 _AUTHORITY_FIELDS = {"status_authority", "llm_cvss_vector", "deterministic_review",
-                     "model_dispute", "cvss_justified", "cvss_score", "cvss_error"}
+                     "model_dispute", "cvss_justified", "cvss_score", "cvss_error",
+                     "runtime_quotes_verified"}
+
+# --------------------------------------------------------------------------- runtime quotes
+#: Verbatim runtime quotes (batch 22, contract section 2). A candidate may carry
+#: `runtime_quotes: [{"evidence_id": "E-…", "text": "…"}]`, at most MAX_QUOTES quotes of at most
+#: MAX_QUOTE characters. Admission keeps a quote only when its text, whitespace-normalised, is a
+#: verbatim substring of the cited record's stored output (the whole output when the excerpt was
+#: cut and the grounding context can read it) and that record is a runtime record ReTrace's host
+#: produced and the finding cites. Kept quotes are stored as QUOTES_VERIFIED (admission-owned:
+#: stripped from every candidate); why each other quote was dropped is stored for this write as
+#: QUOTES_DROPPED and in `blocked_enrichment`, in fixed wording (an E- id ReTrace issued and
+#: numbers only). Quotes are never required for a status, and never raise one.
+RUNTIME_QUOTES = "runtime_quotes"
+QUOTES_VERIFIED = "runtime_quotes_verified"
+QUOTES_DROPPED = "runtime_quotes_dropped"
+MAX_QUOTES = 5
+MAX_QUOTE = 300
+#: Shorter text says nothing a reader can check ("true", "0x0").
+MIN_QUOTE = 8
+#: Verified quotes a finding keeps across writes (the most recent).
+MAX_QUOTES_KEPT = 10
+_QUOTE_ID = re.compile(r"E-\d{1,8}")
+
+
+def _stored_output(rec: Mapping[str, Any], grounding: Any | None) -> str:
+    """A record's stored output: its excerpt, or the whole output when the excerpt was cut and
+    the grounding context reads it (at most `grounding.MAX_TEXT` characters)."""
+    text = str(rec.get("raw_excerpt") or "")
+    if rec.get("truncated") and grounding is not None and hasattr(grounding, "full_text"):
+        try:
+            full = grounding.full_text(rec)
+        except Exception:  # noqa: BLE001 - unreadable: the excerpt is what ReTrace holds
+            full = None
+        if isinstance(full, str) and full:
+            text = full
+    return text
+
+
+def runtime_quotes(value: Any, cited: Iterable[Any],
+                   known: Mapping[str, Mapping[str, Any]] | None,
+                   grounding: Any | None = None) -> tuple[list[dict[str, str]], list[str]]:
+    """The candidate's `runtime_quotes` checked against the records it cites. Returns (kept,
+    notes): each kept quote is {evidence_id, text (whitespace-normalised), server, tool}; each
+    note says, in fixed wording, which item was dropped and why."""
+    if value in (None, "", [], {}):
+        return [], []
+    if not isinstance(value, (list, tuple)):
+        return [], ["dropped runtime_quotes: expected a list of objects with evidence_id and "
+                    "text"]
+    items = list(value)
+    notes: list[str] = []
+    if len(items) > MAX_QUOTES:
+        notes.append(f"dropped {len(items) - MAX_QUOTES} runtime_quotes item(s) beyond the "
+                     f"first {MAX_QUOTES}")
+        items = items[:MAX_QUOTES]
+    cited_ids = {str(r) for r in cited or []}
+    kept: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for n, q in enumerate(items, 1):
+        head = f"dropped runtime_quotes item {n}: "
+        if not (isinstance(q, Mapping) and isinstance(q.get("evidence_id"), str)
+                and isinstance(q.get("text"), str)):
+            notes.append(head + "not an object with evidence_id and text")
+            continue
+        eid = q["evidence_id"].strip()
+        shown = eid if _QUOTE_ID.fullmatch(eid) else "its evidence_id"
+        text = " ".join(q["text"][:MAX_QUOTE * 4].split())
+        rec = (known or {}).get(eid) if _QUOTE_ID.fullmatch(eid) else None
+        if len(text) > MAX_QUOTE:
+            notes.append(head + f"longer than {MAX_QUOTE} characters; quote a shorter excerpt")
+        elif len(text) < MIN_QUOTE:
+            notes.append(head + f"shorter than {MIN_QUOTE} characters")
+        elif rec is None:
+            notes.append(head + f"{shown} is not an evidence id of this project")
+        elif eid not in cited_ids:
+            notes.append(head + f"{shown} is not among the finding's evidence_refs")
+        elif (rec.get("pasted") or not _ev.is_host_produced(rec)
+              or not _ev.is_runtime_record(rec)):
+            notes.append(head + f"{shown} is not a runtime record ReTrace's host produced")
+        elif text not in " ".join(_stored_output(rec, grounding).split()):
+            notes.append(head + f"its text is not a verbatim excerpt of {shown}'s stored "
+                                "output")
+        elif (eid, text) not in seen:
+            seen.add((eid, text))
+            kept.append({"evidence_id": eid, "text": text, "server": _ev.server_of(rec),
+                         "tool": _ev.tool_of(rec)})
+    return kept, notes
+
+
+def _kept_quotes(prior_quotes: Any, cited: Iterable[Any]) -> list[dict[str, str]]:
+    """A stored finding's verified quotes that still name a record it cites."""
+    ids = {str(r) for r in cited or []}
+    out = []
+    for q in prior_quotes if isinstance(prior_quotes, list) else []:
+        if (isinstance(q, Mapping) and isinstance(q.get("text"), str)
+                and str(q.get("evidence_id") or "") in ids):
+            out.append({k: str(q.get(k) or "") for k in ("evidence_id", "text", "server",
+                                                         "tool")})
+    return out
+
+
+def quote_feedback(stored: Mapping[str, Any]) -> str:
+    """What admission did with this write's runtime quotes, for the model, in fixed wording:
+    how many were kept, and why each other one was dropped. "" when the write carried none."""
+    dropped = [str(n) for n in stored.get(QUOTES_DROPPED) or [] if isinstance(n, str)]
+    if not dropped:
+        return ""
+    return ("Runtime quotes: " + "; ".join(dropped[:MAX_QUOTES + 1]) + ". A quote is kept only "
+            "when its text is copied verbatim from a runtime record ReTrace's host produced "
+            "and the finding cites.")
 _HISTORY_MAX = 50
 
 _MAX_TITLE = 300
@@ -836,9 +948,15 @@ def admit(candidate: dict[str, Any], *, origin: str,
         value = merged.pop(field, None)
         if field != "id" and _present(value) and origin in UNTRUSTED_ORIGINS:
             rejected.append(f"ignored bookkeeping field '{field}' supplied by the candidate")
+    # Batch 22: the quotes are checked below against the records the finding cites; only the
+    # verified ones are stored, by admission (`QUOTES_VERIFIED`), never as supplied.
+    quotes_in = merged.pop(RUNTIME_QUOTES, None)
     if origin in UNTRUSTED_ORIGINS:
         merged, stripped = strip_proof_fields(merged)
         rejected.extend(stripped)
+    else:
+        for field in (QUOTES_VERIFIED, QUOTES_DROPPED):
+            merged.pop(field, None)
     clean_candidate = dict(merged)
 
     # Facts stay verified (ADR 0006 §2), now in both authority modes: a cited id must exist.
@@ -879,6 +997,7 @@ def admit(candidate: dict[str, Any], *, origin: str,
                         "supplies is not scored under deterministic authority")
 
     prose_only = prior is not None and origin == ORIGIN_LLM and not llm_authority
+    takeover = False
     enrichment: dict[str, Any] = {}
     #: Model-text fields this write supplied (their filter mark is decided again) and those the
     #: claim filter removed something from (FILTERED_FIELD).
@@ -922,6 +1041,7 @@ def admit(candidate: dict[str, Any], *, origin: str,
             if prior.get("evidence_refs"):
                 enrichment["evidence_refs"] = list(prior["evidence_refs"])
             merged = {**{k: prior[k] for k in _TAKEOVER_KEEP if k in prior}, **merged}
+            takeover = True
         else:
             # A field this write replaces carries no earlier filter mark (FILTERED_FIELD).
             rewritten.extend(k for k in _MODEL_TEXT if merged.get(k) not in (None, "", [], {}))
@@ -957,6 +1077,19 @@ def admit(candidate: dict[str, Any], *, origin: str,
             rejected.append("ignored evidence ids an analyst removed from this finding: "
                             + ", ".join(back))
     merged.pop("cvss", None)      # nor carried forward from a record stored before this rule
+    # Runtime quotes (batch 22): checked against the records the finding cites after this write.
+    # A write that does not change the finding's evidence (a model's on a finding it does not
+    # own, an analyzer's on a decided one) keeps none of them.
+    new_quotes: list[dict[str, str]] = []
+    quote_notes: list[str] = []
+    if quotes_in not in (None, "", [], {}):
+        if foreign or held:
+            quote_notes.append("dropped runtime_quotes: this write does not change the "
+                               "finding's evidence")
+        else:
+            new_quotes, quote_notes = runtime_quotes(quotes_in, merged.get("evidence_refs") or [],
+                                                     known, grounding)
+        rejected.extend(quote_notes)
     writes_verdict = owner == origin and not foreign and not held
     if stated and writes_verdict and not prose_only:
         merged[STATED_VECTOR] = stated
@@ -1052,6 +1185,19 @@ def admit(candidate: dict[str, Any], *, origin: str,
                 admitted[key] = prior[key]
             else:
                 admitted.pop(key, None)
+
+    carried = ([] if takeover or prior is None
+               else _kept_quotes(prior.get(QUOTES_VERIFIED), admitted.get("evidence_refs")))
+    quotes = list({(q["evidence_id"], q["text"]): q
+                   for q in carried + new_quotes}.values())[-MAX_QUOTES_KEPT:]
+    if quotes:
+        admitted[QUOTES_VERIFIED] = quotes
+    else:
+        admitted.pop(QUOTES_VERIFIED, None)
+    if quote_notes:
+        admitted[QUOTES_DROPPED] = quote_notes
+    else:
+        admitted.pop(QUOTES_DROPPED, None)
 
     enrichment, filtered = _reviewed_enrichment(enrichment,
                                                 (prior or {}).get("evidence_refs") or [])
@@ -1369,6 +1515,12 @@ def uncite_evidence(finding: dict[str, Any], *, evidence_ids: Iterable[Any], rea
                         known_evidence=known_evidence, grounding=grounding, keep_owner=True,
                         close_dispute=False)
     admitted["evidence_refs"] = [r for r in admitted.get("evidence_refs") or [] if r not in ids]
+    # A verified quote of a record no longer cited goes with it (batch 22).
+    quotes = _kept_quotes(admitted.get(QUOTES_VERIFIED), admitted["evidence_refs"])
+    if quotes:
+        admitted[QUOTES_VERIFIED] = quotes
+    else:
+        admitted.pop(QUOTES_VERIFIED, None)
     admitted[UNCITED_FIELD] = list(dict.fromkeys(
         [str(r) for r in finding.get(UNCITED_FIELD) or []] + ids))
     now = time.time()

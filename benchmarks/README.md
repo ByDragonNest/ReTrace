@@ -568,6 +568,27 @@ Before batch 21 all five held cases stood as REJECTED and three of the five anti
 mismatched (wsprintfA, lstrcpyA and CreateFileA fired nothing). Binary-corpus figures did not
 move.
 
+## Batch 22: the call-site ledger
+
+**Review dimension.** `helperlaunch.exe` again, with one more host record (E-0205, an xref answer
+listing a bounded lstrcpynA call) and one model finding: a HIGH HYPOTHESIS at the CreateProcessA
+call site, citing only the xref answer. `review.run_ledger` scores `engine.ledger` on it:
+
+- *the engine's own outcome* (gated at zero mismatches), ten cases: the HIGH static-only lead
+  needs a runtime check; the wsprintfA CALL in a host disassembly and the decompiled lstrcpyA
+  call are open call sites; the lstrcpynA call is not applicable (it takes the destination size
+  and always terminates); the data reference to CreateFileA makes no entry at all;
+- *a model's refutation* (gated at zero errors), five cases: the real run's "dead import" of the
+  located exec call, "imported but never used" of the disassembly's CALL and "no xrefs to
+  lstrcpyA" of the decompiled call are refused, because the stored call sites contradict them;
+  a refutation on analysis of the call ("constant absolute path") and "never called" said of the
+  caller are kept.
+
+Neither count may fall below the baseline. The keys were added to `baseline.json["review"]`
+(`ledger_cases` 10, `ledger_mismatches` 0, `ledger_refusal_cases` 5, `ledger_refusal_errors`
+0); no other baseline value moved. There was no ledger before batch 22, so there is no earlier
+figure to compare.
+
 ## Adding a fixture
 
 1. Add it to `benchmarks/corpus.py` with an `expected` set derived from the specification and a

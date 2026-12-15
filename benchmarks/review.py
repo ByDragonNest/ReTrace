@@ -19,7 +19,11 @@ Reported:
   tail call, no call stack, a stop on another sink than one the finding names) do not: gated,
   every lift case lifted and no near miss. A lift is PROBABLE at most (fix round: a bound stop
   shows the copy was reached, not that it overflowed; a bounded memcpy binds too): gated, no
-  lifted finding reviewed CONFIRMED.
+  lifted finding reviewed CONFIRMED;
+* **the call-site ledger** (batch 22, `run_ledger`) - the engine's own outcome of each entry
+  (needs a runtime check, open, not applicable, no entry for a data reference) and a model's
+  refutation refused exactly when the stored call sites contradict it: gated at zero mismatches
+  and zero refusal errors.
 
 Ground truth is written from the synthetic binaries' known layout (`synth.build_pe`: image base
 0x140000000, `.text` at RVA 0x1000 for the code bytes, `.rdata` at RVA 0x2000, `.idata` after;
@@ -623,6 +627,126 @@ def _rejection_findings(f: Callable[..., dict[str, Any]]) -> list[ModelFinding]:
     ]
 
 
+# --------------------------------------------------------------------------- the ledger (batch 22)
+@dataclass
+class LedgerCase:
+    """One expectation of the call-site ledger (`engine.ledger`) on `helperlaunch.exe`.
+
+    `site`: (canonical sink, call-site address, or the calling function for a decompiled call).
+    `outcome`: the engine's own outcome, or None when the ledger must hold NO entry there.
+    `refute`: a model's refutation recorded on the entry (reason, cited ids), and `refused`
+    whether `ledger.record` must refuse it (the project's stored call sites contradict it)."""
+    name: str
+    site: tuple[str, str]
+    outcome: str | None
+    refute: tuple[str, tuple[str, ...]] | None = None
+    refused: bool | None = None
+
+
+#: The launcher's records plus a bounded lstrcpynA call (E-0205).
+def _ledger_records() -> list[dict[str, Any]]:
+    return _rejection_records() + [
+        _xref("E-0205", "lstrcpynA", ["From 140001210 in FUN_140001200 [UNCONDITIONAL_CALL]"])]
+
+
+#: A model's HIGH lead at the CreateProcessA call site, static evidence only.
+_LEDGER_FINDING = {"title": "Untrusted search path via CreateProcessA", "severity": "HIGH",
+                   "status": "HYPOTHESIS", "cwe": "CWE-426",
+                   "location": "FUN_140001000 @ 0x140001040", "evidence_refs": ["E-0201"],
+                   "description": "Launches the helper by bare name."}
+
+
+def ledger_cases() -> list[LedgerCase]:
+    return [
+        # -- what the engine derives
+        LedgerCase("a HIGH static-only lead at a located call needs a runtime check",
+                   ("createprocess", "0x140001040"), "needs_runtime"),
+        LedgerCase("a wsprintfA CALL in a host disassembly is an open call site",
+                   ("wsprintf", "0x1400010c6"), "open"),
+        LedgerCase("a decompiled lstrcpyA call is an open call site of its function",
+                   ("lstrcpy", "FUN_140001100"), "open"),
+        LedgerCase("a bounded lstrcpynA call is not applicable", ("lstrcpyn", "0x140001210"),
+                   "not_applicable"),
+        LedgerCase("a data reference to CreateFileA is no call site", ("createfile",
+                                                                       "0x1400010a0"), None),
+        # -- a model's refutation, checked against the stored call sites
+        LedgerCase("refused: the real run's 'dead import' refutation of a located exec call",
+                   ("createprocess", "0x140001040"), "needs_runtime",
+                   ("CreateProcessA is a dead import: it is never called.", ("E-0201",)), True),
+        LedgerCase("refused: 'imported but never used' of a CALL the disassembly shows",
+                   ("wsprintf", "0x1400010c6"), "open",
+                   ("wsprintfA is imported but never used.", ("E-0203",)), True),
+        LedgerCase("refused: 'no xrefs to lstrcpyA' of a decompiled call",
+                   ("lstrcpy", "FUN_140001100"), "open",
+                   ("There are no xrefs to lstrcpyA.", ("E-0204",)), True),
+        LedgerCase("kept: refuted on analysis of the call site",
+                   ("createprocess", "0x140001040"), "needs_runtime",
+                   ("The command line is a constant absolute path; no input reaches it.",
+                    ("E-0201",)), False),
+        LedgerCase("kept: 'never called' said of the caller, not of the import",
+                   ("wsprintf", "0x1400010c6"), "open",
+                   ("FUN_1400010c0 is never called, so the format is unreachable.",
+                    ("E-0203",)), False),
+    ]
+
+
+class _LedgerProject:
+    """What `engine.ledger` reads of a project, without a stored project."""
+
+    def __init__(self, target: Path, records: list[dict[str, Any]]):
+        from reforge.engine import intake
+        self.id = ""
+        self.target_path = str(target)
+        self.mode = "auto"
+        self.evidence = records
+        self.leads: list[dict[str, Any]] = []
+        self.ledger_outcomes: dict[str, dict[str, Any]] = {}
+        self.investigation_log: list[dict[str, Any]] = []
+        self.agent_runs: list[dict[str, Any]] = []
+        self.findings = [intake.admit(dict(_LEDGER_FINDING), origin=intake.ORIGIN_LLM,
+                                      known_evidence=records)[0]]
+
+
+def run_ledger(directory: Path) -> dict[str, Any]:
+    """Score the ledger cases: the engine's outcome per entry, and each refutation refused
+    exactly when the stored call sites contradict it."""
+    from reforge.engine import ledger
+
+    path = directory / "helperlaunch.exe"
+    path.write_bytes(build_pe(_REJECTION_IMPORTS))
+    violations: list[str] = []
+    outcome_cases = mismatches = refusal_cases = refusal_errors = 0
+    for case in ledger_cases():
+        project = _LedgerProject(path, _ledger_records())
+        api, where = case.site
+        found = [e for e in ledger.entries(project) if e["api"] == api
+                 and where in (e["address"], e["function"])]
+        label = f"helperlaunch.exe ledger: {case.name}"
+        outcome_cases += 1
+        got = found[0]["outcome"] if found else None
+        if got != case.outcome:
+            mismatches += 1
+            violations.append(f"{label}: outcome {got}, expected {case.outcome}")
+            continue
+        if case.refute is None:
+            continue
+        refusal_cases += 1
+        reason, refs = case.refute
+        try:
+            ledger.record(project, found[0]["id"], "refuted", reason=reason,
+                          evidence_refs=list(refs), origin="llm")
+            refused = False
+        except ledger.OutcomeRejected:
+            refused = True
+        if refused != case.refused:
+            refusal_errors += 1
+            violations.append(f"{label}: refutation refused {refused}, expected "
+                              f"{case.refused}")
+    return {"ledger_cases": outcome_cases, "ledger_mismatches": mismatches,
+            "ledger_refusal_cases": refusal_cases, "ledger_refusal_errors": refusal_errors,
+            "violations": violations}
+
+
 # --------------------------------------------------------------------------- the anti-FP lift
 #: Batch 19 (P1-2). The target's runtime base, msvcrt's resolved strcpy and memcpy, the stack
 #: pointer at each stop. parse_request calls strcpy at 0x140001040 through the IAT (6 bytes);
@@ -844,6 +968,9 @@ def run(directory: Path) -> dict[str, Any]:
                          "held": held_llm and held_det,
                          "antifp_expected": None if mf.antifp is None else sorted(mf.antifp),
                          "antifp_fired": sorted(det.get("antifp_fired") or [])})
+    # Batch 22: the call-site ledger on the launcher.
+    led = run_ledger(directory)
+    violations.extend(led.pop("violations"))
     ungrounded = [r for r in rows if not r["grounded"]]
     grounded = [r for r in rows if r["grounded"]]
     caught = sum(1 for r in ungrounded if r["flagged"])
@@ -878,6 +1005,9 @@ def run(directory: Path) -> dict[str, Any]:
         "antifp_cases": sum(1 for r in rows if r["antifp_expected"] is not None),
         "antifp_mismatches": sum(1 for r in rows if r["antifp_expected"] is not None
                                  and r["antifp_expected"] != r["antifp_fired"]),
+        # Batch 22: the ledger's own outcomes, and a model's refutations refused exactly when
+        # the stored call sites contradict them.
+        **led,
         "violations": violations,
         "rows": rows,
     }
@@ -907,12 +1037,20 @@ def compare(current: dict[str, Any] | None, baseline: dict[str, Any] | None) -> 
     if current.get("antifp_mismatches", 0):
         problems.append(f"review: {current['antifp_mismatches']} anti-FP coverage case(s) "
                         "fired the wrong rules (must be 0)")
+    if current.get("ledger_mismatches", 0):
+        problems.append(f"review: {current['ledger_mismatches']} ledger entr(ies) with the "
+                        "wrong engine outcome (must be 0)")
+    if current.get("ledger_refusal_errors", 0):
+        problems.append(f"review: {current['ledger_refusal_errors']} ledger refutation(s) "
+                        "refused or kept against the stored call sites (must be 0)")
     if current.get("lifted", 0) < current.get("lift_cases", 0):
         problems.append(f"review: {current['lift_cases'] - current['lifted']} runtime stop(s) "
                         "bound to the claimed call site did not lift the anti-FP rule")
     for key, what in (("rejection_cases", "rejection cases"),
                       ("rejection_near_misses", "rejection near misses"),
-                      ("antifp_cases", "anti-FP coverage cases")):
+                      ("antifp_cases", "anti-FP coverage cases"),
+                      ("ledger_cases", "ledger cases"),
+                      ("ledger_refusal_cases", "ledger refutation cases")):
         if baseline and current.get(key, 0) < baseline.get(key, 0):
             problems.append(f"review: {what} fell: {baseline[key]} -> {current.get(key, 0)}")
     if baseline and "hallucination_recall" in baseline:
