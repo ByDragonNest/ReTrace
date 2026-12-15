@@ -52,6 +52,8 @@ function paletteCommands() {
     { label: "Change theme", hint: "Dark, light, or system (follows your computer)", run: () => toggleTheme() },
     { label: "Open settings", hint: "LLM provider, safety mode",
       run: () => { const b = $("#settingsBtn"); if (b) b.click(); } },
+    { label: "Open Team & models", hint: "Model per role, fallbacks, project override",
+      run: () => openTeamModels(sessionId ? "project" : "install") },
   ];
   return cmds.map(c => ({ ...c, type: "command" }));
 }
