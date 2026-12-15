@@ -74,9 +74,20 @@ def bucket(found: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
 # --------------------------------------------------------------------------------------
 # risk
 # --------------------------------------------------------------------------------------
+#: The band when nothing examined the target's code: `report_pt.NOT_ASSESSED`, one token in
+#: every surface ("Not assessed" in the SPA).
+NOT_ASSESSED = "NOT_ASSESSED"
+#: Why the band is not NONE when nothing examined the target's code (`report_pt.not_assessed`).
+NOT_EXAMINED_BASIS = ("No code of this target was examined: no code-level tool (decompiler, "
+                      "cross-references, debugger, reachability, data flow) ran and no AI model "
+                      "investigated it. Only the automatic static pass read its headers, "
+                      "imports and strings, so no clean result can be read from it.")
+
+
 def risk(vulnerabilities: List[Dict[str, Any]],
          hardening: List[Dict[str, Any]],
-         analyzed: bool = True, incomplete: str | None = None) -> Dict[str, Any]:
+         analyzed: bool = True, incomplete: str | None = None,
+         examined: bool = True) -> Dict[str, Any]:
     """Overall risk: the CONFIRMED band, and the potential band beside it as a second value.
 
     `band` is the highest severity among *confirmed* vulnerabilities, exactly the report's
@@ -90,10 +101,13 @@ def risk(vulnerabilities: List[Dict[str, Any]],
     ``analyzed=False`` (no static pass yet) yields ``UNKNOWN`` rather than ``NONE``: "we have not
     looked" and "we looked and found nothing" must not render the same. Nor must "the pass was
     stopped": `incomplete` (`session.static_stopped`, why the static pass did not complete)
-    turns every ``NONE`` into ``UNKNOWN`` and says why in the basis.
+    turns every ``NONE`` into ``UNKNOWN`` and says why in the basis. Nor must "only the
+    static pass looked": ``examined=False`` (`report_pt.not_assessed`: no code-level tool ran
+    and no model investigated) turns every ``NONE`` into ``NOT_ASSESSED`` (the report's token,
+    `report_pt.NOT_ASSESSED`), with `not_assessed` set. A stopped pass reads ``UNKNOWN`` first.
     """
     if incomplete:
-        out = risk(vulnerabilities, hardening, analyzed=True)
+        out = risk(vulnerabilities, hardening, analyzed=True, examined=examined)
         note = (f"The static pass did not complete (static analysis {incomplete}), so the "
                 "binary was not analysed in full and no clean result can be read from it.")
         if not vulnerabilities:
@@ -101,9 +115,18 @@ def risk(vulnerabilities: List[Dict[str, Any]],
         else:
             out["basis"] = f"{out['basis']} {note}"
         for key in ("band", "potential_band"):
-            if out[key] == "NONE":
+            if out[key] in ("NONE", NOT_ASSESSED):
                 out[key] = "UNKNOWN"
         out["incomplete"] = True
+        return out
+    if analyzed and not examined:
+        out = risk(vulnerabilities, hardening, analyzed=True)
+        out["basis"] = (NOT_EXAMINED_BASIS if not vulnerabilities
+                        else f"{out['basis']} {NOT_EXAMINED_BASIS}")
+        for key in ("band", "potential_band"):
+            if out[key] == "NONE":
+                out[key] = NOT_ASSESSED
+        out["not_assessed"] = True
         return out
     if not vulnerabilities:
         if not analyzed:
@@ -308,7 +331,8 @@ def scope_limits(session, rv: Dict[str, Any]) -> Dict[str, Any]:
 # recommended next actions
 # --------------------------------------------------------------------------------------
 def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
-                 surface: Dict[str, Any], cov: Dict[str, Any]) -> List[Dict[str, Any]]:
+                 surface: Dict[str, Any], cov: Dict[str, Any],
+                 not_assessed: bool = False) -> List[Dict[str, Any]]:
     """Context-aware next steps, each backed by a count taken from real project state.
 
     An action is emitted only when its trigger condition holds, so an empty list is a valid and
@@ -341,6 +365,14 @@ def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
             f"Static analysis {stopped}. Its empty result is not a clean one: analyse the binary "
             "in Ghidra, or raise the limit (static_analysis_timeout_s, "
             "static_analysis_max_memory_mb) and set the target again.", "p0", "assessment")
+
+    if not_assessed:
+        n = sum(s["count"] for s in surface.get("sinks", []))
+        add("examine_code", "No code has been examined yet",
+            "Only the automatic static pass has read this target (headers, imports, strings), "
+            "so its risk is not assessed. Decompile and trace the dangerous sinks with Ghidra, "
+            "run the agent with a model, or attach a debugger before reading the result as "
+            "clean.", "p0", "assessment", n or None)
 
     tentative_high = [f for f in buckets["vulnerabilities"]
                       if fx.category(f) == "tentative"
@@ -419,6 +451,15 @@ def activity(session, limit: int = 12) -> List[Dict[str, Any]]:
     return rows
 
 
+def _examination(session) -> Optional[Dict[str, Any]]:
+    """`report_pt.examination_data`; None when it cannot be read."""
+    from . import report_pt as rp
+    try:
+        return rp.examination_data(session)
+    except Exception:  # noqa: BLE001 - the dashboard still loads; the field says unknown
+        return None
+
+
 # --------------------------------------------------------------------------------------
 # the snapshot
 # --------------------------------------------------------------------------------------
@@ -458,12 +499,19 @@ def snapshot(session) -> Dict[str, Any]:
 
     posture = risk(buckets["vulnerabilities"], buckets["hardening"],
                    analyzed=bool(getattr(session, "static_done", False)),
-                   incomplete=getattr(session, "static_stopped", None))
+                   incomplete=getattr(session, "static_stopped", None),
+                   examined=not rv.get("not_assessed"))
     # The report's two values. `band` IS the report's confirmed band (owner decision, W1-4
     # review): NONE with nothing confirmed, UNKNOWN before any analysis and while the static
-    # pass is incomplete (the report then states the stopped pass as a coverage limit).
-    posture["confirmed_band"] = rv["risk"]["confirmed"]
-    posture["potential_band"] = rv["risk"]["potential"]
+    # pass is incomplete (the report then states the stopped pass as a coverage limit), and
+    # while nothing examined the code (NOT_ASSESSED, the report's token). One token per
+    # snapshot: where the dashboard reads UNKNOWN (no pass yet, or a stopped one), the report's
+    # NONE or NOT_ASSESSED is shown as UNKNOWN too.
+    for key, rv_key in (("confirmed_band", "confirmed"), ("potential_band", "potential")):
+        value = rv["risk"][rv_key]
+        if posture["band"] == "UNKNOWN" and value in ("NONE", NOT_ASSESSED):
+            value = "UNKNOWN"
+        posture[key] = value
     return {
         "target": profile,
         "risk": posture,
@@ -483,6 +531,10 @@ def snapshot(session) -> Dict[str, Any]:
             "observations": rv["counts"]["observations"],
             "engine_disagreements": len(rv["disagreements"]),
             "model_disputes": len(rv["disputes"]),
+            # Analyzer results waiting for review (`session.leads`): under LLM-first the static
+            # pass writes leads, not findings, so "no findings" is not "nothing found".
+            "leads": len([x for x in getattr(session, "leads", None) or []
+                          if isinstance(x, dict)]),
         },
         "attack_surface": surface,
         "coverage": cov,
@@ -490,6 +542,10 @@ def snapshot(session) -> Dict[str, Any]:
         "workflow": phases,
         # What blocks delivery, counted as the Reports view counts it (`readiness.summary`).
         "readiness": _readiness.summary(ready),
-        "next_actions": next_actions(session, buckets, surface, cov),
+        "next_actions": next_actions(session, buckets, surface, cov,
+                                     not_assessed=bool(rv.get("not_assessed"))),
+        # What the assessment examined (`report_pt.examination`): the report's "What was
+        # examined" section, as data.
+        "examination": _examination(session),
         "activity": activity(session),
     }

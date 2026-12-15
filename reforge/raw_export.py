@@ -1028,6 +1028,10 @@ def build_bundle(session) -> Dict[str, Any]:
                   "the operator's approval and did not run (approvals_not_run: denied, "
                   "unanswered, after_denials, changed_after_approval, static_mode; runs_target "
                   "marks a runtime check): scope limits of this assessment. "
+                  "examination is the client report's \"What was examined\": the code-level "
+                  "tools that ran, the model's investigation calls, and the dangerous sinks of "
+                  "the attack surface traced and not traced; while not_assessed is true no code "
+                  "of the target was examined and risk carries NOT_ASSESSED in place of NONE. "
                   f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
                   "output, given exactly."),
         "target": {"path": getattr(session, "target_path", None),
@@ -1035,6 +1039,7 @@ def build_bundle(session) -> Dict[str, Any]:
                                                "sha256", "import_count", "mitigations")}},
         "reproducibility": repro,
         "analysis_coverage": rp.analysis_coverage(session),
+        "examination": _examination(session),
         "counts": rv["counts"],
         "severity": rv["severity"],
         "risk": rv["risk"],
@@ -1042,6 +1047,16 @@ def build_bundle(session) -> Dict[str, Any]:
         "evidence": [_evidence_json(e, cited, ctx)
                      for e in getattr(session, "evidence", None) or [] if isinstance(e, dict)],
     }
+
+
+def _examination(session) -> Optional[Dict[str, Any]]:
+    """`report_pt.examination_data`; None (logged) when it cannot be read."""
+    from . import report_pt as rp
+    try:
+        return rp.examination_data(session)
+    except Exception:  # noqa: BLE001 - a bundle without it is still the bundle
+        log.exception("findings bundle: examination() failed; exported as null")
+        return None
 
 
 def build_json(session) -> str:

@@ -476,6 +476,10 @@ function md(src, opts){
     const href=safeHref(unesc(url));
     return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>` : m;
   });
+  // A link to a heading of the same document (the report's contents list, `[1. Definitions and
+  // acronyms](#1-definitions-and-acronyms)`; report_export._FRAGMENT_OK) prints as its text: the
+  // preview has no heading anchors, and the page's own #fragment is the sign-in hand-off.
+  src = src.replace(/\[([^\]]+)\]\((#[a-z0-9_-]+)\)/g,(m,text)=>text);
   // An escaped < or & (report_export.escape_inline_html) reads as itself anywhere in a line,
   // as in CommonMark: each backslash pair is one backslash. A < that opens a line is left to the
   // leading-escape rule below. Code spans were set aside above and keep their backslashes.
@@ -4132,6 +4136,13 @@ async function promoteLeads(body, panel){
       : "Not recorded: "+apiErrorText(e);
   }
 }
+/* The static pass has finished: its leads (LLM-first) or findings are on the server, not in this
+   page, which read `leads` only when the project was opened. Read them now, so the Findings view
+   shows the leads panel without a reload. */
+function refreshAfterStatic(){
+  if(!sessionId) return;
+  refreshFindingsFromServer().catch(()=>{});
+}
 /* Findings and leads as the server holds them, without reloading the chat. */
 async function refreshFindingsFromServer(){
   const pid=sessionId;
@@ -4359,7 +4370,7 @@ function handle(e){
     case "role_start": runStart(e); break;
     case "role_end": runEnd(e); break;
     case "agent_mode": agentModeFromTurn(e.mode); break;
-    case "static_done": addNote(`Static analysis complete: ${e.summary||""}`,"static"); break;
+    case "static_done": addNote(`Static analysis complete: ${e.summary||""}`,"static"); refreshAfterStatic(); break;
     case "tools_loaded": addNote(`Loaded ${e.count} tools`+(e.tools&&e.tools.length?": "+e.tools.join(", "):""), undefined, true); break;
     case "consult": addKnowledge(e); break;
     case "ctx_warning": addNote(`Context at ${Math.round(e.pct*100)}% of ${e.ctx} tokens — truncation is possible.`,"warn",true); break;

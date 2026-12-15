@@ -808,8 +808,12 @@ def report_view(session) -> Dict[str, Any]:
       confirmed, unconfirmed, refuted, observations    the four buckets, each sorted
       counts              {bucket: n, "hardening": n, "informational": n}
       severity            {"confirmed": {band: n}, "unconfirmed": {band: n}, "total": {band: n}}
-      risk                {"confirmed": band|NONE, "potential": band|NONE}: the confirmed risk,
-                          and, separately, the risk if every open lead were confirmed
+      risk                {"confirmed": band|NONE|NOT_ASSESSED, "potential": the same}: the
+                          confirmed risk, and, separately, the risk if every open lead were
+                          confirmed; the token `NOT_ASSESSED` replaces NONE while
+                          `not_assessed` (printed "NOT ASSESSED", `risk_label`)
+      not_assessed        a target is set and nothing examined its code (`not_assessed`): only
+                          the static pass read it, so an empty result is not a clean one
       disagreements       findings whose engine review disagrees (`adapter.disagrees`)
       capped              findings carrying a `status_capped_note`
       disputes            findings carrying a pending `model_dispute`
@@ -870,6 +874,13 @@ def report_view(session) -> Dict[str, Any]:
     hardening = [f for f in buckets["observations"]
                  if str(f.get("vuln_type") or "").strip().lower() == "hardening"]
     scored = sum(1 for f in buckets["confirmed"] if cvss_assessment(f)["score"] is not None)
+    risk = {"confirmed": _worst(buckets["confirmed"], "confirmed_severity"),
+            "potential": _worst(buckets["confirmed"] + buckets["unconfirmed"],
+                                "potential_severity")}
+    unexamined = not_assessed(session)
+    if unexamined:
+        # Nothing examined the code: "nothing confirmed" is not "nothing there" (NOT_ASSESSED).
+        risk = {k: NOT_ASSESSED if v == "NONE" else v for k, v in risk.items()}
     return {
         "findings": findings,
         **buckets,
@@ -877,9 +888,8 @@ def report_view(session) -> Dict[str, Any]:
                    "hardening": len(hardening),
                    "informational": len(buckets["observations"]) - len(hardening)},
         "severity": severity,
-        "risk": {"confirmed": _worst(buckets["confirmed"], "confirmed_severity"),
-                 "potential": _worst(buckets["confirmed"] + buckets["unconfirmed"],
-                                     "potential_severity")},
+        "risk": risk,
+        "not_assessed": unexamined,
         # `adapter.disagrees`: a rejection never disagrees, even on a review stored before
         # that rule.
         "disagreements": [f for f in findings if _adapter.disagrees(f)],
@@ -933,6 +943,272 @@ def coverage_limits(findings: List[Dict[str, Any]]) -> List[str]:
                 if text and text not in out:
                     out.append(text)
     return out[:5]
+
+
+# ---------------------------------------------------------------- what was examined
+#: The risk token when no code of the target was examined: not NONE, which reads as "looked and
+#: found nothing" (`not_assessed`). One token in every surface (the view, the dashboard, SARIF,
+#: the exports); printed as `risk_label` ("NOT ASSESSED"), and "Not assessed" in the SPA.
+NOT_ASSESSED = "NOT_ASSESSED"
+
+
+def risk_label(band: Any) -> str:
+    """A risk token as the report prints it: the band, or "NOT ASSESSED" for `NOT_ASSESSED`."""
+    return "NOT ASSESSED" if band == NOT_ASSESSED else str(band)
+
+
+#: The tools that examine the program's code, by bare tool name (case-insensitive), checked
+#: against reforge/manifests/*.json and servers/*.py, plus the common names of other Ghidra,
+#: IDA and debugger bridges (`get_function_calls`, `read_memory`, ...): decompilation,
+#: disassembly, cross-references and callers, call graphs and reachability, a binary diff, a
+#: debugger stop, step, stack, register or memory read, a runtime hook, crash triage. Not code:
+#: listings (imports, strings, functions, segments), breakpoint lists and deletions, renames
+#: and comments, running or stopping the target, ReTrace's own tools, and the static pass. An
+#: explicit set: a broad word ("inspect", "step") would count a third party's `inspect_config`.
+CODE_TOOLS = frozenset(n.lower() for n in (
+    # Ghidra (bridge_mcp_ghidra) and other disassembler bridges
+    "decompile_function", "decompile_function_by_address", "decompile_callers",
+    "disassemble_function", "get_function_xrefs", "get_xrefs_to", "get_xrefs_from",
+    "string_uses", "get_function_calls", "decompile", "disassemble", "get_callers",
+    "get_callees", "xrefs_to", "xrefs_from",
+    # reachability (reach_mcp) and binary diff (bindiff_mcp)
+    "function_callers", "paths_to_sink", "paths_to_address", "reachable_sinks",
+    "find_input_to_sink_flow", "build_cfg", "binary_diff",
+    # x64dbg and other debuggers
+    "BreakAndInspect", "BreakAtApiAndInspect", "WaitForBreak", "DebugStepIn", "DebugStepOut",
+    "DebugStepOver", "GetCallStack", "ReadCallArguments", "ReadStringSmart", "MemoryRead",
+    "read_memory", "RegisterGet", "GetRegisterDump", "DisasmGetInstructionRange", "XrefGet",
+    "StringGetAt", "GetBranchDestination",
+    # frida (runtime hooks) and fuzz (crash triage)
+    "trace_sinks", "trace_custom_apis", "triage_crash", "dedup_crashes",
+))
+#: Who examined the code, in the report's and the readiness list's words.
+EXAMINED_BY = {"code_tools": "code-level tools", "model": "the AI model",
+               "analyst": "an analyst's findings", "external_agent": "an external agent",
+               "runtime": "a runtime analyzer"}
+
+
+def _split_tool(name: Any) -> Tuple[str, str]:
+    """(server, bare tool name) of `server__tool`, `mcp__server__tool` or a bare name."""
+    parts = [p for p in str(name or "").split("__") if p]
+    if parts and parts[0].lower() == "mcp":
+        parts = parts[1:]
+    if len(parts) >= 2:
+        return parts[0].lower(), parts[-1]
+    return "", parts[0] if parts else ""
+
+
+def code_tool(name: Any, server: str = "") -> bool:
+    """Whether the tool named `name` examines code (`CODE_TOOLS`). A tool of a server that only
+    echoes ReTrace's own records (`evidence.ECHO_SERVERS`: `retrace`, `findings`) never does."""
+    from . import evidence as _ev
+    srv, bare = _split_tool(name)
+    srv = (server or srv).lower()
+    return srv not in _ev.ECHO_SERVERS and bare.lower() in CODE_TOOLS
+
+
+def _failed_text(server: str, text: Any) -> bool:
+    """A failure a bridge reported as plain text ("Request failed: ..."), `is_error` unset."""
+    from . import evidence as _ev
+    t = str(text or "")
+    return bool(server) and _ev.is_transport_failure(t) and _ev.is_failed_reply(server, t)
+
+
+def _ran(entry: Any) -> bool:
+    """A log entry for a call that ran and answered: not refused, not denied, not an error,
+    and not a failure its bridge reported as text (`evidence.is_failed_reply`)."""
+    if not (isinstance(entry, dict) and not entry.get("refused")
+            and entry.get("approved") is not False and not entry.get("is_error")):
+        return False
+    return not _failed_text(_split_tool(entry.get("tool"))[0], entry.get("result_preview"))
+
+
+def _code_calls(session) -> List[Dict[str, Any]]:
+    """The code-level tool calls of the log that ran."""
+    return [e for e in getattr(session, "investigation_log", None) or []
+            if _ran(e) and code_tool(e.get("tool"))]
+
+
+def _code_records(session) -> List[Dict[str, Any]]:
+    """The evidence records of a code-level tool, a failure reported as text excluded."""
+    from . import evidence as _ev
+    out = []
+    for e in getattr(session, "evidence", None) or []:
+        if not isinstance(e, dict):
+            continue
+        srv = _ev.server_of(e)
+        if code_tool(e.get("tool_name"), srv) and not _failed_text(srv, e.get("raw_excerpt")):
+            out.append(e)
+    return out
+
+
+def _agent_turns(session) -> List[Dict[str, Any]]:
+    """The usage rows of the model's own investigation (an agent turn or a team role), not a
+    call made for another purpose (report enrichment)."""
+    return [u for u in getattr(session, "llm_usage", None) or []
+            if isinstance(u, dict) and not u.get("purpose")]
+
+
+def _model_spoke(session) -> bool:
+    return bool(_agent_turns(session)) or any(
+        isinstance(m, dict) and m.get("role") == "assistant"
+        for m in getattr(session, "messages", None) or [])
+
+
+def _examined_by(session, *, first: bool = False) -> List[str]:
+    """Why the code of the target counts as examined (`EXAMINED_BY` keys), from the stored
+    records only: a code-level tool call that ran (the tool log) or a code-level tool record
+    (the evidence store); the model's investigation (a model turn in the transcript or the
+    usage, with a code-level call that ran or a finding the model wrote: a turn that only read
+    the project status or the import list is not one); an analyst's or an external agent's
+    finding; a runtime analyzer's finding. Nothing else: the static pass reads the file's
+    headers and tables, not its code. `first`: stop at the first reason."""
+    from .engine import intake as _intake
+    out: List[str] = []
+    code = bool(_code_calls(session) or _code_records(session))
+    if code:
+        out.append("code_tools")
+        if first:
+            return out
+    found = [f for f in getattr(session, "findings", None) or [] if isinstance(f, dict)]
+    if _model_spoke(session) and (code or any(_is_model(f) for f in found)):
+        out.append("model")
+    if any(f.get("origin") == _intake.ORIGIN_HUMAN for f in found):
+        out.append("analyst")
+    if any(str(f.get("produced_by_tool") or "").startswith("external:") for f in found):
+        out.append("external_agent")
+    if any(f.get("origin") == _intake.ORIGIN_DYNAMIC for f in found):
+        out.append("runtime")
+    return out[:1] if first else out
+
+
+def not_assessed(session) -> bool:
+    """True when a target is set and nothing examined its code (`_examined_by`): the static
+    pass alone read its headers, imports and strings. The risk then reads NOT_ASSESSED, not
+    NONE, in the report, the dashboard and the exports, and readiness blocks delivery."""
+    return bool(getattr(session, "target_path", None)) and not _examined_by(session, first=True)
+
+
+def _sink_names(session) -> List[str]:
+    """The dangerous sinks of the attack surface (`session.attack_surface["sinks"]`, from the
+    import table), sorted, once each."""
+    surf = getattr(session, "attack_surface", None) or {}
+    sinks = surf.get("sinks") if isinstance(surf, dict) else None
+    names = set()
+    for apis in (sinks.values() if isinstance(sinks, dict) else ()):
+        for a in apis if isinstance(apis, (list, tuple)) else ():
+            if isinstance(a, str) and a.strip():
+                names.add(a.strip())
+    return sorted(names, key=str.lower)
+
+
+#: At most this much of one record's text is searched for sink names.
+_TRACE_TEXT_MAX = 4000
+
+
+def _traced_sinks(session, sinks: List[str]) -> set:
+    """The sinks the code was examined at: named, as an identifier (exact case), by the
+    arguments or the output preview of a code-level call that ran, by the summary, location or
+    stored output (`raw_excerpt`) of a code-level tool record, or by the location of a finding
+    not written by the static analyzers. A finding's prose (title, description, evidence)
+    counts only a sink in code shape: called (`free(`), quoted in a code span, or after code
+    punctuation (`->free`, `::free`, `kernel32!CreateFileW`): "use after free" or "gets control
+    of the system" in a sentence names no sink. A Win32 `A`/`W` sink also matches its stem
+    (`CreateProcessW`, `CreateProcess`). One pass of one pattern per text."""
+    if not sinks:
+        return set()
+    from .engine import intake as _intake
+    stems: Dict[str, set] = {}
+    for s in sinks:
+        stems.setdefault(s, set()).add(s)
+        if len(s) > 2 and s[-1] in "AW" and s[-2].islower():
+            stems.setdefault(s[:-1], set()).add(s)
+    alt = "(" + "|".join(_re.escape(k) for k in sorted(stems, key=len, reverse=True)) + ")"
+    code_rx = _re.compile(r"(?<![A-Za-z0-9])" + alt + r"(?![A-Za-z0-9_])")
+    prose_rx = _re.compile(r"(?<=[`.>:&*!])" + alt + r"(?![A-Za-z0-9_])"
+                           r"|(?<![A-Za-z0-9])" + alt + r"(?=\s*\(|[`@])")
+    code: List[str] = []
+    prose: List[str] = []
+    for e in _code_calls(session):
+        code.append(json.dumps(e.get("args"), default=str)[:_TRACE_TEXT_MAX])
+        code.append(str(e.get("result_preview") or "")[:_TRACE_TEXT_MAX])
+    for e in _code_records(session):
+        code.append(str(e.get("summary") or "")[:_TRACE_TEXT_MAX])
+        code.append(json.dumps(e.get("location"), default=str)[:_TRACE_TEXT_MAX])
+        code.append(str(e.get("raw_excerpt") or "")[:_TRACE_TEXT_MAX])
+    for f in getattr(session, "findings", None) or []:
+        if isinstance(f, dict) and f.get("origin") not in (_intake.ORIGIN_STATIC,
+                                                           _intake.ORIGIN_HEURISTIC):
+            code.append(str(f.get("location") or "")[:_TRACE_TEXT_MAX])
+            for key in ("title", "description", "evidence"):
+                prose.append(str(f.get(key) or "")[:_TRACE_TEXT_MAX])
+    out: set = set()
+    for rx, texts in ((code_rx, code), (prose_rx, prose)):
+        for t in texts:
+            for m in rx.finditer(t):
+                out |= stems.get(next(g for g in m.groups() if g), set())
+            if len(out) == len(sinks):
+                return out
+    return out
+
+
+def examination(session) -> Dict[str, Any]:
+    """What this assessment examined, from the stored records (deterministic, no model):
+
+      not_assessed   a target is set and nothing examined its code (`not_assessed`)
+      by             why the code counts as examined (`EXAMINED_BY` keys), in that order
+      static         "completed" | "stopped" | "not run": the static pass
+      code_tools     [(tool, calls)], most called first: code-level calls that ran, and the
+                     code-level tool records of the evidence store for a tool the log does not
+                     name (a harness's posting)
+      other_calls    tool calls that ran and are not code-level (listings, ReTrace's own tools)
+      model          [(provider, model, calls)]: the model's investigation calls (`_agent_turns`)
+      model_text     the transcript or a finding holds the model's text
+      profile        the operating profile in force
+      sinks          the dangerous sinks of the attack surface; `traced` and `untraced` split
+                     them (`_traced_sinks`)
+    """
+    from . import config
+    from . import model_gateway as _mg
+    log = [e for e in getattr(session, "investigation_log", None) or [] if _ran(e)]
+    code: Counter = Counter(str(e.get("tool")) for e in _code_calls(session))
+    logged = set(code)
+    for e in _code_records(session):
+        if str(e.get("tool_name")) not in logged:
+            code[str(e.get("tool_name"))] += 1
+    turns: Counter = Counter((str(u.get("provider") or "unknown"), str(u.get("model") or "unknown"))
+                             for u in _agent_turns(session))
+    sinks = _sink_names(session)
+    traced = _traced_sinks(session, sinks)
+    if getattr(session, "static_stopped", None):
+        static = "stopped"
+    elif getattr(session, "static_done", False):
+        static = "completed"
+    else:
+        static = "not run"
+    return {
+        "not_assessed": not_assessed(session),
+        "by": _examined_by(session),
+        "static": static,
+        "code_tools": sorted(code.items(), key=lambda kv: (-kv[1], kv[0])),
+        "other_calls": sum(1 for e in log if not code_tool(e.get("tool"))),
+        "model": [(p, m, n) for (p, m), n in sorted(turns.items())],
+        "model_text": _model_spoke(session) or any(
+            isinstance(f, dict) and _is_model(f) for f in getattr(session, "findings", None) or []),
+        "profile": _mg.active_profile(config).value,
+        "sinks": sinks,
+        "traced": [s for s in sinks if s in traced],
+        "untraced": [s for s in sinks if s not in traced],
+    }
+
+
+def examination_data(session) -> Dict[str, Any]:
+    """`examination` as JSON data (the dashboard and the findings bundle): the tool and model
+    rows as objects."""
+    exam = examination(session)
+    exam["code_tools"] = [{"tool": t, "calls": n} for t, n in exam["code_tools"]]
+    exam["model"] = [{"provider": p, "model": m, "calls": n} for p, m, n in exam["model"]]
+    return exam
 
 
 # ---------------------------------------------------------------- CVSS (rendering side)
@@ -1246,10 +1522,17 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str],
     the unsupported-claim filter and is marked as the model's.
     """
     risk_word = {"CRITICAL": "very high", "HIGH": "high", "MEDIUM": "medium",
-                 "LOW": "low", "INFO": "negligible", "NONE": "not established"}
+                 "LOW": "low", "INFO": "negligible", "NONE": "not established",
+                 NOT_ASSESSED: "not assessed"}
     confirmed, open_leads = rv["confirmed"], rv["unconfirmed"]
     limits = rv.get("coverage_limits") or []
     if not confirmed and not open_leads:
+        if rv.get("not_assessed"):
+            # Only the headers and tables were read: never the clean-result sentence.
+            return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed, but this is "
+                    "not a clean result: no code of this program was examined. Only its headers, "
+                    "import table and strings were read, so nothing can be said yet about "
+                    "whether it is vulnerable."]
         if limits:
             # Never the clean-result sentence while the analysis could not see the program.
             return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed and no lead is "
@@ -1295,6 +1578,9 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str],
         out.append(f"{_plural(len(open_leads), 'possible issue still needs', 'possible issues still need')} "
                    "to be checked before anyone can say whether "
                    f"{'it is' if len(open_leads) == 1 else 'they are'} real.")
+    if rv.get("not_assessed"):
+        out.append("No code of this program was examined, so what follows is not a complete "
+                   "picture: only its headers, import table and strings were read.")
     if limits:
         out.append("Static coverage of this program was limited, so what follows may not be "
                    "complete. " + _limit_sentence(limits[0]))
@@ -1309,9 +1595,13 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str],
 def _risk_sentence(rv: Dict[str, Any]) -> List[str]:
     """Confirmed risk first; the risk if the open leads were confirmed beside it, labelled."""
     c = rv["counts"]
-    conf, pot = rv["risk"]["confirmed"], rv["risk"]["potential"]
-    basis = (f"based only on the {_plural(c['confirmed'], 'confirmed vulnerability', 'confirmed vulnerabilities')}"
-             if c["confirmed"] else "no vulnerability has been confirmed")
+    conf, pot = risk_label(rv["risk"]["confirmed"]), risk_label(rv["risk"]["potential"])
+    if rv["risk"]["confirmed"] == NOT_ASSESSED:
+        basis = ("no code of this program was examined, so no vulnerability could be confirmed "
+                 "or ruled out (see \"What was examined\")")
+    else:
+        basis = (f"based only on the {_plural(c['confirmed'], 'confirmed vulnerability', 'confirmed vulnerabilities')}"
+                 if c["confirmed"] else "no vulnerability has been confirmed")
     L = [f"> **{T['risk_conf']}: {conf}** — {basis}."]
     if c["unconfirmed"]:
         L += [">", f"> {T['risk_pot']}: **{pot}** — a separate, hypothetical value: it assumes "
@@ -1320,22 +1610,43 @@ def _risk_sentence(rv: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
-def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
-    """Who decided the statuses, and where the deterministic engine disagreed (ADR 0006/0007)."""
+def authority_in_force(rv: Dict[str, Any]) -> str:
+    """The authority that decided the statuses this report prints: "llm" only when the
+    setting gives the model authority AND a finding of the view is the model's (the model
+    decides only the status of the findings it wrote); else "deterministic", whatever the
+    setting, since every status is then the engine's verdict."""
+    if rv.get("authority") == "llm" and any(_is_model(f) for f in rv.get("findings") or []):
+        return "llm"
+    return "deterministic"
+
+
+def _authority_sentences(rv: Dict[str, Any],
+                         exam: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Who decided the statuses, and where the deterministic engine disagreed (ADR 0006/0007).
+    The authority in force (`authority_in_force`), not only the setting: a run in which no
+    model wrote a finding was not decided by the model."""
     c = rv["counts"]
     dis = {id(f) for f in rv["disagreements"]}
     disagree_conf = [f for f in rv["confirmed"] if id(f) in dis]
     # Unconfirmed leads only: 7D has no engine-review line to point to (W1-4 review C7).
     disagree_other = [f for f in rv["unconfirmed"] if id(f) in dis]
+    llm = authority_in_force(rv) == "llm"
     L: List[str] = []
-    if rv["authority"] == "llm":
+    if llm:
         L.append("**Status authority: the AI model (LLM-first).** The model decides the status "
                  "of the findings it wrote; the deterministic engine reviews each one against "
                  "the evidence ReTrace holds, and its verdict is printed beside the finding.")
+    elif rv["authority"] == "llm":
+        why = ("the operating profile (offline_deterministic) calls no model"
+               if (exam or {}).get("profile") == "offline_deterministic"
+               else "no finding in this report was written by the AI model")
+        L.append("**Status authority: the deterministic engine.** The settings give the AI "
+                 f"model authority over the findings it writes, but {why}, so every status in "
+                 "this report is the engine's verdict on the evidence ReTrace holds.")
     else:
         L.append("**Status authority: the deterministic engine.** Every status in this report is "
                  "the engine's verdict on the evidence ReTrace holds.")
-    if c["confirmed"] and rv["authority"] == "llm":
+    if c["confirmed"] and llm:
         L.append(f"Of the {_plural(c['confirmed'], 'confirmed finding', 'confirmed findings')}, "
                  f"**{len(disagree_conf)}** "
                  f"{'was' if len(disagree_conf) == 1 else 'were'} confirmed by the AI model and "
@@ -1355,6 +1666,74 @@ def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
                  "verdict of a finding it does not own, and applying it needs an analyst's "
                  "review (see \"Model dispute\").")
     return [" ".join(L), ""]
+
+
+#: At most this many code-level tools, and untraced sinks, are named in "What was examined".
+EXAMINED_TOOLS_MAX = 8
+EXAMINED_SINKS_MAX = 25
+_STATIC_TEXT = {
+    "completed": "completed (headers, sections, import table, strings, mitigations)",
+    "stopped": "did not complete (see the coverage limits)",
+    "not run": "not run",
+}
+
+
+def _names(values: List[str], cap: int) -> str:
+    """Identifiers as code spans (`_ident`: a name from the target cannot leave its span),
+    at most `cap` of them, then how many more."""
+    shown = [_code(_ident(v, 60)) for v in values[:cap]]
+    shown = [v for v in shown if v]
+    more = len(values) - cap
+    return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+
+def _model_line(exam: Dict[str, Any]) -> str:
+    """The model the investigation used, as the records show it: no model, no model name."""
+    if exam["model"]:
+        return "; ".join(f"{_code(_ident(p, 40))} / {_code(_ident(m, 80))}: "
+                         f"{_plural(n, 'call', 'calls')}" for p, m, n in exam["model"])
+    if exam["model_text"]:
+        return ("no model call is recorded, although AI-model text is present; which model "
+                "wrote it is not recorded")
+    if exam["profile"] == "offline_deterministic":
+        return "none: the operating profile (offline_deterministic) calls no model"
+    return "none: no model call is recorded for this project"
+
+
+def _examined_section(exam: Dict[str, Any]) -> List[str]:
+    """What the assessment examined: the static pass, the code-level tools that ran, the
+    model, and the dangerous sinks of the attack surface traced and not traced. Counted from
+    the stored records (`examination`); tool and sink names as code spans."""
+    L = ["### What was examined", ""]
+    if exam["not_assessed"]:
+        L += ["**No code of this program was examined.** No code-level tool (decompiler, "
+              "cross-references, debugger, reachability, data flow) ran and no AI model "
+              "investigated it: only the automatic static pass read the file. The risk is "
+              f"therefore **{risk_label(NOT_ASSESSED)}**, not a clean result.", ""]
+    tools = exam["code_tools"]
+    code = (", ".join(f"{_code(_ident(t)) or '?'} ({_plural(n, 'call', 'calls')})"
+                      for t, n in tools[:EXAMINED_TOOLS_MAX])
+            + (f" and {len(tools) - EXAMINED_TOOLS_MAX} more" if len(tools) > EXAMINED_TOOLS_MAX
+               else "")) if tools else "none"
+    L += [f"- Static pass on the file: {_STATIC_TEXT.get(exam['static'], exam['static'])}.",
+          f"- Code-level tools run: {code}.",
+          f"- Other tool calls: {exam['other_calls']} (listings, inventories and ReTrace's own "
+          "tools).",
+          f"- AI model: {_model_line(exam)}."]
+    by = [EXAMINED_BY[k] for k in exam["by"] if k in EXAMINED_BY]
+    if by:
+        L.append(f"- Code examined by: {', '.join(by)}.")
+    sinks, traced, untraced = exam["sinks"], exam["traced"], exam["untraced"]
+    if sinks:
+        L.append(f"- Dangerous sinks traced: **{len(traced)} of {len(sinks)}** (a sink counts "
+                 "as traced when a code-level tool call or its output, or a finding not written "
+                 "by the static analyzers, names it; the sinks come from the import table).")
+        if untraced:
+            L.append(f"- Dangerous sinks not traced: {_names(untraced, EXAMINED_SINKS_MAX)}. "
+                     "Whether untrusted input reaches them was not examined.")
+    else:
+        L.append("- Dangerous sinks: none recorded in the attack surface.")
+    return L + [""]
 
 
 def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any],
@@ -1384,7 +1763,8 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any],
     scope = scope_summary(cov if cov is not None else analysis_coverage(session))
     if scope:
         L += [f"**Scope limits.** {scope} Appendix C lists each limit.", ""]
-    L += _authority_sentences(rv)
+    exam = examination(session)
+    L += _authority_sentences(rv, exam)
     L += [f"The table counts confirmed vulnerabilities and unconfirmed leads by severity; a lead "
           f"is listed at the severity claimed for it, which is not demonstrated.", "",
           f"| {T['sev']} | {T['nvuln']} | {T['confirmed_col']} | {T['tovalidate_col']} |",
@@ -1396,6 +1776,7 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any],
     L += [f"| **{T['total']}** | **{c['confirmed'] + c['unconfirmed']}** | **{c['confirmed']}** "
           f"| **{c['unconfirmed']}** |", ""]
     L += _plain_exec_summary(rv, _missing_mitigations(rv), bool(scope)) + [""]
+    L += _examined_section(exam)
     return L
 
 
@@ -1448,17 +1829,33 @@ def _analysis_config_fingerprint() -> Dict[str, Any]:
     import hashlib
 
     from . import config
-
+    from . import model_gateway as _mg
+    profile = _mg.active_profile(config).value
+    provider = str(getattr(config, "LLM_PROVIDER", "") or "")
+    # No model in force (no provider, or a profile that calls none): no model name either. The
+    # configured default name ("claude-sonnet-4-5" with provider "none") was never called.
+    in_force = provider.lower() not in ("", "none") and profile != "offline_deterministic"
     relevant = {
         "safety_mode": getattr(config, "SAFETY_MODE", ""),
         "allow_outside_workspace": getattr(config, "ALLOW_OUTSIDE_WORKSPACE", None),
         "report_use_llm_enrichment": getattr(config, "REPORT_USE_LLM_ENRICHMENT", None),
-        "llm_provider": getattr(config, "LLM_PROVIDER", ""),
-        "model": config.active_model() if hasattr(config, "active_model") else "",
+        "operating_profile": profile,
+        "llm_provider": provider if in_force else "none",
+        "model": (config.active_model() if hasattr(config, "active_model") else "")
+        if in_force else "",
     }
     blob = json.dumps(relevant, sort_keys=True, default=str)
     relevant["fingerprint"] = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
     return relevant
+
+
+def _provider_cell(cfg: Dict[str, Any]) -> str:
+    """The model in force when the report was generated, or why there is none."""
+    if cfg.get("model"):
+        return f"{cfg['llm_provider']} / {cfg['model']}"
+    if cfg.get("operating_profile") == "offline_deterministic":
+        return "none: the operating profile (offline_deterministic) calls no model"
+    return "none: no model provider is configured"
 
 
 def _reproducibility_section(session: Session) -> List[str]:
@@ -1474,8 +1871,10 @@ def _reproducibility_section(session: Session) -> List[str]:
         L.append(_row("Artifact SHA-256", f"`{_ident(data['artifact_sha256'], 128)}`"))
     cfg = data["analysis_config"]
     L += [f"| Analysis configuration | `{cfg['fingerprint']}` |",
-          _row("LLM provider / model", f"{cfg['llm_provider'] or 'none'} / {cfg['model'] or '—'}"),
-          f"| LLM narrative enrichment | {'on' if cfg['report_use_llm_enrichment'] else 'off'} |",
+          _row("LLM provider / model", _provider_cell(cfg)),
+          _row("LLM narrative enrichment",
+               "off: no model in force" if not cfg["model"]
+               else ("on" if cfg["report_use_llm_enrichment"] else "off")),
           f"| Generated | {data['generated_at']} |", ""]
     if data["tools"]:
         # Tool names reach this table from finding records (a bridge writer names its own).
@@ -2329,12 +2728,16 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
 
 def _conclusions(app_name: str, rv: Dict[str, Any]) -> List[str]:
     c = rv["counts"]
-    conf, pot = rv["risk"]["confirmed"], rv["risk"]["potential"]
+    conf, pot = risk_label(rv["risk"]["confirmed"]), risk_label(rv["risk"]["potential"])
     if c["confirmed"]:
         found = (f"{_plural(c['confirmed'], 'vulnerability was', 'vulnerabilities were')} "
                  "confirmed with evidence. It is recommended to address them following the "
                  "priority order in the assessment sheet (6.3) and to repeat the analysis after "
                  "the fixes.")
+    elif rv.get("not_assessed"):
+        found = ("No code of the program was examined during the activity (see \"What was "
+                 "examined\"), so the absence of a confirmed vulnerability is not a clean "
+                 "result.")
     else:
         found = "No vulnerability was confirmed with evidence during the activity."
     body = [f"The confirmed risk-exposure profile of **{app_name}** is **{conf}**. {found}", ""]
