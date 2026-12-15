@@ -7,14 +7,16 @@ every account on the machine. Everything ReTrace creates there is now owner-only
 files 0600, whatever the umask.
 
 Existing installs: `tighten_state` runs once at start and narrows what an older version left
-group- or world-accessible, for ReTrace's own entries of STATE_ROOT only (`OWNED_NAMES`), files
-owned by this account, links never followed. A folder that is the source checkout itself is not
-narrowed (it is the analyst's code, not ReTrace's state).
+group- or world-accessible: only in a folder that is evidently ReTrace's (its marker or a
+`reforge.db`, never the home folder), only ReTrace's own entries of it (`OWNED_NAMES`), only
+entries owned by this account, through descriptors, links never followed. A folder that is the
+source checkout itself is not narrowed (it is the analyst's code, not ReTrace's state).
 
 POSIX mode bits only. On Windows every function here does nothing: a per-user folder under
 %LOCALAPPDATA% is already private by its ACL, and mode bits are not how Windows decides.
 
-Imports nothing from ReTrace: `config` uses it while it is being imported.
+Imports nothing from ReTrace at module level (`state_root`, stdlib-only, and `mcp_host` are
+imported inside functions): `config` uses it while it is being imported.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import logging
 import os
 import stat
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List
 
 log = logging.getLogger("reforge.state")
 
@@ -130,23 +132,92 @@ def open_private_append(path):
     return os.fdopen(fd, "a", encoding="utf-8")
 
 
-def _owned_entries(state_root: Path) -> Iterable[Path]:
+def write_marker(state_root) -> None:
+    """Mark `state_root` as a folder ReTrace created (`state_root.MARKER`, 0600). Never raises."""
+    from .state_root import MARKER
+
     try:
-        names = os.listdir(state_root)
+        path = Path(state_root) / MARKER
+        if not os.path.lexists(path):
+            write_private_text(path, "This folder holds ReTrace's state. Do not delete it unless "
+                                     "you mean to delete every ReTrace project.\n")
     except OSError:
-        return []
-    return [state_root / n for n in sorted(names)
-            if n in OWNED_NAMES or any(n.startswith(p) for p in OWNED_PREFIXES)]
+        pass
 
 
-def tighten_state(state_root, *, code_root=None) -> Dict[str, int]:
+def is_retrace_state(state_root) -> bool:
+    """`state_root` is evidently ReTrace's: it carries the marker ReTrace writes in a folder it
+    created, or a project database. Only such a folder is narrowed (`tighten_state`): a
+    REFORGE_STATE_DIR pointed at a folder that also holds the analyst's own `projects/` or
+    `cache/` must not have those changed. The home folder (or a folder above it) never is."""
+    from .state_root import MARKER
+
+    root = Path(state_root)
+    try:
+        home = Path.home().resolve()
+        resolved = root.resolve()
+        if resolved == home or resolved in home.parents:
+            return False
+    except (OSError, RuntimeError):
+        return False
+    return any(os.path.lexists(root / n) for n in (MARKER, "reforge.db"))
+
+
+_OPEN_NOFOLLOW = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                  | getattr(os, "O_CLOEXEC", 0))
+
+
+def _narrow_fd(fd: int, me: int, changed: Dict[str, int]) -> None:
+    """Narrow the open file or folder `fd` (owned by `me`) through the descriptor: a link
+    swapped in after it was opened changes nothing."""
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return
+    if st.st_uid != me:
+        return
+    mode = stat.S_IMODE(st.st_mode)
+    try:
+        if stat.S_ISDIR(st.st_mode):
+            if mode != DIR_MODE:
+                os.fchmod(fd, DIR_MODE)
+                changed["dirs"] += 1
+        elif stat.S_ISREG(st.st_mode) and mode & 0o077:
+            os.fchmod(fd, mode & 0o700 | FILE_MODE)
+            changed["files"] += 1
+    except OSError:
+        pass
+
+
+def _narrow_at(dir_fd: int, name: str, me: int, changed: Dict[str, int]) -> None:
+    """Open `name` in `dir_fd` WITHOUT following a link (O_NOFOLLOW: a link fails to open) and
+    narrow it through the descriptor."""
+    try:
+        fd = os.open(name, _OPEN_NOFOLLOW, dir_fd=dir_fd)
+    except OSError:
+        return                                  # a link, a socket, gone, or unreadable
+    try:
+        _narrow_fd(fd, me, changed)
+    finally:
+        os.close(fd)
+
+
+def tighten_state(state_root, *, code_root=None, workspace_default: bool = False
+                  ) -> Dict[str, int]:
     """Narrow ReTrace's own entries of `state_root` to owner-only: folders 0700, files 0600
-    (a file's owner execute bit is kept). Only entries owned by this account; links are neither
-    followed nor changed. `state_root` itself is narrowed to 0700 unless it is `code_root` (the
-    source checkout doubles as the state folder there). Logs once, at WARNING, when anything was
-    changed. Returns {"dirs": n, "files": n}."""
+    (a file's owner execute bit is kept). Returns {"dirs": n, "files": n}.
+
+    * Only a folder that is evidently ReTrace's (`is_retrace_state`), and in it only ReTrace's
+      own entries (`OWNED_NAMES`, `reforge.db*`), owned by this account.
+    * Links are never followed: the walk is `os.fwalk(follow_symlinks=False)` (each folder
+      opened relative to its parent's descriptor and checked to be the folder it listed), and
+      every entry is opened with O_NOFOLLOW and changed with `fchmod` on that descriptor.
+    * `state_root` itself is narrowed to 0700 unless it is `code_root` (the source checkout
+      doubles as the state folder there); with `workspace_default` (the workspace is the default
+      `STATE_ROOT/workspace`) the workspace folder too, never what is in it.
+    Logs once, at WARNING, when anything was changed. At most `MAX_ENTRIES` entries per start."""
     changed = {"dirs": 0, "files": 0}
-    if not _posix():
+    if not _posix() or not hasattr(os, "fwalk") or not is_retrace_state(state_root):
         return changed
     root = Path(state_root)
     me = os.getuid()
@@ -154,43 +225,45 @@ def tighten_state(state_root, *, code_root=None) -> Dict[str, int]:
         same_as_code = code_root is not None and os.path.samefile(root, code_root)
     except OSError:
         same_as_code = False
-    if not same_as_code:
+    try:
+        root_fd = os.open(str(root), _OPEN_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return changed
+    try:
+        if not same_as_code:
+            _narrow_fd(root_fd, me, changed)
         try:
-            if os.lstat(root).st_uid == me and chmod_quiet(root, DIR_MODE):
-                changed["dirs"] += 1
+            names = sorted(os.listdir(root_fd))
         except OSError:
-            pass
-    seen = 0
-
-    def _one(path: Path) -> Optional[os.stat_result]:
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return None
-        if st.st_uid != me or stat.S_ISLNK(st.st_mode):
-            return None
-        mode = stat.S_IMODE(st.st_mode)
-        if stat.S_ISDIR(st.st_mode):
-            if mode != DIR_MODE and chmod_quiet(path, DIR_MODE):
-                changed["dirs"] += 1
-        elif stat.S_ISREG(st.st_mode) and mode & 0o077:
-            if chmod_quiet(path, mode & 0o700 | FILE_MODE):
-                changed["files"] += 1
-        return st
-
-    for entry in _owned_entries(root):
-        st = _one(entry)
-        seen += 1
-        if st is None or not stat.S_ISDIR(st.st_mode):
-            continue
-        for current, dirs, files in os.walk(entry, followlinks=False):
-            for name in dirs + files:
+            names = []
+        seen = 0
+        for name in names:
+            if name == "workspace" and workspace_default:
+                _narrow_at(root_fd, name, me, changed)          # the folder, not the samples
+                continue
+            if not (name in OWNED_NAMES or any(name.startswith(p) for p in OWNED_PREFIXES)):
+                continue
+            try:
+                st = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                _narrow_at(root_fd, name, me, changed)
                 seen += 1
+                continue
+            for _top, _dirs, files, dfd in os.fwalk(name, dir_fd=root_fd,
+                                                    follow_symlinks=False):
+                _narrow_fd(dfd, me, changed)
+                seen += 1
+                for fname in files:
+                    _narrow_at(dfd, fname, me, changed)
+                    seen += 1
                 if seen > MAX_ENTRIES:
                     break
-                _one(Path(current) / name)
             if seen > MAX_ENTRIES:
                 break
+    finally:
+        os.close(root_fd)
     if changed["dirs"] or changed["files"]:
         log.warning("State directory %s: narrowed %d folder(s) to 0700 and %d file(s) to 0600 "
                     "that an earlier version left readable by other accounts.",
@@ -198,29 +271,81 @@ def tighten_state(state_root, *, code_root=None) -> Dict[str, int]:
     return changed
 
 
-def code_dir_problems(code_dirs: Iterable) -> List[str]:
-    """Why another account could change ReTrace's code: one line per code folder (`reforge/`,
-    `servers/`) that is, or sits under, a folder another account may write. [] when none.
+#: Code entries checked at most per start (`code_dir_problems`).
+MAX_CODE_ENTRIES = 20_000
 
-    The rule is the MCP interpreter check's (`mcp_host._shared_folder`): world-writable, or
-    group-writable by a group that is neither privileged nor a private group of the folder's
-    owner, with the sticky-bit allowance above the first two levels. Whoever can write there can
-    replace the code ReTrace runs with the analyst's rights. POSIX mode bits only."""
-    if not _posix():
-        return []
+
+def _protected_by_ancestor(directory: Path, me: int) -> str:
+    """The closest folder above `directory` that keeps every other account out (owned by this
+    account or root, no group or other search permission) and that nobody else can rename or
+    replace (`mcp_host._shared_folder` finds no folder above it others may write); "" if none.
+    Under such a folder (a 0700 ~/Downloads), what is inside cannot be reached by anyone else."""
     from .mcp_host import _shared_folder
 
+    for ancestor in directory.parents:
+        try:
+            st = os.stat(ancestor)
+        except OSError:
+            return ""
+        if st.st_uid in (me, 0) and not st.st_mode & 0o011:
+            return "" if _shared_folder(str(ancestor / "_")) else str(ancestor)
+    return ""
+
+
+def code_dir_problems(code_dirs: Iterable) -> List[str]:
+    """Why another account could change ReTrace's code: one line per code folder (`reforge/`,
+    `servers/`) in which, or above which, something is writable by others. [] when none.
+
+    * The whole tree is walked (bounded by `MAX_CODE_ENTRIES`, links not followed): every
+      folder and file is checked with the MCP interpreter rule (`mcp_host._others_write`:
+      world-writable, or group-writable by a group that is neither privileged nor a private
+      group of the entry's owner).
+    * The folders above the code are checked with `mcp_host._shared_folder` (the same rule,
+      with the sticky-bit allowance above the first two levels).
+    * Nothing is reported when a folder above the code keeps every other account out
+      (`_protected_by_ancestor`): nobody else can reach the writable entry.
+    Whoever can write there can replace the code ReTrace runs with the analyst's rights. POSIX
+    mode bits only."""
+    if not _posix():
+        return []
+    from .mcp_host import _others_write, _shared_folder
+
+    me = os.getuid()
     problems = []
     for directory in code_dirs:
         directory = Path(directory)
         if not directory.is_dir():
             continue
-        # `_shared_folder` starts at the folder holding the path it is given.
+        found: List[str] = []
         where = _shared_folder(str(directory / "__init__.py"), owner_uid=_owner(directory))
         if where:
-            problems.append(f"{directory} can be changed by another account: {where} is "
-                            f"writable by others. Fix: `chmod -R go-w {directory}` (and the "
-                            f"folder named, if it is a parent).")
+            found.append(where)
+        seen = 0
+        for current, _dirs, files in os.walk(directory, followlinks=False):
+            # A linked folder is listed in `_dirs` but never walked into (followlinks=False).
+            for path in [Path(current)] + [Path(current) / f for f in files]:
+                seen += 1
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                who = _others_write(st, st.st_uid)
+                if who and len(found) < 5:
+                    found.append(f"{path} ({who})")
+            if seen > MAX_CODE_ENTRIES:
+                break
+        if not found:
+            continue
+        guard = _protected_by_ancestor(directory, me)
+        if guard:
+            log.info("%s has entries others could write (%s), but %s keeps every other account "
+                     "out of it.", directory, found[0], guard)
+            continue
+        problems.append(f"{directory} can be changed by another account: "
+                        f"{', '.join(found)} writable by others. Fix: `chmod -R go-w "
+                        f"{directory}` (and `chmod go-w` on a folder above it, if one is named).")
     return problems
 
 

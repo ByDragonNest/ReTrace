@@ -344,8 +344,10 @@ class Settings(BaseModel):
                     "allowed without listing them: 127.0.0.1, [::1] and localhost (with the "
                     "served port, or none), the configured `host` unless it is 0.0.0.0 or ::, "
                     "the address a connection was accepted on, and the hosts of "
-                    "`cors_allow_origins`. Loopback trust (`auth_trust_localhost`) never applies "
-                    "to a name listed here.")
+                    "`cors_allow_origins`. List a loopback name on another port here too (an SSH "
+                    "or Docker forward: `localhost:9000`). Loopback trust "
+                    "(`auth_trust_localhost`) applies only to a loopback Host (127.0.0.1, [::1], "
+                    "localhost), never to any other name listed here.")
     rate_limit_per_minute: int = Field(
         600, ge=0,
         description="Per-client API requests per minute; 0 disables it. The SPA is chatty (polling "

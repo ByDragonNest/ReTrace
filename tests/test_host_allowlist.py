@@ -126,3 +126,69 @@ def test_the_testclient_name_is_a_test_seam_only():
                and getattr(node.target, "id", "") == "_TESTCLIENT_HOSTS"]
     assert len(shipped) == 1 and ast.unparse(shipped[0].value) == "frozenset()"
     assert "testserver" not in source.replace("Host `testserver`", "")
+
+
+def test_a_forwarded_loopback_port_can_be_allowed(app_state, monkeypatch):
+    """Review note: an SSH or Docker forward to localhost:9000 was refused even when listed in
+    allowed_hosts, which the 421 text recommends."""
+    from reforge import server
+
+    monkeypatch.setattr(config, "PORT", 8000)
+    assert not server.host_allowed("localhost:9000", ("127.0.0.1", 8000))
+    monkeypatch.setattr(config, "ALLOWED_HOSTS", ["localhost:9000", "[::1]:9000"])
+    assert server.host_allowed("localhost:9000", ("127.0.0.1", 8000))
+    assert server.host_allowed("[::1]:9000", ("::1", 8000))
+    assert not server.host_allowed("localhost:9001", ("127.0.0.1", 8000))
+    with _client(app_state, headers={"Host": "localhost:9000"}) as c:
+        assert c.get("/api/projects").status_code == 200
+
+
+def test_an_ipv4_mapped_accepting_address_is_this_servers_name(monkeypatch):
+    """Review note: on a dual-stack `::` bind an IPv4 connection is accepted on
+    ::ffff:a.b.c.d; its own LAN address must still be accepted as Host."""
+    from reforge import server
+
+    monkeypatch.setattr(config, "PORT", 8000)
+    assert server.host_allowed("192.168.1.10:8000", ("::ffff:192.168.1.10", 8000))
+    assert server.host_allowed("[::ffff:192.168.1.10]:8000", ("192.168.1.10", 8000))
+    assert not server.host_allowed("192.168.1.11:8000", ("::ffff:192.168.1.10", 8000))
+
+
+@pytest.mark.parametrize("headers, allowed", [
+    ([("host", "evil.test:8000"), ("host", "127.0.0.1:8000")], False),   # the first Host counts
+    ([], False),                                                          # no Host at all
+    ([("host", "localhost.:8000")], False),
+    ([("host", "evil.test:8000"), ("x-forwarded-host", "127.0.0.1:8000")], False),
+    ([("host", "[fe80::1%25en0]:8000")], False),
+    ([("host", "127.0.0.1: 8000")], False),
+    ([("host", "LocalHost:8000")], True),
+])
+def test_the_review_bypass_attempts_are_refused(monkeypatch, headers, allowed):
+    """The security review's probes (rev-b20-sec/test_host_poc.py), against the middleware."""
+    import asyncio
+
+    from reforge import server
+
+    monkeypatch.setattr(config, "PORT", 8000)
+    monkeypatch.setattr(server, "_TESTCLIENT_HOSTS", frozenset())
+    sent = []
+
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def run():
+        scope = {"type": "http", "method": "GET", "path": "/api/whoami", "headers":
+                 [(k.encode(), v.encode()) for k, v in headers], "server": ("127.0.0.1", 8000),
+                 "client": ("127.0.0.1", 5555)}
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        await server._HostAllowlist(inner)(scope, receive, send)
+
+    asyncio.run(run())
+    assert sent[0]["status"] == (200 if allowed else 421)

@@ -315,14 +315,31 @@ def _state_and_code_permissions() -> None:
     """At start: narrow ReTrace's state to owner-only (`state_perms.tighten_state`, logged once
     when anything changed), then check that no other account can change the code. A code folder
     another account may write is refused on the team profile (SystemExit) and warned about,
-    loudly, on a workstation: whoever writes there runs code with the analyst's rights."""
-    from . import state_perms
+    loudly, on a workstation: whoever writes there runs code with the analyst's rights.
+
+    Also warns, loudly, when an earlier version left state beside an installed package
+    (`state_root.legacy_state_at`): STATE_ROOT no longer defaults to the code folder outside a
+    source checkout, so those projects are not read. Nothing is moved automatically."""
+    from . import state_perms, state_root
 
     _log = logging.getLogger("reforge")
     try:
-        state_perms.tighten_state(config.STATE_ROOT, code_root=config.ROOT)
+        workspace_default = (Path(config.WORKSPACE_DIR).resolve()
+                             == (Path(config.STATE_ROOT) / "workspace").resolve())
+        state_perms.tighten_state(config.STATE_ROOT, code_root=config.ROOT,
+                                  workspace_default=workspace_default)
     except Exception as exc:  # noqa: BLE001 - never block startup on narrowing modes
         _log.error("could not narrow the state directory's permissions: %s", exc)
+    if not os.environ.get("REFORGE_STATE_DIR") and not state_root.is_source_checkout(config.ROOT):
+        legacy = state_root.legacy_state_at(config.ROOT, config.STATE_ROOT)
+        if legacy:
+            _log.warning(
+                "STATE NOT IN USE: an earlier ReTrace left state beside the installed code in %s "
+                "(%s); this version keeps its state in %s and does not read it. To keep it: stop "
+                "ReTrace, move those entries into %s, then start again (or set "
+                "REFORGE_STATE_DIR=%s to keep using that folder).",
+                config.ROOT, ", ".join(p.name for p in legacy), config.STATE_ROOT,
+                config.STATE_ROOT, config.ROOT)
     problems = state_perms.code_dir_problems(_code_dirs())
     if not problems:
         return
@@ -758,14 +775,18 @@ def _split_host(value) -> tuple | None:
     return (name, port) if 0 < port < 65536 else None
 
 
-def _is_ip_literal(name: str) -> bool:
+def _ip(name) -> object:
+    """`name` as an IP address, an IPv4-mapped IPv6 address as its IPv4 address (a dual-stack
+    `::` bind reports an IPv4 client's connection as `::ffff:a.b.c.d`); None when it is not one."""
     import ipaddress
 
     try:
-        ipaddress.ip_address(name)
-        return True
+        addr = ipaddress.ip_address(str(name or "").strip("[]"))
     except ValueError:
-        return False
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
 
 
 def _origin_host(origin: str) -> tuple | None:
@@ -788,25 +809,29 @@ def host_allowed(host_header: str, server=None) -> bool:
     Allowed: 127.0.0.1, [::1] and localhost with the served or configured port, or none; the
     configured `host` the same way unless it is a wildcard (0.0.0.0, ::); the IP address the
     connection was accepted on (`server`, the ASGI scope's, an IP literal: a page cannot make a
-    browser send another site's IP address as Host); every `allowed_hosts` entry (any port, or
-    the one it names); the host of every `cors_allow_origins` entry (its port, or none for the
-    scheme's default)."""
+    browser send another site's IP address as Host; IPv4-mapped addresses compared as IPv4);
+    every `allowed_hosts` entry (any port, or the one it names; this is also how a loopback name
+    on another port, a forwarded `localhost:9000`, is allowed); the host of every
+    `cors_allow_origins` entry (its port, or none for the scheme's default)."""
     parsed = _split_host(host_header)
     if parsed is None:
         return False
     name, port = parsed
     served_addr, served_port = (tuple(server) + (None, None))[:2] if server else (None, None)
     ports = {None, served_port, getattr(config, "PORT", None)}
-    if name in _LOOPBACK_NAMES:
-        return port in ports
+    # A known name on another port is not refused yet: `allowed_hosts` may list it (an SSH or
+    # Docker forward to localhost:9000).
+    if name in _LOOPBACK_NAMES and port in ports:
+        return True
     if name in _TESTCLIENT_HOSTS:
         return True
     configured = str(getattr(config, "HOST", "") or "").strip().lower().strip("[]")
-    if configured and configured not in ("0.0.0.0", "::") and name == configured:
-        return port in ports
-    if (isinstance(served_addr, str) and _is_ip_literal(name)
-            and name == served_addr.lower().strip("[]")):
-        return port in ports
+    if (configured and configured not in ("0.0.0.0", "::") and name == configured
+            and port in ports):
+        return True
+    accepted = _ip(served_addr) if isinstance(served_addr, str) else None
+    if accepted is not None and _ip(name) == accepted and port in ports:
+        return True
     for entry in getattr(config, "ALLOWED_HOSTS", None) or []:
         allowed = _split_host(entry) or _origin_host(entry)
         if allowed and allowed[0] == name and (allowed[1] is None or allowed[1] == port):

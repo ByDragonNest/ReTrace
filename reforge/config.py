@@ -161,52 +161,34 @@ KNOWLEDGE_DIR_SETTING = "knowledge"
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _is_source_checkout(root: Path) -> bool:
-    """`root` is a source checkout (it holds `pyproject.toml` and the `reforge/` package), not
-    the site-packages folder of an installed wheel."""
-    return (root / "pyproject.toml").is_file() and (root / "reforge" / "__init__.py").is_file()
-
-
-def _user_data_dir() -> Path:
-    """The per-user data folder: ~/Library/Application Support/ReTrace on macOS,
-    %LOCALAPPDATA%\\ReTrace on Windows, $XDG_DATA_HOME/retrace (or ~/.local/share/retrace)
-    elsewhere."""
-    import sys as _sys
-
-    home = Path.home()
-    if _sys.platform == "darwin":
-        return home / "Library" / "Application Support" / "ReTrace"
-    if _sys.platform == "win32":
-        local = _os.environ.get("LOCALAPPDATA")
-        return (Path(local) if local else home / "AppData" / "Local") / "ReTrace"
-    xdg = _os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / ".local" / "share"
-    return base / "retrace"
-
-
-def _default_state_root(env: str | None, root: Path) -> Path:
-    """Where the mutable state lives (see STATE_ROOT)."""
-    if env:
-        return Path(env).resolve()
-    if _is_source_checkout(root):
-        return root
-    return _user_data_dir()
-
-
 # All MUTABLE run-time state (project DB, project/session JSON, jobs, analyzed samples, the
-# settings file, the secrets store and derived caches) lives under STATE_ROOT, chosen in order:
+# settings file, the secrets store and derived caches) lives under STATE_ROOT, chosen by
+# `state_root.default_state_root` (shared with servers/retrace_mcp.py):
 #   1. REFORGE_STATE_DIR, when set (the test suite sets it; so may a service unit);
 #   2. ROOT, when the code runs from a source checkout (`pyproject.toml` and `reforge/` there):
 #      the historical default, so an existing checkout keeps its data where it is;
 #   3. otherwise (an installed wheel, where ROOT is site-packages) the per-user data folder
-#      (`_user_data_dir`).
+#      (`state_root.user_data_dir`).
 # Code is read from ROOT; outside a source checkout nothing is ever written there. Every folder
-# ReTrace creates under STATE_ROOT is 0700 and every state file 0600 (`state_perms`).
+# ReTrace creates under STATE_ROOT is 0700 and every state file 0600 (`state_perms`). State an
+# earlier version left at ROOT is reported at start (`state_root.legacy_state_at`), not moved.
 from . import state_perms as _state_perms  # noqa: E402 - needs only the standard library
+from . import state_root as _state_root  # noqa: E402 - needs only the standard library
+
+_is_source_checkout = _state_root.is_source_checkout
+_user_data_dir = _state_root.user_data_dir
+_default_state_root = _state_root.default_state_root
 
 _state_env = _os.environ.get("REFORGE_STATE_DIR")
 STATE_ROOT = _default_state_root(_state_env, ROOT)
-_state_perms.private_dir(STATE_ROOT, tighten=False)
+if not STATE_ROOT.exists():
+    # Created here: ReTrace's own, so marked (`state_perms.tighten_state` narrows only a marked
+    # folder or one holding a project database).
+    _state_perms.private_dir(STATE_ROOT, tighten=False)
+    _state_perms.write_marker(STATE_ROOT)
+else:
+    _state_perms.private_dir(STATE_ROOT, tighten=False)
+
 
 def _resolve_servers_config() -> Path:
     """Locate the MCP server catalogue, in order of precedence.

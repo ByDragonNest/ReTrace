@@ -118,12 +118,14 @@ HARNESS_HEADER = "X-Retrace-Harness"
 
 def _token_file() -> str:
     """Where the harness token is read from: RETRACE_HARNESS_TOKEN_FILE, else ReTrace's state
-    directory: REFORGE_STATE_DIR, else the folder that contains the `reforge` package next to
-    this server (ReTrace's own default, `config.STATE_ROOT` = `config.ROOT`).
+    directory: REFORGE_STATE_DIR, else ReTrace's own default for the `reforge` package found
+    next to this server (`reforge.state_root.default_state_root`, the rule `config.STATE_ROOT`
+    uses: the source checkout, or the per-user data folder for an installed package).
 
     Found without importing `reforge.config`, which reads ReTrace's settings and secrets store
     (and creates the access token when there is none): finding the harness token must not touch
-    the analyst's credential. Redaction (`_gateway`) does import `reforge`, as before."""
+    the analyst's credential. `reforge.state_root` imports only the standard library.
+    Redaction (`_gateway`) does import `reforge`, as before."""
     env = os.environ.get(TOKEN_FILE_ENV, "").strip()
     if env:
         return os.path.expanduser(env)
@@ -138,7 +140,10 @@ def _token_file() -> str:
 
         root, _tried = ensure_reforge()
         if root:
-            return os.path.join(os.path.realpath(root), HARNESS_TOKEN_FILENAME)
+            from reforge.state_root import default_state_root
+
+            state_dir = default_state_root(None, os.path.realpath(root))
+            return os.path.join(os.path.realpath(str(state_dir)), HARNESS_TOKEN_FILENAME)
     except Exception:  # noqa: BLE001 - a broken locator must not take the server down
         pass
     return ""

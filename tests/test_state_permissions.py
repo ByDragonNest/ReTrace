@@ -147,8 +147,7 @@ def test_write_private_text_and_append_are_0600_whatever_the_umask(tmp_path, loo
 
 
 # --------------------------------------------------------------------------- existing installs
-@posix_only
-def test_existing_state_is_narrowed_once_only_for_retrace_entries(tmp_path, caplog, loose_umask):
+def _loose_state(tmp_path):
     root = tmp_path / "state"
     for d in ("projects", "jobs/workspaces/j1", "sessions", "audit", "workspace/sample"):
         (root / d).mkdir(parents=True)
@@ -162,25 +161,42 @@ def test_existing_state_is_narrowed_once_only_for_retrace_entries(tmp_path, capl
     os.chmod(root / "workspace" / "sample" / "target.exe", 0o755)
     (root / "notes.txt").write_text("the analyst's own")
     os.chmod(root / "notes.txt", 0o644)
+    dirs = ("", "projects", "jobs", "jobs/workspaces", "jobs/workspaces/j1", "sessions", "audit",
+            "workspace", "workspace/sample")
+    for d in dirs:
+        os.chmod(root / d, 0o755)
+    return root, files
+
+
+@posix_only
+def test_existing_state_is_narrowed_once_only_for_retrace_entries(tmp_path, caplog, loose_umask):
+    root, files = _loose_state(tmp_path)
     outside = tmp_path / "outside.txt"
     outside.write_text("not ours")
     os.chmod(outside, 0o644)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.chmod(elsewhere, 0o755)
+    (elsewhere / "f.txt").write_text("x")
+    os.chmod(elsewhere / "f.txt", 0o644)
     (root / "projects" / "link.json").symlink_to(outside)
-    for d in ("", "projects", "jobs", "jobs/workspaces", "jobs/workspaces/j1", "sessions",
-              "audit"):
-        os.chmod(root / d, 0o755)
+    (root / "projects" / "linkdir").symlink_to(elsewhere)          # a folder link: not walked
+    (root / "cache").symlink_to(elsewhere)                          # an owned NAME that is a link
 
     with caplog.at_level(logging.WARNING, logger="reforge.state"):
-        changed = state_perms.tighten_state(root, code_root=tmp_path / "code")
+        changed = state_perms.tighten_state(root, code_root=tmp_path / "code",
+                                            workspace_default=True)
     assert changed["files"] == len(files)
     for f in files:
         assert _mode(root / f) == 0o600, f
     for d in ("", "projects", "jobs", "jobs/workspaces", "jobs/workspaces/j1", "sessions",
-              "audit"):
+              "audit", "workspace"):
         assert _mode(root / d) == 0o700, d
     assert _mode(root / "notes.txt") == 0o644, "not a ReTrace entry"
+    assert _mode(root / "workspace" / "sample") == 0o755, "inside the workspace: untouched"
     assert _mode(root / "workspace" / "sample" / "target.exe") == 0o755, "samples untouched"
     assert _mode(outside) == 0o644, "a link is never followed"
+    assert _mode(elsewhere) == 0o755 and _mode(elsewhere / "f.txt") == 0o644
     assert sum("narrowed" in r.getMessage() for r in caplog.records) == 1
 
     caplog.clear()
@@ -190,9 +206,51 @@ def test_existing_state_is_narrowed_once_only_for_retrace_entries(tmp_path, capl
 
 
 @posix_only
+def test_an_operator_chosen_workspace_is_left_alone(tmp_path, loose_umask):
+    root, _files = _loose_state(tmp_path)
+    state_perms.tighten_state(root, workspace_default=False)
+    assert _mode(root / "workspace") == 0o755
+
+
+@posix_only
+def test_a_folder_that_is_not_evidently_retraces_is_never_narrowed(tmp_path, monkeypatch,
+                                                                   loose_umask):
+    """REFORGE_STATE_DIR pointed at a folder of the analyst's own (no marker, no reforge.db):
+    their `projects/` and `cache/` are not ReTrace's to change. Nor is the home folder, even
+    with a database in it."""
+    root, _files = _loose_state(tmp_path)
+    (root / "reforge.db").unlink()
+    assert not state_perms.is_retrace_state(root)
+    assert state_perms.tighten_state(root) == {"dirs": 0, "files": 0}
+    assert _mode(root / "projects" / "abc.json") == 0o644 and _mode(root / "projects") == 0o755
+
+    state_perms.write_marker(root)                       # a folder ReTrace created
+    assert state_perms.is_retrace_state(root)
+    assert _mode(root / ".retrace-state") == 0o600
+    assert state_perms.tighten_state(root)["files"] > 0
+
+    home, _ = _loose_state(tmp_path / "home")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert not state_perms.is_retrace_state(home), "reforge.db or not, never the home folder"
+    assert not state_perms.is_retrace_state(home.parent)
+    assert _mode(home / "projects") == 0o755
+
+
+@posix_only
+def test_a_fresh_state_folder_is_marked_and_an_existing_one_is_not(tmp_path):
+    for target, marked in ((tmp_path / "new", True), (tmp_path, False)):
+        env = {**os.environ, "REFORGE_STATE_DIR": str(target), "PYTHONPATH": str(ROOT)}
+        out = subprocess.run([sys.executable, "-c", "from reforge import config"], env=env,
+                             cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert (target / ".retrace-state").exists() is marked
+
+
+@posix_only
 def test_a_source_checkout_used_as_the_state_folder_is_not_narrowed(tmp_path, loose_umask):
     root = tmp_path / "checkout"
     (root / "projects").mkdir(parents=True)
+    (root / "reforge.db").write_text("")
     os.chmod(root, 0o755)
     state_perms.tighten_state(root, code_root=root)
     assert _mode(root) == 0o755
@@ -200,8 +258,15 @@ def test_a_source_checkout_used_as_the_state_folder_is_not_narrowed(tmp_path, lo
 
 
 # --------------------------------------------------------------------------- code folders
+@pytest.fixture()
+def unprotected(monkeypatch):
+    """pytest's temporary folders sit under a 0700 folder, which would protect everything in
+    them (`_protected_by_ancestor`); these tests judge the tree itself."""
+    monkeypatch.setattr(state_perms, "_protected_by_ancestor", lambda directory, me: "")
+
+
 @posix_only
-def test_a_code_folder_others_can_write_is_named(tmp_path):
+def test_a_code_folder_others_can_write_is_named(tmp_path, unprotected):
     good = tmp_path / "good" / "reforge"
     bad = tmp_path / "bad" / "reforge"
     for d in (good, bad):
@@ -217,8 +282,44 @@ def test_a_code_folder_others_can_write_is_named(tmp_path):
 
 
 @posix_only
+@pytest.mark.parametrize("what", ["subfolder", "file"])
+def test_a_writable_entry_deep_in_the_tree_is_found(tmp_path, unprotected, what):
+    """Review: a 0755 top folder with `engine/` at 0777, or an `__init__.py` at 0666, passed."""
+    top = tmp_path / "reforge"
+    (top / "engine").mkdir(parents=True)
+    (top / "engine" / "__init__.py").write_text("")
+    os.chmod(tmp_path, 0o755)
+    os.chmod(top, 0o755)
+    os.chmod(top / "engine", 0o755)
+    os.chmod(top / "engine" / "__init__.py", 0o644)
+    assert state_perms.code_dir_problems([top]) == []
+    target = top / "engine" if what == "subfolder" else top / "engine" / "__init__.py"
+    os.chmod(target, 0o777 if what == "subfolder" else 0o666)
+    problems = state_perms.code_dir_problems([top])
+    assert len(problems) == 1 and str(target) in problems[0]
+    os.chmod(target, 0o755)
+
+
+@posix_only
+def test_a_writable_tree_under_a_folder_closed_to_others_is_not_reported(tmp_path):
+    """Under a 0700 folder (an analyst's ~/Downloads) nobody else can reach the tree."""
+    guard = tmp_path / "private"
+    top = guard / "reforge"
+    top.mkdir(parents=True)
+    os.chmod(top, 0o777)
+    os.chmod(guard, 0o700)
+    me = os.getuid()
+    assert state_perms._protected_by_ancestor(top, me) != ""
+    assert state_perms.code_dir_problems([top]) == []
+    os.chmod(guard, 0o755)
+    if state_perms._protected_by_ancestor(top, me) == "":
+        assert len(state_perms.code_dir_problems([top])) == 1
+    os.chmod(top, 0o755)
+
+
+@posix_only
 def test_a_writable_code_folder_refuses_the_team_profile_and_warns_a_workstation(
-        tmp_path, monkeypatch, caplog):
+        tmp_path, monkeypatch, caplog, unprotected):
     from reforge import server
 
     bad = tmp_path / "reforge"
@@ -242,6 +343,54 @@ def test_the_shipped_code_folders_pass():
     from reforge import server
 
     assert state_perms.code_dir_problems(server._code_dirs()) == []
+
+
+# --------------------------------------------------------------------------- legacy state
+def test_state_left_beside_an_installed_package_is_reported_not_moved(tmp_path, monkeypatch,
+                                                                      caplog):
+    from reforge import server, state_root
+
+    site = tmp_path / "site-packages"
+    (site / "reforge").mkdir(parents=True)
+    (site / "projects").mkdir()
+    (site / "reforge.db").write_text("x")
+    (site / ".reforge_secrets.json").write_text("{}")
+    new_state = tmp_path / "user-data"
+    new_state.mkdir()
+    assert [p.name for p in state_root.legacy_state_at(site, new_state)] == [
+        "reforge.db", "projects", ".reforge_secrets.json"]
+    assert state_root.legacy_state_at(site, site) == []
+
+    monkeypatch.delenv("REFORGE_STATE_DIR", raising=False)
+    monkeypatch.setattr(config, "ROOT", site)
+    monkeypatch.setattr(config, "STATE_ROOT", new_state)
+    monkeypatch.setattr(server, "_code_dirs", lambda: [])
+    with caplog.at_level(logging.WARNING, logger="reforge"):
+        server._state_and_code_permissions()
+    lines = [r.getMessage() for r in caplog.records if "STATE NOT IN USE" in r.getMessage()]
+    assert len(lines) == 1 and str(site) in lines[0] and str(new_state) in lines[0]
+    assert "REFORGE_STATE_DIR" in lines[0]
+    assert (site / "reforge.db").exists() and not (new_state / "reforge.db").exists()
+
+
+def test_the_harness_server_shares_the_state_folder_rule(monkeypatch, tmp_path):
+    """servers/retrace_mcp.py finds the harness token where ReTrace keeps it: for an installed
+    package, the per-user data folder, not beside the package."""
+    import importlib.util
+
+    from reforge import state_root
+
+    spec = importlib.util.spec_from_file_location("_rmcp_probe", ROOT / "servers" /
+                                                  "retrace_mcp.py")
+    bridge = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, bridge)
+    spec.loader.exec_module(bridge)
+    monkeypatch.delenv(bridge.TOKEN_FILE_ENV, raising=False)
+    monkeypatch.delenv("REFORGE_STATE_DIR", raising=False)
+    monkeypatch.setattr(state_root, "is_source_checkout", lambda root: False)
+    monkeypatch.setattr(state_root, "user_data_dir", lambda: tmp_path / "ReTrace")
+    assert bridge._token_file() == os.path.join(os.path.realpath(tmp_path / "ReTrace"),
+                                                bridge.HARNESS_TOKEN_FILENAME)
 
 
 # --------------------------------------------------------------------------- the default folder
