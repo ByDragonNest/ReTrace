@@ -299,12 +299,46 @@ def _save_enabled() -> None:
     # if this state directory is used on another platform.
     state = {n: (n in enabled_servers) for n, spec in configured.items()
              if n in enabled_servers or mcp_host_mod.platform_supported(spec)}
-    config.SERVERS_STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    from . import state_perms
+
+    state_perms.write_private_text(config.SERVERS_STATE_FILE, json.dumps(state, indent=2))
+
+
+def _code_dirs() -> list:
+    """The folders holding the code ReTrace runs: the `reforge` package and, when present, the
+    bundled MCP servers (`servers/` beside it in a checkout)."""
+    package = Path(__file__).resolve().parent
+    return [package, package.parent / "servers"]
+
+
+def _state_and_code_permissions() -> None:
+    """At start: narrow ReTrace's state to owner-only (`state_perms.tighten_state`, logged once
+    when anything changed), then check that no other account can change the code. A code folder
+    another account may write is refused on the team profile (SystemExit) and warned about,
+    loudly, on a workstation: whoever writes there runs code with the analyst's rights."""
+    from . import state_perms
+
+    _log = logging.getLogger("reforge")
+    try:
+        state_perms.tighten_state(config.STATE_ROOT, code_root=config.ROOT)
+    except Exception as exc:  # noqa: BLE001 - never block startup on narrowing modes
+        _log.error("could not narrow the state directory's permissions: %s", exc)
+    problems = state_perms.code_dir_problems(_code_dirs())
+    if not problems:
+        return
+    if config.DEPLOYMENT_PROFILE == "team":
+        for problem in problems:
+            _log.error("Refusing to start (deployment_profile=team): %s", problem)
+        raise SystemExit(1)
+    for problem in problems:
+        _log.warning("SECURITY: %s Another account on this machine can run code as you through "
+                     "ReTrace. The team profile refuses to start like this.", problem)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global host, registry, enabled_servers
+    _state_and_code_permissions()
     host = MCPHost(config.load_server_config())
     enabled_servers = _load_enabled()
     await host.connect_all(enabled=enabled_servers)
@@ -681,6 +715,170 @@ def canonical_api_path(path: str) -> str:
     return path
 
 
+# ------------------------------------------------------------------------- Host allowlist
+#: Host names a loopback client may use and still be trusted as loopback (`_host_is_loopback`),
+#: and that are allowed with any port. These three only.
+_LOOPBACK_NAMES = frozenset({"127.0.0.1", "::1", "localhost"})
+#: Test seam, EMPTY in production: the test suite's conftest adds Starlette TestClient's fixed
+#: Host `testserver` here, so its in-process requests keep reaching the app (and count as a
+#: loopback name). Nothing outside tests/conftest.py writes it; there is no setting for it.
+_TESTCLIENT_HOSTS: frozenset = frozenset()
+#: Refused Host names already logged (bounded): a rebinding page retries, the log must not grow.
+_REFUSED_HOSTS_LOGGED: set = set()
+_REFUSED_HOSTS_LOG_CAP = 64
+
+
+def _split_host(value) -> tuple | None:
+    """A Host header value (or an `allowed_hosts` entry) as (lower-case name, port or None);
+    None when it is not a well-formed `name[:port]` / `[v6][:port]`. An IPv6 name is returned
+    without its brackets."""
+    v = str(value or "").strip().lower()
+    if not v or any(c.isspace() for c in v) or "/" in v or "@" in v:
+        return None
+    if v.startswith("["):
+        end = v.find("]")
+        if end < 0:
+            return None
+        name, rest = v[1:end], v[end + 1:]
+        if ":" not in name:
+            return None
+    else:
+        if v.count(":") > 1:
+            return None                     # a bare IPv6 address is not a Host
+        name, sep, port = v.partition(":")
+        rest = ":" + port if sep else ""
+    if not name:
+        return None
+    if not rest:
+        return name, None
+    digits = rest[1:]
+    if not rest.startswith(":") or not digits.isdigit() or len(digits) > 5:
+        return None
+    port = int(digits)
+    return (name, port) if 0 < port < 65536 else None
+
+
+def _is_ip_literal(name: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def _origin_host(origin: str) -> tuple | None:
+    """(name, port) of a `cors_allow_origins` entry, the scheme's default port filled in."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(origin or "").strip())
+        name, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return None
+    if not name:
+        return None
+    return name, port or {"http": 80, "https": 443}.get(parts.scheme.lower())
+
+
+def host_allowed(host_header: str, server=None) -> bool:
+    """Whether a request's Host header names this server (see `_HostAllowlist`).
+
+    Allowed: 127.0.0.1, [::1] and localhost with the served or configured port, or none; the
+    configured `host` the same way unless it is a wildcard (0.0.0.0, ::); the IP address the
+    connection was accepted on (`server`, the ASGI scope's, an IP literal: a page cannot make a
+    browser send another site's IP address as Host); every `allowed_hosts` entry (any port, or
+    the one it names); the host of every `cors_allow_origins` entry (its port, or none for the
+    scheme's default)."""
+    parsed = _split_host(host_header)
+    if parsed is None:
+        return False
+    name, port = parsed
+    served_addr, served_port = (tuple(server) + (None, None))[:2] if server else (None, None)
+    ports = {None, served_port, getattr(config, "PORT", None)}
+    if name in _LOOPBACK_NAMES:
+        return port in ports
+    if name in _TESTCLIENT_HOSTS:
+        return True
+    configured = str(getattr(config, "HOST", "") or "").strip().lower().strip("[]")
+    if configured and configured not in ("0.0.0.0", "::") and name == configured:
+        return port in ports
+    if (isinstance(served_addr, str) and _is_ip_literal(name)
+            and name == served_addr.lower().strip("[]")):
+        return port in ports
+    for entry in getattr(config, "ALLOWED_HOSTS", None) or []:
+        allowed = _split_host(entry) or _origin_host(entry)
+        if allowed and allowed[0] == name and (allowed[1] is None or allowed[1] == port):
+            return True
+    for origin in getattr(config, "CORS_ALLOW_ORIGINS", None) or []:
+        allowed = _origin_host(origin)
+        if allowed and allowed[0] == name and port in (None, allowed[1]):
+            return True
+    return False
+
+
+def _host_is_loopback(request: Request) -> bool:
+    """The request's Host is a loopback name (127.0.0.1, [::1], localhost): loopback trust is
+    granted for nothing else, whatever the client address (defence in depth behind
+    `_HostAllowlist`: a name in `allowed_hosts` or the configured host never gets it)."""
+    parsed = _split_host(request.headers.get("host") or "")
+    return parsed is not None and (parsed[0] in _LOOPBACK_NAMES or parsed[0] in _TESTCLIENT_HOSTS)
+
+
+class _HostAllowlist:
+    """421 for any request whose Host header does not name this server (`host_allowed`).
+
+    The control against DNS rebinding: a page at http://x.attacker.tld:8000 whose name is
+    re-pointed at 127.0.0.1 makes same-origin requests to ReTrace, which a check of Origin against
+    the request's own Host (`_same_origin`) cannot tell from the SPA, and loopback trust (keyed on
+    the client address) would admit as the local operator. Its Host is still the attacker's name,
+    so it is refused here before anything else runs: static files, the SPA and the API alike.
+
+    OUTERMOST, plain ASGI (registered last, in the middleware-order block); lifespan events pass
+    through. A websocket handshake with a refused Host is closed (1008)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        kind = scope.get("type")
+        if kind not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        host_header = ""
+        for key, value in scope.get("headers") or []:
+            if key == b"host":
+                host_header = value.decode("latin-1")
+                break
+        if host_allowed(host_header, scope.get("server")):
+            await self.app(scope, receive, send)
+            return
+        name = (_split_host(host_header) or (host_header[:80],))[0]
+        if name not in _REFUSED_HOSTS_LOGGED and len(_REFUSED_HOSTS_LOGGED) < _REFUSED_HOSTS_LOG_CAP:
+            _REFUSED_HOSTS_LOGGED.add(name)
+            logging.getLogger("reforge.server").warning(
+                "refused a request for Host %r (421): not a name of this server. A reverse "
+                "proxy or tunnel name belongs in the allowed_hosts setting.", name[:80])
+        if kind == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = json.dumps(_error_body(
+            "host_not_allowed",
+            "This server does not answer to that host name. Open ReTrace at "
+            "http://127.0.0.1 or http://localhost on its port, or add the name to the "
+            "allowed_hosts setting.", 421)).encode("utf-8")
+        await send({"type": "http.response.start", "status": 421, "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"cache-control", b"no-store"),
+            (b"x-content-type-options", b"nosniff"),
+            # Outside `_SecurityHeaders`: a deny-all policy of its own.
+            (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'"),
+            (b"x-frame-options", b"DENY")]})
+        await send({"type": "http.response.body", "body": body})
+
+
 class _VersionPrefix:
     """Serve the canonical `/api/v1/...` paths from the existing unversioned handlers.
 
@@ -688,8 +886,8 @@ class _VersionPrefix:
     endpoint: the alternative is two route tables that drift. The response carries the API version
     so a client can tell what answered it.
 
-    OUTERMOST, and plain ASGI (registered last, in the middleware-order block). It
-    used to be the innermost `http` middleware, so authentication, the route policy and the
+    Outermost but one (inside only `_HostAllowlist`), and plain ASGI (the middleware-order
+    block). It used to be the innermost `http` middleware, so authentication, the route policy and the
     central project check all saw `/api/v1/projects/<pid>/...` before the rewrite: the policy
     matched it to the PUBLIC catch-all `/api/{rest:path}` with no project id, and the rewrite then
     dispatched it to the real handler (W25-3 H1). Every layer now sees the path the router sees.
@@ -1832,7 +2030,9 @@ async def _auth_guard(request: Request, call_next):
     admitted = _auth.admitted_by(
         request.url.path, request.method, client,
         token_provided=tok, token_expected=config.AUTH_TOKEN,
-        auth_required=config.AUTH_REQUIRED, trust_localhost=config.AUTH_TRUST_LOCALHOST,
+        auth_required=config.AUTH_REQUIRED,
+        # Loopback trust needs a loopback Host as well as a loopback client (DNS rebinding).
+        trust_localhost=config.AUTH_TRUST_LOCALHOST and _host_is_loopback(request),
         harness_token=_harness.current() if is_api and tok else "",
         session_valid=session is not None)
     allowed = bool(admitted)
@@ -2048,6 +2248,7 @@ class _SecurityHeaders:
 # `user_middleware`), so this block reads innermost first. The resulting request path, outermost
 # first (tests/test_middleware_order.py pins it):
 #
+#   _HostAllowlist    421 for a Host that is not a name of this server (DNS rebinding)
 #   _VersionPrefix    /api/v1/... rewritten, so every layer below sees the router's path
 #   _SecurityHeaders  CSP and friends on every answer, the uniform 500 for an unhandled error
 #   _observe          correlation id, timing, counters: sees every refusal below (401/403/413/429)
@@ -2076,9 +2277,12 @@ app.middleware("http")(_auth_guard)
 app.middleware("http")(_request_policy)
 app.middleware("http")(_observe)
 app.add_middleware(_SecurityHeaders)
-# Registered LAST, so it is the outermost middleware: every layer above, authentication and the
+# Registered after every layer above but one, so every layer above, authentication and the
 # route policy included, sees the path the router dispatches on (W25-3 H1).
 app.add_middleware(_VersionPrefix)
+# Registered LAST, so it is the outermost middleware: a request for a Host that is not a name of
+# this server (DNS rebinding) is refused before anything else runs, static files included.
+app.add_middleware(_HostAllowlist)
 
 
 class MessageIn(BaseModel):
@@ -3683,6 +3887,12 @@ async def delete_project(pid: str, request: Request):
     audit.record("project.delete", principal=actor, project_id=pid,
                  outcome="ok" if report.get("deleted") else "failed", findings=findings,
                  **{k: v for k, v in report.items() if k != "deleted"})
+    if not report.get("deleted") and report.get("database_error"):
+        # The files were removed but the row was not: the project is still listed, retry.
+        raise APIError("database_not_updated",
+                       "The project's files were removed, but its database record could not be "
+                       "deleted, so the project is still listed. Retry the deletion.",
+                       status=500, deleted=False, workspace_removed=True)
     if not report.get("deleted"):
         # The files could not be removed, so the project was kept, whole: retry the deletion.
         raise APIError("workspace_not_removed",

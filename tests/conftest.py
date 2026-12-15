@@ -57,3 +57,18 @@ if not _harness_token.exists():
             _fh.write(_secrets.token_urlsafe(32) + "\n")
     except OSError:
         pass
+
+
+# Starlette's TestClient sends `Host: testserver`, a name ReTrace's Host allowlist refuses in
+# production (server._HostAllowlist, the DNS-rebinding control). The suite allows that one name
+# through the test seam `server._TESTCLIENT_HOSTS`, never through a setting; the allowlist's own
+# tests use other names (tests/test_host_allowlist.py).
+import pytest as _pytest
+
+
+@_pytest.fixture(scope="session", autouse=True)
+def _testclient_host_allowed():
+    from reforge import server as _server
+
+    _server._TESTCLIENT_HOSTS = frozenset({"testserver"})
+    yield

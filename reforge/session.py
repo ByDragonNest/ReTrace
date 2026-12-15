@@ -690,7 +690,9 @@ class Session:
             path = self.usage_journal_path(self.id)
             if path is None or workspace.is_deleted(self.id):
                 return
-            path.parent.mkdir(parents=True, exist_ok=True)
+            from . import state_perms
+
+            state_perms.private_dir(path.parent)
             line = json.dumps({"op": op, "call_id": row["call_id"], "row": row},
                               ensure_ascii=False, default=str) + "\n"
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -991,8 +993,10 @@ class Session:
         path = config.PROJECTS_DIR / f"{self.id}.json"
         # Atomic write: tmp file in the same dir, then os.replace (no partial/corrupt files).
         import os
+        from . import state_perms
+
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        state_perms.write_private_text(tmp, json.dumps(payload, indent=2, default=str))   # 0600
         os.replace(tmp, path)
 
     @classmethod
@@ -1341,8 +1345,10 @@ class SessionStore:
         the client's binary and raw evidence must go with it, not only the database row. Nothing
         is removed for an id that is not a stored project, so a mistyped id can never remove a
         directory that is not a project's. When the files cannot be removed the project is kept
-        (``deleted: false``) and the deletion can be retried. The reversible path is the retention
-        sweep's soft delete (`db.sweep_expired`), which keeps everything for `db.restore_project`.
+        (``deleted: false``) and the deletion can be retried. When the files were removed but the
+        database row could not be deleted, the answer is ``deleted: false`` with a
+        ``database_error`` reason (logged); the project stays listed and a retry deletes it. The
+        reversible path is the retention sweep's soft delete (`db.sweep_expired`), which keeps everything for `db.restore_project`.
         """
         from . import db, workspace
 
@@ -1359,11 +1365,25 @@ class SessionStore:
         if not report["workspace_removed"]:
             report["deleted"] = False
             return report
-        self._sessions.pop(sid, None)
         try:
             db.delete_project(sid)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - reported to the caller, never swallowed
+            # The files are gone but the row is not: answering `deleted: true` would leave the
+            # project's record (name, findings, evidence) in the database while the analyst was
+            # told it was erased. The project is kept, without its files, and the tombstone is
+            # lifted (like a failed file removal) so it can be opened and the deletion retried;
+            # a retry finds no files and deletes the row.
+            import logging
+
+            logging.getLogger("reforge.session").error(
+                "project %s: its files were removed but its database row could not be deleted "
+                "(%s: %s); the deletion can be retried", sid, type(exc).__name__, exc)
+            workspace.unmark_deleted(sid)
+            report["deleted"] = False
+            report["database_error"] = (f"the project's database record could not be deleted "
+                                        f"({type(exc).__name__}); retry the deletion")
+            return report
+        self._sessions.pop(sid, None)
         remove_project_mirror(sid)
         try:
             from .engine import grounding as _grounding

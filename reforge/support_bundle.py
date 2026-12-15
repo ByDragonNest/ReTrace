@@ -41,7 +41,7 @@ _SECRET_SHAPED = ("key", "token", "secret", "password", "credential")
 #: only the count is included.
 _PATHS_COUNTED = {"external_roots"}
 #: Host lists name machines on the client's or GPI's network: counted, never named.
-_HOSTS_COUNTED = {"local_model_hosts", "cors_allow_origins"}
+_HOSTS_COUNTED = {"local_model_hosts", "cors_allow_origins", "allowed_hosts"}
 
 
 def _host_digest(url: str) -> str:

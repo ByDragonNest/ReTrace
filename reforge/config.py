@@ -159,13 +159,54 @@ KNOWLEDGE_DIR_SETTING = "knowledge"
 # ========================== END USER SETTINGS =========================
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _is_source_checkout(root: Path) -> bool:
+    """`root` is a source checkout (it holds `pyproject.toml` and the `reforge/` package), not
+    the site-packages folder of an installed wheel."""
+    return (root / "pyproject.toml").is_file() and (root / "reforge" / "__init__.py").is_file()
+
+
+def _user_data_dir() -> Path:
+    """The per-user data folder: ~/Library/Application Support/ReTrace on macOS,
+    %LOCALAPPDATA%\\ReTrace on Windows, $XDG_DATA_HOME/retrace (or ~/.local/share/retrace)
+    elsewhere."""
+    import sys as _sys
+
+    home = Path.home()
+    if _sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "ReTrace"
+    if _sys.platform == "win32":
+        local = _os.environ.get("LOCALAPPDATA")
+        return (Path(local) if local else home / "AppData" / "Local") / "ReTrace"
+    xdg = _os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / ".local" / "share"
+    return base / "retrace"
+
+
+def _default_state_root(env: str | None, root: Path) -> Path:
+    """Where the mutable state lives (see STATE_ROOT)."""
+    if env:
+        return Path(env).resolve()
+    if _is_source_checkout(root):
+        return root
+    return _user_data_dir()
+
+
 # All MUTABLE run-time state (project DB, project/session JSON, jobs, analyzed samples, the
-# settings file, the secrets store and derived caches) lives under STATE_ROOT. It defaults to the
-# repo root, but REFORGE_STATE_DIR redirects it elsewhere - this is what the test suite uses, and
-# what a packaged install should set. Code is read from ROOT; nothing is ever written there.
+# settings file, the secrets store and derived caches) lives under STATE_ROOT, chosen in order:
+#   1. REFORGE_STATE_DIR, when set (the test suite sets it; so may a service unit);
+#   2. ROOT, when the code runs from a source checkout (`pyproject.toml` and `reforge/` there):
+#      the historical default, so an existing checkout keeps its data where it is;
+#   3. otherwise (an installed wheel, where ROOT is site-packages) the per-user data folder
+#      (`_user_data_dir`).
+# Code is read from ROOT; outside a source checkout nothing is ever written there. Every folder
+# ReTrace creates under STATE_ROOT is 0700 and every state file 0600 (`state_perms`).
+from . import state_perms as _state_perms  # noqa: E402 - needs only the standard library
+
 _state_env = _os.environ.get("REFORGE_STATE_DIR")
-STATE_ROOT = Path(_state_env).resolve() if _state_env else ROOT
-STATE_ROOT.mkdir(parents=True, exist_ok=True)
+STATE_ROOT = _default_state_root(_state_env, ROOT)
+_state_perms.private_dir(STATE_ROOT, tighten=False)
 
 def _resolve_servers_config() -> Path:
     """Locate the MCP server catalogue, in order of precedence.
@@ -187,13 +228,10 @@ def _resolve_servers_config() -> Path:
 
 
 SERVERS_CONFIG = _resolve_servers_config()
-SESSIONS_DIR = STATE_ROOT / "sessions"
-SESSIONS_DIR.mkdir(exist_ok=True)
-PROJECTS_DIR = STATE_ROOT / "projects"
-PROJECTS_DIR.mkdir(exist_ok=True)
+SESSIONS_DIR = _state_perms.private_dir(STATE_ROOT / "sessions")
+PROJECTS_DIR = _state_perms.private_dir(STATE_ROOT / "projects")
 PROJECTS_DB = STATE_ROOT / "reforge.db"
-JOBS_DIR = STATE_ROOT / "jobs"
-JOBS_DIR.mkdir(exist_ok=True)
+JOBS_DIR = _state_perms.private_dir(STATE_ROOT / "jobs")
 SERVERS_STATE_FILE = STATE_ROOT / "servers_state.json"
 SETTINGS_FILE = STATE_ROOT / _settings_mod.SETTINGS_FILENAME
 
@@ -357,6 +395,7 @@ def _export() -> None:
         OIDC_DEFAULT_ROLE=s.oidc_default_role,
         OIDC_JWKS_TTL_S=s.oidc_jwks_ttl_s,
         CORS_ALLOW_ORIGINS=list(s.cors_allow_origins),
+        ALLOWED_HOSTS=list(s.allowed_hosts),
         RATE_LIMIT_PER_MINUTE=s.rate_limit_per_minute,
         ALLOW_OUTSIDE_WORKSPACE=s.allow_outside_workspace,
         EXTERNAL_ROOTS=list(s.external_roots),
@@ -389,7 +428,8 @@ def _export() -> None:
     g["KNOWLEDGE_DIR"] = _kd if _kd.is_absolute() else (ROOT / s.knowledge_dir)
     _wd = Path(s.workspace_dir)
     g["WORKSPACE_DIR"] = _wd if _wd.is_absolute() else (STATE_ROOT / s.workspace_dir)
-    g["WORKSPACE_DIR"].mkdir(parents=True, exist_ok=True)
+    # Created 0700; an existing folder (the operator may have chosen it) is left as it is.
+    _state_perms.private_dir(g["WORKSPACE_DIR"], tighten=False)
     _oidc_changed(s)
 
 
@@ -439,6 +479,7 @@ ALLOW_UNISOLATED_EXECUTION: bool = SETTINGS.allow_unisolated_execution
 APPROVAL_TIMEOUT_MINUTES: int = SETTINGS.approval_timeout_minutes
 LOG_FORMAT: str = SETTINGS.log_format
 CORS_ALLOW_ORIGINS: list = list(SETTINGS.cors_allow_origins)
+ALLOWED_HOSTS: list = list(SETTINGS.allowed_hosts)
 RATE_LIMIT_PER_MINUTE: int = SETTINGS.rate_limit_per_minute
 OPERATING_PROFILE: str = SETTINGS.operating_profile
 PROJECT_BUDGET_USD: float = SETTINGS.project_budget_usd

@@ -21,6 +21,7 @@ from reforge.server import app
 #: Outermost first. Starlette puts the last registered middleware at `user_middleware[0]` and
 #: wraps the router in reverse, so this list is the order a request passes through.
 _EXPECTED = [
+    "_HostAllowlist",
     "_VersionPrefix",
     "_SecurityHeaders",
     "_observe",

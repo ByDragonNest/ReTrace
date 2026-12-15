@@ -26,9 +26,32 @@ def db_file():
     return getattr(config, "PROJECTS_DB", config.ROOT / "reforge.db")
 
 
+#: Database paths already made owner-only in this process (`_private`).
+_PRIVATE_DONE: set = set()
+
+
+def _private(path: Path) -> None:
+    """The database 0600 before SQLite opens it, created empty with that mode when missing:
+    SQLite gives the -wal and -shm files the mode of the database file, so they follow. An
+    existing database (and its -wal/-shm) an earlier version left readable by other accounts is
+    narrowed once per process."""
+    from . import state_perms
+
+    key = str(path)
+    if key in _PRIVATE_DONE and path.exists():
+        return
+    state_perms.private_dir(path.parent, tighten=False)
+    state_perms.ensure_private_file(path)
+    for suffix in ("-wal", "-shm"):
+        side = path.with_name(path.name + suffix)
+        if side.exists():
+            state_perms.chmod_quiet(side, state_perms.FILE_MODE)
+    _PRIVATE_DONE.add(key)
+
+
 def _connect() -> sqlite3.Connection:
     path = db_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _private(Path(path))
     con = sqlite3.connect(str(path))
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")

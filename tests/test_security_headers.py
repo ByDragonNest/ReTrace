@@ -165,7 +165,10 @@ def test_an_error_after_the_response_started_is_not_answered_twice():
 def test_the_middleware_is_installed_inside_the_version_prefix():
     from reforge import server
     classes = [m.cls for m in server.app.user_middleware]
-    assert classes[0] is server._VersionPrefix and classes[1] is server._SecurityHeaders
+    # Outside both: only the Host allowlist (batch 20, DNS rebinding), whose own 421 answer
+    # carries a deny-all policy itself (tests/test_host_allowlist.py).
+    assert classes[0] is server._HostAllowlist
+    assert classes[1] is server._VersionPrefix and classes[2] is server._SecurityHeaders
 
 
 # --------------------------------------------------------------------------- API docs pages
