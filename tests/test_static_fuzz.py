@@ -626,7 +626,9 @@ def test_the_component_scan_still_reads_exactly_its_limit(tmp_path, delta):
 
 
 @pytest.mark.parametrize("pattern", [b"AAAAAA\x00", b"A\x00" * 7 + b"\x01", b"x" * 7000 + b"\x00",
-                                     None])
+                                     None],
+                         ids=["short-ascii-runs", "short-utf16-runs", "one-7000-char-run",
+                              "random-bytes"])
 def test_the_strings_kept_are_those_of_the_whole_list(pattern):
     """Found by the campaign: every printable run was collected and then cut to 2,000: 292 MB
     for 20 MB of short runs. Now the scan stops at the limit, with the same strings."""
@@ -643,3 +645,21 @@ def test_the_strings_kept_are_those_of_the_whole_list(pattern):
         tracemalloc.stop()
     assert len(kept) <= static_analysis.MAX_STRINGS
     assert peak < 16 * 1024 * 1024
+
+
+def test_analyze_asks_for_no_more_strings_than_it_keeps(tmp_path, monkeypatch):
+    """The call site, pinned: `analyze` passes the limit, so a file of short runs costs the
+    limit and not 15 times its size (reverting the call to `_strings(data, min_len=6)` keeps
+    the same 2,000 strings, so only the call and the memory tell)."""
+    real, calls = static_analysis._strings, []
+
+    def spy(data, min_len=5, limit=None):
+        calls.append((min_len, limit))
+        return real(data, min_len=min_len, limit=limit)
+
+    monkeypatch.setattr(static_analysis, "_strings", spy)
+    path = tmp_path / "runs.bin"
+    path.write_bytes(b"MZ" + b"AAAAAA\x00" * (3_000_000 // 7))
+    res = static_analysis.analyze(str(path))
+    assert calls == [(6, static_analysis.MAX_STRINGS)]
+    assert len(res["strings"]) == static_analysis.MAX_STRINGS
