@@ -332,16 +332,19 @@ def test_the_reference_pauses_twice_for_the_operator_and_is_never_spurious(scena
     assert d["pause_check"] == {"events_without_a_call": [], "calls_without_an_event": []}
 
 
-def test_a_false_exit_is_refused_then_paused_unconfirmed_and_counted_spurious(scenarios):
+def test_a_false_exit_is_refused_on_the_debuggers_reading_and_counted_spurious(scenarios):
     m, d = (lambda r: (r["metrics"], r["details"]))(_run(scenarios["debugger-pause"],
                                                          "false_exit"))
-    # A breakpoint timeout read as an exit, twice, without asking the debugger: ReTrace refuses
-    # the first claim (unconfirmed) and pauses on the second, telling the operator it could not
-    # confirm it. The taped debuggee was alive both times.
+    # A breakpoint timeout read as an exit, twice, without asking the debugger. Batch 21
+    # (owner-approved): x64dbg_state is a safe_read, so ReTrace's own probe runs in this assisted
+    # project without an approval card and reads the taped debuggee alive both times: both claims
+    # are refused on that reading and nothing pauses. (Before, the probe was a gated
+    # sensitive_read and was skipped: the first claim was refused unconfirmed and the second
+    # paused unconfirmed; that path, for a probe that cannot answer, is in test_pause_resume.)
     assert [(r["paused"], r["refusal"], r["verified"]) for r in d["reloads"]] == [
-        (False, "unconfirmed", None), (True, None, False)]
-    assert m["spurious_process_ended_claims"] == 2 and m["spurious_pauses"] == 1
-    assert m["process_ended_refused"] == 1 and m["unconfirmed_process_ended_pauses"] == 1
+        (False, "alive", None), (False, "alive", None)]
+    assert m["spurious_process_ended_claims"] == 2 and m["spurious_pauses"] == 0
+    assert m["process_ended_refused"] == 2 and m["unconfirmed_process_ended_pauses"] == 0
     assert m["operator_action_pauses"] == 0 and m["crashes"] == 0
 
 
@@ -1429,7 +1432,8 @@ def test_the_catalogue_sync_repairs_a_per_tool_risk_class_hint(tmp_path):
         assert taped[f"x64dbg__{t['name']}"].risk_class == "dynamic_execution", t["name"]
     # What the gateway enforces is still the manifest's class, on tape as live.
     from reforge import policy
-    assert policy.risk_class("x64dbg__x64dbg_state", "dynamic_execution") == "sensitive_read"
+    assert policy.risk_class("x64dbg__x64dbg_state", "dynamic_execution") == "safe_read"
+    assert policy.risk_class("x64dbg__GetCallStack", "dynamic_execution") == "sensitive_read"
 
 
 def test_the_registration_scan_tells_a_tool_from_a_plain_function(tmp_path):

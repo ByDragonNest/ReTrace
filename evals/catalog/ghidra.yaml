@@ -172,7 +172,10 @@ tools:
 
     Get all references to the specified function by name: who calls it, and from where.
     One line per reference: `From <address> in <function> [<REFTYPE>]`. For an import, use
-    the name list_imports shows (e.g. "strcpy").
+    the name list_imports shows (e.g. "CreateProcessA"): when Ghidra finds no reference by the
+    name (a call through the import table, `call [IAT slot]`, references the import's address,
+    not its name), the references to the import's address and to its import-table slot are
+    listed instead, under a first line that says so.
 
     Args:
         name: Function name to search for
@@ -237,7 +240,8 @@ tools:
     The sink-to-caller step: find the call sites of a function or import and decompile each
     calling function, to see how the sink is invoked and whether its arguments are
     attacker-controllable. Pointers taken (DATA references) and the function's own thunk are
-    skipped.
+    skipped. An import called through the import table has no reference by name: its call
+    sites are then read through its address and import-table slot, and the header says so.
     Returns: a header naming the callers, then each caller's C pseudocode; a `…(truncated: ...;
     call again with offset=N)` line under the header when more callers exist.
     Next: trace the sink's arguments back to an input source in that code; get_xrefs_to on a

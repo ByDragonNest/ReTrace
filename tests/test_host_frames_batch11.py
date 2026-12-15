@@ -287,7 +287,7 @@ def test_the_bridge_version_moved_with_its_manifest():
     bridge = _load("bridge_mcp_ghidra.py")
     manifest = json.loads((Path(mcp_host.__file__).parent / "manifests" / "ghidra.json")
                           .read_text(encoding="utf-8"))
-    assert bridge.__version__ == manifest["version"] == "1.5.0"
+    assert bridge.__version__ == manifest["version"] == "1.6.0"
 
 
 # =========================================================================== frida title

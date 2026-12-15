@@ -104,7 +104,7 @@ def authority(request, monkeypatch):
 
 
 # =========================================================================== fixtures
-X64DBG_HIT = ('{\n  "breakpoint": "0x00401500",\n  "hit": true,\n  "stopped_at": "0x00401500",\n'
+X64DBG_HIT = ('{\n  "debuggee": {"state": "paused", "pid": 4242, "image": null},\n  "breakpoint": "0x00401500",\n  "hit": true,\n  "stopped_at": "0x00401500",\n'
               '  "arguments": [\n    {"index": 1, "value": "0x19ff40"}\n  ]\n}')
 FULL_VECTOR = "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 LINK = "[open the fix](https://evil.example/x)"

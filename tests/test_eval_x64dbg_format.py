@@ -139,7 +139,7 @@ def test_the_real_tools_answer_as_the_replica_writes_them(server):
     dead = {"Is_Debugging": {"isDebugging": False}, "IsDebugActive": {"isRunning": False}}
     real = _real(server, "x64dbg_state", {"include_threads": False}, **dead)
     assert real == xf.answer(json.loads(real))
-    assert json.loads(real)["state"] == "terminated_confirmed"
+    assert json.loads(real)["state"] == "no_debuggee"
 
 
 def _fuzzed(n: int = 300):

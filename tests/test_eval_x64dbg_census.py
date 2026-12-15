@@ -200,7 +200,11 @@ def _sample(template):
     return {str: "0x0", int: 0, bool: False}[template]
 
 
-def _plugin(*, debugging=True, running=False, second=None, cip="0x7ff600001000", strings=True,
+#: `_plugin(second=...)` not given: Is_Debugging answers the same every time.
+_SAME = object()
+
+
+def _plugin(*, debugging=True, running=False, second=_SAME, cip="0x7ff600001000", strings=True,
             frames=2):
     regs = _sample(xt.REGISTERS_X64)
     regs.update(cip=cip, csp="0x14ff678", ccx="0x14ff6a0", cdx="0x14ffa04", r8="0x14ffb00",
@@ -210,13 +214,22 @@ def _plugin(*, debugging=True, running=False, second=None, cip="0x7ff600001000",
                                           for n in range(frames)]}
     # None: the probe fails (a bridge timeout), which the classifier never reads as an exit.
     probe = (lambda b: {"isDebugging": b} if b is not None else "Request failed: timed out")
-    seq = {"Is_Debugging": [probe(debugging)] + ([probe(second)] if second is not None else [])}
+    seq = {"Is_Debugging": [probe(debugging)] + ([probe(second)] if second is not _SAME else [])}
     world = {
         "IsDebugActive": {"isRunning": running},
         "RegisterDump": regs,
         "GetThreadList": _sample(xt.PLUGIN["GetThreadList"]),
         "GetCallStack": stack,
-        "GetModuleList": _sample(xt.PLUGIN["GetModuleList"]) * 2,
+        # Batch 21: the main module is the one at `mod.main()`; its path is the debugger
+        # machine's (a Windows path the bridge does not read off Windows: `unverified`).
+        "GetModuleList": [
+            dict(_sample(xt.PLUGIN["GetModuleList"][0]), name="target.exe",
+                 base="0x7ff600000000", size="0x10000", path="C:\\work\\target.exe"),
+            dict(_sample(xt.PLUGIN["GetModuleList"][0]), name="kernel32.dll",
+                 base="0x7ffb1a000000", size="0xc2000",
+                 path="C:\\Windows\\System32\\kernel32.dll")],
+        "Misc/ParseExpression?expression=$pid": "0x1a2c",
+        "Misc/ParseExpression?expression=mod.main()": "0x7ff600000000",
         "Disasm/GetInstructionRange": _sample(xt.PLUGIN["Disasm/GetInstructionRange"]) * 5,
         "Register/Get": cip,
         "Misc/RemoteGetProcAddress": "0x7ff600001000",
@@ -261,26 +274,28 @@ def _run(server, tool, args, **situation):
 SITUATIONS = {
     "x64dbg_state": [({}, dict()), ({}, dict(running=True)), ({}, dict(debugging=False)),
                      ({}, dict(debugging=False, second=True)),
+                     ({"include_modules": True}, dict()),
                      ({"include_threads": False}, dict()),
                      ({"include_threads": False}, dict(running=True)),
                      ({"include_threads": False}, dict(debugging=False))],
     "x64dbg_wait_for_exit": [({"timeout_seconds": 2}, dict(debugging=False)),
                              ({"timeout_seconds": 2}, dict()),
                              ({"timeout_seconds": 2}, dict(running=True)),
-                             ({"timeout_seconds": 2}, dict(debugging=False, second=True))],
+                             ({"timeout_seconds": 2}, dict(debugging=False, second=True)),
+                             ({"timeout_seconds": 2}, dict(second=False))],
     "BreakAtApiAndInspect": [
         ({"module": "m.dll", "api": "f", "arg_count": 4}, dict()),
         ({"module": "m.dll", "api": "f", "arg_count": 2, "as_strings": False}, dict()),
         ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(running=True)),
-        ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(debugging=False)),
-        ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(debugging=None)),
+        ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(second=False)),
+        ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(second=None)),
         ({"module": "m.dll", "api": "f"}, dict(cip="0x7ff600002000"))],
     "BreakAndInspect": [
         ({"addr": "0x7ff600001000", "arg_count": 4}, dict()),
         ({"addr": "0x7ff600001000", "arg_count": 2, "as_strings": False}, dict()),
         ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(running=True)),
-        ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(debugging=False)),
-        ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(debugging=None)),
+        ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(second=False)),
+        ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(second=None)),
         ({"addr": "0x7ff600001000"}, dict(cip="0x7ff600002000"))],
     "GetCallStack": [({}, dict(frames=1)), ({}, dict(frames=4))],
     "GetModuleList": [({}, dict())],
@@ -333,9 +348,14 @@ def census(real):
 def test_the_census_covers_what_the_tools_can_answer(real):
     """The situations reach every branch the taped tools answer in."""
     assert {v["state"] for v in real["x64dbg_state"]} == \
-        {"paused", "running", "terminated_confirmed", "unknown"}
+        {"paused", "running", "no_debuggee", "unknown"}
     assert {v["state"] for v in real["x64dbg_wait_for_exit"]} == \
-        {"terminated_confirmed", "timeout"}
+        {"no_debuggee", "terminated", "timeout"}
+    paused = next(v for v in real["x64dbg_state"] if v["state"] == "paused")
+    assert list(paused)[:4] == ["state", "is_alive", "pid", "image"] and paused["pid"] == 0x1a2c
+    assert paused["image"]["path"] == "C:\\work\\target.exe"
+    # Where it stopped, not the register file (batch 21 fix round: x64dbg_state is a safe_read).
+    assert paused["cip_module"] == "target.exe" and "registers" not in paused
     for tool in ("BreakAtApiAndInspect", "BreakAndInspect"):
         answers = real[tool]
         assert {v["hit"] for v in answers} == {True, False}
@@ -345,7 +365,9 @@ def test_the_census_covers_what_the_tools_can_answer(real):
             dict(next(v for v in answers if v.get("state") == "terminated"), hit=False,
                  paused=False, note="the debuggee exited before the breakpoint was hit")]
         assert any("hint" in v for v in answers), "stopped elsewhere"
-        hit = next(v for v in answers if v["hit"])
+        hit = next(v for v in answers if v["hit"] is True)
+        assert list(hit)[:4] == ["debuggee", "breakpoint", "hit", "stopped_at"]
+        assert hit["debuggee"]["state"] == "paused" and hit["stopped_at"] == hit["breakpoint"]
         assert [sorted(a) for a in hit["arguments"]] == [
             ["index", "value"], ["as_string", "index", "value"],
             ["as_string", "as_string_truncated", "index", "value"], ["index", "value"]]
@@ -417,7 +439,7 @@ def test_the_wait_for_exit_tool_cannot_report_an_exit_code(server):
         + inspect.getsource(server._thread_list_safe))) == {
         "Is_Debugging", "IsDebugActive", "RegisterDump", "GetThreadList"}
     out = _run(server, "x64dbg_wait_for_exit", {"timeout_seconds": 2}, debugging=False)
-    assert out["state"] == "terminated_confirmed"
+    assert out["state"] == "no_debuggee"
     assert out["last_event"] == "debugger_reports_no_debuggee"
     assert not re.search(r"exit code|EXIT_PROCESS|0xC0000005", json.dumps(out), re.I)
     for _name, _i, tool, text in _answers():
@@ -496,3 +518,24 @@ def test_the_taped_fuzz_refusal_is_the_fuzz_servers_own(tmp_path, monkeypatch):
 
     real = asyncio.run(call()).replace(os.path.realpath(root), TAPE_ROOT)
     assert real == entry["text"]
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("BreakAndInspect", {"addr": "0x7ff600001000", "timeout_seconds": 2}),
+    ("BreakAtApiAndInspect", {"module": "m.dll", "api": "f", "timeout_seconds": 2})])
+@pytest.mark.parametrize("debugging", [False, None])
+def test_no_debuggee_is_a_refusal_before_anything_runs(server, tool, args, debugging):
+    """Batch 21: the composites check the state first; with no debuggee (or none known) they
+    set and run nothing and answer a tool error that names the state."""
+    world, seq = _plugin(debugging=debugging)
+    world = dict(world, Is_Debugging=seq["Is_Debugging"][0])
+    asked = []
+
+    class Plugin(dict):
+        def __getitem__(self, key):
+            asked.append(key)
+            return dict.__getitem__(self, key)
+
+    text, err = xt.generate(server, tool, args, Plugin(world), 0)
+    assert err and "nothing was set or run" in text or "nothing was run" in text, text
+    assert not any(k.startswith(("Debug/SetBreakpoint", "Debug/Run")) for k in asked)

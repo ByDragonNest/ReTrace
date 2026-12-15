@@ -90,10 +90,10 @@ def test_validator_dynamic_confirmed():
     # Built with evidence.make, which computes the host's runtime flag from the full output.
     from reforge import evidence
     known = [
-        {"id": "E-1", **evidence.make("x64dbg", "bp", '{\n  "breakpoint": "0x4015af",\n  "hit": true\n}',
+        {"id": "E-1", **evidence.make("x64dbg", "bp", '{\n  "debuggee": {"state": "paused", "pid": 4242, "image": null},\n  "breakpoint": "0x4015af",\n  "hit": true,\n  "stopped_at": "0x4015af"\n}',
                                       tool_name="x64dbg__BreakAndInspect")},
         {"id": "E-2", **evidence.make("x64dbg", "args",
-                                      '{\n  "arch": "x64",\n  "arguments": [{"index": 1}]\n}',
+                                      '{\n  "debuggee": {"state": "paused", "pid": 4242, "image": null},\n  "arch": "x64",\n  "arguments": [{"index": 1}]\n}',
                                       tool_name="x64dbg__ReadCallArguments")}]
     r = fv.validate_finding({"id": "F-2", "severity": "CRITICAL", "status": "confirmed_dynamic",
                              "location": "0x4015af", "recommendation": "fix",

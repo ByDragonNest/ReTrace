@@ -428,8 +428,14 @@ class _FakeFrida:
         self.log = []
         self.on_spawn, self.on_attach = on_spawn, on_attach
 
-    def enumerate_processes(self, scope=None):
+    def _processes(self):
         return list(self.procs)
+
+    def get_local_device(self):
+        """frida's API: the process list is the local device's; the frida module has no
+        enumerate_processes of its own."""
+        return types.SimpleNamespace(
+            enumerate_processes=lambda pids=None, scope=None: self._processes())
 
     def spawn(self, argv):
         self.log.append(("spawn", list(argv)))
@@ -571,7 +577,7 @@ def test_a_pid_reused_before_the_attach_is_never_attached(frida_env, monkeypatch
     fake = _FakeFrida([proc])
     listings = iter([[proc], [types.SimpleNamespace(pid=100, name="sh",
                                                      parameters={"path": "/bin/sh"})]])
-    fake.enumerate_processes = lambda scope=None: next(listings)
+    fake._processes = lambda: next(listings)
     out, why = _trace(frida_srv, fake, monkeypatch, target="100", spawn=False)
     assert out is None and why.startswith("refused: PID 100 no longer runs")
     assert fake.log == [], "frida attached to the program that took the PID over"

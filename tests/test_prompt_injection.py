@@ -817,8 +817,9 @@ def test_the_reload_probe_goes_through_the_gate(env, monkeypatch):
         "c1", "wait_for_reload", {"reason": "process exited"})))
     assert host.calls == []
 
-    # x64dbg_state is a sensitive_read: in assisted mode a read needs approval, and the gate skips
-    # the probe rather than ask the operator about ReTrace's own state check.
+    # Batch 21 (owner-approved): x64dbg_state is a safe_read (it reads no debuggee memory), so
+    # in assisted mode the probe runs through the gate WITHOUT an approval card. Before, it was a
+    # sensitive_read and the gate skipped the probe rather than ask the operator.
     approvals = []
 
     async def asked(*a, **k):
@@ -827,10 +828,21 @@ def test_the_reload_probe_goes_through_the_gate(env, monkeypatch):
 
     s2 = Session(name="t2")
     s2.request_approval = asked
-    asyncio.run(agent._dispatch(s2, host, Registry(host), ToolCall(
+    out = asyncio.run(agent._dispatch(s2, host, Registry(host), ToolCall(
         "c2", "wait_for_reload", {"reason": "process exited"})))
-    assert host.calls == [] and approvals == []
+    assert host.calls == [("x64dbg__x64dbg_state", {})] and approvals == []
+    assert out["content"].startswith("Not paused:") and not s2.awaiting_reload
 
+    # A gated read (any mode that asks) is still never an approval prompt: the probe is skipped.
+    monkeypatch.setattr(agent.policy, "requires_approval",
+                        lambda q, mode, hint="": (True, "sensitive_read", "test"))
+    s4 = Session(name="t4")
+    s4.request_approval = asked
+    asyncio.run(agent._dispatch(s4, host, Registry(host), ToolCall(
+        "c4", "wait_for_reload", {"reason": "process exited"})))
+    assert host.calls == [("x64dbg__x64dbg_state", {})] and approvals == []
+
+    host.calls.clear()
     monkeypatch.setattr(agent.policy, "requires_approval",
                         lambda q, mode, hint="": (False, "safe_read", "test"))
     s3 = Session(name="t3")
@@ -859,8 +871,10 @@ class FakeFrida:
         self.procs = procs
         self.spawned, self.attached, self.killed = [], [], []
 
-    def enumerate_processes(self, scope=None):
-        return self.procs
+    def get_local_device(self):
+        """frida's API: the process list is the local device's; the frida module has no
+        enumerate_processes of its own."""
+        return SimpleNamespace(enumerate_processes=lambda pids=None, scope=None: self.procs)
 
     def spawn(self, argv):
         """A spawned process is listed, suspended, with the image it was started from, as frida

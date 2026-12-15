@@ -390,17 +390,30 @@ def test_decompile_callers_pages_its_callers(monkeypatch):
 
 # --------------------------------------------------------------------------- reply schemas
 _STATE = {"state": "paused", "is_alive": True, "pid": 4242, "confidence": 0.9,
-          "evidence": ["two probes agree"], "cip": "0x401000", "registers": {"rip": "0x401000"}}
-_ARGS = {"arch": "x64", "csp": "0x14fe00",
+          "evidence": ["two probes agree"], "cip": "0x401000", "csp": "0x14fe00",
+          "cip_module": "target.exe",
+          "image": {"path": "C:\\work\\target.exe", "exists": None, "sha256": None,
+                    "size": None, "base": "0x400000", "verified": "unverified"}}
+_ARGS = {"arch": "x64", "csp": "0x14fe00", "layout": "call_site",
          "arguments": [{"index": 1, "value": "0x1000", "as_string": "cmd.exe /c x"},
                        {"index": 2, "value": None}]}
 
 
 @pytest.mark.parametrize("tool,good,bad", [
     ("x64dbg_state", _STATE, {"is_alive": True}),
-    ("x64dbg_state", {"state": "terminated_confirmed", "is_alive": False, "pid": None,
+    ("x64dbg_state", {"state": "no_debuggee", "is_alive": False, "pid": None, "image": None,
                       "confidence": 0.95, "evidence": []}, {"state": 3, "is_alive": "yes"}),
+    # Batch 21: the retired word, and an answer without the image, are not the contract.
+    ("x64dbg_state", {**_STATE, "image": None},
+     {"state": "terminated_confirmed", "is_alive": False, "pid": None, "image": None}),
+    ("x64dbg_state", {"state": "unknown", "is_alive": None, "pid": None, "image": None},
+     {k: v for k, v in _STATE.items() if k != "image"}),
+    # Batch 21 fix round: a safe_read answers no register file (GetRegisterDump gates it).
+    ("x64dbg_state", _STATE, {**_STATE, "registers": {"rcx": "0x1000"}}),
     ("ReadCallArguments", _ARGS, {"arch": "x64", "csp": "0x1"}),
+    ("ReadCallArguments", _ARGS, {k: v for k, v in _ARGS.items() if k != "layout"}),
+    ("BreakAndInspect", {"breakpoint": "0x401000", "hit": "unverified", "stopped_at": None,
+                         "note": "cip unreadable"}, {"breakpoint": "0x401000", "hit": "maybe"}),
     ("BreakAndInspect", {"breakpoint": "0x401000", "hit": True, "stopped_at": "0x401000",
                          **_ARGS}, {"breakpoint": "0x401000"}),
     ("BreakAndInspect", {"breakpoint": "0x401000", "hit": False, "paused": False,
@@ -656,7 +669,12 @@ def _x64(monkeypatch, text):
     dump = {"rcx": "0x1000", "rdx": "0x2000", "r8": "0x3000", "r9": "0x4000", "rsp": "0x14fe00"}
     monkeypatch.setattr(x64, "GetRegisterDump", lambda: dump)
     monkeypatch.setattr(x64, "_vr_read_ptr", lambda addr, size: 0x5000)
-    monkeypatch.setattr(x64, "ReadStringSmart", lambda addr, max_len=256: {"string": text})
+    # Batch 21: the strings are read by `_read_string` (ReadStringSmart adds the debuggee
+    # header), and ReadCallArguments reads only a paused debuggee, at its instruction.
+    monkeypatch.setattr(x64, "_read_string", lambda addr, max_len=256: {"string": text})
+    monkeypatch.setattr(x64, "_classify_process_state", lambda confirm_exit=True: {
+        "state": "paused", "is_alive": True, "pid": 4242, "cip": 0x401000})
+    monkeypatch.setattr(x64, "_vr_instruction", lambda addr: "call rax")
     return x64
 
 

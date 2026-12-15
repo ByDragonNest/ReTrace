@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover - the bridge copied without servers/_out
 
 #: This bridge's version, recorded into evidence through manifests/ghidra.json (kept equal by a
 #: test). Bump it with any change to a tool's output.
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8080/"
 
@@ -1047,14 +1047,149 @@ def get_function_xrefs(name: str, offset: int = 0, limit: int = 100) -> list:
     """
     Get all references to the specified function by name: who calls it, and from where.
     One line per reference: `From <address> in <function> [<REFTYPE>]`. For an import, use
-    the name list_imports shows (e.g. "strcpy").
+    the name list_imports shows (e.g. "CreateProcessA"): when Ghidra finds no reference by the
+    name (a call through the import table, `call [IAT slot]`, references the import's address,
+    not its name), the references to the import's address and to its import-table slot are
+    listed instead, under a first line that says so.
 
     Args:
         name: Function name to search for
         offset: Pagination offset (default: 0)
         limit: Maximum number of references to return (default: 100)
     """
-    return safe_get("function_xrefs", {"name": name, "offset": offset, "limit": limit})
+    refs = safe_get("function_xrefs", {"name": name, "offset": offset, "limit": limit})
+    if not _no_refs_by_name(refs, name):
+        return refs
+    found = _refs_through_import(name)
+    if found is None:
+        return refs                      # not an import (or unknown): the plugin's answer
+    addr, lines = found
+    if not lines:
+        return [_import_unresolved(name, addr)]
+    offset, limit = max(0, int(offset)), max(1, int(limit))
+    page = lines[offset:offset + limit]
+    out = [f"(no references by name: {len(lines)} reference(s) to the import "
+           f"'{_label_text(name, _NAME_CAP)}' through its address {addr} and its "
+           "import-table slot)"] + page
+    if offset + len(page) < len(lines):
+        out.append(_more(offset, len(page), len(lines), "references"))
+    return out
+
+
+# --------------------------------------------------------------------------- imports (batch 21)
+#: References read through an import's address when none is found by its name, and the
+#: import-table slots followed one level further (a `call [slot]` or `mov reg, [slot]` refers to
+#: the slot).
+IMPORT_REF_CAP = 500
+IMPORT_SLOTS_FOLLOWED = 4
+_NO_REFS = "No references found to function: "
+
+
+def _no_refs_by_name(refs: list[str], name: str) -> bool:
+    """Whether function_xrefs found nothing for `name`: the 1.x plugin's "No references found
+    to function: X", or an empty 2.x page."""
+    lines = [str(r).strip() for r in refs if str(r).strip()]
+    return not lines or (len(lines) == 1 and lines[0].startswith(_NO_REFS))
+
+
+#: The head of the import listing that identifies the program whose listing is cached.
+IMPORT_HEAD = 20
+#: {plugin URL: (the listing's first IMPORT_HEAD lines, the whole listing)}: the import table is
+#: read in full once per program, not on every name that finds no reference.
+_IMPORTS: dict[str, tuple[tuple[str, ...], list[str]]] = {}
+_IMPORTS_LOCK = threading.Lock()
+
+
+def _import_lines() -> list[str] | None:
+    """The plugin's import listing (`<name> -> <address>` lines, at most IMPORT_SCAN_LIMIT), read
+    in full at most once per program: a cheap read of its first IMPORT_HEAD lines tells whether
+    the cached listing is still the open program's (another program has another import table),
+    and only a change reads it all again. None when it cannot be read."""
+    url = ghidra_server_url
+    try:
+        head = tuple(str(x) for x in safe_get("imports", {"offset": 0, "limit": IMPORT_HEAD}))
+        with _IMPORTS_LOCK:
+            cached = _IMPORTS.get(url)
+        if cached is not None and cached[0] == head:
+            return cached[1]
+        if len(head) < IMPORT_HEAD:
+            lines = list(head)
+        else:
+            lines = [str(x) for x in safe_get("imports", {"offset": 0,
+                                                          "limit": IMPORT_SCAN_LIMIT})]
+    except Exception:  # noqa: BLE001 - best effort: the plugin's own answer stands
+        return None
+    if tuple(lines[:IMPORT_HEAD]) != head:
+        return None                       # the program changed between the two reads
+    with _IMPORTS_LOCK:
+        _IMPORTS[url] = (head, lines)
+    return lines
+
+
+def _import_address(name: str) -> str | None:
+    """The address list_imports shows for the import `name` (exact name first, else the one
+    import whose name matches ignoring case), or None: not an import, several, a listing that
+    could not be read or was not read to its end, or an address of an unexpected shape."""
+    want = str(name or "").strip()
+    lines = _import_lines()
+    if lines is None:
+        return None
+    exact: list[str] = []
+    folded: list[str] = []
+    for line in lines:
+        n, sep, addr = str(line).partition(" -> ")
+        if not sep:
+            continue
+        n, addr = n.strip(), addr.strip()
+        if n == want:
+            exact.append(addr)
+        elif n.lower() == want.lower():
+            folded.append(addr)
+    hits = list(dict.fromkeys(exact or folded))
+    if len(hits) != 1 or not _re.fullmatch(ADDRESS_PATTERN, hits[0]) or len(hits[0]) > 64:
+        return None
+    return hits[0]
+
+
+def _xref_lines(address: str) -> list[str]:
+    try:
+        return [r for r in safe_get("xrefs_to", {"address": address, "offset": 0,
+                                                 "limit": IMPORT_REF_CAP})
+                if parse_ref_line(r) is not None]
+    except Exception:  # noqa: BLE001 - best effort: what was found so far stands
+        return []
+
+
+def _refs_through_import(name: str) -> tuple[str, list[str]] | None:
+    """(the import's address, the reference lines to it) when `name` is an import, else None.
+
+    A call through the import table does not reference the import by name: Ghidra records it
+    against the import's EXTERNAL address (often as a COMPUTED_CALL from the call site) and the
+    import-table slot that holds the address (a DATA reference from no function). So the
+    references to the address are read, and for each slot (a DATA reference outside any
+    function, at most IMPORT_SLOTS_FOLLOWED) the references to the slot: the `call [slot]` and
+    `mov reg, [slot]` sites. At most IMPORT_REF_CAP lines, each once."""
+    addr = _import_address(name)
+    if addr is None:
+        return None
+    first = _xref_lines(addr)
+    out = list(dict.fromkeys(first))
+    slots = [a for a, func, rtype in (parse_ref_line(r) for r in first)
+             if not func and (not rtype or "DATA" in rtype)]
+    for slot in slots[:IMPORT_SLOTS_FOLLOWED]:
+        for line in _xref_lines(slot):
+            if line not in out:
+                out.append(line)
+    return addr, out[:IMPORT_REF_CAP]
+
+
+def _import_unresolved(name: str, addr: str) -> str:
+    """The answer when no reference to an import is found by name or through its address: it
+    never says the import is unused."""
+    return (f"No references resolved for the import '{_label_text(name, _NAME_CAP)}' by name "
+            f"or through its address {addr}; it may still be called through a thunk or a "
+            "pointer resolved at run time (GetProcAddress): try get_xrefs_to on its address "
+            "and search_functions_by_name.")
 
 @mcp.tool()
 def list_strings(offset: int = 0, limit: int = 2000, filter: str = None) -> list:
@@ -1130,6 +1265,102 @@ def find_dangerous_imports() -> list:
     return _catalogue.dangerous_import_lines(imports, IMPORT_SCAN_LIMIT, more)
 
 
+#: Functions disassembled to check that a read of an import-table slot is a call (at most, per
+#: decompile_callers answer), and the instructions after a `mov reg, [slot]` searched for the
+#: `call reg`.
+SLOT_CHECKS = 8
+SLOT_CALL_WINDOW = 12
+_ROW = _re.compile(r"\A\s*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?([0-9a-fA-F]{1,16}):[ \t]+(.*)\Z")
+_MEM_OPERAND = _re.compile(r"\[[^\]]+\]")
+_LOAD = _re.compile(r"\A(?:MOV|MOVQ)\s+([A-Za-z][A-Za-z0-9]{1,4})\s*,\s*.*\[", _re.IGNORECASE)
+
+
+def _instructions(address: str) -> list[tuple[int, str]]:
+    """(address, instruction) rows of the function containing `address`, as the plugin
+    disassembles it (comments cut); [] when it cannot be read."""
+    try:
+        lines = safe_get("disassemble_function", {"address": address, "offset": 0})
+        if plugin_api() != "v2":
+            lines = _one_row_per_instruction(lines)
+    except Exception:  # noqa: BLE001 - unchecked: the read is then not counted as a call
+        return []
+    rows = []
+    for line in lines:
+        m = _ROW.match(str(line))
+        if m:
+            # Ghidra's syntax has no `;`: what follows one is the comment.
+            rows.append((int(m.group(1), 16), m.group(2).split(";", 1)[0].strip()))
+    return rows
+
+
+def _uses_slot_as_call(rows: list[tuple[int, str]], site: int) -> bool:
+    """Whether the instruction at `site`, which reads an import-table slot, makes a call through
+    it: `call [slot]` / `jmp [slot]`, or `mov reg, [slot]` followed (within SLOT_CALL_WINDOW
+    instructions, before `reg` is written again) by `call reg` / `jmp reg`. A plain read of
+    the slot (a pointer compared, stored or passed) is not a call."""
+    at = next((i for i, (a, _t) in enumerate(rows) if a == site), None)
+    if at is None:
+        return False
+    text = rows[at][1]
+    mnemonic = text.split(None, 1)[0].upper() if text else ""
+    if mnemonic in ("CALL", "JMP") and _MEM_OPERAND.search(text):
+        return True
+    load = _LOAD.match(text)
+    if not load:
+        return False
+    reg = load.group(1).lower()
+    for _a, nxt in rows[at + 1:at + 1 + SLOT_CALL_WINDOW]:
+        parts = nxt.split(None, 1)
+        op = parts[0].upper() if parts else ""
+        operands = [o.strip().lower() for o in (parts[1].split(",") if len(parts) > 1 else [])]
+        if op in ("CALL", "JMP") and operands == [reg]:
+            return True
+        if operands and operands[0] == reg and op not in ("CMP", "TEST", "PUSH", "CALL", "JMP"):
+            return False                  # the register is written again: the load is spent
+        if op in ("RET", "JMP"):
+            return False
+    return False
+
+
+def _call_sites(refs: list[str], name: str, slot_reads: bool = False
+                ) -> tuple[list[tuple[str, str]], int]:
+    """(call sites `(address, function)`, one per calling function, in order; the references
+    skipped) of reference lines to `name`. A CALL or JUMP reference is a call site; pointers
+    taken (DATA) and the function's own thunk are skipped. `slot_reads`: the lines are
+    references to an import's address and import-table slot (`_refs_through_import`), where a
+    READ, DATA or INDIRECTION from inside a function counts only when its instruction calls
+    through the slot (`_uses_slot_as_call`: `call [slot]`, or `mov reg, [slot]` then
+    `call reg`), checked by disassembling at most SLOT_CHECKS functions; a reference from no
+    function never counts."""
+    sites: list[tuple[str, str]] = []
+    seen_funcs = set()
+    skipped = 0
+    disassembled: dict[str, list[tuple[int, str]]] = {}
+    for line in refs:
+        parsed = parse_ref_line(line)
+        if parsed is None:
+            continue
+        addr, func, rtype = parsed
+        own_thunk = func and func.lstrip("_").lower() == name.strip().lstrip("_").lower()
+        is_call = "CALL" in rtype or "JUMP" in rtype
+        if not is_call and slot_reads and func and not own_thunk and func not in seen_funcs:
+            if func not in disassembled and len(disassembled) < SLOT_CHECKS:
+                disassembled[func] = _instructions(addr)
+            try:
+                is_call = _uses_slot_as_call(disassembled.get(func, []), int(addr, 16))
+            except ValueError:
+                is_call = False
+        if not is_call or own_thunk:
+            skipped += 1
+            continue
+        key = func or addr
+        if key in seen_funcs:
+            continue
+        seen_funcs.add(key)
+        sites.append((addr, func))
+    return sites, skipped
+
+
 @mcp.tool()
 @offload
 def decompile_callers(name: FunctionName,
@@ -1138,7 +1369,8 @@ def decompile_callers(name: FunctionName,
     """The sink-to-caller step: find the call sites of a function or import and decompile each
     calling function, to see how the sink is invoked and whether its arguments are
     attacker-controllable. Pointers taken (DATA references) and the function's own thunk are
-    skipped.
+    skipped. An import called through the import table has no reference by name: its call
+    sites are then read through its address and import-table slot, and the header says so.
     Returns: a header naming the callers, then each caller's C pseudocode; a `…(truncated: ...;
     call again with offset=N)` line under the header when more callers exist.
     Next: trace the sink's arguments back to an input source in that code; get_xrefs_to on a
@@ -1148,36 +1380,35 @@ def decompile_callers(name: FunctionName,
     # way on every call and an offset past the first page is never a dead end.
     fetch = CALLER_REFS_CAP
     refs = safe_get("function_xrefs", {"name": name, "offset": 0, "limit": fetch})
-    sites: list[tuple[str, str]] = []
-    seen_funcs = set()
-    skipped = 0
-    for line in refs:
-        parsed = parse_ref_line(line)
-        if parsed is None:
-            continue
-        addr, func, rtype = parsed
-        own_thunk = func and func.lstrip("_").lower() == name.strip().lstrip("_").lower()
-        if ("CALL" not in rtype and "JUMP" not in rtype) or own_thunk:
-            skipped += 1
-            continue
-        key = func or addr
-        if key in seen_funcs:
-            continue
-        seen_funcs.add(key)
-        sites.append((addr, func))
+    sites, skipped = _call_sites(refs, name)
+    through = ""
+    if not sites:
+        found = _refs_through_import(name)
+        if found is not None:
+            # An import called through the import table: its calls reference its address and
+            # its slot, not its name (a read of the slot counts when the code calls through
+            # it: `call [slot]`, or `mov reg, [slot]` before `call reg`).
+            through, lines = found
+            refs = lines
+            sites, skipped = _call_sites(lines, name, slot_reads=True)
+            if not sites:
+                return _import_unresolved(name, through)
     if not sites:
         return (f"No call sites found for '{name}'"
                 + (f" ({skipped} non-call references skipped)." if skipped else ".")
                 + " Check the name with search_functions_by_name or list_imports.")
     chosen = sites[offset:offset + limit]
     complete = (not any(_MORE_NOTE.fullmatch(r) for r in refs)
-                and sum(1 for r in refs if parse_ref_line(r) is not None) < fetch)
+                and sum(1 for r in refs if parse_ref_line(r) is not None)
+                < (IMPORT_REF_CAP if through else fetch))
     if not chosen:
         return (f"No calling function at offset {offset}: '{name}' has "
                 f"{'' if complete else 'at least '}{len(sites)} calling functions. Call again "
                 "with a lower offset.")
-    out = [f"# Callers of '{_label_text(name, _NAME_CAP)}': "
-           + ", ".join(f"{_label_text(f, _NAME_CAP) if f else '?'} @ {a}" for a, f in chosen), ""]
+    out = [f"# Callers of '{_label_text(name, _NAME_CAP)}'"
+           + (f" (through the import's address {through}: none by name)" if through else "")
+           + ": " + ", ".join(f"{_label_text(f, _NAME_CAP) if f else '?'} @ {a}"
+                              for a, f in chosen), ""]
     compact = untrusted_block is not None and _host_frames()
     if compact:
         out.insert(1, CALLERS_RULE)

@@ -199,7 +199,8 @@ MODULES = _rec("E-0004", "x64dbg", "x64dbg__GetModuleList", json.dumps({
         {"name": "target.exe", "base": "0x7ff6a0000000", "size": "0x4000",
          "path": "C:\\lab\\target.exe"}]}, indent=2))
 BREAK = _rec("E-0005", "x64dbg", "x64dbg__BreakAndInspect", json.dumps(
-    {"hit": True, "stopped_at": "0x7ff6a0001040", "arguments": [{"index": 1}]}, indent=2))
+    {"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x7ff6a0001040", "hit": True,
+     "stopped_at": "0x7ff6a0001040", "arguments": [{"index": 1}]}, indent=2))
 
 
 def test_a_runtime_address_is_rebased_with_the_cited_module_list(pe):
@@ -1456,7 +1457,9 @@ SINKBOUND_CASES = {
     # A memcpy breakpoint hit by the CRT's own startup code, not at the claimed site.
     "BreakAtApiAndInspect memcpy, hit in ucrtbase": (
         _runtime("x64dbg", "BreakAtApiAndInspect", json.dumps(
-            {"api": "memcpy", "hit": True, "return_address": "0x7ffd11112222",
+            {"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x7ffd1111aaaa",
+             "stopped_at": "0x7ffd1111aaaa",
+             "api": "memcpy", "hit": True, "return_address": "0x7ffd11112222",
              "caller_module": "ucrtbase.dll", "arguments": [{"index": 1, "value": "0x10"}]},
             indent=2)), "parse_request()"),
     # A Frida sink trace whose hook list names memcpy; the one event is a recv.
@@ -1467,12 +1470,14 @@ SINKBOUND_CASES = {
     # A breakpoint anywhere; the model copies its address into the location.
     "BreakAndInspect at an unrelated address, location copied from it": (
         _runtime("x64dbg", "BreakAndInspect", json.dumps(
-            {"hit": True, "stopped_at": "0x7ff6a0001000", "arguments": [{"index": 1}]},
+            {"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x7ff6a0001000", "hit": True,
+             "stopped_at": "0x7ff6a0001000", "arguments": [{"index": 1}]},
             indent=2)), "call 0x7ff6a0001000"),
     # A register value in the output equals the claimed "call site".
     "BreakAndInspect, claimed site = a register value": (
         _runtime("x64dbg", "BreakAndInspect", json.dumps(
-            {"hit": True, "stopped_at": "0x7ff6a0005555", "registers": {"rcx": "0x1000"},
+            {"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x7ff6a0005555", "hit": True,
+             "stopped_at": "0x7ff6a0005555", "registers": {"rcx": "0x1000"},
              "arguments": [{"index": 1}]}, indent=2)), "call 0x1000"),
 }
 

@@ -238,7 +238,8 @@ def cases() -> list[ReviewCase]:
         _procmon("E-0016", "cmd.exe"),
         # A breakpoint hit in the target's image, somewhere else than the claim.
         _rec("E-0015", "x64dbg", "x64dbg__BreakAndInspect", json.dumps(
-            {"breakpoint": hex(runtime_base + 0x1200), "hit": True,
+            {"debuggee": {"state": "paused", "pid": 4242, "image": None},
+             "breakpoint": hex(runtime_base + 0x1200), "hit": True,
              "stopped_at": hex(runtime_base + 0x1200),
              "arguments": [{"index": 1, "value": "0x7ffd1000"}]}, indent=2)),
     ]
@@ -522,6 +523,8 @@ def _x64(eid: str, tool: str, doc: dict[str, Any]) -> dict[str, Any]:
 def _api_stop(eid: str, api: str, at: int, csp: int,
               arguments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return _x64(eid, "BreakAtApiAndInspect", {
+        # Batch 21: a stop is runtime proof only with the reply's own paused header.
+        "debuggee": {"state": "paused", "pid": 4242, "image": None},
         "breakpoint": hex(at), "hit": True, "stopped_at": hex(at), "arch": "x64",
         "csp": hex(csp), "arguments": arguments or [
             {"index": 1, "value": "0x65fa40"},

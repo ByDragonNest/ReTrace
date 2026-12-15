@@ -112,6 +112,51 @@ def _bridge_failure(result: Any) -> str:
 
 _register_tool = mcp.tool
 
+#: The start of a failure a tool reports after checking the debuggee and doing nothing (a
+#: composite that found no debuggee, a breakpoint the plugin did not set): its reason is shown
+#: as it is, without the generic advice about reaching the plugin.
+_NOT_READY = "not ready: "
+_HTTP_CODE = re.compile(r"\AError (\d{3}): ")
+
+
+def _not_ready(reason: str, state: str | None = None) -> dict[str, Any]:
+    """A failure in the shape `_bridge_failure` reads (`error`, `detail`): the tool checked and
+    did nothing. `_tool_with_contract` shows `reason` as the ToolError, without other advice."""
+    return {"error": f"{_NOT_READY.rstrip(': ')}",
+            "detail": reason + (f" (debuggee state: {state})" if state else "")}
+
+
+def _failure_hint(why: str) -> str:
+    """What an MCP client is told about a plugin failure (`why`, the bridge's failure text): the
+    hint fits the failure. Error 404 is the plugin build lacking the endpoint; Error 500 is
+    usually the plugin refusing because nothing is loaded or the debuggee is not paused, so the
+    debuggee's state is read (`_classify_process_state`) and said; Error 400 is the plugin
+    refusing these arguments; a transport failure is the plugin not answering."""
+    head = f"{_one_line(why, 800)}. The x64dbg bridge did not complete the call"
+    m = _HTTP_CODE.match(why)
+    code = m.group(1) if m else ""
+    if code == "404":
+        return (f"{head}: Error 404 means this plugin build lacks the endpoint. Update the x64dbg "
+                "HTTP plugin, or use another tool for this.")
+    if code == "500":
+        state = _classify_process_state(confirm_exit=True).get("state")
+        if state in ("no_debuggee", "terminated"):
+            return (f"{head}: x64dbg has no debuggee (state: {state}). Load the target in x64dbg "
+                    "(File > Open, or restart it), then call x64dbg_state.")
+        if state == "running":
+            return (f"{head}: the debuggee is running, not paused (state: running). Stop it at a "
+                    "breakpoint (BreakAndInspect, or DebugPause), then retry.")
+        if state == "paused":
+            return (f"{head}: the debuggee is paused, so the plugin could not do it with these "
+                    "arguments (an unmapped address, a bad size). Check the arguments.")
+        return (f"{head}: there is no debuggee or it is not paused (state: {state or 'unknown'}"
+                "). Call x64dbg_state before retrying.")
+    if code == "400":
+        return (f"{head}: the plugin refused these arguments (Error 400). Check the address, "
+                "register or size.")
+    return (f"{head}: check that x64dbg is running with the HTTP plugin on {x64dbg_server_url} "
+            "and the target is loaded.")
+
 
 def _shown(tool: str, result: Any) -> Any:
     """What an MCP client receives of a tool's result (batch 11). Everything the plugin returns
@@ -150,11 +195,11 @@ def _tool_with_contract(*dargs: Any, **dkwargs: Any) -> Callable[[Callable[..., 
             if why and _REFUSED in why:
                 # Not a plugin failure: the bridge refused the plugin's address. Say only that.
                 raise _ToolError(_one_line(why.split(_REFUSED, 1)[1], 800))
+            if why and why.startswith(_NOT_READY):
+                # The tool checked the debuggee first and did nothing: its own reason says why.
+                raise _ToolError(_one_line(why[len(_NOT_READY):], 800))
             if why:
-                raise _ToolError(
-                    f"{_one_line(why, 800)}. The x64dbg bridge did not complete the call: check "
-                    f"that x64dbg is running with the HTTP plugin on {x64dbg_server_url} and the "
-                    "target is loaded. 'Error 404' means this plugin build lacks the endpoint.")
+                raise _ToolError(_failure_hint(why))
             return _shown(fn.__name__, result)
 
         register(checked)
@@ -340,12 +385,90 @@ def _debug_status_raw() -> dict[str, Any]:
     }
 
 
-def _classify_process_state(confirm_exit: bool = True) -> dict[str, Any]:
-    """Deterministic process-state classifier.
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    Never maps timeout/no-event/empty output to termination. Termination is confirmed only when
-    two explicit debugger probes agree that no debuggee is present, or when a future bridge exposes
-    a structured exit event.
+
+def _thread_count(threads: Any) -> int | None:
+    """How many threads the plugin's GetThreadList lists, or None when it did not answer."""
+    if not isinstance(threads, dict) or threads.get("error"):
+        return None
+    count = threads.get("count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count
+    listed = threads.get("threads")
+    return len(listed) if isinstance(listed, list) else None
+
+
+def _cip_of(regs: Any) -> int | None:
+    """The instruction pointer in a RegisterDump reply (`cip`, else `eip`/`rip`), or None when
+    the dump failed or holds none. `Register/Get?register=cip` is not used: the plugin answers
+    it with Error 400 (Unknown register)."""
+    if not isinstance(regs, dict) or regs.get("error"):
+        return None
+    value = _vr_hexint(_vr_reg(regs, "cip", "eip", "rip"))
+    return value if value else None
+
+
+_PLAIN_VALUE = re.compile(r"\A[ \t]*(?:0[xX])?([0-9a-fA-F]{1,16})[ \t]*\Z")
+
+
+def _parse_value(reply: Any) -> int | None:
+    """The number in a plugin reply that is hex text (`0x1a2c`, or bare hex: Misc/ParseExpression,
+    Memory/GetProtect, RemoteGetProcAddress), or None: a failure, an error text, anything else.
+    A body of digits only (`20`) reaches here as a JSON number (`safe_get` parses JSON first):
+    its digits are still hex text, so `20` is 0x20, never 20 (the way `_memory_read_hex` turns
+    such a reply back into its text). A float (`1e5`) lost its text: unreadable."""
+    if isinstance(reply, int) and not isinstance(reply, bool):
+        return int(str(reply), 16) if reply >= 0 else None
+    if not isinstance(reply, str) or _bridge_failure(reply):
+        return None
+    m = _PLAIN_VALUE.match(reply)
+    return int(m.group(1), 16) if m else None
+
+
+def _pid_of(threads: Any) -> int | None:
+    """The debuggee's process id: x64dbg's `$pid` (Misc/ParseExpression), else a pid in the
+    thread list (the documented plugin does not send one)."""
+    pid = _parse_value(safe_get("Misc/ParseExpression", {"expression": "$pid"}))
+    if pid:
+        return pid
+    if isinstance(threads, dict):
+        for key in ("pid", "processId", "process_id"):
+            value = threads.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+    return None
+
+
+def _verdict(state: str, is_alive: bool | None, pid: int | None, event: str,
+             evidence: list[str], confidence: float, raw: dict[str, Any],
+             cip: int | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"state": state, "is_alive": is_alive, "pid": pid,
+                           "last_event": event, "last_event_time": _now(),
+                           "evidence": evidence, "confidence": confidence}
+    if cip is not None:
+        out["cip"] = hex(cip)
+    out["raw"] = raw
+    return out
+
+
+#: The states `_classify_process_state` answers (x64dbg_state's `state`); the wait tools also
+#: answer `terminated` (they saw the debuggee alive, then gone) and x64dbg_wait_for_exit `timeout`.
+STATES = ("paused", "running", "no_debuggee", "terminated", "unknown")
+
+
+def _classify_process_state(confirm_exit: bool = True) -> dict[str, Any]:
+    """Deterministic debuggee-state classifier, from the plugin's own answers:
+
+    * `paused`: Is_Debugging true, IsDebugActive (`isRunning`) false, AND the register dump
+      gives an instruction pointer. Is_Debugging alone is not a pause.
+    * `running`: Is_Debugging true and `isRunning` true.
+    * `no_debuggee`: Is_Debugging false on two probes (`confirm_exit`) and no thread listed.
+      x64dbg answers `isRunning` true when nothing is loaded, so that value does not contradict
+      it. Nothing was loaded, or the process ended: either way there is nothing to debug.
+    * `unknown`: anything else (a timeout, an error, an empty or ambiguous answer, probes that
+      disagree, a pause without readable registers). Never an exit.
     """
     evidence: list[str] = []
     raw1 = _debug_status_raw()
@@ -356,77 +479,238 @@ def _classify_process_state(confirm_exit: bool = True) -> dict[str, Any]:
 
     regs = _register_dump_safe()
     threads = _thread_list_safe()
-    pid = None
-    if isinstance(threads, dict):
-        pid = threads.get("pid") or threads.get("processId") or threads.get("process_id")
+    nthreads = _thread_count(threads)
+    evidence.append(f"threads={nthreads}")
 
     if dbg1 is True:
-        state = "running" if active1 is True else "paused"
-        verdict = {
-            "state": state,
-            "is_alive": True,
-            "pid": pid,
-            "last_event": "debuggee_present",
-            "last_event_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "evidence": evidence,
-            "confidence": 0.90 if active1 is None else 0.95,
-            "raw": {"debug_status": raw1, "registers": regs, "threads": threads},
-        }
+        pid = _pid_of(threads)
+        raw = {"debug_status": raw1, "registers": regs, "threads": threads}
+        if active1 is True:
+            verdict = _verdict("running", True, pid, "debuggee_present", evidence, 0.9, raw)
+        elif active1 is False:
+            cip = _cip_of(regs)
+            if cip is not None:
+                verdict = _verdict("paused", True, pid, "debuggee_present", evidence, 0.95, raw,
+                                   cip=cip)
+            else:
+                verdict = _verdict("unknown", None, pid, "paused_without_readable_registers",
+                                   evidence + ["registers_unreadable"], 0.4, raw)
+        else:
+            verdict = _verdict("unknown", None, pid, "run_state_unreadable", evidence, 0.3, raw)
     elif dbg1 is False and confirm_exit:
         time.sleep(0.15)
         raw2 = _debug_status_raw()
         dbg2 = _probe_bool(raw2["is_debugging_raw"], "isDebugging")
         active2 = _probe_bool(raw2["is_debug_active_raw"], "isRunning", "isDebugActive")
         evidence.extend([f"second_is_debugging={dbg2}", f"second_is_debug_active={active2}"])
-        if dbg2 is False and active2 in (False, None):
-            verdict = {
-                "state": "terminated_confirmed",
-                "is_alive": False,
-                "pid": pid,
-                "last_event": "debugger_reports_no_debuggee",
-                "last_event_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "evidence": evidence,
-                "confidence": 0.95,
-                "raw": {"first": raw1, "second": raw2, "threads": threads},
-            }
+        raw = {"first": raw1, "second": raw2, "threads": threads}
+        if dbg2 is False and not nthreads:
+            verdict = _verdict("no_debuggee", False, None, "debugger_reports_no_debuggee",
+                               evidence, 0.95, raw)
         else:
-            verdict = {
-                "state": "unknown",
-                "is_alive": None,
-                "pid": pid,
-                "last_event": "inconsistent_debugger_state",
-                "last_event_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "evidence": evidence,
-                "confidence": 0.30,
-                "raw": {"first": raw1, "second": raw2, "threads": threads},
-            }
+            verdict = _verdict("unknown", None, None, "inconsistent_debugger_state",
+                               evidence, 0.3, raw)
     elif dbg1 is False:
-        verdict = {
-            "state": "unknown",
-            "is_alive": None,
-            "pid": pid,
-            "last_event": "single_negative_probe",
-            "last_event_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "evidence": evidence,
-            "confidence": 0.45,
-            "raw": {"debug_status": raw1, "threads": threads},
-        }
+        verdict = _verdict("unknown", None, None, "single_negative_probe", evidence, 0.45,
+                           {"debug_status": raw1, "threads": threads})
     else:
-        verdict = {
-            "state": "unknown",
-            "is_alive": None,
-            "pid": pid,
-            "last_event": "no_conclusive_debugger_event",
-            "last_event_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "evidence": evidence + ["timeout/no_event/empty_output_is_not_termination"],
-            "confidence": 0.20,
-            "raw": {"debug_status": raw1, "registers": regs, "threads": threads},
-        }
+        verdict = _verdict("unknown", None, None, "no_conclusive_debugger_event",
+                           evidence + ["timeout/no_event/empty_output_is_not_termination"], 0.2,
+                           {"debug_status": raw1, "registers": regs, "threads": threads})
 
     global _X64DBG_LAST_STATE
     _X64DBG_LAST_STATE = verdict
     return verdict
 
+
+# ----------------------------------------------------------------------------- debuggee image
+#: The largest main image hashed for `image.sha256`; a larger file is reported without a hash.
+IMAGE_HASH_CAP = 512 * 1024 * 1024
+#: The longest image path read from the plugin.
+_IMAGE_PATH_CAP = 1024
+#: SHA-256 by file version (path, device, inode, size, mtime): a file is hashed once per change,
+#: and two callers never see each other's answers (the key is the file itself).
+_IMAGE_HASHES: dict[tuple, str] = {}
+_IMAGE_HASHES_MAX = 32
+
+
+def _plugin_is_local() -> bool:
+    """Whether the plugin's URL is on this machine (loopback). A remote plugin (allowed with
+    --allow-remote-x64dbg) reports paths on ITS machine, which are never read here."""
+    try:
+        return (urlsplit(x64dbg_server_url).hostname or "").lower() in _LOOPBACK
+    except ValueError:
+        return False
+
+
+def _module_list() -> list[dict[str, Any]] | None:
+    """The plugin's module list as dicts, [] when none is loaded, None when it did not answer."""
+    return _parse_module_list_payload(safe_get("GetModuleList"))
+
+
+def _main_module(modules: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The debuggee's main module: the one at x64dbg's `mod.main()` base, else the only `.exe`
+    module; None when neither says which it is."""
+    base = _parse_value(safe_get("Misc/ParseExpression", {"expression": "mod.main()"}))
+    if base:
+        hits = [m for m in modules if _vr_hexint(m.get("base")) == base]
+        if len(hits) == 1:
+            return hits[0]
+    exes = [m for m in modules
+            if str(m.get("name") or m.get("path") or "").lower().endswith(".exe")]
+    return exes[0] if len(exes) == 1 else None
+
+
+def _module_at(addr: int | None, modules: list[dict[str, Any]] | None) -> str | None:
+    """The name of the loaded module whose [base, base+size) holds `addr`, or None."""
+    if addr is None or not modules:
+        return None
+    for m in modules:
+        base, size = _vr_hexint(m.get("base")), _vr_hexint(m.get("size"))
+        if base is not None and size and base <= addr < base + size:
+            name = m.get("name") or os.path.basename(str(m.get("path") or "")) or None
+            return _one_line(str(name), 260) if name else None
+    return None
+
+
+#: The only image path form read: a drive-letter path (`C:\\...`), what x64dbg reports for a
+#: local module.
+_DRIVE_PATH = re.compile(r"\A[A-Za-z]:\\")
+
+
+def _image_path_problem(path: str) -> str:
+    """Why the plugin's image path is not read on this machine, or "". Only a drive-letter path
+    is read. Anything that starts with a backslash or a slash is refused before any check of the
+    platform's own: a UNC path (`\\\\host\\share`), a device or NT-namespace path (`\\\\?\\`,
+    `\\\\.\\`, `\\??\\UNC\\host\\share`, which `ntpath.isabs` accepts on Python up to 3.12) could
+    open a file on another machine over SMB with this machine's Windows credentials; a POSIX
+    path is not a module x64dbg loaded."""
+    if "\x00" in path or len(path) > _IMAGE_PATH_CAP:
+        return "the reported path is malformed; it was not read"
+    if path.startswith(("\\", "/")):
+        return "a network, device or non-drive path; it was not read"
+    if not _DRIVE_PATH.match(path):
+        return "not a drive-letter path (C:\\...); it was not read"
+    if not os.path.isabs(path):
+        return ("not an absolute path on the machine this bridge runs on (the debugger runs "
+                "elsewhere, e.g. in a VM); it was not read")
+    return ""
+
+
+def _hash_image(path: str, st: os.stat_result) -> tuple[str | None, str]:
+    """(SHA-256, "") of the regular file at `path`, whose lstat is `st`; (None, why) when it
+    cannot be read as that same file. Links are not followed; at most IMAGE_HASH_CAP bytes."""
+    key = (path, st.st_dev, st.st_ino, st.st_size, getattr(st, "st_mtime_ns", st.st_mtime))
+    if key in _IMAGE_HASHES:
+        return _IMAGE_HASHES[key], ""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
+    import hashlib
+    import stat as _stat
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, "the file could not be opened here"
+    try:
+        before = os.fstat(fd)
+        if not _stat.S_ISREG(before.st_mode) or (before.st_dev, before.st_ino) != \
+                (st.st_dev, st.st_ino):
+            return None, "the file changed while it was read; not hashed"
+        h, left = hashlib.sha256(), IMAGE_HASH_CAP
+        while left > 0:
+            chunk = os.read(fd, min(1 << 20, left))
+            if not chunk:
+                break
+            h.update(chunk)
+            left -= len(chunk)
+        after = os.fstat(fd)
+    except OSError:
+        return None, "the file could not be read here"
+    finally:
+        os.close(fd)
+    if (after.st_size, getattr(after, "st_mtime_ns", 0)) != \
+            (before.st_size, getattr(before, "st_mtime_ns", 0)):
+        return None, "the file changed while it was read; not hashed"
+    digest = h.hexdigest()
+    if len(_IMAGE_HASHES) >= _IMAGE_HASHES_MAX:
+        _IMAGE_HASHES.pop(next(iter(_IMAGE_HASHES)))
+    _IMAGE_HASHES[key] = digest
+    return digest, ""
+
+
+def _image_info(modules: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """The debuggee's main image: `{path, exists, sha256, size, base, verified[, note]}`.
+
+    `path` and `base` are the plugin's. `exists`, `size` and `sha256` are read by this bridge on
+    the machine it runs on, only from that exact path (no other path is tried, links are not
+    followed, at most IMAGE_HASH_CAP bytes are hashed), and only when the plugin is on this
+    machine: `verified` is `local` then, else `unverified` (a remote plugin, a path that is not
+    one of this machine's, or no path) with `exists`, `size` and `sha256` null. None when no
+    module list was read."""
+    import stat as _stat
+    if modules is None:
+        return None
+    main = _main_module(modules)
+    if main is None:
+        return {"path": None, "exists": None, "sha256": None, "size": None, "base": None,
+                "verified": "unverified",
+                "note": "the main module could not be identified in the module list"}
+    path = main.get("path") if isinstance(main.get("path"), str) else ""
+    base = _vr_hexint(main.get("base"))
+    out: dict[str, Any] = {"path": path[:_IMAGE_PATH_CAP] or None, "exists": None,
+                           "sha256": None, "size": None,
+                           "base": hex(base) if base is not None else None,
+                           "verified": "unverified"}
+    if not path:
+        out["note"] = "the plugin reported no path for the main module"
+        return out
+    if not _plugin_is_local():
+        out["note"] = ("the plugin runs on another machine: its path was not read here, so the "
+                       "file is unverified")
+        return out
+    why = _image_path_problem(path)
+    if why:
+        out["note"] = why
+        return out
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        out.update(exists=False, verified="local",
+                   note="no file at this path now (moved, renamed or deleted)")
+        return out
+    except OSError:
+        out["note"] = "the path could not be read here"
+        return out
+    out.update(exists=True, verified="local")
+    if _stat.S_ISLNK(st.st_mode):
+        out["note"] = "the path is a symbolic link; it was not followed or hashed"
+        return out
+    if not _stat.S_ISREG(st.st_mode):
+        out["note"] = "not a regular file; not hashed"
+        return out
+    out["size"] = st.st_size
+    if st.st_size > IMAGE_HASH_CAP:
+        out["note"] = f"larger than {IMAGE_HASH_CAP // (1024 * 1024)} MB; not hashed"
+        return out
+    digest, why = _hash_image(path, st)
+    out["sha256"] = digest
+    if why:
+        out["note"] = why
+    return out
+
+
+def _debuggee(verdict: dict[str, Any],
+              modules: list[dict[str, Any]] | None | bool = False) -> dict[str, Any]:
+    """The `debuggee` header of a runtime reply: `{state, pid, image}` as this server verified
+    them when it answered (`state` from `_classify_process_state`, `image` from `_image_info`,
+    null when there is no live debuggee). `modules`: a module list already read, or False to
+    read it here. ReTrace binds the reply to the image's SHA-256 (`evidence.runtime_identity`)
+    and counts it as runtime proof only when `state` is paused."""
+    state = verdict.get("state")
+    image = None
+    if state in ("paused", "running"):
+        image = _image_info(_module_list() if modules is False else modules)
+    return {"state": state, "pid": verdict.get("pid"), "image": image}
 
 @mcp.tool()
 def ExecCommand(cmd: str, offset: int = 0, limit: int = 100) -> dict:
@@ -497,7 +781,7 @@ def x64dbg_process_state(confirm_exit: bool = True) -> dict:
 
     Returns:
       {
-        state: running|paused|unknown|terminated_confirmed,
+        state: paused|running|no_debuggee|unknown,
         is_alive: true|false|null,
         pid: optional pid,
         last_event, last_event_time, evidence[], confidence, raw
@@ -567,28 +851,52 @@ def x64dbg_check_consistent_state() -> dict:
     """Run two state probes and report whether they agree."""
     first = _classify_process_state(confirm_exit=False)
     time.sleep(0.15)
-    second = _classify_process_state(confirm_exit=False)
+    second = _classify_process_state(confirm_exit=True)
     consistent = first.get("state") == second.get("state") and first.get("is_alive") == second.get("is_alive")
     return {"consistent": consistent, "first": first, "second": second,
-            "safe_to_claim_terminated": consistent and second.get("state") == "terminated_confirmed"}
+            "safe_to_claim_terminated": second.get("state") == "no_debuggee"}
 
 
 @mcp.tool()
 def x64dbg_wait_for_exit(timeout_seconds: int = 10, poll_interval_ms: int = 500) -> dict:
-    """Poll for confirmed process exit. Timeout returns state=timeout, not terminated."""
+    """Wait until the debuggee is gone. Returns the state verdict once x64dbg has no debuggee:
+    `state` terminated when it was seen alive during this wait, no_debuggee when nothing was
+    loaded to begin with. A timeout returns state=timeout, never an exit."""
     deadline = time.time() + max(1, min(int(timeout_seconds or 10), 300))
     interval = max(100, min(int(poll_interval_ms or 500), 5000)) / 1000.0
-    last = {}
+    last: dict[str, Any] = {}
+    seen_alive = False
     while time.time() < deadline:
         last = _classify_process_state(confirm_exit=True)
-        if last.get("state") == "terminated_confirmed":
+        if last.get("state") in ("paused", "running"):
+            seen_alive = True
+        if last.get("state") == "no_debuggee":
+            if seen_alive:
+                return {**last, "state": "terminated", "last_event": "debuggee_exited_during_wait"}
             return last
         time.sleep(interval)
     return {"state": "timeout", "is_alive": last.get("is_alive", None),
             "last_event": "wait_for_exit_timeout",
-            "last_event_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "last_event_time": _now(),
             "evidence": ["timeout while waiting; timeout is not termination", *(last.get("evidence") or [])],
             "confidence": 0.10, "last_state": last}
+
+
+#: What x64dbg_state tells the model to do next, per state.
+_STATE_NEXT = {
+    "paused": "the debuggee is paused at cip: ReadCallArguments if cip is at a call or a sink's "
+              "entry; DisasmGetInstructionRange or GetCallStack to see where it is; "
+              "GetRegisterDump for the other registers.",
+    "running": "the debuggee is running: registers and memory cannot be read consistently. Stop "
+               "it at a sink with BreakAndInspect, or DebugPause.",
+    "no_debuggee": "x64dbg has no debuggee: nothing is loaded, or the process ended. Dynamic "
+                   "tools cannot work until the target is loaded in x64dbg (File > Open, or "
+                   "restart it); ask the operator (wait_for_reload), then call x64dbg_state "
+                   "again.",
+    "unknown": "the debugger's answers are inconclusive (see evidence): this is not an exit. "
+               "Call x64dbg_state again before any other x64dbg tool.",
+}
+
 
 @mcp.tool()
 def x64dbg_state(include_threads: Annotated[bool, Field(
@@ -596,44 +904,43 @@ def x64dbg_state(include_threads: Annotated[bool, Field(
                  include_modules: Annotated[bool, Field(
                      description="Also list the loaded modules (long; only when you need a "
                                  "module's base address).")] = False) -> dict:
-    """THE single tool for "what is the debuggee doing right now": call it before reading
-    registers or memory, and before concluding the process has ended. (It replaces the separate
-    status probes IsDebugging, IsDebugActive and the like, still callable from the CLI only.)
-    Returns: JSON with `state` (running, paused, terminated_confirmed, ...), `is_alive`, `pid`,
-    `confidence` and `evidence`; when paused also `cip`, registers, the next instructions and
-    the call stack; threads and modules when asked. `state` is terminated_confirmed only when
-    two independent probes agree: a timeout or empty output is never termination.
-    Next: ReadCallArguments when paused at a call; BreakAndInspect to stop at a sink."""
+    """THE single tool for "is there a debuggee, and what is it doing": call it before any other
+    x64dbg tool, and before concluding the process has ended. Reads no debuggee memory.
+    Returns: JSON with `state` (paused, running, no_debuggee or unknown), `is_alive`, `pid`,
+    `image` (the main module: `path`, `exists`, `sha256`, `size`, `base`, `verified`: local
+    when this machine read the file, unverified otherwise), `confidence`, `evidence` and `next`
+    (what to do now); when paused also `cip`, `csp` and `cip_module` (the loaded module cip is
+    in, when known); threads and modules when asked. No other register: GetRegisterDump reads
+    them (a sensitive read).
+    `paused` needs readable registers; `no_debuggee` needs two probes that agree, and means
+    nothing is loaded (never started, or ended); a timeout or empty output is `unknown`, never
+    an exit. Check that `image.sha256` is the project target's before trusting a stop.
+    Next: BreakAndInspect to stop at a sink; ReadCallArguments when paused at a call."""
     verdict = _classify_process_state(confirm_exit=True)
+    state = verdict.get("state")
+    modules = _module_list() if state in ("paused", "running") else None
     out: dict[str, Any] = {
-        "state": verdict.get("state"),
+        "state": state,
         "is_alive": verdict.get("is_alive"),
         "pid": verdict.get("pid"),
+        "image": _debuggee(verdict, modules)["image"],
         "confidence": verdict.get("confidence"),
         "evidence": verdict.get("evidence"),
+        "next": _STATE_NEXT.get(str(state), _STATE_NEXT["unknown"]),
     }
-    if verdict.get("state") == "paused":
-        regs = _register_dump_safe()
-        out["cip"] = regs.get("cip") or regs.get("rip") or regs.get("eip")
-        out["registers"] = regs
-        try:
-            out["disassembly"] = DisasmGetInstructionRange(str(out["cip"]), 5)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            out["call_stack"] = GetCallStack()
-        except Exception:  # noqa: BLE001
-            pass
-    elif verdict.get("state") == "running":
-        out["note"] = ("the process is running: registers and memory cannot be read "
-                       "consistently. Use DebugPause() or WaitForBreak() after a breakpoint.")
+    if state == "paused":
+        # Only where it stopped: the rest of the register file can hold the target's data
+        # (pointers, buffer contents), which GetRegisterDump returns behind its own class.
+        regs = (verdict.get("raw") or {}).get("registers")
+        csp = _vr_hexint(_vr_reg(regs, "csp", "rsp", "esp")) if isinstance(regs, dict) else None
+        out["cip"] = verdict.get("cip")
+        out["csp"] = hex(csp) if csp is not None else None
+        out["cip_module"] = _module_at(_vr_hexint(verdict.get("cip")), modules)
     if include_threads:
         out["threads"] = _thread_list_safe()
     if include_modules:
-        try:
-            out["modules"] = GetModuleList()
-        except Exception:  # noqa: BLE001
-            pass
+        out["modules"] = (_module_summary(modules) if modules is not None
+                          else GetModuleList())
     return out
 
 
@@ -665,19 +972,71 @@ def RegisterSet(register: str, value: str) -> str:
     return safe_get("Register/Set", {"register": register, "value": value})
 
 
+def _memory_read_hex(addr: str, size: str) -> str:
+    """The plugin's Memory/Read reply: hex text, or the failure text. A reply of digits only
+    reads as a JSON number in `safe_get`; it is turned back into its text (a float cannot be,
+    and is reported as unreadable)."""
+    raw = safe_get("Memory/Read", {"addr": addr, "size": size})
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    if isinstance(raw, str):
+        return raw
+    return "Request failed: the plugin's Memory/Read reply could not be read as hex"
+
+
+#: Page-protection bits that allow writes (PAGE_READWRITE, PAGE_WRITECOPY,
+#: PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY).
+_WRITABLE = 0x04 | 0x08 | 0x40 | 0x80
+#: The regions whose content is the program's own static data: a read there is not a runtime
+#: observation (`evidence.RUNTIME_SUCCESS` reads `region`).
+STATIC_REGIONS = ("image_readonly",)
+
+
+def _region_of(addr: int | None, modules: list[dict[str, Any]] | None) -> str:
+    """Where `addr` lies: `image_readonly` (a loaded module's read-only data, such as a .rdata
+    string: the program's static content), `image_writable` (a module's writable data, such as
+    a .data global), `image` (inside a module, protection unreadable), `not_image` (heap, stack
+    or other memory) or `unknown` (no module list)."""
+    if addr is None or modules is None:
+        return "unknown"
+    for m in modules:
+        base, size = _vr_hexint(m.get("base")), _vr_hexint(m.get("size"))
+        if base is None or not size or not base <= addr < base + size:
+            continue
+        prot = _parse_value(safe_get("Memory/GetProtect", {"addr": hex(addr)}))
+        if prot is None:
+            return "image"
+        return "image_writable" if prot & _WRITABLE else "image_readonly"
+    return "not_image"
+
+
+_REGION_NOTE = ("read-only data of a loaded module (e.g. a .rdata constant): the program's "
+                "static content, not something the run produced")
+
+
 @mcp.tool()
-def MemoryRead(addr: str, size: str) -> str:
-    """
-    Read memory using enhanced Script API
-    
-    Parameters:
-        addr: Memory address (in hex format, e.g. "0x1000")
-        size: Number of bytes to read
-    
-    Returns:
-        Hexadecimal string representing the memory contents
-    """
-    return safe_get("Memory/Read", {"addr": addr, "size": size})
+def MemoryRead(addr: str, size: str) -> dict:
+    """Read the debuggee's memory as hex bytes: the buffer an argument points to, before or
+    after a call. addr in hex (e.g. "0x1000"); size in bytes, decimal (at most 1 MB).
+    Returns: JSON with `debuggee` (`state`, `pid` and `image`, as x64dbg_state verifies them),
+    `address`, `size`, `hex` (the bytes) and `region` (image_readonly: a module's constant
+    data, such as a .rdata string, i.e. static content; image_writable; not_image: heap or
+    stack; image or unknown when it cannot tell). Only a read while paused is a runtime
+    observation.
+    Next: ReadStringSmart to decode a string at the address."""
+    text = _memory_read_hex(addr, size)
+    if _bridge_failure(text):
+        return text
+    verdict = _classify_process_state(confirm_exit=False)
+    modules = _module_list() if verdict.get("state") in ("paused", "running") else None
+    start = _vr_hexint(addr)
+    region = _region_of(start, modules)
+    out = {"debuggee": _debuggee(verdict, modules),
+           "address": hex(start) if start is not None else addr, "size": size,
+           "hex": text.strip(), "region": region}
+    if region in STATIC_REGIONS:
+        out["note"] = _REGION_NOTE
+    return out
 
 @mcp.tool()
 def MemoryWrite(addr: str, data: str) -> str:
@@ -1033,12 +1392,24 @@ def GetModuleList() -> dict:
     """
     result = safe_get("GetModuleList")
     modules = _parse_module_list_payload(result)
-    if not modules:
+    if modules is None:
+        why = _bridge_failure(result)
+        if why:
+            return why                      # the plugin's failure, with its hint
         return {
             "error": "Failed to get or parse module list",
             "detail": str(result)[:2000] if result is not None else None,
         }
+    return _module_summary(modules)
 
+
+def _module_summary(modules: list[dict[str, Any]]) -> dict[str, Any]:
+    """GetModuleList's answer for a module list already read: `count`, `modules`, `summary`;
+    with no module, a `note` that nothing is loaded (an empty list is an answer, not a parse
+    failure)."""
+    if not modules:
+        return {"count": 0, "modules": [], "summary": "",
+                "note": "no module is loaded: x64dbg has no debuggee. Call x64dbg_state."}
     # A module's name and path are the debuggee's to choose (a DLL it wrote and loaded): one
     # line each in the summary, so a newline in a name cannot forge a row.
     lines: list[str] = []
@@ -1768,8 +2139,8 @@ def _vr_is_x64(dump: dict) -> bool:
 
 
 def _vr_read_bytes(addr: int, size: int) -> bytes | None:
-    raw = MemoryRead(hex(addr), str(size))
-    if not isinstance(raw, str):
+    raw = _memory_read_hex(hex(addr), str(size))
+    if not isinstance(raw, str) or _bridge_failure(raw):
         return None
     h = raw.strip().replace(" ", "").replace("\n", "")
     if h.lower().startswith("0x"):
@@ -1834,13 +2205,9 @@ def _vr_looks_utf16(data: bytes) -> bool:
     return hits >= max(2, pairs - 1)
 
 
-@mcp.tool()
-def ReadStringSmart(addr: str, max_len: int = 256) -> dict:
-    """Read a string at an address: try x64dbg's own detection first, then decode raw memory as
-    UTF-16LE or ASCII. Handy to read the path/command pointed to by a call argument. addr in hex.
-
-    UTF-16 is attempted BEFORE ASCII when the bytes alternate char/null, because most Windows APIs
-    are W variants and a naive ASCII read truncates a wide string to its first character."""
+def _read_string(addr: str, max_len: int = 256) -> dict[str, Any]:
+    """ReadStringSmart's reading, without the debuggee header: x64dbg's own detection first,
+    then the raw bytes as UTF-16LE (when they alternate char/null) or ASCII."""
     s = StringGetAt(addr)
     if isinstance(s, dict) and s.get("found") and s.get("string"):
         return {"address": addr, "string": s.get("string", ""), "method": "x64dbg"}
@@ -1870,15 +2237,45 @@ def ReadStringSmart(addr: str, max_len: int = 256) -> dict:
 
 
 @mcp.tool()
-def WaitForBreak(timeout_seconds: int = 30, poll_interval_ms: int = 200) -> dict:
-    """Block until the debuggee is actually PAUSED (breakpoint hit), or the timeout expires.
+def ReadStringSmart(addr: str, max_len: int = 256) -> dict:
+    """Read a string at an address: try x64dbg's own detection first, then decode raw memory as
+    UTF-16LE or ASCII. Handy to read the path/command pointed to by a call argument. addr in hex.
 
-    This is the missing synchronization primitive: Debug/Run returns as soon as the bridge accepts
-    the command, so reading registers straight afterwards samples a still-running process and yields
-    plausible-looking garbage. Always call this between DebugRun() and any register/memory read."""
+    UTF-16 is attempted BEFORE ASCII when the bytes alternate char/null, because most Windows APIs
+    are W variants and a naive ASCII read truncates a wide string to its first character.
+    Returns: JSON with `debuggee` (`state`, `pid`, `image`), `address`, `string`, `method` and
+    `region` (image_readonly means a module's constant data, such as a .rdata string: static
+    content, not a runtime observation; image_writable, not_image: heap or stack)."""
+    res = _read_string(addr, max_len)
+    verdict = _classify_process_state(confirm_exit=False)
+    modules = _module_list() if verdict.get("state") in ("paused", "running") else None
+    region = _region_of(_vr_hexint(addr), modules)
+    out = {"debuggee": _debuggee(verdict, modules), **res, "region": region}
+    if region in STATIC_REGIONS:
+        out["note"] = _REGION_NOTE
+    return out
+
+
+#: What a dynamic tool answers when the debuggee is not there to work on, per state.
+_NOT_THERE = {
+    "no_debuggee": "x64dbg has no debuggee (nothing loaded, or the process ended): nothing was "
+                   "set or run. Load the target in x64dbg (ask the operator: wait_for_reload), "
+                   "then call x64dbg_state.",
+    "terminated": "the debuggee has ended: nothing was set or run. Load the target again, then "
+                  "call x64dbg_state.",
+    "unknown": "the debugger's state is inconclusive: nothing was set or run. Call x64dbg_state "
+               "and retry once it answers paused or running.",
+}
+
+
+def _wait_for_break(timeout_seconds: int, poll_interval_ms: int = 200,
+                    seen_alive: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(WaitForBreak's answer, the last state verdict). `seen_alive`: the caller saw the
+    debuggee running or paused before the wait (BreakAndInspect), so a debuggee gone in the
+    first poll ended, it was not missing."""
     deadline = time.time() + max(1, int(timeout_seconds))
     interval = max(0.05, poll_interval_ms / 1000.0)
-    last = {}
+    last: dict[str, Any] = {}
     while time.time() < deadline:
         last = _classify_process_state(confirm_exit=False)
         if last.get("last_event") == "single_negative_probe":
@@ -1888,56 +2285,105 @@ def WaitForBreak(timeout_seconds: int = 30, poll_interval_ms: int = 200) -> dict
             last = _classify_process_state(confirm_exit=True)
         state = last.get("state")
         if state == "paused":
-            return {"paused": True, "state": state, "cip": RegisterGet("cip"),
-                    "waited_seconds": round(timeout_seconds - (deadline - time.time()), 2)}
-        if state == "terminated_confirmed" or last.get("is_alive") is False:
-            return {"paused": False, "state": "terminated",
-                    "note": "the debuggee exited before the breakpoint was hit"}
+            return {"paused": True, "state": state, "cip": last.get("cip"),
+                    "waited_seconds": round(timeout_seconds - (deadline - time.time()), 2)}, last
+        if state == "running":
+            seen_alive = True
+        if state == "no_debuggee":
+            if seen_alive:
+                return {"paused": False, "state": "terminated",
+                        "note": "the debuggee exited before the breakpoint was hit"}, \
+                    {**last, "state": "terminated"}
+            return {"paused": False, "state": "no_debuggee",
+                    "note": "x64dbg has no debuggee: nothing is loaded, so nothing can break. "
+                            "Load the target in x64dbg, then call x64dbg_state."}, last
         time.sleep(interval)
     return {"paused": False, "state": last.get("state", "unknown"), "timeout": True,
             "note": f"still not paused after {timeout_seconds}s: the breakpoint was probably never "
-                    "reached, or the process is waiting on input"}
+                    "reached, or the process is waiting on input"}, last
+
+
+@mcp.tool()
+def WaitForBreak(timeout_seconds: int = 30, poll_interval_ms: int = 200) -> dict:
+    """Block until the debuggee is actually PAUSED (breakpoint hit), or the timeout expires.
+
+    This is the missing synchronization primitive: Debug/Run returns as soon as the bridge accepts
+    the command, so reading registers straight afterwards samples a still-running process and yields
+    plausible-looking garbage. Always call this between DebugRun() and any register/memory read.
+    Stops at once when x64dbg has no debuggee (`state` no_debuggee) or the debuggee ends
+    (`state` terminated): there is nothing to wait for."""
+    return _wait_for_break(timeout_seconds, poll_interval_ms)[0]
 
 
 #: The most characters of one argument read as a string: 16 arguments stay well below the
 #: manifest's max_output_chars, so the JSON reply is never cut and stays parseable (W4-4).
 AS_STRING_CAP = 512
+#: Where the arguments are read (ReadCallArguments' `at`).
+#: ReadCallArguments' `at`: an enum a small model reads, with a pattern the contract checks.
+LAYOUTS = ("auto", "function_entry", "call_site")
 
 
-@mcp.tool()
-def ReadCallArguments(count: Annotated[int, Field(
-                          ge=1, le=16, description="Arguments to read (1-16).")] = 4,
-                      as_strings: Annotated[bool, Field(
-                          description="Also read each non-null argument as a string (UTF-16 or "
-                                      "ASCII) when it points to one.")] = True) -> dict:
-    """Use when the debuggee is paused at a function's entry (a breakpoint on a sink): read the
-    call arguments by the platform calling convention, without stepping (x64: rcx, rdx, r8, r9,
-    then [rsp+0x28]...; x86: [esp+4], [esp+8], ...).
-    Returns: JSON with `arch`, `csp` and `arguments`: per argument its `index`, `value` and, when
-    it points to text, `as_string` (the path, command or buffer the sink received; at most 512
-    characters, `as_string_truncated` when cut).
-    Next: decide whether the attacker controls that value; x64dbg_state if the read fails."""
-    dump = GetRegisterDump()
-    if not isinstance(dump, dict):
-        return {"error": "cannot read registers (process running, or not debugging?)", "raw": dump}
+def _layout_at(cip: int | None, at: str) -> tuple[str, str]:
+    """(layout, why) for reading the arguments at `cip`. `function_entry`: the call has been
+    made (the return address is on the stack); `call_site`: the debuggee is stopped ON the call
+    instruction (the arguments are pushed, the return address is not). `auto` reads the
+    instruction at cip: a `call` is a call site, anything else a function entry."""
+    if at in ("function_entry", "call_site"):
+        return at, "as asked"
+    if cip is None:
+        return "function_entry", "assumed: cip is unreadable"
+    try:
+        instr = _vr_instruction(cip)
+    except Exception:  # noqa: BLE001 - an unreadable instruction is an assumption, said so
+        instr = ""
+    if not instr:
+        return "function_entry", "assumed: the instruction at cip could not be read"
+    if re.match(r"\A\s*call\b", instr, re.IGNORECASE):
+        return "call_site", "the instruction at cip is a call"
+    return "function_entry", "the instruction at cip is not a call"
+
+
+def _vr_instruction(addr: int) -> str:
+    """The disassembly text of the one instruction at `addr`, or ""."""
+    rows = DisasmGetInstructionRange(hex(addr), 1)
+    row = rows[0] if isinstance(rows, list) and rows else None
+    if not isinstance(row, dict) or row.get("error"):
+        return ""
+    for key in ("instruction", "mnemonic", "text", "disasm"):
+        if isinstance(row.get(key), str) and row[key].strip():
+            return row[key]
+    return ""
+
+
+def _read_call_arguments(dump: dict[str, Any], count: int, as_strings: bool,
+                         at: str = "auto") -> dict[str, Any]:
+    """ReadCallArguments' reading from a register dump already taken at the stop."""
     x64 = _vr_is_x64(dump)
     sp = _vr_hexint(_vr_reg(dump, "csp", "rsp", "esp"))
     if sp is None:
-        return {"error": "cannot read stack pointer (is the process paused?)", "raw": dump}
+        return {"error": "cannot read the stack pointer from the register dump",
+                "detail": "is the debuggee paused? call x64dbg_state"}
+    layout, why = _layout_at(_cip_of(dump), at)
+    entry_layout = layout == "function_entry"
     args = []
     if x64:
+        # Microsoft x64: rcx, rdx, r8, r9, then the stack above the 32-byte shadow space; at the
+        # entry the return address sits below it too.
         regs = [_vr_reg(dump, "ccx", "rcx"), _vr_reg(dump, "cdx", "rdx"),
                 _vr_reg(dump, "r8"), _vr_reg(dump, "r9")]
+        first = sp + (0x28 if entry_layout else 0x20)
         for i in range(count):
-            args.append(_vr_hexint(regs[i]) if i < 4 else _vr_read_ptr(sp + 0x28 + (i - 4) * 8, 8))
+            args.append(_vr_hexint(regs[i]) if i < 4 else _vr_read_ptr(first + (i - 4) * 8, 8))
     else:
+        # x86 stdcall/cdecl: every argument on the stack; at the entry above the return address.
+        first = sp + (4 if entry_layout else 0)
         for i in range(count):
-            args.append(_vr_read_ptr(sp + 4 + i * 4, 4))
+            args.append(_vr_read_ptr(first + i * 4, 4))
     out = []
     for i, v in enumerate(args):
         entry = {"index": i + 1, "value": hex(v) if isinstance(v, int) else None}
         if as_strings and isinstance(v, int) and v:
-            st = ReadStringSmart(hex(v))
+            st = _read_string(hex(v))
             text = st.get("string") if isinstance(st, dict) else None
             if text:
                 text = str(text)
@@ -1945,7 +2391,47 @@ def ReadCallArguments(count: Annotated[int, Field(
                 if len(text) > AS_STRING_CAP:
                     entry["as_string_truncated"] = True
         out.append(entry)
-    return {"arch": "x64" if x64 else "x86", "csp": hex(sp), "arguments": out}
+    return {"arch": "x64" if x64 else "x86", "csp": hex(sp), "layout": layout,
+            "layout_basis": why, "arguments": out}
+
+
+@mcp.tool()
+def ReadCallArguments(count: Annotated[int, Field(
+                          ge=1, le=16, description="Arguments to read (1-16).")] = 4,
+                      as_strings: Annotated[bool, Field(
+                          description="Also read each non-null argument as a string (UTF-16 or "
+                                      "ASCII) when it points to one.")] = True,
+                      at: Annotated[str, Field(
+                          pattern=r"^(auto|function_entry|call_site)$", max_length=14,
+                          json_schema_extra={"enum": list(LAYOUTS)},
+                          description="Where the debuggee is stopped: 'function_entry' (a "
+                                      "breakpoint on the function), 'call_site' (stopped ON the "
+                                      "call instruction), or 'auto' (read the instruction at "
+                                      "cip: a call is a call site).")] = "auto") -> dict:
+    """Use when the debuggee is paused at a function's entry (a breakpoint on a sink) or ON a
+    call instruction: read the call arguments by the platform calling convention, without
+    stepping. At a function entry the return address is on the stack (x86: [esp+4], [esp+8],
+    ...; x64: rcx, rdx, r8, r9, then [rsp+0x28]...); on the call instruction it is not yet
+    (x86: [esp], [esp+4], ...; x64: rcx, rdx, r8, r9, then [rsp+0x20]...).
+    Returns: JSON with `debuggee` (`state`, `pid`, `image`), `arch`, `csp`, `layout` (the one
+    used: function_entry or call_site), `layout_basis` and `arguments`: per argument its `index`,
+    `value` and, when it points to text, `as_string` (the path, command or buffer the sink
+    received; at most 512 characters, `as_string_truncated` when cut). Refused unless the
+    debuggee is paused.
+    Next: decide whether the attacker controls that value; x64dbg_state if the read fails."""
+    verdict = _classify_process_state(confirm_exit=False)
+    if verdict.get("state") != "paused":
+        return _not_ready("the debuggee is not paused, so its registers and stack do not hold "
+                          "the arguments of a call: nothing was read. Stop it at the call first "
+                          "(BreakAndInspect), or call x64dbg_state.", verdict.get("state"))
+    dump = GetRegisterDump()
+    if not isinstance(dump, dict) or dump.get("error"):
+        return {"error": "cannot read registers (process running, or not debugging?)",
+                "raw": dump}
+    res = _read_call_arguments(dump, count, as_strings, at)
+    if res.get("error"):
+        return res
+    return {"debuggee": _debuggee(verdict), **res}
 
 
 #: Seconds BreakAndInspect keeps for itself after its wait: setting and removing the breakpoint,
@@ -1964,11 +2450,24 @@ def break_wait_ceiling() -> int:
     return max(1, min(90, host - BREAK_MARGIN))
 
 
+def _set_failed(reply: Any) -> str:
+    """Why the plugin did not set a breakpoint ("" when it did): a failure reply, or a text
+    that says so ("Failed to set breakpoint")."""
+    why = _bridge_failure(reply)
+    if why:
+        return why
+    text = str(reply or "").strip()
+    if not text or re.search(r"\b(fail|failed|error|invalid|cannot|unable)\b", text,
+                             re.IGNORECASE):
+        return _one_line(text or "(no answer)", 300)
+    return ""
+
+
 @mcp.tool()
 def BreakAndInspect(addr: Annotated[str, Field(
                         pattern=r"^[ \t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$",
-                        description="Address of the sink's entry or the call site, in hex: "
-                                    "e.g. '0x7ff6a1b21000'.")],
+                        description="Address to stop at, in hex: a sink's entry (e.g. "
+                                    "'0x7ff6a1b21000') or a call instruction that calls it.")],
                     arg_count: Annotated[int, Field(
                         ge=1, le=16, description="Arguments to read once hit (1-16).")] = 4,
                     as_strings: Annotated[bool, Field(
@@ -1982,34 +2481,59 @@ def BreakAndInspect(addr: Annotated[str, Field(
                         description="Leave the breakpoint set afterwards (default: removed).")
                     ] = False) -> dict:
     """Confirm a sink at runtime: set a software breakpoint at an address, RESUME the debuggee
-    until it is actually hit, then read the call arguments (see ReadCallArguments). The target
-    runs. Arguments are read only once the debuggee is confirmed paused at that address.
-    Returns: JSON with `breakpoint`, `hit` and, when hit, `stopped_at`, `arch` and `arguments`;
-    when not hit, why (a timeout, the process ended, or a stop elsewhere) and no register values.
+    until it is actually hit, then read the call arguments (see ReadCallArguments: on a call
+    instruction they are read from [esp]/[rsp+0x20], at a function's entry from [esp+4]/
+    [rsp+0x28]; `layout` says which). The target runs. Refused at once when x64dbg has no
+    debuggee or the breakpoint cannot be set.
+    Returns: JSON with `debuggee` (`state`, `pid`, `image`: check `image.sha256` is the
+    target's), `breakpoint`, `hit` and, when hit, `stopped_at`, `arch`, `layout` and
+    `arguments`. `hit` is true only when the debuggee is paused with cip at the breakpoint;
+    "unverified" when it paused but cip could not be read (no arguments then); false with why
+    (a timeout, the process ended, a stop elsewhere) otherwise.
     Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect to
     break on an imported API by name instead of an address."""
     timeout_seconds = max(1, min(int(timeout_seconds), break_wait_ceiling()))
     target = _vr_hexint(addr)
     if target is None:
         return {"error": f"invalid address: {addr}"}
+    bp = hex(target)
+
+    before = _classify_process_state(confirm_exit=True)
+    if before.get("state") not in ("paused", "running"):
+        state = str(before.get("state") or "unknown")
+        return _not_ready(_NOT_THERE.get(state, _NOT_THERE["unknown"]), state)
 
     set_res = DebugSetBreakpoint(addr)
+    failed = _set_failed(set_res)
+    if failed:
+        return _not_ready(f"x64dbg did not set the breakpoint at {bp} ({_one_line(failed, 300)}): "
+                          "nothing was run. Check that the address is code mapped in the "
+                          "debuggee (GetModuleList gives the runtime bases).")
     try:
         DebugRun()
-        wait = WaitForBreak(timeout_seconds=timeout_seconds)
+        wait, verdict = _wait_for_break(timeout_seconds, seen_alive=True)
         if not wait.get("paused"):
-            return {"breakpoint": addr, "hit": False, "set_result": set_res, **wait}
+            return {"debuggee": _debuggee(verdict), "breakpoint": bp, "hit": False,
+                    "set_result": set_res, **wait}
 
-        cip_raw = RegisterGet("cip")
-        cip = _vr_hexint(cip_raw)
-        if cip is not None and cip != target:
-            return {"breakpoint": addr, "hit": False, "stopped_at": cip_raw,
+        dump = GetRegisterDump()
+        cip = _cip_of(dump)
+        if cip is None:
+            return {"debuggee": _debuggee(verdict), "breakpoint": bp, "hit": "unverified",
+                    "stopped_at": None,
+                    "note": "the debuggee paused, but its instruction pointer could not be read "
+                            "from the register dump, so it is not known where: no arguments "
+                            "were read. Call x64dbg_state."}
+        if cip != target:
+            return {"debuggee": _debuggee(verdict), "breakpoint": bp, "hit": False,
+                    "stopped_at": hex(cip),
                     "error": "the debuggee paused somewhere other than the breakpoint "
                              "(another breakpoint, or an exception). Arguments not read.",
-                    "hint": "inspect with x64dbg_last_event() / GetCallStack()"}
+                    "hint": "inspect with x64dbg_state / GetCallStack()"}
 
-        res = ReadCallArguments(arg_count, as_strings)
-        return {"breakpoint": addr, "hit": True, "stopped_at": cip_raw, **res}
+        res = _read_call_arguments(dump, arg_count, as_strings)
+        return {"debuggee": _debuggee(verdict), "breakpoint": bp, "hit": True,
+                "stopped_at": hex(cip), **res}
     finally:
         if not keep_breakpoint:
             try:
@@ -2024,17 +2548,20 @@ def BreakAtApiAndInspect(module: str, api: str, arg_count: int = 4, as_strings: 
     """Resolve an imported API (e.g. module="kernel32.dll", api="CreateProcessA"), set a SOFTWARE
     breakpoint on it, run until it is called, and dump the arguments — e.g. to see the actual
     command line / path passed to CreateProcess / WinExec / ShellExecute. The reliable way to
-    confirm a command-injection or untrusted-search-path sink at runtime."""
+    confirm a command-injection or untrusted-search-path sink at runtime. Answers as
+    BreakAndInspect (the stop is at the API's entry), plus `api` and `api_address`."""
     addr = MiscRemoteGetProcAddress(module, api)
     a = addr.strip() if isinstance(addr, str) else str(addr)
-    if not a or "rror" in a.lower() or "fail" in a.lower():
+    resolved = _parse_value(a)
+    if not resolved:
         return {"error": f"cannot resolve {module}!{api}", "raw": addr}
-    res = BreakAndInspect(a, arg_count, as_strings,
+    res = BreakAndInspect(hex(resolved), arg_count, as_strings,
                           timeout_seconds=timeout_seconds, keep_breakpoint=keep_breakpoint)
+    if set(res) <= _ERROR_ONLY_KEYS:
+        return res                       # refused before anything ran: its reason as it is
     res["api"] = f"{module}!{api}"
-    res["api_address"] = a
+    res["api_address"] = hex(resolved)
     return res
-
 
 
 if __name__ == "__main__":

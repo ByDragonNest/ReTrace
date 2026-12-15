@@ -55,10 +55,11 @@ The checks:
    address or function entry in some form, or it broke on or hooked a sink the finding names, or
    a frame's symbol names the claimed function. Anything else is unverifiable: another process
    name is not proof of another program (a filtered child process, a relaunch, an 8.3 or renamed
-   file), function bounds are not known, x64dbg does not name its debuggee and a capture does
-   not say where it was taken. No status is lowered by it. Identity, not names (batch 18): a
-   record whose server-verified image SHA-256 (`evidence.runtime_identity`) is the target's is
-   tied first; one whose identity is another program's ties by nothing and is listed so. The
+   file), function bounds are not known, an x64dbg record from before batch 21 (or one whose
+   image the bridge could not read: a remote plugin) does not name its debuggee, and a capture
+   does not say where it was taken. No status is lowered by it. Identity, not names (batch 18;
+   x64dbg stops and reads since batch 21): a record whose server-verified image SHA-256
+   (`evidence.runtime_identity`) is the target's is tied first; one whose identity is another program's ties by nothing and is listed so. The
    status is lowered by provenance (`intake.identity_bound`), when every cited host runtime
    record ran another program.
 7. `cvss_consistent`: the stated vector parses strictly (`engine.cvss`), its score band is the
@@ -1963,16 +1964,17 @@ def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mappi
     model passed it, an 8.3 name or a renamed delivery differs from the stored one.
 
     Identity, not names (batch 18, P1-1): a record whose host-computed `runtime_identity` (the
-    SHA-256 the Frida or triage server verified for the image it ran, read from the server's own
-    header, `evidence.runtime_identity`) is the target's is tied first; for a library target, a
+    SHA-256 the Frida, triage or x64dbg server verified for the image it ran, read from the
+    server's own header, `evidence.runtime_identity`) is the target's is tied first; for a library target, a
     loaded module with the target's SHA-256 counts. A record whose identity is another
     program's ties by nothing else in it and is listed as such here (still `ok: None`); the
     status is lowered by provenance, not by this check: when EVERY cited host runtime record
     carries an identity and none is the target's, `intake.identity_bound` takes their runtime
     proof away and CONFIRMED_DYNAMIC is stored as CONFIRMED_STATIC (LLM authority) or capped by
     the gate (deterministic authority). A record without an identity keeps the name rule above.
-    Function bounds are not known, x64dbg does not name its debuggee, and a capture does not say
-    where it was taken. A bridge-posted record never grounds a claim alone.
+    Function bounds are not known, an x64dbg record without a verified image (before batch 21, a
+    remote plugin, a path the bridge could not read) does not name its debuggee, and a capture
+    does not say where it was taken. A bridge-posted record never grounds a claim alone.
     """
     cited = _cited(finding, known)
     host = [(r, rec) for r, rec in cited if _ev.is_host_produced(rec)
@@ -2121,6 +2123,9 @@ def _api_stops(cited: list[tuple[str, Mapping[str, Any]]], ctx: Context,
         doc = _x64dbg_doc(rec, ctx)
         if not doc or doc.get("hit") is not True or doc.get("error") is not None:
             continue
+        head = doc.get("debuggee")
+        if not isinstance(head, Mapping) or head.get("state") != "paused":
+            continue                    # the runtime flag's own rule (`evidence._x64dbg_stop_ok`)
         module, _bang, name = str(doc.get("api") or "").rpartition("!")
         api = name.strip().lstrip("_").lower()
         if api not in sinks:
@@ -2170,8 +2175,9 @@ def _first_frame(rec: Mapping[str, Any], ctx: Context) -> tuple[int, int, int] |
 def _target_runtime_bases(cited: list[tuple[str, Mapping[str, Any]]], ctx: Context,
                           img: ImageMap | None = None) -> tuple[list[tuple[int, str]], int]:
     """((base, ref) of the target's module in the cited host x64dbg GetModuleList answers, the
-    number of modules named like the target but laid out otherwise). x64dbg does not say which
-    image it debugs, so the name rule applies (ADR 0007, batch 18): a module whose name or
+    number of modules named like the target but laid out otherwise). A module list does not say
+    which image is debugged (the stops' `debuggee` header does, since batch 21, and an identity
+    of another program already keeps a stop out of `runtime_refs`), so the name rule applies (ADR 0007, batch 18): a module whose name or
     path's file name is one of the target's names (`_same_program`). With the image map, a
     module whose `size` is not the image's SizeOfImage, or whose `entry - base` is not its
     AddressOfEntryPoint, is another build of that name (when the answer gives them; an
@@ -2295,7 +2301,8 @@ def bind_runtime_callsite(finding: Mapping[str, Any], known: Mapping[str, Mappin
 
     ALL of these must hold, each read from a record ReTrace's host produced:
 
-    1. a cited x64dbg `BreakAtApiAndInspect` that hit (the runtime flag) on one of `sinks`, at
+    1. a cited x64dbg `BreakAtApiAndInspect` that hit (the runtime flag: since batch 21 `hit`
+       true with the debuggee verified paused at cip in the same reply) on one of `sinks`, at
        the address the debugger resolved for it (`stopped_at` = `breakpoint` = `api_address`),
        with the stack pointer it read (`csp`), resolved in a DLL the target imports from
        (`_imported_from`); `runtime_refs` are the provenance's host runtime records (another
@@ -2303,8 +2310,8 @@ def bind_runtime_callsite(finding: Mapping[str, Any], known: Mapping[str, Mappin
     2. a cited x64dbg `GetCallStack` whose FIRST frame is that stop: `from` the stop address,
        `addr` its stack pointer (the slot holding the return address); its `to` is the return
        address in the caller;
-    3. a cited x64dbg `GetModuleList` that gives the target (by name: x64dbg names no image
-       identity) exactly one runtime base, with the image's size and entry point when the answer
+    3. a cited x64dbg `GetModuleList` that gives the target (by name: a module list names no
+       image identity) exactly one runtime base, with the image's size and entry point when the answer
        gives them (`_same_layout`), and the return address inside the target's image;
     4. that return address rebased onto the image's preferred base (the base Ghidra uses for a
        PE) is executable code, and exactly one host Ghidra call site of the same sink lies

@@ -80,7 +80,7 @@ def test_record_chain_creates_function_link():
 
 
 # --------------------------- SARIF -----------------------------------------
-_HIT = '{\n  "breakpoint": "0x004012af",\n  "hit": true,\n  "stopped_at": "0x004012af"\n}'
+_HIT = '{\n  "debuggee": {"state": "paused", "pid": 4242, "image": null},\n  "breakpoint": "0x004012af",\n  "hit": true,\n  "stopped_at": "0x004012af"\n}'
 
 
 class _Sess:
