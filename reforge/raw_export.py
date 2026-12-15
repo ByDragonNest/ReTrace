@@ -1031,7 +1031,7 @@ def build_bundle(session) -> Dict[str, Any]:
                   "examination is the client report's \"What was examined\": the code-level "
                   "tools that ran, the model's investigation calls, and the dangerous sinks of "
                   "the attack surface traced and not traced; while not_assessed is true no code "
-                  "of the target was examined and every NONE in risk reads NOT ASSESSED. "
+                  "of the target was examined and risk carries NOT_ASSESSED in place of NONE. "
                   f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
                   "output, given exactly."),
         "target": {"path": getattr(session, "target_path", None),

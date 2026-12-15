@@ -808,11 +808,12 @@ def report_view(session) -> Dict[str, Any]:
       confirmed, unconfirmed, refuted, observations    the four buckets, each sorted
       counts              {bucket: n, "hardening": n, "informational": n}
       severity            {"confirmed": {band: n}, "unconfirmed": {band: n}, "total": {band: n}}
-      risk                {"confirmed": band|NONE, "potential": band|NONE}: the confirmed risk,
-                          and, separately, the risk if every open lead were confirmed; NONE
-                          reads NOT_ASSESSED while `not_assessed`
+      risk                {"confirmed": band|NONE|NOT_ASSESSED, "potential": the same}: the
+                          confirmed risk, and, separately, the risk if every open lead were
+                          confirmed; the token `NOT_ASSESSED` replaces NONE while
+                          `not_assessed` (printed "NOT ASSESSED", `risk_label`)
       not_assessed        a target is set and nothing examined its code (`not_assessed`): only
-                          the offline static pass read it, so an empty result is not a clean one
+                          the static pass read it, so an empty result is not a clean one
       disagreements       findings whose engine review disagrees (`adapter.disagrees`)
       capped              findings carrying a `status_capped_note`
       disputes            findings carrying a pending `model_dispute`
@@ -945,33 +946,100 @@ def coverage_limits(findings: List[Dict[str, Any]]) -> List[str]:
 
 
 # ---------------------------------------------------------------- what was examined
-#: The risk a report states when no code of the target was examined: not NONE, which reads as
-#: "looked and found nothing" (`examined`).
-NOT_ASSESSED = "NOT ASSESSED"
+#: The risk token when no code of the target was examined: not NONE, which reads as "looked and
+#: found nothing" (`not_assessed`). One token in every surface (the view, the dashboard, SARIF,
+#: the exports); printed as `risk_label` ("NOT ASSESSED"), and "Not assessed" in the SPA.
+NOT_ASSESSED = "NOT_ASSESSED"
 
-#: Tool names (after the server prefix) that examine the program's code: decompilation,
-#: disassembly, cross-references, callers and call graphs, reachability, data flow, a debugger
-#: stop or step, a runtime hook, crash triage. Listing imports, strings, functions or sections,
-#: the offline static pass and ReTrace's own bookkeeping tools read tables, not code.
-_CODE_TOOL = _re.compile(
-    r"decompil|disassembl|disasm|xref|caller|callee|paths?_to|reachab|input_to_sink|build_cfg"
-    r"|dataflow|break|inspect|step|trace_|call_?stack|call_?arguments|crash|string_uses", _re.I)
+
+def risk_label(band: Any) -> str:
+    """A risk token as the report prints it: the band, or "NOT ASSESSED" for `NOT_ASSESSED`."""
+    return "NOT ASSESSED" if band == NOT_ASSESSED else str(band)
+
+
+#: The tools that examine the program's code, by bare tool name (case-insensitive), checked
+#: against reforge/manifests/*.json and servers/*.py, plus the common names of other Ghidra,
+#: IDA and debugger bridges (`get_function_calls`, `read_memory`, ...): decompilation,
+#: disassembly, cross-references and callers, call graphs and reachability, a binary diff, a
+#: debugger stop, step, stack, register or memory read, a runtime hook, crash triage. Not code:
+#: listings (imports, strings, functions, segments), breakpoint lists and deletions, renames
+#: and comments, running or stopping the target, ReTrace's own tools, and the static pass. An
+#: explicit set: a broad word ("inspect", "step") would count a third party's `inspect_config`.
+CODE_TOOLS = frozenset(n.lower() for n in (
+    # Ghidra (bridge_mcp_ghidra) and other disassembler bridges
+    "decompile_function", "decompile_function_by_address", "decompile_callers",
+    "disassemble_function", "get_function_xrefs", "get_xrefs_to", "get_xrefs_from",
+    "string_uses", "get_function_calls", "decompile", "disassemble", "get_callers",
+    "get_callees", "xrefs_to", "xrefs_from",
+    # reachability (reach_mcp) and binary diff (bindiff_mcp)
+    "function_callers", "paths_to_sink", "paths_to_address", "reachable_sinks",
+    "find_input_to_sink_flow", "build_cfg", "binary_diff",
+    # x64dbg and other debuggers
+    "BreakAndInspect", "BreakAtApiAndInspect", "WaitForBreak", "DebugStepIn", "DebugStepOut",
+    "DebugStepOver", "GetCallStack", "ReadCallArguments", "ReadStringSmart", "MemoryRead",
+    "read_memory", "RegisterGet", "GetRegisterDump", "DisasmGetInstructionRange", "XrefGet",
+    "StringGetAt", "GetBranchDestination",
+    # frida (runtime hooks) and fuzz (crash triage)
+    "trace_sinks", "trace_custom_apis", "triage_crash", "dedup_crashes",
+))
 #: Who examined the code, in the report's and the readiness list's words.
 EXAMINED_BY = {"code_tools": "code-level tools", "model": "the AI model",
                "analyst": "an analyst's findings", "external_agent": "an external agent",
                "runtime": "a runtime analyzer"}
 
 
-def code_tool(name: Any) -> bool:
-    """Whether the tool named `name` (qualified `server__tool`, or a built-in) examines code."""
-    bare = str(name or "").split("__", 1)[-1]
-    return bool(bare) and bool(_CODE_TOOL.search(bare))
+def _split_tool(name: Any) -> Tuple[str, str]:
+    """(server, bare tool name) of `server__tool`, `mcp__server__tool` or a bare name."""
+    parts = [p for p in str(name or "").split("__") if p]
+    if parts and parts[0].lower() == "mcp":
+        parts = parts[1:]
+    if len(parts) >= 2:
+        return parts[0].lower(), parts[-1]
+    return "", parts[0] if parts else ""
+
+
+def code_tool(name: Any, server: str = "") -> bool:
+    """Whether the tool named `name` examines code (`CODE_TOOLS`). A tool of a server that only
+    echoes ReTrace's own records (`evidence.ECHO_SERVERS`: `retrace`, `findings`) never does."""
+    from . import evidence as _ev
+    srv, bare = _split_tool(name)
+    srv = (server or srv).lower()
+    return srv not in _ev.ECHO_SERVERS and bare.lower() in CODE_TOOLS
+
+
+def _failed_text(server: str, text: Any) -> bool:
+    """A failure a bridge reported as plain text ("Request failed: ..."), `is_error` unset."""
+    from . import evidence as _ev
+    t = str(text or "")
+    return bool(server) and _ev.is_transport_failure(t) and _ev.is_failed_reply(server, t)
 
 
 def _ran(entry: Any) -> bool:
-    """A log entry for a call that ran and answered: not refused, not denied, not an error."""
-    return (isinstance(entry, dict) and not entry.get("refused")
-            and entry.get("approved") is not False and not entry.get("is_error"))
+    """A log entry for a call that ran and answered: not refused, not denied, not an error,
+    and not a failure its bridge reported as text (`evidence.is_failed_reply`)."""
+    if not (isinstance(entry, dict) and not entry.get("refused")
+            and entry.get("approved") is not False and not entry.get("is_error")):
+        return False
+    return not _failed_text(_split_tool(entry.get("tool"))[0], entry.get("result_preview"))
+
+
+def _code_calls(session) -> List[Dict[str, Any]]:
+    """The code-level tool calls of the log that ran."""
+    return [e for e in getattr(session, "investigation_log", None) or []
+            if _ran(e) and code_tool(e.get("tool"))]
+
+
+def _code_records(session) -> List[Dict[str, Any]]:
+    """The evidence records of a code-level tool, a failure reported as text excluded."""
+    from . import evidence as _ev
+    out = []
+    for e in getattr(session, "evidence", None) or []:
+        if not isinstance(e, dict):
+            continue
+        srv = _ev.server_of(e)
+        if code_tool(e.get("tool_name"), srv) and not _failed_text(srv, e.get("raw_excerpt")):
+            out.append(e)
+    return out
 
 
 def _agent_turns(session) -> List[Dict[str, Any]]:
@@ -991,20 +1059,19 @@ def _examined_by(session, *, first: bool = False) -> List[str]:
     """Why the code of the target counts as examined (`EXAMINED_BY` keys), from the stored
     records only: a code-level tool call that ran (the tool log) or a code-level tool record
     (the evidence store); the model's investigation (a model turn in the transcript or the
-    usage, and a tool call that ran or a finding the model wrote); an analyst's or an external
-    agent's finding; a runtime analyzer's finding. Nothing else: the offline static pass reads
-    the file's headers and tables, not its code. `first`: stop at the first reason."""
+    usage, with a code-level call that ran or a finding the model wrote: a turn that only read
+    the project status or the import list is not one); an analyst's or an external agent's
+    finding; a runtime analyzer's finding. Nothing else: the static pass reads the file's
+    headers and tables, not its code. `first`: stop at the first reason."""
     from .engine import intake as _intake
     out: List[str] = []
-    log = [e for e in getattr(session, "investigation_log", None) or [] if _ran(e)]
-    if any(code_tool(e.get("tool")) for e in log) or any(
-            isinstance(e, dict) and code_tool(e.get("tool_name"))
-            for e in getattr(session, "evidence", None) or []):
+    code = bool(_code_calls(session) or _code_records(session))
+    if code:
         out.append("code_tools")
         if first:
             return out
     found = [f for f in getattr(session, "findings", None) or [] if isinstance(f, dict)]
-    if _model_spoke(session) and (log or any(_is_model(f) for f in found)):
+    if _model_spoke(session) and (code or any(_is_model(f) for f in found)):
         out.append("model")
     if any(f.get("origin") == _intake.ORIGIN_HUMAN for f in found):
         out.append("analyst")
@@ -1016,9 +1083,9 @@ def _examined_by(session, *, first: bool = False) -> List[str]:
 
 
 def not_assessed(session) -> bool:
-    """True when a target is set and nothing examined its code (`_examined_by`): the offline
-    static pass alone read its headers, imports and strings. The risk then reads NOT ASSESSED,
-    not NONE, in the report, the dashboard and the exports, and readiness blocks delivery."""
+    """True when a target is set and nothing examined its code (`_examined_by`): the static
+    pass alone read its headers, imports and strings. The risk then reads NOT_ASSESSED, not
+    NONE, in the report, the dashboard and the exports, and readiness blocks delivery."""
     return bool(getattr(session, "target_path", None)) and not _examined_by(session, first=True)
 
 
@@ -1040,42 +1107,48 @@ _TRACE_TEXT_MAX = 4000
 
 
 def _traced_sinks(session, sinks: List[str]) -> set:
-    """The sinks a code-level tool call that ran (its arguments or its output preview), a
-    code-level tool record (its summary, location and stored output), or a finding not written
-    by the offline analyzers names. A Win32 `A`/`W` sink also matches its stem
-    (`CreateProcessW`, `CreateProcess`). One pass of one pattern over each text."""
+    """The sinks the code was examined at: named, as an identifier (exact case), by the
+    arguments or the output preview of a code-level call that ran, by the summary, location or
+    stored output (`raw_excerpt`) of a code-level tool record, or by the location of a finding
+    not written by the static analyzers. A finding's prose (title, description, evidence)
+    counts only a sink in code shape: called (`free(`), quoted in a code span, or after code
+    punctuation (`->free`, `::free`, `kernel32!CreateFileW`): "use after free" or "gets control
+    of the system" in a sentence names no sink. A Win32 `A`/`W` sink also matches its stem
+    (`CreateProcessW`, `CreateProcess`). One pass of one pattern per text."""
     if not sinks:
         return set()
     from .engine import intake as _intake
     stems: Dict[str, set] = {}
     for s in sinks:
-        stems.setdefault(s.lower(), set()).add(s)
+        stems.setdefault(s, set()).add(s)
         if len(s) > 2 and s[-1] in "AW" and s[-2].islower():
-            stems.setdefault(s[:-1].lower(), set()).add(s)
-    rx = _re.compile(r"(?<![A-Za-z0-9])(" + "|".join(
-        _re.escape(k) for k in sorted(stems, key=len, reverse=True)) + r")(?![A-Za-z0-9_])",
-        _re.I)
-    texts: List[str] = []
-    for e in getattr(session, "investigation_log", None) or []:
-        if _ran(e) and code_tool(e.get("tool")):
-            texts.append(json.dumps(e.get("args"), default=str)[:_TRACE_TEXT_MAX])
-            texts.append(str(e.get("result_preview") or "")[:_TRACE_TEXT_MAX])
-    for e in getattr(session, "evidence", None) or []:
-        if isinstance(e, dict) and code_tool(e.get("tool_name")):
-            texts.append(str(e.get("summary") or "")[:_TRACE_TEXT_MAX])
-            texts.append(json.dumps(e.get("location"), default=str)[:_TRACE_TEXT_MAX])
-            texts.append(str(e.get("raw") or "")[:_TRACE_TEXT_MAX])
+            stems.setdefault(s[:-1], set()).add(s)
+    alt = "(" + "|".join(_re.escape(k) for k in sorted(stems, key=len, reverse=True)) + ")"
+    code_rx = _re.compile(r"(?<![A-Za-z0-9])" + alt + r"(?![A-Za-z0-9_])")
+    prose_rx = _re.compile(r"(?<=[`.>:&*!])" + alt + r"(?![A-Za-z0-9_])"
+                           r"|(?<![A-Za-z0-9])" + alt + r"(?=\s*\(|[`@])")
+    code: List[str] = []
+    prose: List[str] = []
+    for e in _code_calls(session):
+        code.append(json.dumps(e.get("args"), default=str)[:_TRACE_TEXT_MAX])
+        code.append(str(e.get("result_preview") or "")[:_TRACE_TEXT_MAX])
+    for e in _code_records(session):
+        code.append(str(e.get("summary") or "")[:_TRACE_TEXT_MAX])
+        code.append(json.dumps(e.get("location"), default=str)[:_TRACE_TEXT_MAX])
+        code.append(str(e.get("raw_excerpt") or "")[:_TRACE_TEXT_MAX])
     for f in getattr(session, "findings", None) or []:
         if isinstance(f, dict) and f.get("origin") not in (_intake.ORIGIN_STATIC,
                                                            _intake.ORIGIN_HEURISTIC):
-            for key in ("title", "location", "description", "evidence"):
-                texts.append(str(f.get(key) or "")[:_TRACE_TEXT_MAX])
+            code.append(str(f.get("location") or "")[:_TRACE_TEXT_MAX])
+            for key in ("title", "description", "evidence"):
+                prose.append(str(f.get(key) or "")[:_TRACE_TEXT_MAX])
     out: set = set()
-    for t in texts:
-        for m in rx.finditer(t):
-            out |= stems.get(m.group(1).lower(), set())
-        if len(out) == len(sinks):
-            break
+    for rx, texts in ((code_rx, code), (prose_rx, prose)):
+        for t in texts:
+            for m in rx.finditer(t):
+                out |= stems.get(next(g for g in m.groups() if g), set())
+            if len(out) == len(sinks):
+                return out
     return out
 
 
@@ -1084,7 +1157,7 @@ def examination(session) -> Dict[str, Any]:
 
       not_assessed   a target is set and nothing examined its code (`not_assessed`)
       by             why the code counts as examined (`EXAMINED_BY` keys), in that order
-      static         "completed" | "stopped" | "not run": the offline static pass
+      static         "completed" | "stopped" | "not run": the static pass
       code_tools     [(tool, calls)], most called first: code-level calls that ran, and the
                      code-level tool records of the evidence store for a tool the log does not
                      name (a harness's posting)
@@ -1098,11 +1171,10 @@ def examination(session) -> Dict[str, Any]:
     from . import config
     from . import model_gateway as _mg
     log = [e for e in getattr(session, "investigation_log", None) or [] if _ran(e)]
-    code: Counter = Counter(str(e.get("tool")) for e in log if code_tool(e.get("tool")))
+    code: Counter = Counter(str(e.get("tool")) for e in _code_calls(session))
     logged = set(code)
-    for e in getattr(session, "evidence", None) or []:
-        if isinstance(e, dict) and code_tool(e.get("tool_name")) \
-                and str(e.get("tool_name")) not in logged:
+    for e in _code_records(session):
+        if str(e.get("tool_name")) not in logged:
             code[str(e.get("tool_name"))] += 1
     turns: Counter = Counter((str(u.get("provider") or "unknown"), str(u.get("model") or "unknown"))
                              for u in _agent_turns(session))
@@ -1523,8 +1595,8 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str],
 def _risk_sentence(rv: Dict[str, Any]) -> List[str]:
     """Confirmed risk first; the risk if the open leads were confirmed beside it, labelled."""
     c = rv["counts"]
-    conf, pot = rv["risk"]["confirmed"], rv["risk"]["potential"]
-    if conf == NOT_ASSESSED:
+    conf, pot = risk_label(rv["risk"]["confirmed"]), risk_label(rv["risk"]["potential"])
+    if rv["risk"]["confirmed"] == NOT_ASSESSED:
         basis = ("no code of this program was examined, so no vulnerability could be confirmed "
                  "or ruled out (see \"What was examined\")")
     else:
@@ -1637,7 +1709,7 @@ def _examined_section(exam: Dict[str, Any]) -> List[str]:
         L += ["**No code of this program was examined.** No code-level tool (decompiler, "
               "cross-references, debugger, reachability, data flow) ran and no AI model "
               "investigated it: only the automatic static pass read the file. The risk is "
-              f"therefore **{NOT_ASSESSED}**, not a clean result.", ""]
+              f"therefore **{risk_label(NOT_ASSESSED)}**, not a clean result.", ""]
     tools = exam["code_tools"]
     code = (", ".join(f"{_code(_ident(t)) or '?'} ({_plural(n, 'call', 'calls')})"
                       for t, n in tools[:EXAMINED_TOOLS_MAX])
@@ -2656,7 +2728,7 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
 
 def _conclusions(app_name: str, rv: Dict[str, Any]) -> List[str]:
     c = rv["counts"]
-    conf, pot = rv["risk"]["confirmed"], rv["risk"]["potential"]
+    conf, pot = risk_label(rv["risk"]["confirmed"]), risk_label(rv["risk"]["potential"])
     if c["confirmed"]:
         found = (f"{_plural(c['confirmed'], 'vulnerability was', 'vulnerabilities were')} "
                  "confirmed with evidence. It is recommended to address them following the "

@@ -21,8 +21,8 @@ const RISK_COPY = {
   INFO:     { label: "Info",     tone: "info" },
   NONE:     { label: "None confirmed", tone: "ok" },
   UNKNOWN:  { label: "Not assessed", tone: "unknown" },
-  /* The report's band when no code of the target was examined (report_pt.NOT_ASSESSED). */
-  "NOT ASSESSED": { label: "Not assessed", tone: "unknown" },
+  /* No code of the target was examined (report_pt.NOT_ASSESSED): not a clean NONE. */
+  NOT_ASSESSED: { label: "Not assessed", tone: "unknown" },
 };
 
 /* Severity is never communicated by colour alone: every band is spelled out.
@@ -214,7 +214,7 @@ function readinessTileHtml(rd) {
    were confirmed is a second, labelled value beside it, never the headline. */
 function potentialFoot(r) {
   const pot = r.potential_band;
-  if (!pot || pot === "NONE" || pot === "UNKNOWN" || pot === "NOT ASSESSED" || pot === r.band) {
+  if (!pot || pot === "NONE" || pot === "UNKNOWN" || pot === "NOT_ASSESSED" || pot === r.band) {
     return r.confirmed ? "Evidence-backed" : "Nothing confirmed yet";
   }
   const label = (RISK_COPY[pot] || RISK_COPY.UNKNOWN).label;

@@ -40,6 +40,7 @@ from reforge import (
     readiness,
     report_export,
     report_pt,
+    sbom_sarif,
     static_analysis,
 )
 from reforge import artifacts as A
@@ -150,8 +151,9 @@ def test_the_dashboard_says_not_assessed_and_why(tmp_path, offline):
     s = _static_only(tmp_path)
     snap = assessment.snapshot(s)
     r = snap["risk"]
-    assert r["band"] == "UNKNOWN" and r["not_assessed"] is True
-    assert r["confirmed_band"] == report_pt.NOT_ASSESSED
+    # One token in the snapshot: the band and the report's band are both NOT_ASSESSED.
+    assert r["band"] == r["confirmed_band"] == r["potential_band"] == "NOT_ASSESSED"
+    assert r["not_assessed"] is True
     assert "Static analysis completed and recorded no vulnerability" not in r["basis"]
     assert r["basis"].startswith("No code of this target was examined")
     assert snap["next_actions"][0]["key"] == "examine_code"
@@ -184,7 +186,9 @@ def test_the_exports_carry_not_assessed(tmp_path, offline):
     assert bundle["risk"]["confirmed"] == report_pt.NOT_ASSESSED
     assert bundle["examination"]["not_assessed"] is True
     assert bundle["examination"]["untraced"] == SINKS
-    assert "Confirmed risk: NOT ASSESSED" in raw_export.build_markdown(s)
+    assert "Confirmed risk: NOT_ASSESSED" in raw_export.build_markdown(s)
+    props = sbom_sarif.to_sarif(s)["runs"][0]["properties"]
+    assert props["risk"]["confirmed"] == "NOT_ASSESSED"
 
 
 def test_a_code_level_call_examines_the_code_and_traces_the_sink_it_names(tmp_path, offline):
@@ -217,21 +221,105 @@ def test_a_code_level_call_that_did_not_run_examines_nothing(tmp_path, offline, 
     assert "**Confirmed risk: NOT ASSESSED**" in report_pt._deterministic(s)
 
 
-def test_listings_are_not_code_and_a_model_turn_with_a_tool_is(tmp_path):
+def test_listings_and_a_model_turn_that_only_read_them_examine_nothing(tmp_path):
+    """Coordinator decision (batch 20 fix round): "the model investigated" is a model turn plus
+    a code-level call that ran, or a finding the model wrote. A turn that read the project
+    status and the import list is not an investigation of the code."""
     s = _static_only(tmp_path, "honesty-m")
     s.log_tool("ghidra__list_imports", {}, "strcpy, memcpy", False, True)
-    s.log_tool("ghidra__list_strings", {}, "...", False, True)
-    assert report_pt.not_assessed(s)
-    exam = report_pt.examination(s)
-    assert exam["other_calls"] == 2 and exam["traced"] == []
-    # The model investigated: a turn in the transcript and its usage, and the calls it made.
+    s.log_tool("project_status", {}, "ok", False, True)
     s.messages.append({"role": "assistant", "content": "Reading the imports first."})
     s.llm_usage.append({"provider": "local", "model": "qwen3:8b", "egress": "loopback"})
-    assert not report_pt.not_assessed(s)
+    assert report_pt.not_assessed(s)
     exam = report_pt.examination(s)
-    assert exam["by"] == ["model"] and exam["model"] == [("local", "qwen3:8b", 1)]
+    assert exam["other_calls"] == 2 and exam["traced"] == [] and exam["by"] == []
+    assert exam["model"] == [("local", "qwen3:8b", 1)]
     sec = _examined(report_pt._deterministic(s))
     assert "- AI model: `local` / `qwen3:8b`: 1 call." in sec
+    assert "**No code of this program was examined.**" in sec
+    # A code-level call in that turn: the code was examined, by the tools and the model.
+    s.log_tool("ghidra__decompile_function", {"name": "FUN_140001000"},
+               "void FUN_140001000(char *p) { char b[16]; strcpy(b, p); }", False, True)
+    assert not report_pt.not_assessed(s)
+    assert report_pt.examination(s)["by"] == ["code_tools", "model"]
+
+
+def test_a_model_finding_with_a_model_turn_is_an_investigation(tmp_path):
+    s = _static_only(tmp_path, "honesty-mf")
+    s.messages.append({"role": "assistant", "content": "Recording the overflow."})
+    s.add_finding({"title": "Overflow in FUN_140001000", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "location": "FUN_140001000"},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    assert report_pt.examination(s)["by"] == ["model"]
+
+
+def test_a_sink_named_only_in_the_stored_output_is_traced(tmp_path, offline):
+    """The stored record keeps `raw_excerpt`; the log keeps 500 characters of preview."""
+    s = _static_only(tmp_path, "honesty-raw")
+    body = "x" * 600 + "\n  sprintf(buf, fmt, arg);\n"
+    s.add_evidence(evidence.make("ghidra", "decompiled FUN_140001200", body,
+                                 tool_name="ghidra__decompile_function"))
+    s.log_tool("ghidra__decompile_function", {"name": "FUN_140001200"}, body, False, True)
+    assert "sprintf" not in s.investigation_log[-1]["result_preview"]
+    assert report_pt.examination(s)["traced"] == ["sprintf"]
+
+
+def test_english_prose_traces_no_sink(tmp_path):
+    s = _static_only(tmp_path, "honesty-prose")
+    s.attack_surface = {"sinks": {"net": ["send"], "str": ["gets"], "exec": ["system"],
+                                  "mem": ["free"]}}
+    s.add_finding({"title": "Remote takeover", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "FUN_140001000",
+                   "description": "an attacker can send a crafted packet, gets control of the "
+                                  "system, use after free"},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    assert report_pt.examination(s)["traced"] == []
+    # In code shape the same words name sinks: called, quoted as code, after code punctuation.
+    s.add_finding({"title": "UAF in FUN_140001100", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "FUN_140001100",
+                   "description": "ctx->free is reached twice; `gets` reads the line; "
+                                  "system(cmd) runs it."},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    assert report_pt.examination(s)["traced"] == ["free", "gets", "system"]
+
+
+def test_retraces_own_tools_never_examine_the_code(tmp_path):
+    s = _static_only(tmp_path, "honesty-echo")
+    s.add_evidence(evidence.make("mcp", "workflow", "phase: triage",
+                                 tool_name="retrace__retrace_workflow"))
+    s.log_tool("retrace__retrace_projects", {}, "[]", False, True)
+    s.log_tool("retrace__retrace_source_to_sink", {"sink": "strcpy"}, "strcpy", False, True)
+    s.log_tool("findings__decompile_function", {"name": "strcpy"}, "strcpy", False, True)
+    assert report_pt.not_assessed(s)
+    assert report_pt.examination(s)["code_tools"] == []
+
+
+def test_a_failure_reported_as_text_did_not_run(tmp_path):
+    s = _static_only(tmp_path, "honesty-fail")
+    s.log_tool("ghidra__decompile_function", {"name": "strcpy"},
+               "Request failed: Connection refused", False, True)
+    s.add_evidence(evidence.make("ghidra", "decompile", "Request failed: Connection refused",
+                                 tool_name="ghidra__decompile_function"))
+    assert report_pt.not_assessed(s)
+    assert report_pt.examination(s)["traced"] == []
+
+
+@pytest.mark.parametrize("tool, counts", [
+    ("ghidra__decompile_function", True), ("ghidra__get_xrefs_to", True),
+    ("ghidra__get_function_calls", True), ("x64dbg__MemoryRead", True),
+    ("gdb__read_memory", True), ("bindiff__binary_diff", True),
+    ("reach__paths_to_sink", True), ("frida__trace_sinks", True),
+    ("x64dbg__BreakAndInspect", True), ("mcp__x64dbg__GetCallStack", True),
+    ("x64dbg__GetBreakpointList", False), ("x64dbg__DebugDeleteBreakpoint", False),
+    ("x64dbg__DeleteHardwareBreakpoint", False), ("x64dbg__DebugSetBreakpoint", False),
+    ("x64dbg__DebugRun", False), ("ghidra__set_decompiler_comment", False),
+    ("ghidra__set_disassembly_comment", False), ("ghidra__rename_function", False),
+    ("ghidra__list_imports", False), ("thirdparty__inspect_config", False),
+    ("retrace__retrace_workflow", False), ("retrace__retrace_record_dataflow", False),
+    ("record_dataflow", False), ("project_status", False),
+])
+def test_the_code_tool_set_is_explicit(tool, counts):
+    assert report_pt.code_tool(tool) is counts
 
 
 def test_a_report_enrichment_call_is_not_an_investigation(tmp_path):
@@ -245,7 +333,7 @@ def test_an_analysts_finding_counts_as_examination(tmp_path, offline):
     s = _static_only(tmp_path, "honesty-a")
     s.add_finding({"title": "Overflow in parse via strcpy", "status": "HYPOTHESIS",
                    "severity": "HIGH", "location": "FUN_140001000",
-                   "description": "Reviewed in IDA: strcpy into a 16-byte stack buffer."},
+                   "description": "Reviewed in IDA: strcpy(b, p) into a 16-byte stack buffer."},
                   origin=intake.ORIGIN_HUMAN, tool="analyst:ed")
     exam = report_pt.examination(s)
     assert not exam["not_assessed"] and exam["by"] == ["analyst"]

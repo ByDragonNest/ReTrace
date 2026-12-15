@@ -74,6 +74,9 @@ def bucket(found: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
 # --------------------------------------------------------------------------------------
 # risk
 # --------------------------------------------------------------------------------------
+#: The band when nothing examined the target's code: `report_pt.NOT_ASSESSED`, one token in
+#: every surface ("Not assessed" in the SPA).
+NOT_ASSESSED = "NOT_ASSESSED"
 #: Why the band is not NONE when nothing examined the target's code (`report_pt.not_assessed`).
 NOT_EXAMINED_BASIS = ("No code of this target was examined: no code-level tool (decompiler, "
                       "cross-references, debugger, reachability, data flow) ran and no AI model "
@@ -99,8 +102,9 @@ def risk(vulnerabilities: List[Dict[str, Any]],
     looked" and "we looked and found nothing" must not render the same. Nor must "the pass was
     stopped": `incomplete` (`session.static_stopped`, why the static pass did not complete)
     turns every ``NONE`` into ``UNKNOWN`` and says why in the basis. Nor must "only the
-    offline static pass looked": ``examined=False`` (`report_pt.not_assessed`: no code-level
-    tool ran and no model investigated) does the same, with `not_assessed` set.
+    static pass looked": ``examined=False`` (`report_pt.not_assessed`: no code-level tool ran
+    and no model investigated) turns every ``NONE`` into ``NOT_ASSESSED`` (the report's token,
+    `report_pt.NOT_ASSESSED`), with `not_assessed` set. A stopped pass reads ``UNKNOWN`` first.
     """
     if incomplete:
         out = risk(vulnerabilities, hardening, analyzed=True, examined=examined)
@@ -111,7 +115,7 @@ def risk(vulnerabilities: List[Dict[str, Any]],
         else:
             out["basis"] = f"{out['basis']} {note}"
         for key in ("band", "potential_band"):
-            if out[key] == "NONE":
+            if out[key] in ("NONE", NOT_ASSESSED):
                 out[key] = "UNKNOWN"
         out["incomplete"] = True
         return out
@@ -121,7 +125,7 @@ def risk(vulnerabilities: List[Dict[str, Any]],
                         else f"{out['basis']} {NOT_EXAMINED_BASIS}")
         for key in ("band", "potential_band"):
             if out[key] == "NONE":
-                out[key] = "UNKNOWN"
+                out[key] = NOT_ASSESSED
         out["not_assessed"] = True
         return out
     if not vulnerabilities:
@@ -500,9 +504,14 @@ def snapshot(session) -> Dict[str, Any]:
     # The report's two values. `band` IS the report's confirmed band (owner decision, W1-4
     # review): NONE with nothing confirmed, UNKNOWN before any analysis and while the static
     # pass is incomplete (the report then states the stopped pass as a coverage limit), and
-    # while nothing examined the code (the report's NOT ASSESSED).
-    posture["confirmed_band"] = rv["risk"]["confirmed"]
-    posture["potential_band"] = rv["risk"]["potential"]
+    # while nothing examined the code (NOT_ASSESSED, the report's token). One token per
+    # snapshot: where the dashboard reads UNKNOWN (no pass yet, or a stopped one), the report's
+    # NONE or NOT_ASSESSED is shown as UNKNOWN too.
+    for key, rv_key in (("confirmed_band", "confirmed"), ("potential_band", "potential")):
+        value = rv["risk"][rv_key]
+        if posture["band"] == "UNKNOWN" and value in ("NONE", NOT_ASSESSED):
+            value = "UNKNOWN"
+        posture[key] = value
     return {
         "target": profile,
         "risk": posture,
