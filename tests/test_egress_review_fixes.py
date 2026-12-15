@@ -31,7 +31,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from reforge import agent, config, llm, model_gateway as mg, team
+from reforge import agent, config, llm, team
+from reforge import model_gateway as mg
 from reforge.llm import ToolCall, TurnResult
 from reforge.model_gateway import EgressDenied
 from reforge.session import Session

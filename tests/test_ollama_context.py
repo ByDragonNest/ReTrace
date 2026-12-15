@@ -20,7 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from reforge import config, llm, llm_ollama, model_gateway as mg
+from reforge import config, llm, llm_ollama
+from reforge import model_gateway as mg
 
 pytest.importorskip("openai")
 httpx = pytest.importorskip("httpx")
@@ -271,6 +272,7 @@ def test_the_warning_reaches_the_status_banner(env, monkeypatch):
     monkeypatch.setattr(llm, "_probe_url", lambda url, timeout: (True, ""))
     llm._PROBE_CACHE.update(at=0.0, url="", ok=None, error="")
     from fastapi.testclient import TestClient
+
     from reforge import server as s
     with TestClient(s.app) as c:
         c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})

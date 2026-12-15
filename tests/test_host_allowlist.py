@@ -12,8 +12,7 @@ from __future__ import annotations
 import pytest
 
 from reforge import config
-from tests.test_harness_token import (SECRET, _analyst, _client, app_state,  # noqa: F401
-                                      project, state)
+from tests.test_harness_token import SECRET, _analyst, _client, app_state, project, state  # noqa: F401
 
 EVIL = "rebind.attacker.test:8000"
 REBOUND = {"Host": EVIL, "Origin": f"http://{EVIL}", "Sec-Fetch-Site": "same-origin",

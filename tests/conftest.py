@@ -29,6 +29,7 @@ os.environ.setdefault("REFORGE_FINDING_AUTHORITY", "deterministic")
 import json as _json
 import sys as _sys
 from pathlib import Path as _Path
+
 _ROOT = _Path(__file__).resolve().parent.parent
 # This checkout's `reforge`, first: an editable install of another checkout (the main tree, when
 # the suite runs in a git worktree) would otherwise answer `import reforge` under plain `pytest`.
@@ -49,6 +50,7 @@ for _cat in (_ROOT / "mcp.servers.json", _ROOT / "reforge" / "mcp.servers.defaul
 # a test that loads servers/retrace_mcp.py finds one whatever ran before it. Tests of the token
 # itself point RETRACE_HARNESS_TOKEN_FILE or REFORGE_STATE_DIR elsewhere.
 import secrets as _secrets
+
 _harness_token = _Path(os.environ["REFORGE_STATE_DIR"]) / ".reforge_harness_token"
 if not _harness_token.exists():
     try:

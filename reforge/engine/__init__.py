@@ -6,8 +6,19 @@ Every finding enters through `intake.admit()` (ADR 0002, as amended; ADR 0007). 
 engine's verdict is attached as advice; under `deterministic` the engine decides and the model may
 only enrich prose, with every enriched claim verified.
 """
-from . import (adapter, antifp, claims, cvss, dedup, evidence_gate, grounding, llm_safety, schema,
-               secrets, status)
+from . import (
+               adapter,
+               antifp,
+               claims,
+               cvss,
+               dedup,
+               evidence_gate,
+               grounding,
+               llm_safety,
+               schema,
+               secrets,
+               status,
+)
 
 __all__ = [
     "status", "schema", "dedup", "evidence_gate", "secrets",

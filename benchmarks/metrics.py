@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any
 
 from reforge import severity as _severity
 
@@ -22,7 +23,7 @@ def _slug(text: str) -> str:
     return _SLUG.sub("-", str(text or "").lower()).strip("-")
 
 
-def finding_key(finding: Dict[str, Any]) -> str:
+def finding_key(finding: dict[str, Any]) -> str:
     """Stable identity, e.g. `hardening/dep-nx`, `weak_crypto/rc4`, `third_party/openssl-1-0-2k`."""
     vuln_type = _slug(finding.get("vuln_type") or finding.get("category") or "finding")
     title = str(finding.get("title") or "")
@@ -34,9 +35,9 @@ def finding_key(finding: Dict[str, Any]) -> str:
 @dataclass
 class Score:
     """Confusion counts plus the identities behind them, so a failure is actionable."""
-    true_positives: Set[str] = field(default_factory=set)
-    false_positives: Set[str] = field(default_factory=set)
-    false_negatives: Set[str] = field(default_factory=set)
+    true_positives: set[str] = field(default_factory=set)
+    false_positives: set[str] = field(default_factory=set)
+    false_negatives: set[str] = field(default_factory=set)
 
     @property
     def precision(self) -> float:
@@ -53,12 +54,12 @@ class Score:
         p, r = self.precision, self.recall
         return 2 * p * r / (p + r) if (p + r) else 0.0
 
-    def merge(self, other: "Score") -> "Score":
+    def merge(self, other: Score) -> Score:
         return Score(self.true_positives | other.true_positives,
                      self.false_positives | other.false_positives,
                      self.false_negatives | other.false_negatives)
 
-    def as_dict(self) -> Dict[str, Any]:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "tp": len(self.true_positives), "fp": len(self.false_positives),
             "fn": len(self.false_negatives),
@@ -80,7 +81,7 @@ def score(expected: Iterable[str], actual: Iterable[str]) -> Score:
     return Score(true_positives=exp & act, false_positives=act - exp, false_negatives=exp - act)
 
 
-def percentile(values: List[float], pct: float) -> float:
+def percentile(values: list[float], pct: float) -> float:
     """Nearest-rank percentile: the smallest value at or above which `pct`% of the data falls.
 
     Spelled out rather than taken from a library because the definition must not drift. Several
@@ -94,7 +95,7 @@ def percentile(values: List[float], pct: float) -> float:
     return ordered[max(1, min(len(ordered), rank)) - 1]
 
 
-def evidence_completeness(findings: List[Dict[str, Any]]) -> float:
+def evidence_completeness(findings: list[dict[str, Any]]) -> float:
     """Share of findings that carry a source, an evidence type and a CWE.
 
     An unattributable finding cannot be defended to a customer, so this is tracked as a quality
@@ -115,7 +116,7 @@ _LOCATED = re.compile(r"file offset 0x[0-9a-f]+|\brva 0x[0-9a-f]+|\bphdr\[\d+\]|
                       re.IGNORECASE | re.MULTILINE)
 
 
-def is_located(finding: Dict[str, Any]) -> bool:
+def is_located(finding: dict[str, Any]) -> bool:
     """Whether the finding says WHERE it saw what it reports (W4-5): its evidence or location
     names a position, not only a structure ("PE/ELF headers") or a kind of string."""
     ev = finding.get("evidence")
@@ -123,7 +124,7 @@ def is_located(finding: Dict[str, Any]) -> bool:
     return bool(_LOCATED.search(text + "\n" + str(finding.get("location") or "")))
 
 
-def located_count(findings: List[Dict[str, Any]]) -> int:
+def located_count(findings: list[dict[str, Any]]) -> int:
     return sum(1 for f in findings if is_located(f))
 
 
@@ -159,14 +160,14 @@ def overclaims(reported: Any, ceiling: str) -> bool:
     return bool(band) and _severity.severity_rank(band) < _severity.severity_rank(ceiling)
 
 
-def understates(reported: Any, floor: Optional[str]) -> bool:
+def understates(reported: Any, floor: str | None) -> bool:
     """True when `reported` is a less severe band than `floor` (when a floor is set)."""
     band = band_of(reported)
     return bool(band and floor) and _severity.severity_rank(band) > _severity.severity_rank(floor)
 
 
-def grade_claims(findings: List[Dict[str, Any]], expected: Iterable[str],
-                 truth: Dict[str, Tuple[Any, ...]]) -> Dict[str, Any]:
+def grade_claims(findings: list[dict[str, Any]], expected: Iterable[str],
+                 truth: dict[str, tuple[Any, ...]]) -> dict[str, Any]:
     """Per-fixture claim grading, stored on the fixture's row.
 
     `truth` maps a finding key to `(cwe, severity ceiling[, severity floor])`: the CWE the
@@ -188,14 +189,14 @@ def grade_claims(findings: List[Dict[str, Any]], expected: Iterable[str],
     truth for something that should not exist).
     """
     exp = set(expected)
-    reported: Dict[str, List[Dict[str, Any]]] = {}
+    reported: dict[str, list[dict[str, Any]]] = {}
     for f in findings:
         reported.setdefault(finding_key(f), []).append(f)
-    over: List[str] = []
-    under: List[str] = []
-    unreadable: List[str] = []
-    mismatched: List[str] = []
-    cwe_of: Dict[str, str] = {}
+    over: list[str] = []
+    under: list[str] = []
+    unreadable: list[str] = []
+    mismatched: list[str] = []
+    cwe_of: dict[str, str] = {}
     for key in sorted(exp | set(reported)):
         if key not in exp:
             cwe_of[key] = reported[key][0].get("cwe") or NO_CWE
@@ -232,7 +233,7 @@ def grade_claims(findings: List[Dict[str, Any]], expected: Iterable[str],
     }
 
 
-def reported_arch(result: Dict[str, Any]) -> str:
+def reported_arch(result: dict[str, Any]) -> str:
     """The architecture label of the mitigation audit (`hardening.audit()["profile"]["arch"]`),
     the one the report prints in its mitigations heading; "" when the audit produced no profile
     (not a PE or ELF image, or one it could not parse)."""
@@ -241,7 +242,7 @@ def reported_arch(result: Dict[str, Any]) -> str:
     return str(profile.get("arch") or "") if isinstance(profile, dict) else ""
 
 
-def grade_arch(expected: str, result: Dict[str, Any]) -> Dict[str, Any]:
+def grade_arch(expected: str, result: dict[str, Any]) -> dict[str, Any]:
     """The architecture label is a claim too: the report's mitigations heading reads it, and a
     32-bit ARM image labelled x86 sends the analyst to the wrong instruction set. `expected` is
     the fixture's own architecture ("" for an input that is not a PE or ELF image: no label may
@@ -252,8 +253,8 @@ def grade_arch(expected: str, result: Dict[str, Any]) -> Dict[str, Any]:
             [f"reported {got or 'no label'}, expected {want or 'no label'}"]}
 
 
-def _group_scores(rows: List[Dict[str, Any]], group_of) -> Dict[str, Dict[str, Any]]:
-    counts: Dict[str, Dict[str, int]] = {}
+def _group_scores(rows: list[dict[str, Any]], group_of) -> dict[str, dict[str, Any]]:
+    counts: dict[str, dict[str, int]] = {}
     for row in rows:
         for bucket, keys in (("tp", row.get("tp_keys", [])),
                              ("fp", row.get("false_positives", [])),
@@ -281,11 +282,11 @@ _CLAIM_DEFECTS = (
 )
 
 
-def breakdown(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def breakdown(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """The per-class and per-CWE blocks of the summary, the claim-grading totals, and the
     identity of every false positive and claim defect (so the gate can tell a fixed defect
     swapped for a new one from no change at all)."""
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "by_class": _group_scores(rows, lambda row, key: finding_class(key)),
         "by_cwe": _group_scores(rows, lambda row, key: row.get("cwe", {}).get(key, NO_CWE)),
     }
@@ -299,7 +300,7 @@ def breakdown(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
-def compare_breakdown(cur: Dict[str, Any], base: Dict[str, Any]) -> List[str]:
+def compare_breakdown(cur: dict[str, Any], base: dict[str, Any]) -> list[str]:
     """Per-class, per-CWE, claim-grading and identity regressions.
 
     Counts alone cannot tell "a defect was fixed and another appeared" from "nothing changed",
@@ -313,7 +314,7 @@ def compare_breakdown(cur: Dict[str, Any], base: Dict[str, Any]) -> List[str]:
     ground truth may not disappear, and a group that did not exist may not arrive with false
     positives.
     """
-    problems: List[str] = []
+    problems: list[str] = []
     for block, label in (("by_class", "class"), ("by_cwe", "CWE")):
         if block not in base:
             continue
@@ -358,9 +359,9 @@ def compare_breakdown(cur: Dict[str, Any], base: Dict[str, Any]) -> List[str]:
 CONTEXT_CLASSES = ("hardening",)
 
 
-def render_breakdown(summary: Dict[str, Any]) -> List[str]:
+def render_breakdown(summary: dict[str, Any]) -> list[str]:
     """Printable per-class and per-CWE tables for `python -m benchmarks.run`."""
-    lines: List[str] = []
+    lines: list[str] = []
     for block, title in (("by_class", "class"), ("by_cwe", "CWE")):
         groups = summary.get(block) or {}
         if not groups:

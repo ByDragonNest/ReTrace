@@ -183,7 +183,8 @@ def test_results_are_reproducible_across_identical_runs():
 # program - 4 sources, 8 sinks - that was 32 "chains" at confidence 0.40-0.55, including
 # `recv -> LoadLibraryW`, with no call site and no dataflow behind any of them.
 def test_an_ordinary_program_yields_capability_rows_not_leads():
-    from reforge import sinks, source_to_sink as s2s
+    from reforge import sinks
+    from reforge import source_to_sink as s2s
 
     imports = ["CreateFileW", "ReadFile", "WriteFile", "CloseHandle", "GetCommandLineW",
                "getenv", "recv", "memcpy", "strncpy", "sprintf", "CreateProcessW",
@@ -204,7 +205,8 @@ def test_an_ordinary_program_yields_capability_rows_not_leads():
 
 def test_no_symbol_is_lost_by_the_aggregation():
     """Grouping must reduce rows, not information."""
-    from reforge import sinks, source_to_sink as s2s
+    from reforge import sinks
+    from reforge import source_to_sink as s2s
 
     imports = ["GetCommandLineW", "getenv", "recv", "memcpy", "sprintf", "CreateProcessW"]
     inventory = sinks.inventory(imports)

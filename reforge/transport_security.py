@@ -55,8 +55,9 @@ from __future__ import annotations
 import ipaddress
 import re
 import struct
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any
 
 #: Evidence lines per finding (the same cap `heuristics` uses).
 EVIDENCE_CAP = 12
@@ -71,13 +72,13 @@ MAX_FLOWS = 50000
 SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 
 #: TCP service ports whose protocol carries application data with no transport encryption.
-CLEARTEXT_PORTS: Dict[int, str] = {
+CLEARTEXT_PORTS: dict[int, str] = {
     21: "FTP", 23: "Telnet", 25: "SMTP", 80: "HTTP", 110: "POP3", 143: "IMAP",
     389: "LDAP", 587: "SMTP", 1433: "MSSQL", 3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis",
     11211: "memcached", 27017: "MongoDB", 9200: "Elasticsearch",
 }
 #: The encrypted alternative named in the evidence.
-TLS_ALTERNATIVE: Dict[int, str] = {
+TLS_ALTERNATIVE: dict[int, str] = {
     80: "443 (HTTPS)", 21: "FTPS/SFTP", 23: "SSH", 110: "995 (POP3S) or STLS",
     143: "993 (IMAPS) or STARTTLS", 389: "636 (LDAPS) or StartTLS", 25: "587 + STARTTLS",
     587: "STARTTLS",
@@ -94,7 +95,7 @@ TLS_VERSIONS = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1", 0x0303:
 #: Below this a negotiated version is weak (RFC 8996 deprecates TLS 1.0 and 1.1).
 MIN_GOOD_VERSION = 0x0303
 #: Negotiated cipher suites that give no or broken confidentiality (IANA registry ids).
-WEAK_SUITES: Dict[int, str] = {
+WEAK_SUITES: dict[int, str] = {
     0x0000: "TLS_NULL_WITH_NULL_NULL", 0x0001: "TLS_RSA_WITH_NULL_MD5",
     0x0002: "TLS_RSA_WITH_NULL_SHA", 0x003B: "TLS_RSA_WITH_NULL_SHA256",
     0x0003: "TLS_RSA_EXPORT_WITH_RC4_40_MD5", 0x0006: "TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5",
@@ -159,8 +160,8 @@ class Packet:
     payload_len: int = 0
     tls: bool = False                       # a TLS record (any content type)
     tls_server_hello: bool = False
-    tls_version: Optional[int] = None       # negotiated (ServerHello / supported_versions)
-    tls_cipher: Optional[int] = None
+    tls_version: int | None = None       # negotiated (ServerHello / supported_versions)
+    tls_cipher: int | None = None
     http_request: bool = False
     http_response: bool = False
     http_method: str = ""
@@ -179,12 +180,12 @@ class _Flow:
     cport: int
     server: str
     sport: int
-    frames: List[int] = field(default_factory=list)   # frames of application data (not excluded)
+    frames: list[int] = field(default_factory=list)   # frames of application data (not excluded)
     payload_packets: int = 0
     app_packets: int = 0                # payload segments outside an excluded HTTP message
     http: bool = False
     tls: bool = False
-    upgrade_frame: Optional[int] = None  # the first STARTTLS / STLS / AUTH TLS command
+    upgrade_frame: int | None = None  # the first STARTTLS / STLS / AUTH TLS command
     #: The exclusion of the HTTP message in progress ("" / "revocation" / "connectivity"). It
     #: is decided per request (a response and its continuation segments inherit it), never for
     #: the whole flow, so one request's Host header cannot hide another request's data.
@@ -193,14 +194,14 @@ class _Flow:
     connectivity: int = 0
     anonymous: bool = False             # the pending FTP login is anonymous (USER anonymous)
     anonymous_logins: int = 0
-    creds: List[Tuple[int, str]] = field(default_factory=list)
-    basic: List[Tuple[int, str]] = field(default_factory=list)
-    secrets: List[Tuple[int, str]] = field(default_factory=list)
-    downloads: List[Tuple[int, str]] = field(default_factory=list)
+    creds: list[tuple[int, str]] = field(default_factory=list)
+    basic: list[tuple[int, str]] = field(default_factory=list)
+    secrets: list[tuple[int, str]] = field(default_factory=list)
+    downloads: list[tuple[int, str]] = field(default_factory=list)
 
 
 def _finding(fid, title, severity, confidence, cwe, summary, evidence, count=None
-             ) -> Dict[str, Any]:
+             ) -> dict[str, Any]:
     ev = list(evidence)[:EVIDENCE_CAP]
     return {"id": fid, "title": title, "severity": severity, "confidence": round(confidence, 2),
             "cwe": cwe, "summary": summary, "evidence": ev,
@@ -273,7 +274,7 @@ def _secret_name(text: str) -> str:
 PAYLOAD_SCAN = 4096
 
 
-def payload_secret(pkt: "Packet", payload: bytes) -> str:
+def payload_secret(pkt: Packet, payload: bytes) -> str:
     """The secret marker NAME in a cleartext TCP payload, by the same rule for both front-ends
     (the raw decoder passes the segment's bytes, tshark its `tcp.payload` field): an HTTP message
     is searched whole (request line, headers, body start) unless it carries Basic credentials,
@@ -292,7 +293,7 @@ def payload_secret(pkt: "Packet", payload: bytes) -> str:
 
 
 # --------------------------------------------------------------------------- raw dissection
-def _tls_server_hello(payload: bytes) -> Tuple[Optional[int], Optional[int]]:
+def _tls_server_hello(payload: bytes) -> tuple[int | None, int | None]:
     """(negotiated version, cipher suite) of a ServerHello at the start of `payload`, else
     (None, None). The selected version is the supported_versions extension when present (TLS
     1.3 keeps 0x0303 in the legacy field)."""
@@ -382,8 +383,8 @@ class Auditor:
     few frame numbers and capped item lists, never the payloads."""
 
     def __init__(self) -> None:
-        self.flows: Dict[Tuple[str, int, str, int], _Flow] = {}
-        self.tls_hellos: List[Tuple[int, str, int, int, Optional[int]]] = []
+        self.flows: dict[tuple[str, int, str, int], _Flow] = {}
+        self.tls_hellos: list[tuple[int, str, int, int, int | None]] = []
         self.tls_hello_total = 0
         self.weak_tls_total = 0
         self.packets = 0
@@ -502,7 +503,7 @@ class Auditor:
         return ((fl.sport in CLEARTEXT_PORTS or fl.http) and fl.app_packets > 0
                 and not fl.tls and fl.upgrade_frame is None and not self._loopback_flow(fl))
 
-    def stats(self) -> Dict[str, Any]:
+    def stats(self) -> dict[str, Any]:
         flows = list(self.flows.values())
         return {
             "packets": self.packets,
@@ -518,15 +519,15 @@ class Auditor:
             "tls_server_hellos": self.tls_hello_total,
         }
 
-    def findings(self) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
+    def findings(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
         # Items (credentials, secrets, downloads) come from every flow that leaves the host;
         # the cleartext-transport item only from flows that carried application data in clear.
         live = [f for f in self.flows.values() if not self._loopback_flow(f)]
         live.sort(key=lambda f: f.frames[0] if f.frames else 0)
         clear = [f for f in live if self._cleartext(f)]
 
-        def items(attr: str) -> List[Tuple[int, _Flow, str]]:
+        def items(attr: str) -> list[tuple[int, _Flow, str]]:
             rows = [(frame, fl, text) for fl in live for frame, text in getattr(fl, attr)]
             return sorted(rows, key=lambda r: r[0])
 
@@ -593,7 +594,7 @@ class Auditor:
                 "replace it. It is a vulnerability unless the program verifies a signature or a "
                 "pinned hash before using it; check the update code for that check.",
                 [line(*r) for r in downloads], len(downloads)))
-        by_server: Dict[Tuple[str, int], List[_Flow]] = {}
+        by_server: dict[tuple[str, int], list[_Flow]] = {}
         for fl in clear:
             by_server.setdefault((fl.server, fl.sport), []).append(fl)
         if by_server:
@@ -620,7 +621,7 @@ class Auditor:
                                           -f["confidence"]))
 
 
-def evaluate(packets: Iterable[Packet]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def evaluate(packets: Iterable[Packet]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply the rule set to a sequence of packets: (findings, stats)."""
     aud = Auditor()
     for p in packets:

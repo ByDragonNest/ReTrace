@@ -16,7 +16,8 @@ import functools
 import hashlib
 import itertools
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from collections.abc import Iterable, Mapping
+from typing import Any, Union
 
 EXCERPT_CAP = 1500
 VALID_SOURCES = {"ghidra", "x64dbg", "tshark", "procmon",
@@ -94,7 +95,7 @@ _CALLERS_HINT = ". Check the name with search_functions_by_name or list_imports.
 #: `{address}` the record's own argument (its location, the model's `name` / `address`),
 #: `{skipped}` a count, `{echo}` an argument the record does not keep (a search query or
 #: substring: the agent stores only `name` and `address` as the location).
-_EMPTY_ANSWERS: Dict[str, Tuple[str, ...]] = {
+_EMPTY_ANSWERS: dict[str, tuple[str, ...]] = {
     "decompile_function": ("Function not found",),
     "decompile_function_by_address": ("No function found at or containing address {address}",
                                       "No function found at address {address}"),
@@ -111,7 +112,7 @@ _EMPTY_FIELD = re.compile(r"\{(function|address|skipped|echo)\}")
 
 
 @functools.cache
-def _empty_template(template: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+def _empty_template(template: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(literal pieces, field names) of an `_EMPTY_ANSWERS` template, split once."""
     parts = _EMPTY_FIELD.split(template)
     return tuple(parts[0::2]), tuple(parts[1::2])
@@ -135,7 +136,7 @@ def _matches_empty(s: str, template: str, location: Mapping[str, Any]) -> bool:
 
 
 def is_empty_answer(text: str, *, server: str = "", tool: str = "",
-                    location: Optional[Mapping[str, Any]] = None) -> bool:
+                    location: Mapping[str, Any] | None = None) -> bool:
     """Whether `text`, in full, is an answer that says the call found nothing: the host's
     NO_OUTPUT (any server), or, for a Ghidra record (`server` "ghidra", bare `tool` name), one
     of the bridge's "nothing for these arguments" answers in `_EMPTY_ANSWERS`, matched exactly:
@@ -158,7 +159,7 @@ def is_empty_answer(text: str, *, server: str = "", tool: str = "",
     return any(_matches_empty(s, t, loc) for t in _EMPTY_ANSWERS.get(tool, ()))
 
 
-def _as_json(text: str) -> Optional[Dict[str, Any]]:
+def _as_json(text: str) -> dict[str, Any] | None:
     import json
     try:
         value = json.loads(text)
@@ -217,7 +218,7 @@ def _same_path(a: str, b: str) -> bool:
     return bool(a) and bool(b) and norm(a) == norm(b)
 
 
-def _triage_ok(text: str, target: Optional[str]) -> bool:
+def _triage_ok(text: str, target: str | None) -> bool:
     """`fuzz__triage_crash`: a classified fault of THE PROJECT'S TARGET.
 
     The report names the binary it ran (`target: \\`...\\``); any non-zero exit of any binary
@@ -292,7 +293,7 @@ _TARGET_BOUND = frozenset({("fuzz", "triage_crash")})
 RUNTIME_FLAG = "runtime_observation"
 
 #: server -> the tools that can be runtime proof (derived from RUNTIME_SUCCESS).
-RUNTIME_TOOLS: Dict[str, frozenset] = {
+RUNTIME_TOOLS: dict[str, frozenset] = {
     server: frozenset(t for (s, t) in RUNTIME_SUCCESS if s == server)
     for server in {s for (s, _t) in RUNTIME_SUCCESS}
 }
@@ -315,7 +316,7 @@ _FRIDA_FROM = re.compile(r"^[ \t]*called from: (0x[0-9a-fA-F]{1,16})([^\n]{0,300
 _TRIAGE_FAULT = re.compile(r"\bfault at (0x[0-9a-fA-F]{1,16})")
 
 
-def _hexint(value: Any) -> Optional[int]:
+def _hexint(value: Any) -> int | None:
     """An address the bridge printed: an int, or a `0x`-prefixed hex string (a bare word such as
     `1234` or `add` is not read as one)."""
     if isinstance(value, int) and not isinstance(value, bool):
@@ -332,11 +333,11 @@ def _clip_name(value: Any) -> str:
     return text[:_SUBJECT_NAME]
 
 
-def _empty_subject() -> Dict[str, Any]:
+def _empty_subject() -> dict[str, Any]:
     return {"processes": [], "addresses": [], "apis": [], "words": []}
 
 
-def runtime_subject(rec: Mapping[str, Any], raw: Optional[str] = None) -> Dict[str, Any]:
+def runtime_subject(rec: Mapping[str, Any], raw: str | None = None) -> dict[str, Any]:
     """What a runtime record observed, from its FULL output (`raw`) or its excerpt.
 
     Returns `{"processes", "addresses", "apis", "words"}`, each a bounded list:
@@ -385,7 +386,7 @@ def runtime_subject(rec: Mapping[str, Any], raw: Optional[str] = None) -> Dict[s
                         word(entry.get("comment"))
         elif server == "procmon":
             doc = _as_json(text)
-            events: List[Any] = []
+            events: list[Any] = []
             if doc is not None and tool == "procmon_query_events":
                 events = doc.get("events") if isinstance(doc.get("events"), list) else []
             elif doc is not None and tool == "procmon_behavior_summary":
@@ -504,7 +505,7 @@ def unwrap_server_block(text: str) -> str:
     A block cut before its end (a capped excerpt) loses its opening lines and keeps the rest.
     Linear: a block's lines are scanned once."""
     lines = str(text or "").split("\n")
-    out: List[str] = []
+    out: list[str] = []
     tags: set = set()
     i, n, seen = 0, len(lines), 0           # seen: non-blank lines before this one
     while i < n:
@@ -603,8 +604,8 @@ def _hash(text: str) -> str:
 
 
 def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
-         location: Optional[Dict[str, Any]] = None, truncated: bool = False,
-         produced_by: str = PRODUCED_BY_HOST) -> Dict[str, Any]:
+         location: dict[str, Any] | None = None, truncated: bool = False,
+         produced_by: str = PRODUCED_BY_HOST) -> dict[str, Any]:
     """Build an evidence record (without an ID — the session assigns it).
 
     `produced_by` is `host` for a tool ReTrace ran itself and `bridge` for output an external
@@ -641,9 +642,9 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
     return rec
 
 
-def location_from_finding(f: Dict[str, Any]) -> Dict[str, Any]:
+def location_from_finding(f: dict[str, Any]) -> dict[str, Any]:
     loc = f.get("location") or ""
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     if loc:
         out["function" if ("fun_" in loc.lower() or "sub_" in loc.lower() or "@" in loc) else "address"] = loc
     return out
@@ -684,8 +685,8 @@ def needs_target(rec: Mapping[str, Any]) -> bool:
     return (server_of(rec), tool_of(rec)) in _TARGET_BOUND
 
 
-def runtime_observation(rec: Mapping[str, Any], raw: Optional[str] = None,
-                        target: Optional[str] = None) -> bool:
+def runtime_observation(rec: Mapping[str, Any], raw: str | None = None,
+                        target: str | None = None) -> bool:
     """Whether this tool output is an observation of the running target (RUNTIME_SUCCESS).
 
     `raw` is the FULL tool output (the excerpt is used only when it is not given); `target` is the
@@ -781,7 +782,7 @@ def frida_title_line(text: str) -> str:
     return first.rstrip("\r")
 
 
-def _frida_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
+def _frida_identity(lines: list[str]) -> dict[str, Any] | None:
     if len(lines) < 2 or not _FRIDA_TITLE_LINE.match(lines[1]):
         return None
     line = lines[0]
@@ -791,7 +792,7 @@ def _frida_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
     digest = _sha((doc or {}).get("sha256"))
     if not digest:
         return None
-    out: Dict[str, Any] = {"sha256": digest, "via": "frida_instrumented"}
+    out: dict[str, Any] = {"sha256": digest, "via": "frida_instrumented"}
     mods = doc.get("modules")
     if isinstance(mods, Mapping) and _sha(mods.get("target_sha256")) \
             and _count(mods.get("loaded")) >= 0:
@@ -801,7 +802,7 @@ def _frida_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
     return out
 
 
-def _triage_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
+def _triage_identity(lines: list[str]) -> dict[str, Any] | None:
     if not lines or not _TRIAGE_HEADER.match(lines[0]):
         return None
     at = 1
@@ -813,8 +814,8 @@ def _triage_identity(lines: List[str]) -> Optional[Dict[str, Any]]:
     return {"sha256": m.group(1), "via": "triage_header"} if m else None
 
 
-def runtime_identity(rec: Mapping[str, Any], raw: Optional[str] = None
-                     ) -> Optional[Dict[str, Any]]:
+def runtime_identity(rec: Mapping[str, Any], raw: str | None = None
+                     ) -> dict[str, Any] | None:
     """The identity of the image a runtime tool ran, read from the server's own header lines of
     the FULL output (`raw`; the excerpt when not given), or None: a tool that reports none, an
     output without the header where the server writes it, or a malformed digest. Computed when
@@ -831,7 +832,7 @@ def runtime_identity(rec: Mapping[str, Any], raw: Optional[str] = None
         return None
 
 
-def identity_of(rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+def identity_of(rec: Mapping[str, Any]) -> dict[str, Any] | None:
     """The host-computed identity stored on a record (IDENTITY_FIELD), or None: not a host
     record, no identity, or a stored value of the wrong shape."""
     if not is_host_produced(rec):
@@ -843,7 +844,7 @@ def identity_of(rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def identity_matches(rec: Mapping[str, Any], target_sha256: str,
-                     library: Optional[bool], macho: bool = False) -> Optional[bool]:
+                     library: bool | None, macho: bool = False) -> bool | None:
     """Whether the image this runtime record ran is the project's target, by SHA-256.
 
     True: the image the server verified has the target's SHA-256, or a module the server found
@@ -878,7 +879,7 @@ def identity_matches(rec: Mapping[str, Any], target_sha256: str,
 EvidenceStore = Union[Mapping[str, Mapping[str, Any]], Iterable[Mapping[str, Any]]]
 
 
-def index(records: Optional[EvidenceStore]) -> Optional[Dict[str, Mapping[str, Any]]]:
+def index(records: EvidenceStore | None) -> dict[str, Mapping[str, Any]] | None:
     """`{id: record}` from a session's evidence list (or an existing mapping). None stays None."""
     if records is None:
         return None

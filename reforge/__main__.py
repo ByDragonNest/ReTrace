@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Any, List, Optional
+from typing import Any
 
 _SECRET_FIELDS = {"anthropic_api_key", "openrouter_api_key", "local_api_key"}
 
@@ -38,9 +38,9 @@ def _parse_value(raw: str) -> Any:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    import uvicorn
-
     import os
+
+    import uvicorn
 
     from . import config
 
@@ -53,7 +53,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_config_show(args: argparse.Namespace) -> int:
     from . import config
-
     from .model_gateway import display_url
 
     payload = config.SETTINGS.model_dump(mode="json")
@@ -66,7 +65,8 @@ def cmd_config_show(args: argparse.Namespace) -> int:
 
 
 def cmd_config_set(args: argparse.Namespace) -> int:
-    from . import config, settings as settings_mod
+    from . import config
+    from . import settings as settings_mod
 
     key = args.key.strip().lower()
     if key in _SECRET_FIELDS:
@@ -395,7 +395,6 @@ def _rotate_token_live(args: argparse.Namespace) -> int:
     """
     import http.client
     import secrets as _secrets
-    import socket
 
     from . import auth, config
 
@@ -538,8 +537,9 @@ def hmac_equal(a: str, b: str) -> bool:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    from . import config
     import reforge.server as server
+
+    from . import config
 
     s = config.SETTINGS
     print(f"retrace {getattr(__import__('reforge'), '__version__', '?')}")
@@ -547,8 +547,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"state dir: {config.STATE_ROOT}")
     print(f"settings file: {config.SETTINGS_FILE} ({'present' if config.SETTINGS_FILE.exists() else 'defaults'})")
     print(f"routes: {len(server.app.routes)}")
-    from . import llm as _llm
     import asyncio as _asyncio
+
+    from . import llm as _llm
     problem = _llm.provider_problem()
     reachable, probe_error = _asyncio.run(_llm.local_reachable())
     if s.llm_provider == "none":
@@ -604,7 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     """Exposed as the `retrace` console script. No subcommand means `serve`."""
     parser = build_parser()
     args = parser.parse_args(argv)

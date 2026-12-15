@@ -17,8 +17,9 @@ keep current for a check that is a few lines of the standard library's expat.
 from __future__ import annotations
 
 import xml.etree.ElementTree as _ET
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator, Literal, Tuple
+from typing import Any, Literal
 
 #: Read size of the prolog check. The check streams the whole prolog, whatever its length.
 _CHUNK = 64 * 1024
@@ -72,7 +73,7 @@ def assert_safe(path: str | Path) -> None:
 _Event = Literal["start", "end", "comment", "pi", "start-ns", "end-ns"]
 
 
-def iterparse(source: str | Path, events: Tuple[_Event, ...] = ("end",)) -> Iterator[Any]:
+def iterparse(source: str | Path, events: tuple[_Event, ...] = ("end",)) -> Iterator[Any]:
     """`ET.iterparse` with the entity guard applied first. Same streaming behaviour."""
     assert_safe(source)
     # noqa justified: this is the one guarded entry point. assert_safe() has already refused any

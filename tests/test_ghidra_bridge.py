@@ -30,7 +30,8 @@ pytest.importorskip("mcp")
 from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
 
-from reforge import mcp_manifest, xref_enrich as xe  # noqa: E402
+from reforge import mcp_manifest  # noqa: E402
+from reforge import xref_enrich as xe
 from reforge.mcp_host import MCPHost  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent

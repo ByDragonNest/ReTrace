@@ -307,7 +307,8 @@ def test_a_restart_loads_the_new_token(store, capsys):
 # --------------------------------------------------------------------------- over HTTP
 @pytest.fixture()
 def server(store, monkeypatch):
-    from reforge import agent_bridge, server as srv
+    from reforge import agent_bridge
+    from reforge import server as srv
 
     mg._SUMMARY_CACHE.clear()
     monkeypatch.setattr(config, "AUTH_TRUST_LOCALHOST", True)
@@ -1109,13 +1110,12 @@ class _Peer:
                 if self.token else "0" * 64)
 
     def _serve(self):
-        import socket
 
         self.sock.settimeout(0.2)
         while not self.stop.is_set():
             try:
                 conn, _ = self.sock.accept()
-            except (socket.timeout, OSError):
+            except (TimeoutError, OSError):
                 continue
             self.connections += 1
             try:
@@ -1256,7 +1256,8 @@ def test_a_late_answer_from_a_server_that_rotated_leaves_file_and_server_in_step
         live, capsys, monkeypatch):
     """The reviewer's PoC: the server rotates (file and memory), its answer comes after the
     CLI's deadline. Before: the fallback then rotated the file again, locking the owner out."""
-    from reforge import audit, server as srv
+    from reforge import audit
+    from reforge import server as srv
 
     real = audit.record
 

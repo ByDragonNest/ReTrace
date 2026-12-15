@@ -29,7 +29,7 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from . import config
 
@@ -55,7 +55,7 @@ _STOP = set("the a an of to and or in on for is are be as by with from this that
             "we you it's its can will may use used using into when how what which".split())
 
 
-def _tok(text: str) -> List[str]:
+def _tok(text: str) -> list[str]:
     return [w for w in _WORD.findall((text or "").lower()) if w not in _STOP]
 
 
@@ -108,14 +108,14 @@ class KnowledgeBase:
     `get_kb()` passes BUILTIN_DIR; a KnowledgeBase built with a directory alone indexes only that
     directory, as before W4-1."""
 
-    def __init__(self, directory: Path, builtin: Optional[Path] = None):
+    def __init__(self, directory: Path, builtin: Path | None = None):
         self.dir = Path(directory)
         self.builtin = Path(builtin) if builtin is not None else None
-        self.chunks: List[_Chunk] = []
+        self.chunks: list[_Chunk] = []
         self.df: Counter = Counter()
         self.avgdl = 0.0
         self.loaded = False
-        self.sources: List[str] = []
+        self.sources: list[str] = []
 
     # --- building / caching --------------------------------------------
     def _cache_path(self) -> Path:
@@ -133,17 +133,17 @@ class KnowledgeBase:
         key = hashlib.sha256("\n".join(roots).encode("utf-8")).hexdigest()[:16]
         return cache_dir / f"knowledge-index-{key}.json"
 
-    def _roots(self) -> List[Tuple[Path, str]]:
+    def _roots(self) -> list[tuple[Path, str]]:
         """(directory, source-label prefix) in index order: the built-in methodology first, then
         the analyst's directory unless it is the built-in one."""
-        roots: List[Tuple[Path, str]] = []
+        roots: list[tuple[Path, str]] = []
         if self.builtin is not None and self.builtin.is_dir():
             roots.append((self.builtin, BUILTIN_SOURCE + "/"))
         if self.dir.is_dir() and not any(_resolved(self.dir) == _resolved(r) for r, _ in roots):
             roots.append((self.dir, ""))
         return roots
 
-    def _files(self) -> List[Tuple[Path, str]]:
+    def _files(self) -> list[tuple[Path, str]]:
         """(file, source label) for every indexable document. An analyst file inside the built-in
         directory, or with the same bytes as a built-in file (a copy of the methodology left in
         the old `knowledge/` folder), is not indexed twice.
@@ -153,11 +153,11 @@ class KnowledgeBase:
         analyst path whose first component is "retrace" is filed under ANALYST_NAMESPACE."""
         return [(f, label) for f, label, _builtin in self._documents()]
 
-    def _documents(self) -> List[Tuple[Path, str, bool]]:
+    def _documents(self) -> list[tuple[Path, str, bool]]:
         """`_files` with each document's provenance: True for ReTrace's built-in text."""
-        out: List[Tuple[Path, str, bool]] = []
+        out: list[tuple[Path, str, bool]] = []
         builtin = _resolved(self.builtin) if self.builtin is not None else None
-        shipped: Dict[int, set] = {}      # size -> digests of the built-in files of that size
+        shipped: dict[int, set] = {}      # size -> digests of the built-in files of that size
         for root, prefix in self._roots():
             real_root = _resolved(root)
             for f in sorted(root.glob("**/*")):
@@ -235,7 +235,7 @@ class KnowledgeBase:
         return text.strip()
 
     @staticmethod
-    def _extract(path: Path) -> List[Tuple[int, str]]:
+    def _extract(path: Path) -> list[tuple[int, str]]:
         if path.suffix.lower() in (".txt", ".md"):
             text = path.read_text(encoding="utf-8", errors="ignore")
             if path.suffix.lower() == ".md":
@@ -250,7 +250,7 @@ class KnowledgeBase:
                 reader.decrypt("")
             except Exception:
                 log.warning("encrypted PDF cannot be read without a password: %s", path.name)
-        out: List[Tuple[int, str]] = []
+        out: list[tuple[int, str]] = []
         for i, page in enumerate(reader.pages, start=1):
             try:
                 out.append((i, KnowledgeBase._clean_text(page.extract_text() or "")))
@@ -268,7 +268,7 @@ class KnowledgeBase:
         return out
 
     @staticmethod
-    def _extract_pdf_with_pymupdf(path: Path) -> List[Tuple[int, str]]:
+    def _extract_pdf_with_pymupdf(path: Path) -> list[tuple[int, str]]:
         try:
             import fitz  # type: ignore
         except Exception:
@@ -277,7 +277,7 @@ class KnowledgeBase:
             doc = fitz.open(str(path))
         except Exception:
             return []
-        out: List[Tuple[int, str]] = []
+        out: list[tuple[int, str]] = []
         try:
             for i, page in enumerate(doc, start=1):
                 try:
@@ -289,7 +289,7 @@ class KnowledgeBase:
         return out
 
     @staticmethod
-    def _split(text: str, size: int = 1100, overlap: int = 150) -> List[str]:
+    def _split(text: str, size: int = 1100, overlap: int = 150) -> list[str]:
         text = KnowledgeBase._clean_text(text)
         if len(text) <= size:
             return [text] if text else []
@@ -300,12 +300,12 @@ class KnowledgeBase:
         return out
 
     @staticmethod
-    def _split_markdown(text: str, size: int = 1100) -> List[str]:
+    def _split_markdown(text: str, size: int = 1100) -> list[str]:
         """Cut a Markdown document at its headings, so a passage is one section (a class, a
         recipe) rather than a window across two. A long section is windowed as `_split` does;
         a section too short to stand alone (a title) is joined to the next one."""
-        sections: List[str] = []
-        current: List[str] = []
+        sections: list[str] = []
+        current: list[str] = []
         fenced = False
         for line in KnowledgeBase._clean_text(text).split("\n"):
             if _FENCE.match(line):
@@ -317,7 +317,7 @@ class KnowledgeBase:
             current.append(line)
         if "\n".join(current).strip():
             sections.append("\n".join(current).strip())
-        out: List[str] = []
+        out: list[str] = []
         for sec in sections:
             out.extend(KnowledgeBase._split(sec, size=size))
         return out
@@ -359,7 +359,7 @@ class KnowledgeBase:
         self._finalize()
 
     # --- search (BM25) --------------------------------------------------
-    def search(self, query: str, k: int = 4) -> List[Dict]:
+    def search(self, query: str, k: int = 4) -> list[dict]:
         if not self.chunks:
             return []
         q = [t for t in _tok(query) if t in self.df]
@@ -383,7 +383,7 @@ class KnowledgeBase:
                 for _, c in scored[:k]]
 
 
-_KB: Optional[KnowledgeBase] = None
+_KB: KnowledgeBase | None = None
 _KB_LOCK = threading.Lock()
 
 
@@ -401,7 +401,7 @@ def get_kb() -> KnowledgeBase:
     return _KB
 
 
-def peek_kb() -> Optional[KnowledgeBase]:
+def peek_kb() -> KnowledgeBase | None:
     """The knowledge base if it is built, without building it (a status probe must not block)."""
     return _KB
 
@@ -429,15 +429,15 @@ class VulnClass:
     title: str
     family: str
     scoring: str
-    cwe: Tuple[str, ...]
-    aliases: Tuple[str, ...]
+    cwe: tuple[str, ...]
+    aliases: tuple[str, ...]
     severity: str
     #: CVSS guidance per verdict severity, lowest first: (severity, vector, when it fits).
-    cvss: Tuple[Tuple[str, str, str], ...]
+    cvss: tuple[tuple[str, str, str], ...]
     #: What moves each metric: (metric label, text).
-    cvss_basis: Tuple[Tuple[str, str], ...]
-    mitigations: Tuple[str, ...]
-    lines: Tuple[str, ...]
+    cvss_basis: tuple[tuple[str, str], ...]
+    mitigations: tuple[str, ...]
+    lines: tuple[str, ...]
     source: str
 
 
@@ -445,7 +445,7 @@ def _norm(name: Any) -> str:
     return re.sub(r"[\s\-./]+", "_", str(name or "").strip().lower()).strip("_")
 
 
-def _tuple(meta: Dict[str, Any], key: str) -> Tuple[str, ...]:
+def _tuple(meta: dict[str, Any], key: str) -> tuple[str, ...]:
     value = meta.get(key) or ()
     if isinstance(value, str):
         value = (value,)
@@ -454,7 +454,7 @@ def _tuple(meta: Dict[str, Any], key: str) -> Tuple[str, ...]:
     return tuple(str(v).strip() for v in value if str(v).strip())
 
 
-def _cvss_entries(value: Any, name: str) -> Tuple[Tuple[str, str, str], ...]:
+def _cvss_entries(value: Any, name: str) -> tuple[tuple[str, str, str], ...]:
     """`cvss:` as {SEVERITY: {vector, when}} -> ((severity, vector, when), ...) lowest first. An
     entry whose vector does not parse, or whose score falls in another band than its key, is
     dropped (logged): the guidance offered for a verdict must reach that verdict."""
@@ -480,7 +480,7 @@ def _cvss_entries(value: Any, name: str) -> Tuple[Tuple[str, str, str], ...]:
     return tuple(out)
 
 
-def _load_class(path: Path) -> Optional[VulnClass]:
+def _load_class(path: Path) -> VulnClass | None:
     """A checklist file, or None (logged) when it cannot be read as one: a broken file must not
     take the other classes with it."""
     try:
@@ -523,7 +523,7 @@ def _load_class(path: Path) -> Optional[VulnClass]:
 
 
 @lru_cache(maxsize=1)
-def vuln_classes() -> Dict[str, VulnClass]:
+def vuln_classes() -> dict[str, VulnClass]:
     """Every built-in checklist by key: workflow first (the overview leading), then by family
     and key."""
     found = [c for c in (_load_class(p) for p in sorted(CHECKLIST_DIR.glob("*.md"))) if c]
@@ -533,8 +533,8 @@ def vuln_classes() -> Dict[str, VulnClass]:
 
 
 @lru_cache(maxsize=1)
-def _alias_index() -> Dict[str, str]:
-    index: Dict[str, str] = {}
+def _alias_index() -> dict[str, str]:
+    index: dict[str, str] = {}
     for c in vuln_classes().values():
         for name in (c.key, *c.aliases, *(_norm(w) for w in c.cwe)):
             index.setdefault(name, c.key)
@@ -544,7 +544,7 @@ def _alias_index() -> Dict[str, str]:
 _CWE_IN_TEXT = re.compile(r"\bcwe[\s_\-]?(\d{1,4})\b", re.I)
 
 
-def resolve_class(name: Any) -> Optional[str]:
+def resolve_class(name: Any) -> str | None:
     """The checklist key a model's `vuln_class` names: a key, an alias, or a CWE id ("CWE-603",
     "cwe_603", or one inside a phrase such as "CWE-603 client check"). None when nothing
     matches: the caller says so instead of guessing."""
@@ -574,11 +574,11 @@ def rationale_complete(rationale: Any) -> bool:
     return all(have.get(m) for m in _BASE_METRICS)
 
 
-def finding_classes(finding: Any) -> List[str]:
+def finding_classes(finding: Any) -> list[str]:
     """The class keys a finding names through its `vuln_type` and each CWE id it carries."""
     if not isinstance(finding, dict):
         return []
-    keys: List[str] = []
+    keys: list[str] = []
     names = [finding.get("vuln_type")]
     names += [f"CWE-{int(m.group(1))}" for m in _CWE_IN_TEXT.finditer(str(finding.get("cwe")
                                                                        or ""))]
@@ -589,7 +589,7 @@ def finding_classes(finding: Any) -> List[str]:
     return keys
 
 
-def class_starting_point(vector_text: Any, finding: Any) -> Optional[str]:
+def class_starting_point(vector_text: Any, finding: Any) -> str | None:
     """The key of the finding's class whose CVSS guidance `vector_text` reproduces exactly, or
     None.
 
@@ -615,7 +615,7 @@ def class_starting_point(vector_text: Any, finding: Any) -> Optional[str]:
 STARTING_POINT_UNSCORED = "Not scored: class starting point, not adjusted to evidence"
 
 
-def unscored_starting_point(finding: Any, vector_text: Any) -> Optional[str]:
+def unscored_starting_point(finding: Any, vector_text: Any) -> str | None:
     """`class_starting_point` for a finding whose rationale does not cover all eight metrics:
     the class key when its vector must not be scored, None otherwise."""
     if isinstance(finding, dict) and rationale_complete(finding.get("cvss_rationale")):

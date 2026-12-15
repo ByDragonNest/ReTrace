@@ -36,7 +36,6 @@ import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
 
 import pytest
 
@@ -47,7 +46,7 @@ SERVERS = ROOT / "servers"
 
 #: Manifest server name -> source file. Every shipped manifest must appear here or in
 #: NOT_SCANNED, so a new manifest cannot dodge the scan by omission.
-SOURCES: Dict[str, str] = {
+SOURCES: dict[str, str] = {
     "attack_surface": "attack_surface_mcp.py",
     "bindiff": "bindiff_mcp.py",
     "crypto": "crypto_mcp.py",
@@ -65,14 +64,14 @@ SOURCES: Dict[str, str] = {
     "x64dbg": "x64dbg.py",
 }
 
-NOT_SCANNED: Dict[str, str] = {
+NOT_SCANNED: dict[str, str] = {
     "builtin": "ReTrace's in-process meta-tools (reforge/agent.py), not an MCP server file.",
 }
 
 #: (server, tool) -> why the process it starts is a fixed, trusted analysis tool and never the
 #: target. The program must be resolved by the server (`_toolpath`, `shutil.which`, a literal),
 #: not taken from an argument; the scan enforces that part.
-RUNS_A_FIXED_TOOL: Dict[Tuple[str, str], str] = {
+RUNS_A_FIXED_TOOL: dict[tuple[str, str], str] = {
     ("tshark", "transport_security_audit"): "runs tshark on a capture file",
     ("sbom", "generate_sbom"): "runs syft, which reads the target and never executes it",
     ("sbom", "scan_vulnerabilities"): "runs grype, which reads the target and never executes it",
@@ -88,14 +87,14 @@ RUNS_A_FIXED_TOOL: Dict[Tuple[str, str], str] = {
 }
 
 #: (server, tool) -> why a file write is not a write the operator needs to approve.
-SCRATCH_WRITES: Dict[Tuple[str, str], str] = {}
+SCRATCH_WRITES: dict[tuple[str, str], str] = {}
 
 #: Server -> (its base URL expression, why its traffic to that base is a loopback bridge and not
 #: egress). Exempt are only the network calls whose URL is built from the base: the base itself,
 #: `f"{base}..."`, `base + ...` or `urljoin(base, ...)`, directly or through a local name. Any
 #: other network call in the same server is scanned like any server's. The scan also checks
 #: that every URL literal in the source is a loopback address (the base's default).
-LOOPBACK_BRIDGES: Dict[str, Tuple[str, str]] = {
+LOOPBACK_BRIDGES: dict[str, tuple[str, str]] = {
     "x64dbg": ("x64dbg_server_url", "HTTP bridge to the x64dbg plugin on 127.0.0.1; a plugin on "
                "another machine only with --allow-remote-x64dbg or X64DBG_ALLOW_REMOTE=1 (plain "
                "HTTP, the operator's explicit choice), else every call is refused"),
@@ -149,16 +148,16 @@ _SESSION_SEND = {"get", "post", "put", "patch", "delete", "head", "options", "re
 class _Function:
     name: str
     node: ast.AST
-    params: Set[str]
+    params: set[str]
     is_tool: bool
-    direct: Set[str] = field(default_factory=set)
-    callees: Set[str] = field(default_factory=set)
-    why: Dict[str, str] = field(default_factory=dict)
+    direct: set[str] = field(default_factory=set)
+    callees: set[str] = field(default_factory=set)
+    why: dict[str, str] = field(default_factory=dict)
 
 
-def _imports(tree: ast.Module) -> Dict[str, str]:
+def _imports(tree: ast.Module) -> dict[str, str]:
     """Local alias -> dotted origin, so `from subprocess import run as r` is still subprocess."""
-    out: Dict[str, str] = {}
+    out: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -169,8 +168,8 @@ def _imports(tree: ast.Module) -> Dict[str, str]:
     return out
 
 
-def _dotted(expr: ast.AST, imports: Dict[str, str]) -> str:
-    parts: List[str] = []
+def _dotted(expr: ast.AST, imports: dict[str, str]) -> str:
+    parts: list[str] = []
     while isinstance(expr, ast.Attribute):
         parts.append(expr.attr)
         expr = expr.value
@@ -183,7 +182,7 @@ def _dotted(expr: ast.AST, imports: Dict[str, str]) -> str:
     return ".".join(reversed(parts))
 
 
-def _is_write_mode(node: Optional[ast.AST]) -> bool:
+def _is_write_mode(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str) \
         and bool(_MODE.fullmatch(node.value)) and any(c in node.value for c in "wax+")
 
@@ -201,7 +200,7 @@ def _opens_for_writing(call: ast.Call, name: str) -> bool:
     return False
 
 
-def _tainted(fn: ast.AST, params: Set[str]) -> Set[str]:
+def _tainted(fn: ast.AST, params: set[str]) -> set[str]:
     """Names whose value derives from a tool argument (flow-insensitive, to a fixpoint)."""
     tainted = set(params)
     assigns = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign))]
@@ -223,7 +222,7 @@ def _tainted(fn: ast.AST, params: Set[str]) -> Set[str]:
     return tainted
 
 
-def _derives(expr: ast.AST, tainted: Set[str]) -> Optional[str]:
+def _derives(expr: ast.AST, tainted: set[str]) -> str | None:
     """The tainted name `expr` is, or reads from: `path`, `path.name`, `path[0]`, `path.strip()`.
 
     A call that takes the argument as a parameter (`_ps_quote(path)`, `shlex.quote(path)`) is
@@ -243,7 +242,7 @@ def _is_str(expr: ast.AST) -> bool:
         isinstance(expr, ast.Constant) and isinstance(expr.value, str))
 
 
-def _add_leaves(expr: ast.AST) -> List[ast.AST]:
+def _add_leaves(expr: ast.AST) -> list[ast.AST]:
     """Operands of an `a + b + c` chain."""
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
         return _add_leaves(expr.left) + _add_leaves(expr.right)
@@ -257,15 +256,15 @@ def _is_concat(expr: ast.AST) -> bool:
         and not any(isinstance(n, (ast.List, ast.ListComp, ast.Tuple)) for n in leaves)
 
 
-def _argv_head(expr: ast.AST) -> Optional[ast.AST]:
+def _argv_head(expr: ast.AST) -> ast.AST | None:
     """The program of an argv expression: `[prog, ...]` or `[prog, ...] + more`."""
     first = _add_leaves(expr)[0]
     return first.elts[0] if isinstance(first, ast.List) and first.elts else None
 
 
-def _raw_interpolations(expr: ast.AST, tainted: Set[str]) -> List[str]:
+def _raw_interpolations(expr: ast.AST, tainted: set[str]) -> list[str]:
     """Tainted values spliced into a string unquoted: f-string, `+`, `%` or `.format`."""
-    hits: List[str] = []
+    hits: list[str] = []
 
     def add(value: ast.AST) -> None:
         name = _derives(value, tainted)
@@ -295,19 +294,19 @@ def _raw_interpolations(expr: ast.AST, tainted: Set[str]) -> List[str]:
 @dataclass
 class ServerScan:
     server: str
-    functions: Dict[str, _Function]
-    reach: Dict[str, Set[str]]
-    why: Dict[str, Dict[str, str]]
-    argv_from_argument: Dict[str, str]
-    injections: Dict[str, str]
+    functions: dict[str, _Function]
+    reach: dict[str, set[str]]
+    why: dict[str, dict[str, str]]
+    argv_from_argument: dict[str, str]
+    injections: dict[str, str]
     source: str
 
     @property
-    def tools(self) -> List[str]:
+    def tools(self) -> list[str]:
         return sorted(n for n, f in self.functions.items() if f.is_tool)
 
 
-def scan(path: Path, server: str = "", base: Optional[str] = None) -> ServerScan:
+def scan(path: Path, server: str = "", base: str | None = None) -> ServerScan:
     """Capabilities each tool of one server file can reach, through its own module.
 
     `base`: the loopback base URL expression of a bridge (default: the server's
@@ -319,7 +318,7 @@ def scan(path: Path, server: str = "", base: Optional[str] = None) -> ServerScan
         base = LOOPBACK_BRIDGES[server][0]
     makers, holders = _session_makers(tree, imports) if base else (set(), set())
     aliases = _network_aliases(tree, imports)
-    functions: Dict[str, _Function] = {}
+    functions: dict[str, _Function] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             params = {a.arg for a in node.args.args + node.args.kwonlyargs}
@@ -396,11 +395,11 @@ def scan(path: Path, server: str = "", base: Optional[str] = None) -> ServerScan
                 fn.direct.add(NETWORK)
                 fn.why.setdefault(NETWORK, escape)
 
-    reach: Dict[str, Set[str]] = {}
-    why: Dict[str, Dict[str, str]] = {}
+    reach: dict[str, set[str]] = {}
+    why: dict[str, dict[str, str]] = {}
     for name in functions:
-        caps: Set[str] = set()
-        reasons: Dict[str, str] = {}
+        caps: set[str] = set()
+        reasons: dict[str, str] = {}
         seen, stack = set(), [name]
         while stack:
             cur = stack.pop()
@@ -414,16 +413,16 @@ def scan(path: Path, server: str = "", base: Optional[str] = None) -> ServerScan
             stack.extend(f.callees)
         reach[name], why[name] = caps, reasons
 
-    argv_from_argument: Dict[str, str] = {}
-    injections: Dict[str, str] = {}
+    argv_from_argument: dict[str, str] = {}
+    injections: dict[str, str] = {}
     for name, fn in functions.items():
         if not fn.is_tool or SUBPROCESS not in reach[name]:
             continue
         tainted = _tainted(fn.node, fn.params)
         # What each local name may hold: an argv (`[prog, ...]`), or a string being built.
-        argvs: Dict[str, List[ast.AST]] = {}
-        strings: Set[str] = set()
-        built: Dict[str, List[str]] = {}
+        argvs: dict[str, list[ast.AST]] = {}
+        strings: set[str] = set()
+        built: dict[str, list[str]] = {}
         for node in ast.walk(fn.node):
             if not isinstance(node, (ast.Assign, ast.AugAssign)):
                 continue
@@ -473,16 +472,16 @@ def scan(path: Path, server: str = "", base: Optional[str] = None) -> ServerScan
     return ServerScan(server, functions, reach, why, argv_from_argument, injections, source)
 
 
-def _session_makers(tree: ast.Module, imports: Dict[str, str]) -> Tuple[Set[str], Set[str]]:
+def _session_makers(tree: ast.Module, imports: dict[str, str]) -> tuple[set[str], set[str]]:
     """(functions that return a requests.Session, names that hold one), to a fixpoint.
 
     `_new_session()` builds one; `_session()` returns the global `_SESSION` it assigned from
     `_new_session()`. A request sent through either is a network call of this module."""
-    makers: Set[str] = set()
-    holders: Set[str] = set()
+    makers: set[str] = set()
+    holders: set[str] = set()
     functions = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
-    def makes(expr: Optional[ast.AST]) -> bool:
+    def makes(expr: ast.AST | None) -> bool:
         if isinstance(expr, ast.Call):
             if _dotted(expr.func, imports) == "requests.Session":
                 return True
@@ -493,7 +492,7 @@ def _session_makers(tree: ast.Module, imports: Dict[str, str]) -> Tuple[Set[str]
     while changed:
         changed = False
         for node in ast.walk(tree):
-            bound: List[ast.AST] = []
+            bound: list[ast.AST] = []
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and makes(node.value):
                 bound = node.targets if isinstance(node, ast.Assign) else [node.target]
             elif isinstance(node, ast.withitem) and makes(node.context_expr) \
@@ -514,8 +513,8 @@ def _session_makers(tree: ast.Module, imports: Dict[str, str]) -> Tuple[Set[str]
     return makers, holders
 
 
-def _is_session(expr: Optional[ast.AST], makers: Set[str], holders: Set[str],
-                imports: Dict[str, str]) -> bool:
+def _is_session(expr: ast.AST | None, makers: set[str], holders: set[str],
+                imports: dict[str, str]) -> bool:
     """`requests.Session()`, a call to a session-making function, or a name that holds one."""
     if isinstance(expr, ast.Call):
         return _dotted(expr.func, imports) in ("requests.Session", "requests.sessions.Session") or (
@@ -523,12 +522,12 @@ def _is_session(expr: Optional[ast.AST], makers: Set[str], holders: Set[str],
     return isinstance(expr, ast.Name) and expr.id in holders
 
 
-def _session_escapes(fn: ast.AST, makers: Set[str], holders: Set[str],
-                     imports: Dict[str, str]) -> Optional[str]:
+def _session_escapes(fn: ast.AST, makers: set[str], holders: set[str],
+                     imports: dict[str, str]) -> str | None:
     """Where a session leaves the view of the scan, so its requests cannot be checked: passed as
     an argument, stored in a container or attribute, yielded. A session may only be bound to a
     name, returned, used in `with`, or have a method called on it. None when it never escapes."""
-    parents: Dict[ast.AST, ast.AST] = {}
+    parents: dict[ast.AST, ast.AST] = {}
     for node in ast.walk(fn):
         for child in ast.iter_child_nodes(node):
             parents[child] = node
@@ -558,7 +557,7 @@ def _session_escapes(fn: ast.AST, makers: Set[str], holders: Set[str],
     return None
 
 
-def _is_network_ref(expr: ast.AST, imports: Dict[str, str]) -> Optional[str]:
+def _is_network_ref(expr: ast.AST, imports: dict[str, str]) -> str | None:
     """The dotted name when `expr` names a network callable or module, else None."""
     if not isinstance(expr, (ast.Name, ast.Attribute)):
         return None
@@ -568,9 +567,9 @@ def _is_network_ref(expr: ast.AST, imports: Dict[str, str]) -> Optional[str]:
     return None
 
 
-def _network_aliases(tree: ast.Module, imports: Dict[str, str]) -> Set[str]:
+def _network_aliases(tree: ast.Module, imports: dict[str, str]) -> set[str]:
     """Module-level names bound to a network callable or module (`_SEND = requests.post`)."""
-    aliases: Set[str] = set()
+    aliases: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             if any(_is_network_ref(n, imports) for n in ast.walk(node.value)):
@@ -580,12 +579,12 @@ def _network_aliases(tree: ast.Module, imports: Dict[str, str]) -> Set[str]:
     return aliases
 
 
-def _network_reference(fn: ast.AST, imports: Dict[str, str], aliases: Set[str]) -> Optional[str]:
+def _network_reference(fn: ast.AST, imports: dict[str, str], aliases: set[str]) -> str | None:
     """A network callable or module used other than by calling it directly: stored
     (`fn = requests.get`), passed (`functools.partial(requests.get, ...)`) or reached through a
     module-level alias. The scan cannot check the URL such a value is later called with, so it
     counts as egress. Type annotations are not references."""
-    skip: Set[int] = set()
+    skip: set[int] = set()
     for node in ast.walk(fn):
         notes = []
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns:
@@ -596,7 +595,7 @@ def _network_reference(fn: ast.AST, imports: Dict[str, str], aliases: Set[str]) 
             notes.append(node.annotation)
         for note in notes:
             skip.update(id(n) for n in ast.walk(note))
-    parents: Dict[int, ast.AST] = {}
+    parents: dict[int, ast.AST] = {}
     for node in ast.walk(fn):
         for child in ast.iter_child_nodes(node):
             parents[id(child)] = node
@@ -617,7 +616,7 @@ def _network_reference(fn: ast.AST, imports: Dict[str, str], aliases: Set[str]) 
     return None
 
 
-def _url_argument(call: ast.Call, name: str) -> Optional[ast.AST]:
+def _url_argument(call: ast.Call, name: str) -> ast.AST | None:
     """The URL a network call goes to: `requests.request(method, url)`, else the first argument,
     or the `url=` keyword."""
     keyword = next((k.value for k in call.keywords if k.arg == "url"), None)
@@ -627,14 +626,14 @@ def _url_argument(call: ast.Call, name: str) -> Optional[ast.AST]:
     return call.args[position] if len(call.args) > position else None
 
 
-def _bindings(fn: ast.AST, name: str) -> Optional[List[ast.AST]]:
+def _bindings(fn: ast.AST, name: str) -> list[ast.AST] | None:
     """The values bound to `name` in `fn` by plain `name = value` assignments, or None when the
     name is bound any other way (tuple target, `+=`, walrus, for, with, comprehension, an
     argument, global or nonlocal): the scan does not follow those, so it fails closed."""
     def holds(target: ast.AST) -> bool:
         return any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(target))
 
-    values: List[ast.AST] = []
+    values: list[ast.AST] = []
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
             for t in node.targets:
@@ -660,7 +659,7 @@ def _bindings(fn: ast.AST, name: str) -> Optional[List[ast.AST]]:
     return values
 
 
-def _built_from(expr: Optional[ast.AST], base: str, fn: ast.AST, depth: int = 0) -> bool:
+def _built_from(expr: ast.AST | None, base: str, fn: ast.AST, depth: int = 0) -> bool:
     """Whether `expr` is the bridge's base URL or a URL built on it: the base itself,
     `f"{base}..."`, `base + ...`, `urljoin(base, ...)`, or a local name bound only by plain
     assignments of one of those. Anything else fails closed. `urljoin` is accepted only with a
@@ -707,14 +706,14 @@ def _rebinds(fn: ast.AST, base: str) -> bool:
     return False
 
 
-def _scans() -> Dict[str, ServerScan]:
+def _scans() -> dict[str, ServerScan]:
     return {server: scan(SERVERS / filename, server) for server, filename in SOURCES.items()}
 
 
-_SCANS: Optional[Dict[str, ServerScan]] = None
+_SCANS: dict[str, ServerScan] | None = None
 
 
-def scans() -> Dict[str, ServerScan]:
+def scans() -> dict[str, ServerScan]:
     global _SCANS
     if _SCANS is None:
         _SCANS = _scans()
@@ -726,9 +725,9 @@ _WRITE_OK = {"write_or_patch", "dynamic_execution"}
 _NETWORK_OK = {"network", "dynamic_execution", "write_or_patch"}
 
 
-def violations(server: str, s: ServerScan) -> List[str]:
+def violations(server: str, s: ServerScan) -> list[str]:
     """Every way a tool's resolved class understates what its code can do."""
-    problems: List[str] = []
+    problems: list[str] = []
     for tool in s.tools:
         decision = policy.resolve_risk(f"{server}__{tool}")
         if not decision.get("allowed", True):

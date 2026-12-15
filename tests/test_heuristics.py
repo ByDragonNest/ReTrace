@@ -13,10 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import heuristics as H        # noqa: E402
-from reforge import artifacts as A         # noqa: E402
-from reforge import raw_export as RAW      # noqa: E402
-
+from reforge import artifacts as A  # noqa: E402
+from reforge import heuristics as H  # noqa: E402
+from reforge import raw_export as RAW  # noqa: E402
 
 # A benign program trace exhibiting vulnerability-relevant behaviours.
 VULN_PROCMON = """<?xml version="1.0"?><procmon><eventlist>

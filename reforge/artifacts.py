@@ -33,7 +33,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 from . import config, workspace
 
@@ -78,7 +78,7 @@ TYPE_MACHO = "macho_binary"
 # extracted an archive, and nothing added here starts. An uploaded archive is stored, hashed and
 # labelled; the analyst extracts it themselves, outside the tool, and uploads what they want
 # analysed.
-_ARCHIVE_MAGIC: Tuple[Tuple[bytes, str], ...] = (
+_ARCHIVE_MAGIC: tuple[tuple[bytes, str], ...] = (
     (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"PK\x07\x08", "zip"),
     (b"\x1f\x8b", "gzip"),
     (b"7z\xbc\xaf\x27\x1c", "7z"),
@@ -180,7 +180,7 @@ def detect_type(path: Path, declared_name: str = "") -> str:
 
 
 # Maps a detected type to a suggested MCP tool + the argument that should carry the path.
-_TOOL_ROUTING: Dict[str, Dict[str, Any]] = {
+_TOOL_ROUTING: dict[str, dict[str, Any]] = {
     TYPE_PROCMON_XML: {"server": "procmon", "tool": "procmon_load_xml", "path_arg": "path"},
     TYPE_PCAP:        {"server": "tshark",  "tool": "transport_security_audit", "path_arg": "pcap"},
     TYPE_PE:          {"server": None,      "tool": None,                "path_arg": "path"},
@@ -188,7 +188,7 @@ _TOOL_ROUTING: Dict[str, Dict[str, Any]] = {
 }
 
 
-def routing_for(artifact_type: str) -> Dict[str, Any]:
+def routing_for(artifact_type: str) -> dict[str, Any]:
     """Suggested MCP routing for an artifact type (server/tool/path_arg). Empty dict if none."""
     return dict(_TOOL_ROUTING.get(artifact_type, {}))
 
@@ -202,7 +202,7 @@ def _sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def project_usage(project_id: str) -> Tuple[int, int]:
+def project_usage(project_id: str) -> tuple[int, int]:
     """(file count, total bytes) currently stored for a project. Cheap: one directory scan."""
     d = artifacts_dir(project_id)
     count = 0
@@ -224,7 +224,7 @@ def _free_bytes(path: Path) -> int:
         return 1 << 62          # unknown: do not block the upload on a failed stat
 
 
-def check_can_accept(project_id: str, declared_size: Optional[int] = None) -> None:
+def check_can_accept(project_id: str, declared_size: int | None = None) -> None:
     """Refuse an upload *before* the first byte is written. Raises UploadRejected.
 
     Everything checkable up front is checked up front: a request that cannot possibly succeed
@@ -259,7 +259,7 @@ def check_can_accept(project_id: str, declared_size: Optional[int] = None) -> No
             status=507, reason="no_space")
 
 
-def _stream_to_temp(project_id: str, fileobj, chunk: int = 1 << 20) -> Tuple[Path, int]:
+def _stream_to_temp(project_id: str, fileobj, chunk: int = 1 << 20) -> tuple[Path, int]:
     """Stream an upload to a temporary file, enforcing the size cap as the bytes arrive.
 
     Written to a `.tmp-` name and only renamed once it is complete and within policy, so a partial
@@ -305,7 +305,7 @@ def _stream_to_temp(project_id: str, fileobj, chunk: int = 1 << 20) -> Tuple[Pat
     return tmp, size
 
 
-def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict[str, Any]:
+def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> dict[str, Any]:
     """Name the stored file from its DETECTED type and build the artifact record.
 
     The stored name is generated (`<artifact-id><ext>`), never derived from what the uploader
@@ -330,7 +330,7 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
         dest.unlink(missing_ok=True)
         raise _gone(project_id)
     declared_ext = Path(str(original_name or "")).suffix.lower()
-    rec: Dict[str, Any] = {
+    rec: dict[str, Any] = {
         "id": artifact_id,
         "name": stored_name,
         "original_name": original_name or stored_name,
@@ -359,13 +359,13 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
     return rec
 
 
-def _gone(project_id: str) -> "UploadRejected":
+def _gone(project_id: str) -> UploadRejected:
     return UploadRejected(f"project {project_id} was deleted; the upload was discarded",
                           status=410, reason="project_deleted")
 
 
 def store_stream(project_id: str, filename: str, fileobj, chunk: int = 1 << 20,
-                 declared_size: Optional[int] = None) -> Dict[str, Any]:
+                 declared_size: int | None = None) -> dict[str, Any]:
     """Stream an upload to disk under policy, and return its Artifact record.
 
     Raises UploadRejected (carrying the HTTP status the API should answer with) when a limit is
@@ -389,7 +389,7 @@ def store_stream(project_id: str, filename: str, fileobj, chunk: int = 1 << 20,
     return _finalize(tmp, project_id, filename or "artifact.bin", size)
 
 
-def store_upload(project_id: str, filename: str, data: bytes) -> Dict[str, Any]:
+def store_upload(project_id: str, filename: str, data: bytes) -> dict[str, Any]:
     """Persist uploaded bytes under the same policy as the streaming path.
 
     Kept because callers already hold the bytes; it is not a second, laxer code path.
@@ -399,7 +399,7 @@ def store_upload(project_id: str, filename: str, data: bytes) -> Dict[str, Any]:
     return store_stream(project_id, filename, io.BytesIO(data), declared_size=len(data))
 
 
-def register(session, rec: Dict[str, Any]) -> Dict[str, Any]:
+def register(session, rec: dict[str, Any]) -> dict[str, Any]:
     """Attach an artifact record to the session (idempotent on id) and persist."""
     store = getattr(session, "artifacts", None)
     if store is None:
@@ -412,7 +412,7 @@ def register(session, rec: Dict[str, Any]) -> Dict[str, Any]:
     return rec
 
 
-def get(session, artifact_id: str) -> Optional[Dict[str, Any]]:
+def get(session, artifact_id: str) -> dict[str, Any] | None:
     for a in getattr(session, "artifacts", []) or []:
         if a.get("id") == artifact_id:
             return a
@@ -431,7 +431,7 @@ def resolve_path(session, artifact_id: str) -> str:
 
 
 # --------------------------------------------------------------------------- LLM-facing summary
-def summarize_for_llm(rec: Dict[str, Any], max_chars: int = 4000) -> str:
+def summarize_for_llm(rec: dict[str, Any], max_chars: int = 4000) -> str:
     """A compact textual summary of an artifact, safe to hand to an LLM with no file channel.
 
     For huge files (e.g. a 500MB Procmon XML) this reads only a bounded head so it never loads

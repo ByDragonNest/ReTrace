@@ -20,8 +20,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import string_signal as SS          # noqa: E402
-from reforge.session import Session              # noqa: E402
+from reforge import string_signal as SS  # noqa: E402
+from reforge.session import Session  # noqa: E402
 
 
 # --------------------------------------------------------------------------- classify
@@ -194,6 +194,7 @@ class _FakeJsonLLM:
 
 def test_llm_reclassify_applies_and_persists():
     import asyncio
+
     from reforge import string_signal as SS
 
     class S:
@@ -214,6 +215,7 @@ def test_llm_reclassify_applies_and_persists():
 
 def test_llm_reclassify_empty_payload_no_crash():
     import asyncio
+
     from reforge import string_signal as SS
 
     class S:

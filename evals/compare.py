@@ -24,7 +24,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from . import HARNESS_VERSION, stats
 from .score import HIGHER, INFO, LOWER, METRICS
@@ -34,8 +34,8 @@ DETERMINISTIC = ("scripted", "replay")
 TIMING = {"wall_s"}
 
 
-def _pairs(base: Dict[str, Any], cur: Dict[str, Any], metric: str
-           ) -> Dict[Tuple[str, int], Tuple[float, float]]:
+def _pairs(base: dict[str, Any], cur: dict[str, Any], metric: str
+           ) -> dict[tuple[str, int], tuple[float, float]]:
     b = {(r["scenario"], r["repeat"]): r["metrics"].get(metric) for r in base["runs"]}
     c = {(r["scenario"], r["repeat"]): r["metrics"].get(metric) for r in cur["runs"]}
     return {k: (float(b[k]), float(c[k])) for k in sorted(set(b) & set(c))
@@ -46,7 +46,7 @@ def _bad(direction: str, diff: float) -> bool:
     return (direction == HIGHER and diff < 0) or (direction == LOWER and diff > 0)
 
 
-def verdict(direction: str, diffs: List[float], deterministic: bool) -> Dict[str, Any]:
+def verdict(direction: str, diffs: list[float], deterministic: bool) -> dict[str, Any]:
     if all(d == 0 for d in diffs):
         return {"verdict": "SAME"}
     if direction == INFO:
@@ -70,7 +70,7 @@ def verdict(direction: str, diffs: List[float], deterministic: bool) -> Dict[str
 TAPE_KEYS = ("tape_origin", "source_sha256", "binary_sha256")
 
 
-def provenance_changes(base: Dict[str, Any], cur: Dict[str, Any]) -> List[str]:
+def provenance_changes(base: dict[str, Any], cur: dict[str, Any]) -> list[str]:
     """Paired runs whose corpus tape differs between the two results: an authored tape against a
     recorded one, or a tape from another src/ or another binary. Such a pair is not a change of
     the model or the product, and must not be judged as one."""
@@ -90,7 +90,7 @@ def provenance_changes(base: Dict[str, Any], cur: Dict[str, Any]) -> List[str]:
     return out
 
 
-def new_in_current(base: Dict[str, Any], cur: Dict[str, Any]) -> List[str]:
+def new_in_current(base: dict[str, Any], cur: dict[str, Any]) -> list[str]:
     """Registered metrics the current run measured (a value other than None in some run) that no
     baseline run carries at all: a counter added since the baseline was recorded. Nothing pairs
     them, so they are not judged, and the gate cannot see them, until the baseline is
@@ -102,10 +102,10 @@ def new_in_current(base: Dict[str, Any], cur: Dict[str, Any]) -> List[str]:
     return [n for n in METRICS if n in measured and n not in have and n not in TIMING]
 
 
-def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
-            ) -> Tuple[str, int]:
+def compare(base: dict[str, Any], cur: dict[str, Any], *, gate: bool = False
+            ) -> tuple[str, int]:
     """(report text, exit code). Exit 1: the gate failed; 2: the files cannot be compared."""
-    lines: List[str] = []
+    lines: list[str] = []
     if base.get("harness_version") != cur.get("harness_version") or \
             cur.get("harness_version") != HARNESS_VERSION:
         return (f"Not comparable: harness version {base.get('harness_version')} (baseline) vs "
@@ -239,11 +239,11 @@ def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
     return "\n".join(lines), code
 
 
-def load(path: Path) -> Dict[str, Any]:
+def load(path: Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m evals.compare", description=__doc__.split("\n")[0])
     ap.add_argument("baseline", type=Path)
     ap.add_argument("current", type=Path)

@@ -24,10 +24,12 @@ the CVSS line the report prints, what report-time deduplication merged into it o
 it), and keys the results by finding id (`by_id`, id -> index in `results`). The SPA matched verdicts to findings by array
 index, so a finding that arrived by a live event read another finding's verdict (W3-3).
 """
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from . import findings as fx
-from .engine import intake as _intake, status as st
+from .engine import intake as _intake
+from .engine import status as st
 
 # The "explicit" states exposed as the validator's summary category on top of the lattice.
 HYPOTHESIS = "HYPOTHESIS"
@@ -45,16 +47,16 @@ _LEGACY_IT_HINTS = {
 _WEAK_ONLY_HINT = ("import table", "symbol inventory") + _LEGACY_IT_HINTS["weak_only"]
 
 
-def _text(f: Dict[str, Any]) -> str:
+def _text(f: dict[str, Any]) -> str:
     return (str(f.get("evidence") or "") + " " + str(f.get("description") or "")).lower()
 
 
-def _has_callsite(f: Dict[str, Any]) -> bool:
+def _has_callsite(f: dict[str, Any]) -> bool:
     loc = (f.get("location") or "").lower()
     return bool(loc) and ("0x" in loc or "fun_" in loc or "sub_" in loc)
 
 
-def _has_evidence_id(f: Dict[str, Any]) -> bool:
+def _has_evidence_id(f: dict[str, Any]) -> bool:
     refs = f.get("evidence_refs") or []
     return any(str(r).startswith("E-") for r in refs) or bool(f.get("evidence_id"))
 
@@ -72,9 +74,9 @@ def _category(stored: str, engine: str, bundle: Mapping[str, Any], sev: str) -> 
     return HYPOTHESIS
 
 
-def validate_finding(f: Dict[str, Any],
-                     known_evidence: Optional[Iterable[Mapping[str, Any]]] = None,
-                     grounding: Optional[Any] = None) -> Dict[str, Any]:
+def validate_finding(f: dict[str, Any],
+                     known_evidence: Iterable[Mapping[str, Any]] | None = None,
+                     grounding: Any | None = None) -> dict[str, Any]:
     """Evaluate a single finding and return the structured verdict.
 
     `known_evidence` is the project's evidence store. Without it no cited id resolves, so a
@@ -84,8 +86,8 @@ def validate_finding(f: Dict[str, Any],
     return _validate(f, known_evidence, grounding)[0]
 
 
-def _validate(f: Dict[str, Any], known_evidence: Optional[Iterable[Mapping[str, Any]]],
-              grounding: Optional[Any]) -> tuple:
+def _validate(f: dict[str, Any], known_evidence: Iterable[Mapping[str, Any]] | None,
+              grounding: Any | None) -> tuple:
     """(verdict, the engine-reviewed copy the verdict was read from)."""
     fx.enrich(f)
     sev = (f.get("severity") or "INFO").upper()
@@ -95,7 +97,7 @@ def _validate(f: Dict[str, Any], known_evidence: Optional[Iterable[Mapping[str, 
     bundle = reviewed.get("evidence_bundle") or {}
     stored = st.normalize(f.get("status"))
     conf = fx.confidence(f)
-    warnings: List[str] = []
+    warnings: list[str] = []
 
     has_cs = _has_callsite(f)
     known_ids = ({str(e.get("id")) for e in known_evidence if isinstance(e, Mapping)}
@@ -154,15 +156,15 @@ def _validate(f: Dict[str, Any], known_evidence: Optional[Iterable[Mapping[str, 
     }, reviewed
 
 
-def _ref(f: Mapping[str, Any]) -> Dict[str, Any]:
+def _ref(f: Mapping[str, Any]) -> dict[str, Any]:
     """A stored finding as another finding's report placement names it."""
     return {"id": f.get("id"), "title": f.get("title") or "", "location": f.get("location") or "",
             "origin": f.get("origin") or "", "status": st.normalize(f.get("status")),
             "severity": str(f.get("severity") or "").upper() or None}
 
 
-def _placements(findings: List[Dict[str, Any]], reviewed: List[Dict[str, Any]],
-                binary_sha256: str) -> List[Optional[Dict[str, Any]]]:
+def _placements(findings: list[dict[str, Any]], reviewed: list[dict[str, Any]],
+                binary_sha256: str) -> list[dict[str, Any] | None]:
     """Where each stored finding lands in the report view (ADR 0007 §4, §6).
 
     The reviewed copies are deduplicated exactly as `report_pt.report_view` does
@@ -179,8 +181,9 @@ def _placements(findings: List[Dict[str, Any]], reviewed: List[Dict[str, Any]],
     own, which the caller already holds.
     """
     import copy
-    from .engine import dedup
+
     from . import report_pt as rp
+    from .engine import dedup
 
     work = []
     for i, r in enumerate(reviewed):
@@ -190,7 +193,7 @@ def _placements(findings: List[Dict[str, Any]], reviewed: List[Dict[str, Any]],
     view = dedup.deduplicate(work, binary_sha256)
     entry_of = {v.get("id"): v for v in view}
     base_of_view = {v.get("id"): v.get("_stored_index") for v in view}
-    out: List[Optional[Dict[str, Any]]] = []
+    out: list[dict[str, Any] | None] = []
     for i, w in enumerate(work):
         vid = w.get("id")
         entry = entry_of.get(vid)
@@ -198,7 +201,7 @@ def _placements(findings: List[Dict[str, Any]], reviewed: List[Dict[str, Any]],
             out.append(None)
             continue
         base = base_of_view.get(vid)
-        place: Dict[str, Any] = {"view_id": vid, "bucket": rp.bucket_of(entry),
+        place: dict[str, Any] = {"view_id": vid, "bucket": rp.bucket_of(entry),
                                  "merged_into": None, "merged": [], "related": []}
         if base != i and base is not None:
             place["merged_into"] = _ref(findings[base])
@@ -221,7 +224,7 @@ def _placements(findings: List[Dict[str, Any]], reviewed: List[Dict[str, Any]],
     return out
 
 
-def validate_session(session) -> Dict[str, Any]:
+def validate_session(session) -> dict[str, Any]:
     """Validate every finding of a session. Returns verdicts plus a summary.
 
     `results` keeps the order of the stored findings; `by_id` maps a finding id to the index of
@@ -243,7 +246,7 @@ def validate_session(session) -> Dict[str, Any]:
         places = [None] * len(results)
     for r, place in zip(results, places):
         r["report"] = place
-    ids: Dict[str, int] = {}
+    ids: dict[str, int] = {}
     for r in results:
         ids[str(r["finding_id"])] = ids.get(str(r["finding_id"]), 0) + 1
     by_id = {str(r["finding_id"]): n for n, r in enumerate(results)

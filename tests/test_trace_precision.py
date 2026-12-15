@@ -24,9 +24,12 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from benchmarks import corpus, traces as T  # noqa: E402
+from benchmarks import corpus  # noqa: E402
+from benchmarks import traces as T
 from reforge import artifacts as A  # noqa: E402
-from reforge import evidence, heuristics as H, leads, transport_security as TS  # noqa: E402
+from reforge import evidence, leads  # noqa: E402
+from reforge import heuristics as H
+from reforge import transport_security as TS
 from reforge.engine import intake  # noqa: E402
 from reforge.session import Session  # noqa: E402
 
@@ -286,7 +289,7 @@ class _FakeTshark:
         return Proc()
 
 
-def _tshark(monkeypatch, fake: "_FakeTshark"):
+def _tshark(monkeypatch, fake: _FakeTshark):
     spec = importlib.util.spec_from_file_location("w43_tshark", ROOT / "servers" / "tshark_mcp.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

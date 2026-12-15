@@ -11,7 +11,7 @@ raw files). Convention: A = previous version, B = new version.
 """
 import re
 from collections import Counter
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 # Node types for which listing additions/removals in the diff makes sense.
 _DIFFABLE = ("function", "import", "string", "sink", "source", "finding", "component")
@@ -29,12 +29,12 @@ _WATCH_ATTRS = {
 _ADDRESS_LABEL = re.compile(r"(?:thunk_)?(?:FUN|sub)_[0-9a-fA-F]{4,16}|0x[0-9a-fA-F]{1,16}", re.I)
 
 
-def _index(graph: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+def _index(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Map node id -> node, from the JSON export."""
     return {n["id"]: n for n in (graph.get("nodes") or [])}
 
 
-def _match_key(n: Dict[str, Any]) -> str:
+def _match_key(n: dict[str, Any]) -> str:
     """What identifies a node across two versions: its id, except for a named function, which
     is matched by its name. Its node id is its entry address when that is known (R2-08), and the
     entry moves between builds; a version diff must not show it removed and added again."""
@@ -44,17 +44,17 @@ def _match_key(n: Dict[str, Any]) -> str:
     return n["id"]
 
 
-def _edge_key(e: Dict[str, Any], keys: Dict[str, str]) -> Tuple[str, str, str]:
+def _edge_key(e: dict[str, Any], keys: dict[str, str]) -> tuple[str, str, str]:
     src, dst = e.get("src", ""), e.get("dst", "")
     return (keys.get(src, src), keys.get(dst, dst), e.get("type", ""))
 
 
-def _added(ia: Dict[str, Dict[str, Any]], ib: Dict[str, Dict[str, Any]], keys_a: Dict[str, str],
-           keys_b: Dict[str, str]) -> List[str]:
+def _added(ia: dict[str, dict[str, Any]], ib: dict[str, dict[str, Any]], keys_a: dict[str, str],
+           keys_b: dict[str, str]) -> list[str]:
     """Ids of the nodes of B with no counterpart in A, by match key and count (two same-named
     functions in B and one in A: one is added)."""
     have = Counter(keys_a[i] for i in ia)
-    out: List[str] = []
+    out: list[str] = []
     for i in sorted(ib):
         k = keys_b[i]
         if have[k] > 0:
@@ -64,11 +64,11 @@ def _added(ia: Dict[str, Dict[str, Any]], ib: Dict[str, Dict[str, Any]], keys_a:
     return out
 
 
-def _label(n: Dict[str, Any]) -> str:
+def _label(n: dict[str, Any]) -> str:
     return n.get("label") or n.get("id", "")
 
 
-def diff_graphs(graph_a: Dict[str, Any], graph_b: Dict[str, Any]) -> Dict[str, Any]:
+def diff_graphs(graph_a: dict[str, Any], graph_b: dict[str, Any]) -> dict[str, Any]:
     """Compare two graph exports. Returns a structured dictionary of the changes."""
     ia, ib = _index(graph_a), _index(graph_b)
     mk_a = {i: _match_key(n) for i, n in ia.items()}
@@ -78,7 +78,7 @@ def diff_graphs(graph_a: Dict[str, Any], graph_b: Dict[str, Any]) -> Dict[str, A
     removed_ids = set(_added(ib, ia, mk_b, mk_a))
     common_ids = set(ia) & set(ib)
 
-    by_type: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    by_type: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for t in _DIFFABLE:
         added = [{"id": i, "label": _label(ib[i]), "attrs": ib[i].get("attrs", {})}
                  for i in added_ids if ib[i]["type"] == t]
@@ -88,7 +88,7 @@ def diff_graphs(graph_a: Dict[str, Any], graph_b: Dict[str, Any]) -> Dict[str, A
             by_type[t] = {"added": added, "removed": removed}
 
     # Attribute changes on common nodes ("watched" attributes only).
-    changed: List[Dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
     for i in common_ids:
         t = ib[i]["type"]
         watch = _WATCH_ATTRS.get(t)
@@ -128,14 +128,14 @@ def diff_graphs(graph_a: Dict[str, Any], graph_b: Dict[str, Any]) -> Dict[str, A
     }
 
 
-def security_highlights(diff: Dict[str, Any]) -> List[str]:
+def security_highlights(diff: dict[str, Any]) -> list[str]:
     """The security-relevant changes in a graph diff, in plain language.
 
     These strings go straight into the response of `GET /api/projects/{pid}/graph/diff` and from
     there onto the screen, so they are UI copy and not a debugging aid. They were written in
     Italian, which made this the last path by which a non-English string reached the interface.
     """
-    out: List[str] = []
+    out: list[str] = []
     bt = diff.get("by_type", {})
     for s in bt.get("sink", {}).get("added", []):
         out.append(f"New dangerous sink introduced: {s['label']}.")
@@ -158,6 +158,6 @@ def security_highlights(diff: Dict[str, Any]) -> List[str]:
     return out
 
 
-def diff_objects(graph_a, graph_b) -> Dict[str, Any]:
+def diff_objects(graph_a, graph_b) -> dict[str, Any]:
     """Convenience: takes two EvidenceGraph instances and diffs their exports."""
     return diff_graphs(graph_a.to_json(), graph_b.to_json())

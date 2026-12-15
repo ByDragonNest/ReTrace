@@ -8,7 +8,6 @@ Classification is on the *unqualified* tool name (after the "server__" prefix),
 case-insensitive, with explicit allow/deny overrides taking precedence over keywords.
 """
 import re
-from typing import Tuple
 
 # Always benign even if a keyword matches (analysis-only annotations & reads).
 EXPLICIT_SAFE = {
@@ -43,7 +42,7 @@ DANGEROUS_RE = re.compile(
 )
 
 
-def classify(qualified_tool: str) -> Tuple[bool, str]:
+def classify(qualified_tool: str) -> tuple[bool, str]:
     """Returns (requires_approval, reason). Kept for back-compat; prefer requires_approval()."""
     base = qualified_tool.split("__", 1)[-1].lower()
     if base in EXPLICIT_SAFE:
@@ -161,7 +160,7 @@ _GATED_BY_MODE = {
 _GATED_BY_MODE["safe"] = {"sensitive_read", "dynamic_execution", "write_or_patch", "network"}
 
 
-def is_allowed(qualified_tool: str, catalogue_hint: str = "") -> Tuple[bool, str]:
+def is_allowed(qualified_tool: str, catalogue_hint: str = "") -> tuple[bool, str]:
     """(allowed, reason). A manifested server's manifest is an allow-list for its own tools."""
     decision = resolve_risk(qualified_tool, catalogue_hint)
     return bool(decision.get("allowed", True)), str(decision.get("reason", ""))
@@ -175,7 +174,7 @@ UNISOLATED_REASON = ("the target will run unisolated on this machine (no VM), wi
 
 
 def requires_approval(qualified_tool: str, safety_mode: str,
-                      catalogue_hint: str = "") -> Tuple[bool, str, str]:
+                      catalogue_hint: str = "") -> tuple[bool, str, str]:
     """Return (requires_approval, risk_class, reason) for the given tool under safety_mode.
 
     Work that runs the target asks in every safety mode, `autonomous` included, while no

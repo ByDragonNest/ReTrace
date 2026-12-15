@@ -19,8 +19,8 @@ would show them.
 from __future__ import annotations
 
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
 
 # --- PE DllCharacteristics bits (the mitigations hardening.audit reads) ----------------------
 HIGH_ENTROPY_VA = 0x0020
@@ -99,14 +99,14 @@ class PESpec:
     """What the fixture should look like to an analyzer."""
     dll_characteristics: int = FULLY_HARDENED
     relocs_stripped: bool = False
-    imports: Dict[str, Sequence[str]] = field(default_factory=dict)
-    sections: List[Section] = field(default_factory=list)
+    imports: dict[str, Sequence[str]] = field(default_factory=dict)
+    sections: list[Section] = field(default_factory=list)
     machine: int = MACHINE_AMD64     # MACHINE_I386 builds a PE32 (32-bit) image
     subsystem: int = SUBSYSTEM_WINDOWS_CUI
-    load_config: Optional[LoadConfig] = None
-    clr: Optional[CLRHeader] = None
+    load_config: LoadConfig | None = None
+    clr: CLRHeader | None = None
     #: Delay-loaded DLLs (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT), as /DELAYLOAD writes them.
-    delay_imports: Dict[str, Sequence[str]] = field(default_factory=dict)
+    delay_imports: dict[str, Sequence[str]] = field(default_factory=dict)
 
 
 def is_pe32(spec: PESpec) -> bool:
@@ -139,7 +139,7 @@ def build_pe(spec: PESpec) -> bytes:
     # Lay sections out: each gets the next aligned RVA and file offset.
     rva = _align(headers_size, _SECT_ALIGN)
     raw = headers_size
-    placed: List[tuple] = []                                 # (Section, rva, raw)
+    placed: list[tuple] = []                                 # (Section, rva, raw)
     for sect in sections:
         placed.append((sect, rva, raw))
         rva = _align(rva + max(len(sect.data), 1), _SECT_ALIGN)
@@ -303,7 +303,7 @@ def _render_clr_header(clr: CLRHeader, base_rva: int) -> bytes:
 class _ImportSection:
     """Builds the .idata blob. RVAs are patched in once the section's own RVA is known."""
 
-    def __init__(self, imports: Dict[str, Sequence[str]], thunk: int = 8):
+    def __init__(self, imports: dict[str, Sequence[str]], thunk: int = 8):
         self.imports = {dll: list(funcs) for dll, funcs in imports.items()}
         self.descriptor_bytes = 20 * (len(self.imports) + 1)
         self.thunk = "<I" if thunk == 4 else "<Q"
@@ -341,7 +341,7 @@ class _DelayImportSection:
     """The .didat blob: RVA-based IMAGE_DELAYLOAD_DESCRIPTORs (32 bytes, Attributes = 1), each with
     its module-handle slot, name table, address table and DLL name, then a null descriptor."""
 
-    def __init__(self, imports: Dict[str, Sequence[str]], thunk: int = 8):
+    def __init__(self, imports: dict[str, Sequence[str]], thunk: int = 8):
         self.imports = {dll: list(funcs) for dll, funcs in imports.items()}
         self.descriptor_bytes = 32 * (len(self.imports) + 1)
         self.thunk = "<I" if thunk == 4 else "<Q"
@@ -382,7 +382,7 @@ class _DelayImportSection:
         return descriptors + bytes(tail)
 
 
-def _build_import_section(imports: Dict[str, Sequence[str]], thunk: int = 8) -> _ImportSection:
+def _build_import_section(imports: dict[str, Sequence[str]], thunk: int = 8) -> _ImportSection:
     return _ImportSection(imports, thunk)
 
 
@@ -423,8 +423,8 @@ class ELFSpec:
     bits: int = 64
     # A PT_DYNAMIC segment with DT_NEEDED, DT_STRTAB, DT_STRSZ and these entries, appended after
     # `strings` (and its program header after the others): None leaves the image as it was.
-    rpath: Optional[str] = None
-    runpath: Optional[str] = None
+    rpath: str | None = None
+    runpath: str | None = None
 
 
 _BIND_NOW = b"\x00" * 16 + b"BIND_NOW\x00"
@@ -438,7 +438,7 @@ def _has_dynamic(spec: ELFSpec) -> bool:
     return spec.rpath is not None or spec.runpath is not None
 
 
-def _dynamic(spec: ELFSpec, at: int, base: int, bits: int) -> "tuple[bytes, int]":
+def _dynamic(spec: ELFSpec, at: int, base: int, bits: int) -> tuple[bytes, int]:
     """(.dynstr then .dynamic (aligned), the offset of .dynamic in it), to be written at file
     offset `at` of an image whose PT_LOAD maps offset 0 at `base`."""
     strtab = bytearray(b"\x00")
@@ -473,7 +473,7 @@ def _file_size(ehsize: int, phentsize: int, n_phdrs: int, spec: ELFSpec) -> int:
 
 
 def _dynamic_tail(spec: ELFSpec, ehsize: int, phentsize: int, n_phdrs: int, base: int,
-                  phdr) -> "tuple[bytes, bytes]":
+                  phdr) -> tuple[bytes, bytes]:
     """(the PT_DYNAMIC program header, the bytes to append) for `spec`; empty without one."""
     if not _has_dynamic(spec):
         return b"", b""
@@ -492,7 +492,7 @@ def build_elf(spec: ELFSpec) -> bytes:
     """
     if spec.bits == 32:
         return _build_elf32(spec)
-    phdrs: List[bytes] = []
+    phdrs: list[bytes] = []
 
     def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0,
              memsz: int = -1) -> bytes:
@@ -531,7 +531,7 @@ def build_elf(spec: ELFSpec) -> bytes:
 
 def _build_elf32(spec: ELFSpec) -> bytes:
     """ELFCLASS32, little-endian: the layout of 32-bit ARM Linux user space."""
-    phdrs: List[bytes] = []
+    phdrs: list[bytes] = []
 
     def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0,
              memsz: int = -1) -> bytes:

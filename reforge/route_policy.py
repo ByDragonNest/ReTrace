@@ -20,7 +20,7 @@ may read projects, not that you may read *that* one.
 """
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Optional
 
 from .identity import Permission
 
@@ -31,7 +31,7 @@ PUBLIC = "public"
 Policy = Optional[str]
 
 #: (METHOD, path template as registered) -> Permission.value, or PUBLIC.
-ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
+ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
     # --- must answer before the UI can render anything -----------------------------------
     ("GET", "/api/status"): PUBLIC,
     ("GET", "/api/whoami"): PUBLIC,
@@ -186,7 +186,7 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
 }
 
 
-def lookup(method: str, path_template: str) -> Tuple[bool, Policy]:
+def lookup(method: str, path_template: str) -> tuple[bool, Policy]:
     """(declared, policy). `declared=False` means default-deny applies."""
     key = (method.upper(), path_template)
     if key in ROUTE_PERMISSIONS:

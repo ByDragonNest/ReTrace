@@ -14,7 +14,7 @@ requires validation) are always safe to KEEP.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Set, Optional
+from typing import Any
 
 FACT = "FACT"
 INFERENCE = "INFERENCE"
@@ -38,12 +38,12 @@ _FABRICATION_RX = re.compile(
     r"data breach|by (?:end of|within) \w+|deadline)\b", re.I)
 
 
-def _split_sentences(text: str) -> List[str]:
+def _split_sentences(text: str) -> list[str]:
     parts = re.split(r"(?<=[.!?])\s+|\n+", text or "")
     return [p.strip() for p in parts if p.strip()]
 
 
-def classify_claim(sentence: str, known_evidence: Set[str]) -> Dict[str, Any]:
+def classify_claim(sentence: str, known_evidence: set[str]) -> dict[str, Any]:
     refs = [r for r in _EREF_RX.findall(sentence) if r in known_evidence] if known_evidence \
         else _EREF_RX.findall(sentence)
     cited = _EREF_RX.findall(sentence)
@@ -76,7 +76,7 @@ def _is_generic(sentence: str) -> bool:
     return bool(_GENERIC_RX.search(sentence))
 
 
-def review(text: str, known_evidence: Optional[Set[str]] = None) -> Dict[str, Any]:
+def review(text: str, known_evidence: set[str] | None = None) -> dict[str, Any]:
     """Classify every sentence; return the reviewed claims and the cleaned text (UNSUPPORTED
     removed)."""
     known = set(known_evidence or [])

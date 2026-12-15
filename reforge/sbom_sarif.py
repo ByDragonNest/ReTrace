@@ -68,7 +68,7 @@ import ntpath
 import re
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from urllib.parse import quote
 
 from . import findings as fx
@@ -192,7 +192,7 @@ def _model_plain(text: Any, known: Any = (), clip: int = 0, title: bool = False)
     return _finish(rp.neutralise_labels(clean, strip=title))
 
 
-def _owner_plain(f: Dict[str, Any], value: Any, clip: int = 0) -> str:
+def _owner_plain(f: dict[str, Any], value: Any, clip: int = 0) -> str:
     """One text of `f`'s owner, as `report_pt._owner_line` treats it, in plain text: the AI
     model's through the claim filter, the analyst's as written, anyone else's (an analyzer's,
     which can carry strings of the target) with ReTrace's label phrases quoted."""
@@ -209,7 +209,7 @@ def _owner_plain(f: Dict[str, Any], value: Any, clip: int = 0) -> str:
     return _finish(rp.neutralise_labels(flat, rp.QUOTED_WORDS))
 
 
-def _title_plain(f: Dict[str, Any]) -> str:
+def _title_plain(f: dict[str, Any]) -> str:
     """A finding's title as the report prints it (`report_pt._title`), in plain text."""
     from . import report_pt as rp
     if rp._is_model(f):
@@ -231,11 +231,11 @@ def _data_text(value: Any, n: int = LOCATION_CHARS) -> str:
 
 
 # ------------------------------------------------------------------ SARIF pieces
-def _cwes(f: Dict[str, Any]) -> List[str]:
+def _cwes(f: dict[str, Any]) -> list[str]:
     """Every CWE the finding names, as `CWE-<n>`, in order, once each."""
     v = f.get("cwe")
     items = v if isinstance(v, (list, tuple, set)) else [v]
-    out: List[str] = []
+    out: list[str] = []
     for x in items:
         for m in _CWE_RX.finditer(str(x or "")):
             cwe = f"CWE-{int(m.group(1))}"
@@ -244,13 +244,13 @@ def _cwes(f: Dict[str, Any]) -> List[str]:
     return out
 
 
-def _first_cwe(f: Dict[str, Any]) -> str:
+def _first_cwe(f: dict[str, Any]) -> str:
     """First CWE id as `CWE-<n>`, or "". `cwe` may be a list, a string or absent."""
     cwes = _cwes(f)
     return cwes[0] if cwes else ""
 
 
-def _base(f: Dict[str, Any]) -> str:
+def _base(f: dict[str, Any]) -> str:
     """The rule's subject: the first CWE, else `type-` and the finding type as an identifier,
     so a writer's type ("CWE-abc") can never read as a CWE rule; "finding" when there is none."""
     cwe = _first_cwe(f)
@@ -260,14 +260,14 @@ def _base(f: Dict[str, Any]) -> str:
     return f"type-{vt}" if vt else "finding"
 
 
-def _variant(f: Dict[str, Any], bucket: str) -> str:
+def _variant(f: dict[str, Any], bucket: str) -> str:
     """The rule class of a result: its bucket, or "contested" for a confirmed finding whose
     engine review disagrees (`adapter.disagrees`)."""
     from .engine import adapter as _adapter
     return "contested" if bucket == "confirmed" and _adapter.disagrees(f) else bucket
 
 
-def _rule_id(f: Dict[str, Any], bucket: str) -> str:
+def _rule_id(f: dict[str, Any], bucket: str) -> str:
     """`<base>/<class>`: one rule per subject and class, and per confirmed severity."""
     from . import report_pt as rp
     cls = _CLASS[_variant(f, bucket)]
@@ -276,7 +276,7 @@ def _rule_id(f: Dict[str, Any], bucket: str) -> str:
     return f"{_base(f)}/{cls}"
 
 
-def _rule(f: Dict[str, Any], bucket: str, rid: str) -> Dict[str, Any]:
+def _rule(f: dict[str, Any], bucket: str, rid: str) -> dict[str, Any]:
     from . import report_pt as rp
     base = _base(f)
     band = rp._band(f.get("confirmed_severity") or f.get("severity"))
@@ -285,11 +285,11 @@ def _rule(f: Dict[str, Any], bucket: str, rid: str) -> Dict[str, Any]:
     words = {"base": base, "sev": rp._SEV_LABEL[band]}
     tags = ["security", _TAG[bucket]] + ([_TAG[variant]] if variant != bucket else [])
     # The CWE tag in the form GitHub code scanning reads (CodeQL's: three digits at least).
-    props: Dict[str, Any] = {"tags": tags + [f"external/cwe/cwe-{int(c[4:]):03d}"
+    props: dict[str, Any] = {"tags": tags + [f"external/cwe/cwe-{int(c[4:]):03d}"
                                              for c in _cwes(f)[:1]]}
     if bucket == "confirmed" and band in _SARIF_SCORE:
         props["security-severity"] = _SARIF_SCORE[band]
-    rule: Dict[str, Any] = {
+    rule: dict[str, Any] = {
         "id": rid,
         "name": "".join(p[:1].upper() + p[1:] for p in re.split(r"[^A-Za-z0-9]+", rid) if p),
         "shortDescription": {"text": short.format(**words)},
@@ -312,13 +312,13 @@ def _file_name(value: Any) -> str:
     return _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(name)))[:255] or "binary"
 
 
-def _artifact(session) -> Tuple[str, Dict[str, Any]]:
+def _artifact(session) -> tuple[str, dict[str, Any]]:
     """The artifact's display name and SARIF `artifact` object. The file name only, never the
     path a client's machine stored it under; percent-encoded, so it is a relative URI."""
     prof = getattr(session, "target_profile", None) or {}
     name = _file_name(prof.get("file") or getattr(session, "target_path", None))
-    art: Dict[str, Any] = {"location": {"uri": quote(name, safe="")}}
-    hashes: Dict[str, str] = {}
+    art: dict[str, Any] = {"location": {"uri": quote(name, safe="")}}
+    hashes: dict[str, str] = {}
     for key, alg in (("sha256", "sha-256"), ("md5", "md5")):
         v = str(prof.get(key) or "")
         if v and _HEX.match(v):
@@ -331,12 +331,12 @@ def _artifact(session) -> Tuple[str, Dict[str, Any]]:
     return name, art
 
 
-def _logical(loc: str) -> List[Dict[str, Any]]:
+def _logical(loc: str) -> list[dict[str, Any]]:
     """The finding's location as a SARIF logical location: the location text as written
     (`fullyQualifiedName`), and the function name when one can be read from it."""
     if not loc:
         return []
-    out: Dict[str, Any] = {"fullyQualifiedName": loc}
+    out: dict[str, Any] = {"fullyQualifiedName": loc}
     m = _FUNC_RX.search(loc)
     if m:
         out["name"] = m.group(1) or m.group(2)
@@ -356,16 +356,16 @@ def _evidence_location(loc: Any) -> str:
     return _finish(rp._location_text(short))
 
 
-def _evidence(f: Dict[str, Any], index: Dict[str, Dict[str, Any]]
-              ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _evidence(f: dict[str, Any], index: dict[str, dict[str, Any]]
+              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The evidence trail of a finding: (per-id facts for `properties.evidence`, SARIF
     `relatedLocations`). Kind and producer are ReTrace's own labels (`report_pt`); tool names
     and locations keep identifier and address characters only (`report_pt._ident`), with a `<`
     folded (`_finish`) and paths cut to file names (`_evidence_location`)."""
     from . import evidence as _ev
     from . import report_pt as rp
-    facts: List[Dict[str, Any]] = []
-    related: List[Dict[str, Any]] = []
+    facts: list[dict[str, Any]] = []
+    related: list[dict[str, Any]] = []
     for n, ref in enumerate([str(r) for r in f.get("evidence_refs") or []][:50], 1):
         rid = rp._id_text(ref, 40) or "?"
         rec = index.get(ref)
@@ -386,7 +386,7 @@ def _evidence(f: Dict[str, Any], index: Dict[str, Dict[str, Any]]
         where = _evidence_location(rec.get("location"))
         facts.append({"id": rid, "in_store": True, "kind": kind, "producer": producer,
                       "tool": tool or None, "location": where or None})
-        entry: Dict[str, Any] = {"id": n, "message": {
+        entry: dict[str, Any] = {"id": n, "message": {
             "text": _msg(f"Evidence {rid}" + (f" ({tool})" if tool else "")
                          + (f" at {where}" if where else "") + f": {kind}, {producer}.")}}
         if where:
@@ -395,14 +395,14 @@ def _evidence(f: Dict[str, Any], index: Dict[str, Dict[str, Any]]
     return facts, related
 
 
-def _reasons(dr: Dict[str, Any]) -> List[str]:
+def _reasons(dr: dict[str, Any]) -> list[str]:
     """The engine's reasons (a list, or one string on a legacy record), as data, at most ten."""
     raw = dr.get("reasons")
     items = raw if isinstance(raw, list) else [raw] if raw else []
     return [t for t in (_data_text(r, 300) for r in items[:10]) if t]
 
 
-def _review(f: Dict[str, Any]) -> Dict[str, Any]:
+def _review(f: dict[str, Any]) -> dict[str, Any]:
     """The engine review as data, and in words how a disagreement was resolved: the same
     content as the report's line (`report_pt._engine_review_line`). Facts checked against the
     binary that do not hold are stated; "at most" is said only when the engine's status is below
@@ -451,7 +451,7 @@ def _review(f: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _dispute(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _dispute(f: dict[str, Any]) -> dict[str, Any] | None:
     from . import report_pt as rp
     from .engine import status as _st
     d = f.get("model_dispute")
@@ -469,7 +469,7 @@ def _dispute(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "note": "Proposed by the AI model; not applied, it needs an analyst's review."}
 
 
-def _severity(f: Dict[str, Any], bucket: str) -> Dict[str, Any]:
+def _severity(f: dict[str, Any], bucket: str) -> dict[str, Any]:
     """Severity fields of a result. Only a confirmed finding has a confirmed severity; the
     potential severity of a lead is its writer's claim, labelled so."""
     from . import report_pt as rp
@@ -490,7 +490,7 @@ def _severity(f: Dict[str, Any], bucket: str) -> Dict[str, Any]:
             "severity_basis": "observation: not a vulnerability by itself"}
 
 
-def _cvss(f: Dict[str, Any], bucket: str) -> Tuple[Dict[str, Any], Optional[str]]:
+def _cvss(f: dict[str, Any], bucket: str) -> tuple[dict[str, Any], str | None]:
     """CVSS as the client report states it (`report_pt.cvss_assessment`, the only place a
     vector is scored), and the result-level `security-severity`: the CVSS base score when the
     finding is confirmed and the score falls in its confirmed band, else the band's value."""
@@ -516,8 +516,8 @@ def _cvss(f: Dict[str, Any], bucket: str) -> Tuple[Dict[str, Any], Optional[str]
     return out, _SARIF_SCORE[band]
 
 
-def _message(f: Dict[str, Any], bucket: str, review: Dict[str, Any],
-             dispute: Optional[Dict[str, Any]]) -> str:
+def _message(f: dict[str, Any], bucket: str, review: dict[str, Any],
+             dispute: dict[str, Any] | None) -> str:
     """The result's message: ReTrace's class and severity words, the title, ReTrace's own
     sentences on an engine disagreement and on a pending model dispute, then the writer's
     description. ReTrace's words come first, so a consumer that cuts the text keeps them."""
@@ -544,7 +544,7 @@ def _message(f: Dict[str, Any], bucket: str, review: Dict[str, Any],
     return _msg(" ".join(parts))
 
 
-def _analyst_decision(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _analyst_decision(f: dict[str, Any]) -> dict[str, Any] | None:
     """An analyst's decision on the finding (`analyst_review`, W3-2) as data, or None: the
     decision in the report's words (`report_pt._decision_label`), who decided (subject and
     recorded name), when, the status before and after, and the reason, which is the analyst's
@@ -576,12 +576,12 @@ def _analyst_decision(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _suppression(f: Dict[str, Any], decision: Dict[str, Any]) -> Dict[str, Any]:
+def _suppression(f: dict[str, Any], decision: dict[str, Any]) -> dict[str, Any]:
     """The SARIF suppression of an analyst-rejected finding (ADR 0007, W3-2 notes): `external`
     (decided in ReTrace, not by a comment in the code, which `inSource` would mean), `accepted`
     (the analyst's decision stands until they reopen it), the analyst's reason as the
     justification."""
-    out: Dict[str, Any] = {"kind": "external", "status": "accepted",
+    out: dict[str, Any] = {"kind": "external", "status": "accepted",
                            "justification": decision.get("reason") or "no reason recorded",
                            "properties": {"decision": decision["decision"],
                                           "decision_label": decision["label"],
@@ -591,14 +591,14 @@ def _suppression(f: Dict[str, Any], decision: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _limits(f: Dict[str, Any]) -> Dict[str, Any]:
+def _limits(f: dict[str, Any]) -> dict[str, Any]:
     """The writer's own limits on the finding: assumptions, steps still to validate and coverage
     gaps, each item as the report prints the writer's text (`_owner_plain`), labelled as the
     writer's. The report-level prefix of a coverage limit is dropped (`schema.
     REPORT_COVERAGE_LIMIT`; the run's `scope_limits` lists those)."""
     from . import report_pt as rp
     from .engine import schema as _esc
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for key, name in (("assumptions", "assumptions"),
                       ("missing_validation_steps", "still_to_validate"),
                       ("coverage_gaps", "coverage_gaps")):
@@ -619,8 +619,8 @@ def _limits(f: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
-            rv: Dict[str, Any], index: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+def _result(f: dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
+            rv: dict[str, Any], index: dict[str, dict[str, Any]]) -> dict[str, Any]:
     from . import report_pt as rp
     from .engine import dedup as _dedup
     from .engine import status as _st
@@ -631,7 +631,7 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
     declared = f.get("declared_at_admission")
     review, dispute = _review(f), _dispute(f)
     decision = _analyst_decision(f)
-    props: Dict[str, Any] = {
+    props: dict[str, Any] = {
         "finding_id": fid,
         "bucket": bucket,
         "bucket_label": rp.BUCKET_LABEL[bucket],
@@ -671,7 +671,7 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
     }
     if sec is not None:
         props["security-severity"] = sec
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "ruleId": rid,
         "ruleIndex": rule_index,
         "kind": _KIND[bucket],
@@ -693,7 +693,7 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
     return result
 
 
-def to_sarif(session) -> Dict[str, Any]:
+def to_sarif(session) -> dict[str, Any]:
     """A SARIF 2.1.0 document of the project's findings, built from the report view (see the
     module docstring for what each field means and what is left out)."""
     from . import report_pt as rp
@@ -701,9 +701,9 @@ def to_sarif(session) -> Dict[str, Any]:
     name, artifact = _artifact(session)
     index = {str(e.get("id")): e for e in getattr(session, "evidence", None) or []
              if isinstance(e, dict)}
-    rules: Dict[str, Dict[str, Any]] = {}
-    order: List[str] = []
-    results: List[Dict[str, Any]] = []
+    rules: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    results: list[dict[str, Any]] = []
     for bucket in ("confirmed", "unconfirmed", "observations", "refuted"):
         for f in rv[bucket]:
             if bucket == "refuted" and not rp._analyst_rejected(f):
@@ -777,7 +777,7 @@ def to_sarif(session) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------ CycloneDX
-def _vuln_source(vid: str) -> Dict[str, str]:
+def _vuln_source(vid: str) -> dict[str, str]:
     """Where a vulnerability id is published: NVD for a CVE, GitHub's advisory database for a
     GHSA id, OSV for an OSV id (`_VULN_ID`)."""
     if vid.startswith("CVE-"):
@@ -788,14 +788,14 @@ def _vuln_source(vid: str) -> Dict[str, str]:
     return {"name": "OSV", "url": f"https://osv.dev/vulnerability/{quote(vid)}"}
 
 
-def _component_name(c: Dict[str, Any]) -> str:
+def _component_name(c: dict[str, Any]) -> str:
     from . import report_pt as rp
     raw = c.get("library") or c.get("keyword") or "component"
     name = _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(str(raw))))
     return name[:200] or "component"
 
 
-def _component_version(c: Dict[str, Any]) -> str:
+def _component_version(c: dict[str, Any]) -> str:
     """The version, or "" when it is unknown (CycloneDX 1.5 makes `version` optional)."""
     from . import report_pt as rp
     v = _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(str(c.get("version") or ""))))
@@ -809,9 +809,9 @@ def _purl(name: str, version: str) -> str:
     return ref + ("@" + quote(version, safe=".-_~") if version else "")
 
 
-def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary",
-                 target_hashes: Optional[Dict[str, Any]] = None,
-                 notes: Optional[List[str]] = None) -> Dict[str, Any]:
+def to_cyclonedx(components: list[dict[str, Any]], *, binary_name: str = "binary",
+                 target_hashes: dict[str, Any] | None = None,
+                 notes: list[str] | None = None) -> dict[str, Any]:
     """A CycloneDX 1.5 SBOM of the identified components (`libs.fingerprint`).
 
     Offline: nothing is looked up. Components are deduplicated by package URL (name and
@@ -823,8 +823,8 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
     search: it returned CVEs for every version of a library.
     """
     from . import report_pt as rp
-    comps: Dict[str, Dict[str, Any]] = {}
-    vulns: Dict[str, Dict[str, Any]] = {}
+    comps: dict[str, dict[str, Any]] = {}
+    vulns: dict[str, dict[str, Any]] = {}
     for c in components or []:
         if not isinstance(c, dict):
             continue
@@ -839,7 +839,7 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
             entry["properties"] = [{"name": "retrace:identified_by",
                                     "value": rp._one_line(rp._strip_controls(str(how)))[:300]}]
             comps[ref] = entry
-        ids: List[str] = []
+        ids: list[str] = []
         for cv in c.get("cves") or []:
             if not isinstance(cv, dict):
                 continue
@@ -875,13 +875,13 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
     target_name = _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(
         str(binary_name or ""))))[:255] or "binary"
     target_ref = "retrace:target:" + quote(target_name, safe="")
-    target: Dict[str, Any] = {"type": "application", "name": target_name, "bom-ref": target_ref}
+    target: dict[str, Any] = {"type": "application", "name": target_name, "bom-ref": target_ref}
     hashes = [{"alg": alg, "content": str(v).lower()}
               for key, alg in (("sha256", "SHA-256"), ("md5", "MD5"))
               for v in [(target_hashes or {}).get(key)] if v and _HEX.match(str(v))]
     if hashes:
         target["hashes"] = hashes
-    metadata: Dict[str, Any] = {
+    metadata: dict[str, Any] = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "tools": {"components": [{"type": "application", "name": "ReTrace",
                                   "version": _version()}]},
@@ -891,7 +891,7 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
         metadata["properties"] = [{"name": "retrace:scan_note",
                                    "value": rp._one_line(rp._strip_controls(str(n)))[:300]}
                                   for n in notes[:10]]
-    doc: Dict[str, Any] = {
+    doc: dict[str, Any] = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
         "serialNumber": f"urn:uuid:{uuid.uuid4()}",
@@ -921,7 +921,7 @@ def _cdx_sev(sev: str) -> str:
     return band.lower() if band else "unknown"
 
 
-def cyclonedx_from_session(session) -> Dict[str, Any]:
+def cyclonedx_from_session(session) -> dict[str, Any]:
     """CycloneDX SBOM of the session's binary.
 
     The components are fingerprinted from the file (`libs.scan_file`); a scan that finds none
@@ -934,8 +934,8 @@ def cyclonedx_from_session(session) -> Dict[str, Any]:
     prof = getattr(session, "target_profile", None) or {}
     path = getattr(session, "target_path", None)
     binary_name = _file_name(prof.get("file") or path)
-    components: List[Dict[str, Any]] = []
-    notes: List[str] = []
+    components: list[dict[str, Any]] = []
+    notes: list[str] = []
     scanned_file = False
     if path:
         try:
@@ -966,5 +966,5 @@ def cyclonedx_from_session(session) -> Dict[str, Any]:
                         notes=notes)
 
 
-def dumps(obj: Dict[str, Any]) -> str:
+def dumps(obj: dict[str, Any]) -> str:
     return json.dumps(obj, indent=2, ensure_ascii=False)

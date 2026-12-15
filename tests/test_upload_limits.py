@@ -285,6 +285,7 @@ def test_an_uploaded_entity_bomb_does_not_take_the_overview_down(project):
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge.server import app, store
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     with TestClient(app) as c:

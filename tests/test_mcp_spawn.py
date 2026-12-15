@@ -60,6 +60,7 @@ def test_every_bundled_server_in_the_shipped_catalogue_resolves(monkeypatch):
     bundled server must still resolve. Since W2-10 Ghidra is bundled too: nothing is refused."""
     import json
     from pathlib import Path
+
     from reforge import config
     cat = json.loads(Path(config.__file__).with_name("mcp.servers.default.json").read_text())
     servers = cat.get("mcpServers", cat)

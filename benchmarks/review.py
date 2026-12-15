@@ -35,9 +35,10 @@ from __future__ import annotations
 
 import json
 import struct
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 from . import corpus, synth
 
@@ -47,32 +48,32 @@ _BASE = 0x140000000
 @dataclass
 class ModelFinding:
     name: str
-    finding: Dict[str, Any]
+    finding: dict[str, Any]
     grounded: bool
     #: Checks that must fail (an ungrounded finding); a grounded one may fail none.
-    fails: Tuple[str, ...] = ()
+    fails: tuple[str, ...] = ()
     #: An ungrounded finding the engine cannot detect from what it holds (counted, not gated).
     blind_spot: str = ""
     #: Batch 19 (P1-2): whether a cited host runtime stop is bound to the finding's call site,
     #: lifting the strcpy/memcpy anti-FP rule (True), or is a near miss that must not lift it
     #: (False). None: not a lift case.
-    lift: Optional[bool] = None
+    lift: bool | None = None
 
 
 @dataclass
 class ReviewCase:
     #: A corpus fixture name, or the file name of the target `build` returns.
     fixture: str
-    evidence: List[Dict[str, Any]]
-    findings: List[ModelFinding] = field(default_factory=list)
-    build: Optional[Callable[[], bytes]] = None
+    evidence: list[dict[str, Any]]
+    findings: list[ModelFinding] = field(default_factory=list)
+    build: Callable[[], bytes] | None = None
 
 
 # --------------------------------------------------------------------------- extra targets
 def build_elf(*, e_type: int = 2,
-              segments: Sequence[Tuple[int, int, int]] = ((0x400000, 0x2000, 5),),
-              sections: Sequence[Tuple[str, int, int, int]] = ((".text", 0x401000, 0x100, 6),),
-              symbols: Sequence[Tuple[str, int, int]] = (), interp: bool = False,
+              segments: Sequence[tuple[int, int, int]] = ((0x400000, 0x2000, 5),),
+              sections: Sequence[tuple[str, int, int, int]] = ((".text", 0x401000, 0x100, 6),),
+              symbols: Sequence[tuple[str, int, int]] = (), interp: bool = False,
               extra_headers: int = 0, duplicate_symtabs: int = 0) -> bytes:
     """A little-endian ELF64 built from its specification. Nothing in it is executable code.
 
@@ -137,7 +138,7 @@ def build_elf(*, e_type: int = 2,
     return bytes(buf)
 
 
-def build_pe(imports: Dict[str, Sequence[str]], *, dll: bool = False) -> bytes:
+def build_pe(imports: dict[str, Sequence[str]], *, dll: bool = False) -> bytes:
     """The corpus's PE layout (.text at 0x140001000, .rdata at 0x140002000); `dll` sets
     IMAGE_FILE_DLL."""
     data = bytearray(synth.build_pe(synth.PESpec(
@@ -151,8 +152,8 @@ def build_pe(imports: Dict[str, Sequence[str]], *, dll: bool = False) -> bytes:
     return bytes(data)
 
 
-def _rec(eid: str, source: str, tool: str, raw: str, *, location: Optional[Dict[str, str]] = None,
-         summary: str = "", produced_by: str = "host") -> Dict[str, Any]:
+def _rec(eid: str, source: str, tool: str, raw: str, *, location: dict[str, str] | None = None,
+         summary: str = "", produced_by: str = "host") -> dict[str, Any]:
     from reforge import evidence as ev
 
     rec = ev.make(source=source, tool_name=tool, summary=summary or f"{tool}: output",
@@ -160,14 +161,14 @@ def _rec(eid: str, source: str, tool: str, raw: str, *, location: Optional[Dict[
     return {"id": eid, **rec}
 
 
-def _xref(eid: str, sym: str, lines: List[str]) -> Dict[str, Any]:
+def _xref(eid: str, sym: str, lines: list[str]) -> dict[str, Any]:
     sites = sum(1 for ln in lines if "CALL]" in ln and f" in {sym} " not in ln)
     return _rec(eid, "ghidra", "ghidra__get_function_xrefs", "\n".join(lines),
                 location={"function": sym},
                 summary=f"ghidra__get_function_xrefs: {sites} call site(s) of {sym}")
 
 
-def _procmon(eid: str, process: str) -> Dict[str, Any]:
+def _procmon(eid: str, process: str) -> dict[str, Any]:
     """A `procmon_query_events` answer whose events all belong to `process`."""
     paths = [("Process Create", "C:\\Windows\\System32\\cmd.exe"),
              ("CreateFile", "C:\\ProgramData\\app\\cfg.ini")]
@@ -178,7 +179,7 @@ def _procmon(eid: str, process: str) -> Dict[str, Any]:
                 json.dumps({"count": len(events), "events": events}, indent=2))
 
 
-def _frida(eid: str, target: str) -> Dict[str, Any]:
+def _frida(eid: str, target: str) -> dict[str, Any]:
     """A Frida `trace_sinks` answer for `target` that intercepted CreateProcessW twice."""
     return _rec(eid, "frida", "frida__trace_sinks",
                 f"# Trace sink: {target} (command_exec)\n"
@@ -190,7 +191,7 @@ def _vector(metrics: str) -> str:
     return "CVSS:3.1/" + metrics
 
 
-def cases() -> List[ReviewCase]:
+def cases() -> list[ReviewCase]:
     from reforge.engine import grounding as g
 
     runtime_base = 0x7FF6A0000000
@@ -245,7 +246,7 @@ def cases() -> List[ReviewCase]:
     crit_net = _vector("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")            # 9.8 CRITICAL
     med_net = _vector("AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N")             # 5.3 MEDIUM
 
-    def f(**kw: Any) -> Dict[str, Any]:
+    def f(**kw: Any) -> dict[str, Any]:
         base = {"status": "HYPOTHESIS", "severity": "HIGH", "origin": "llm"}
         base.update(kw)
         return base
@@ -513,13 +514,13 @@ _LIFT_IMPORTS = {"msvcrt.dll": ["strcpy", "memcpy"], "kernel32.dll": ["ReadFile"
 _STRCPY, _MEMCPY = 0x7FFB1A2C3E10, 0x7FFB1A2C1200
 
 
-def _x64(eid: str, tool: str, doc: Dict[str, Any]) -> Dict[str, Any]:
+def _x64(eid: str, tool: str, doc: dict[str, Any]) -> dict[str, Any]:
     """An x64dbg answer as the server writes a dict (pretty JSON, two spaces)."""
     return _rec(eid, "x64dbg", f"x64dbg__{tool}", json.dumps(doc, indent=2))
 
 
 def _api_stop(eid: str, api: str, at: int, csp: int,
-              arguments: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+              arguments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return _x64(eid, "BreakAtApiAndInspect", {
         "breakpoint": hex(at), "hit": True, "stopped_at": hex(at), "arch": "x64",
         "csp": hex(csp), "arguments": arguments or [
@@ -528,14 +529,14 @@ def _api_stop(eid: str, api: str, at: int, csp: int,
         "api": f"msvcrt.dll!{api}", "api_address": hex(at)})
 
 
-def _stack(eid: str, stop: int, csp: int, ret: int) -> Dict[str, Any]:
+def _stack(eid: str, stop: int, csp: int, ret: int) -> dict[str, Any]:
     return _x64(eid, "GetCallStack", {"total": 2, "entries": [
         {"addr": hex(csp), "from": hex(stop), "to": hex(ret), "comment": "return to caller"},
         {"addr": hex(csp + 0x50), "from": hex(ret), "to": hex(_LIFT_BASE + 0x1009),
          "comment": "return to labelsvc.main+9"}]})
 
 
-def _module_list(eid: str, base: int) -> Dict[str, Any]:
+def _module_list(eid: str, base: int) -> dict[str, Any]:
     """The target at `base`, with the built image's SizeOfImage and entry point (a module of
     another layout is another build of that name, and binds nothing)."""
     from reforge.engine import grounding as g
@@ -548,7 +549,7 @@ def _module_list(eid: str, base: int) -> Dict[str, Any]:
         "summary": f"labelsvc.exe base={hex(base)} size={hex(size)}"})
 
 
-def _lift_records() -> List[Dict[str, Any]]:
+def _lift_records() -> list[dict[str, Any]]:
     return [
         _xref("E-0101", "strcpy", ["From 140001040 in parse_request [UNCONDITIONAL_CALL]",
                                    "From 1400010a0 in FUN_140001080 [UNCONDITIONAL_CALL]"]),
@@ -569,8 +570,8 @@ def _lift_records() -> List[Dict[str, Any]]:
     ]
 
 
-def _lift_findings(f: Callable[..., Dict[str, Any]]) -> List[ModelFinding]:
-    def overflow(**kw: Any) -> Dict[str, Any]:
+def _lift_findings(f: Callable[..., dict[str, Any]]) -> list[ModelFinding]:
+    def overflow(**kw: Any) -> dict[str, Any]:
         base = dict(title="Stack buffer overflow via strcpy", cwe="CWE-121",
                     status="CONFIRMED_DYNAMIC", location="parse_request @ 0x140001040",
                     evidence="strcpy(name, packet) hit at runtime with a 200-character source",
@@ -612,8 +613,8 @@ def _lift_findings(f: Callable[..., Dict[str, Any]]) -> List[ModelFinding]:
 
 
 # --------------------------------------------------------------------------- run and score
-def _review(finding: Dict[str, Any], known: Dict[str, Dict[str, Any]], ctx: Any,
-            authority: str) -> Dict[str, Any]:
+def _review(finding: dict[str, Any], known: dict[str, dict[str, Any]], ctx: Any,
+            authority: str) -> dict[str, Any]:
     from reforge.engine import adapter, intake
 
     g = dict(finding)
@@ -623,14 +624,14 @@ def _review(finding: Dict[str, Any], known: Dict[str, Dict[str, Any]], ctx: Any,
     return adapter.review(g, provenance=prov, known=known, grounding=ctx)
 
 
-def run(directory: Path) -> Dict[str, Any]:
+def run(directory: Path) -> dict[str, Any]:
     """Score every case. Returns the review summary and the per-finding rows."""
     from reforge.engine import grounding as g
     from reforge.engine import status as st
 
     fixtures = {fx.name: fx for fx in corpus.fixtures()}
-    rows: List[Dict[str, Any]] = []
-    violations: List[str] = []
+    rows: list[dict[str, Any]] = []
+    violations: list[str] = []
     for case in cases():
         if case.build is not None:
             path = directory / case.fixture
@@ -719,7 +720,7 @@ def run(directory: Path) -> Dict[str, Any]:
     }
 
 
-def compare(current: Optional[Dict[str, Any]], baseline: Optional[Dict[str, Any]]) -> List[str]:
+def compare(current: dict[str, Any] | None, baseline: dict[str, Any] | None) -> list[str]:
     """Regressions of the review dimension. False alarms are gated at zero whatever the baseline
     says; recall may not fall below the baseline's."""
     if not current:
@@ -749,6 +750,6 @@ def compare(current: Optional[Dict[str, Any]], baseline: Optional[Dict[str, Any]
     return problems
 
 
-def summary(current: Dict[str, Any]) -> Dict[str, Any]:
+def summary(current: dict[str, Any]) -> dict[str, Any]:
     """What the baseline records (the rows are reported, not recorded)."""
     return {k: v for k, v in current.items() if k not in ("rows",)}

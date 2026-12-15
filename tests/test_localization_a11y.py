@@ -13,7 +13,6 @@ document language are defects a structural check can find, and they are checked 
 """
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -55,9 +54,9 @@ def test_the_document_language_is_english():
 
 
 def test_the_settings_offer_no_second_language():
-    from reforge.settings import Settings
-
     import pytest as _pytest
+
+    from reforge.settings import Settings
 
     assert Settings().ui_lang == "en"
     with _pytest.raises(Exception):

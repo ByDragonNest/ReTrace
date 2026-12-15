@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import pytest
 
-from reforge import config, model_gateway as mg
+from reforge import config
+from reforge import model_gateway as mg
 from reforge.model_gateway import DataClass, EgressDenied, Profile
 
 
@@ -264,6 +265,7 @@ def test_provider_clients_carry_an_explicit_timeout_and_retry_budget():
     """A provider that stops answering must fail the turn, not hang it for the SDK's 10-minute
     default. Both clients are built with the configured ceiling."""
     import pytest as _pytest
+
     from reforge import config, llm
     from reforge.settings import Settings
 

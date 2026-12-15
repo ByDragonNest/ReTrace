@@ -10,7 +10,7 @@ confirmation of absence.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 REQUIRED = [
     "source", "sink", "call_site", "containing_function", "reachability",
@@ -29,13 +29,13 @@ _LABEL = {
 }
 
 
-def evaluate(s2s: Dict[str, Any]) -> Tuple[bool, List[str], Dict[str, bool]]:
+def evaluate(s2s: dict[str, Any]) -> tuple[bool, list[str], dict[str, bool]]:
     """Return (complete, gaps, presence). `s2s` is the evidence bundle for one chain.
 
     `no_xrefs=True` explicitly does NOT satisfy reachability; it is recorded as a gap.
     """
-    presence: Dict[str, bool] = {}
-    gaps: List[str] = []
+    presence: dict[str, bool] = {}
+    gaps: list[str] = []
     for key in REQUIRED:
         val = s2s.get(key)
         # "no xrefs found" never counts as reachability evidence.
@@ -50,7 +50,7 @@ def evaluate(s2s: Dict[str, Any]) -> Tuple[bool, List[str], Dict[str, bool]]:
     return complete, gaps, presence
 
 
-def to_bundle(s2s: Dict[str, Any]) -> Dict[str, Any]:
+def to_bundle(s2s: dict[str, Any]) -> dict[str, Any]:
     """Translate an s2s evidence dict into the status.evidence_bundle keys the state model reads."""
     complete, gaps, presence = evaluate(s2s)
     return {
@@ -65,7 +65,7 @@ def to_bundle(s2s: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def gate_finding(f: Dict[str, Any]) -> Dict[str, Any]:
+def gate_finding(f: dict[str, Any]) -> dict[str, Any]:
     """Attach the evidence bundle + coverage gaps to a source-to-sink finding, then let the state
     model cap its status. Mutates and returns f."""
     from . import status as st

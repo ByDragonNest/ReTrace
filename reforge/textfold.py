@@ -13,12 +13,11 @@ it without importing each other.
 from __future__ import annotations
 
 import unicodedata
-from typing import Dict, List, Tuple
 
 #: Letters that print like a Latin letter, folded to it. The union of the agent's marker table
 #: and redaction's look-alike table (W25-1), plus the Cherokee and Armenian look-alikes of the
 #: W25-6 review. Every value is one ASCII letter.
-CONFUSABLE: Dict[str, str] = {
+CONFUSABLE: dict[str, str] = {
     # Cyrillic
     "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h",
     "о": "o", "р": "p", "с": "c", "т": "t", "у": "y", "х": "x",
@@ -78,12 +77,12 @@ def fold_char(ch: str) -> str:
     return ch
 
 
-def fold(text: str) -> Tuple[str, List[int]]:
+def fold(text: str) -> tuple[str, list[int]]:
     """`text` as a reader sees it (NFKC, format and combining characters dropped, each character
     through `fold_char`), and for each folded character the index of the character of `text` it
     came from. Linear in the length of the text."""
-    out: List[str] = []
-    where: List[int] = []
+    out: list[str] = []
+    where: list[int] = []
     for i, ch in enumerate(text):
         for c in unicodedata.normalize("NFKC", ch):
             if unicodedata.category(c) in ("Cf", "Mn", "Me"):

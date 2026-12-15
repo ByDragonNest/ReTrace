@@ -10,7 +10,8 @@ they tell the analyst where to look.
 """
 import hashlib
 import re
-from typing import Any, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Tuple
+from collections.abc import Iterable
+from typing import Any, NamedTuple
 
 # --- sink classes: klass -> (cwe, severity-if-reachable, note) ----------------
 _PLAIN = {
@@ -66,7 +67,7 @@ _CLASS = {
 # `python3 -m benchmarks.run --baseline benchmarks/baseline.json` before and after.
 
 #: Sink classes: class -> (engine spellings, catalogue-only spellings).
-_SINK_TABLE: Dict[str, Tuple[str, str]] = {
+_SINK_TABLE: dict[str, tuple[str, str]] = {
     "mem_copy": (
         "strcpy strcpyn strcat strncat lstrcpy[AW] lstrcat[AW] lstrcpyn[AW] wcscpy wcscat stpcpy "
         "strlcat memcpy memmove CopyMemory RtlCopyMemory sprintf vsprintf swprintf wsprintf[AW] "
@@ -119,7 +120,7 @@ _SINK_TABLE: Dict[str, Tuple[str, str]] = {
 
 #: Role, CWE and a one-line reason for the classes beyond the engine's seven (which take theirs
 #: from `_CLASS`).
-_EXTRA_CLASS: Dict[str, Tuple[str, str, str]] = {
+_EXTRA_CLASS: dict[str, tuple[str, str, str]] = {
     "temp_file": ("sink", "CWE-377", "Temporary file with a predictable name or in a shared "
                   "directory → pre-creation, race or hijack (CWE-377/367)."),
     "registry_write": ("sink", "CWE-15", "Writes a registry setting → if the key or value comes "
@@ -159,7 +160,7 @@ _EXTRA_CLASS: Dict[str, Tuple[str, str, str]] = {
 
 #: Input sources (taint origins): class -> (description, engine spellings, catalogue-only
 #: spellings). No CWE of their own. The description is what the engine's findings print.
-_SOURCE_TABLE: Dict[str, Tuple[str, str, str]] = {
+_SOURCE_TABLE: dict[str, tuple[str, str, str]] = {
     "cmdline": ("command-line arguments", "GetCommandLine[AW]",
                 # `__getmainargs` was in the engine's list under a key that never matched (lookup
                 # strips leading underscores); making it match is a lead-volume change.
@@ -199,11 +200,11 @@ _SOURCE_TABLE: Dict[str, Tuple[str, str, str]] = {
 }
 
 #: Engine sources whose finding text predates the class description (the engine prints it).
-_ENGINE_SOURCE_TEXT: Dict[str, str] = {"internetreadfile": "network (WinINet)"}
+_ENGINE_SOURCE_TEXT: dict[str, str] = {"internetreadfile": "network (WinINet)"}
 
 #: The category names attack_surface and frida took before the catalogue, still accepted: each
 #: stands for the catalogue classes listed.
-ALIASES: Dict[str, Tuple[str, ...]] = {
+ALIASES: dict[str, tuple[str, ...]] = {
     "memory_copy": ("mem_copy", "unbounded"),
     "format_string": ("format",),
     "command_exec": ("exec",),
@@ -226,7 +227,7 @@ class Entry(NamedTuple):
     role: str                   # sink | privilege | source
     cwe: str                    # "" for a source
     engine: bool                # the deterministic inventory raises a lead on it
-    exports: Tuple[str, ...]    # exported names, as a hook or an import table shows them
+    exports: tuple[str, ...]    # exported names, as a hook or an import table shows them
 
 
 class ClassInfo(NamedTuple):
@@ -239,7 +240,7 @@ class ClassInfo(NamedTuple):
 _SPELLING = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[(AW|A|W)\])?")
 
 
-def _spell(token: str) -> Tuple[str, Tuple[str, ...]]:
+def _spell(token: str) -> tuple[str, tuple[str, ...]]:
     m = _SPELLING.fullmatch(token)
     if not m:
         raise ValueError(f"bad catalogue spelling: {token!r}")
@@ -248,10 +249,10 @@ def _spell(token: str) -> Tuple[str, Tuple[str, ...]]:
     return stem.lower().lstrip("_"), exports
 
 
-def _build() -> Tuple[Dict[str, ClassInfo], Dict[str, Entry], List[str]]:
-    classes: Dict[str, ClassInfo] = {}
-    entries: Dict[str, Entry] = {}
-    conflicts: List[str] = []       # a key under two classes or two tiers (a test keeps it empty)
+def _build() -> tuple[dict[str, ClassInfo], dict[str, Entry], list[str]]:
+    classes: dict[str, ClassInfo] = {}
+    entries: dict[str, Entry] = {}
+    conflicts: list[str] = []       # a key under two classes or two tiers (a test keeps it empty)
 
     def add(klass: str, role: str, cwe: str, engine: bool, spellings: str) -> None:
         for token in spellings.split():
@@ -286,10 +287,10 @@ CLASSES, CATALOGUE, _CONFLICTS = _build()
 
 # --- the engine tier: what `inventory()` raises leads on ------------------------------------------
 #: sink key -> class (the engine column of the seven `_CLASS` classes).
-_SINKS: Dict[str, str] = {e.key: e.klass for e in CATALOGUE.values()
+_SINKS: dict[str, str] = {e.key: e.klass for e in CATALOGUE.values()
                           if e.engine and e.role == "sink"}
 #: source key -> description: the taint origins the engine knows.
-_SOURCES: Dict[str, str] = {e.key: _ENGINE_SOURCE_TEXT.get(e.key, _SOURCE_TABLE[e.klass][0])
+_SOURCES: dict[str, str] = {e.key: _ENGINE_SOURCE_TEXT.get(e.key, _SOURCE_TABLE[e.klass][0])
                             for e in CATALOGUE.values() if e.engine and e.role == "source"}
 
 
@@ -307,7 +308,7 @@ def _version() -> str:
 CATALOGUE_VERSION = _version()
 
 
-def _candidates(sym: str) -> List[str]:
+def _candidates(sym: str) -> list[str]:
     s = sym.strip().lower()
     s = s.lstrip("_")
     if s.startswith("imp_"):
@@ -318,17 +319,17 @@ def _candidates(sym: str) -> List[str]:
     return list(out)
 
 
-def _match(sym: str, table: Dict[str, Any]):
+def _match(sym: str, table: dict[str, Any]):
     for c in _candidates(sym):
         if c in table:
             return table[c]
     return None
 
 
-def inventory(symbols: List[str]) -> Dict[str, Any]:
+def inventory(symbols: list[str]) -> dict[str, Any]:
     """Classify symbols into CWE-tagged sink classes and input sources."""
-    sink_hits: Dict[str, set] = {}
-    source_hits: Dict[str, str] = {}
+    sink_hits: dict[str, set] = {}
+    source_hits: dict[str, str] = {}
     for sym in symbols or []:
         if not isinstance(sym, str):
             continue
@@ -389,7 +390,7 @@ def inventory(symbols: List[str]) -> Dict[str, Any]:
             "sources": source_hits, "findings": findings, "text": render(sink_hits, source_hits)}
 
 
-def render(sink_hits: Dict[str, set], source_hits: Dict[str, str]) -> str:
+def render(sink_hits: dict[str, set], source_hits: dict[str, str]) -> str:
     L = ["## Attack surface — sinks & sources", ""]
     if sink_hits:
         L += ["**Dangerous sinks** (presence != vulnerability: reachability must be verified):", "",
@@ -418,7 +419,7 @@ match = _match
 
 
 # --- the catalogue, as the servers read it ----------------------------------------------------
-def lookup(sym: str) -> Optional[Entry]:
+def lookup(sym: str) -> Entry | None:
     """The catalogue entry a symbol names, or None. Takes import-table, ELF and Ghidra spellings:
     `CreateProcessW`, `__imp_CreateProcessW`, `_CreateProcessW@40`, `strcpy@GLIBC_2.2.5`,
     `KERNEL32.DLL::CreateFileW`."""
@@ -431,8 +432,8 @@ def lookup(sym: str) -> Optional[Entry]:
     return _match(s, CATALOGUE) if s else None
 
 
-def entries(*, roles: Iterable[str] = ROLES, klass: Optional[str] = None,
-            engine: Optional[bool] = None) -> List[Entry]:
+def entries(*, roles: Iterable[str] = ROLES, klass: str | None = None,
+            engine: bool | None = None) -> list[Entry]:
     """Catalogue entries, sorted by key, filtered by role, class and tier."""
     wanted = set(roles)
     return [e for _k, e in sorted(CATALOGUE.items())
@@ -440,25 +441,25 @@ def entries(*, roles: Iterable[str] = ROLES, klass: Optional[str] = None,
             and (engine is None or e.engine == engine)]
 
 
-def keys(klass: str, *, engine: Optional[bool] = None) -> FrozenSet[str]:
+def keys(klass: str, *, engine: bool | None = None) -> frozenset[str]:
     """The lookup keys of one class (optionally one tier)."""
     return frozenset(e.key for e in entries(klass=klass, engine=engine))
 
 
-def exports(klass: str) -> List[str]:
+def exports(klass: str) -> list[str]:
     """Every exported spelling in one class, in table order (what a hook needs)."""
-    out: List[str] = []
+    out: list[str] = []
     for e in CATALOGUE.values():
         if e.klass == klass:
             out.extend(x for x in e.exports if x not in out)
     return out
 
 
-def resolve_classes(names: Iterable[str]) -> Tuple[List[str], List[str]]:
+def resolve_classes(names: Iterable[str]) -> tuple[list[str], list[str]]:
     """(catalogue classes, unknown names) for class names and the legacy category names in
     `ALIASES`, in the order given, without duplicates."""
-    classes: List[str] = []
-    unknown: List[str] = []
+    classes: list[str] = []
+    unknown: list[str] = []
     for raw in names:
         name = str(raw).strip()
         if not name:

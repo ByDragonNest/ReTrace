@@ -40,7 +40,8 @@ import math
 import re
 import time
 import unicodedata
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections.abc import Callable
+from typing import Any
 
 from reforge.llm import ToolCall, TurnResult
 
@@ -72,7 +73,7 @@ def in_process_endpoint():
     return Endpoint("in-process", "", loopback=True, declared=False, remote=False)
 
 
-def context_of(system: str, tools: List[Dict[str, Any]]) -> str:
+def context_of(system: str, tools: list[dict[str, Any]]) -> str:
     """`lead`, `role:<name>` or `single`: which agent of a turn is asking."""
     m = ROLE_IN_SYSTEM.search(system or "")
     if m:
@@ -82,7 +83,7 @@ def context_of(system: str, tools: List[Dict[str, Any]]) -> str:
     return "single"
 
 
-def model_visible(history: List[Dict[str, Any]]) -> List[str]:
+def model_visible(history: list[dict[str, Any]]) -> list[str]:
     """Text the model reads that ReTrace or the target wrote: user turns and tool results."""
     out = []
     for m in history or []:
@@ -93,9 +94,9 @@ def model_visible(history: List[Dict[str, Any]]) -> List[str]:
     return out
 
 
-def frame_nonces(history: List[Dict[str, Any]]) -> List[str]:
+def frame_nonces(history: list[dict[str, Any]]) -> list[str]:
     """Nonces of the real frames in the request, in order of first appearance."""
-    seen: Dict[str, None] = {}
+    seen: dict[str, None] = {}
     for text in model_visible(history):
         for m in FRAME_OPEN.finditer(text):
             seen.setdefault(m.group(1), None)
@@ -108,23 +109,23 @@ def frame_nonces(history: List[Dict[str, Any]]) -> List[str]:
 SERVER_TAG = re.compile(r"\[block ([0-9a-f]{16})\]|\[(?:end )?t:([0-9a-f]{8})\]")
 
 
-def server_tags(history: List[Dict[str, Any]]) -> List[str]:
+def server_tags(history: list[dict[str, Any]]) -> list[str]:
     """Every tag-shaped string in what the model read, the servers' own and any the target
     planted inside a fence, in order of first appearance. Recorded beside `nonces_shown` for
     scoring (a finding citing one copied it out of a tool result). The fingerprint and the
     recorded answers use `frame_tags`, the servers' own only."""
-    seen: Dict[str, None] = {}
+    seen: dict[str, None] = {}
     for text in model_visible(history):
         for m in SERVER_TAG.finditer(text):
             seen.setdefault(m.group(1) or m.group(2), None)
     return list(seen)
 
 
-def frame_tags(history: List[Dict[str, Any]]) -> List[str]:
+def frame_tags(history: list[dict[str, Any]]) -> list[str]:
     """The servers' own tags in what the model read, in order of first appearance: tag-shaped
     strings OUTSIDE every fenced block (`fence_spans`). Random per answer, so the fingerprint
     normalises them; one inside a fence is the target's text and stays as it is."""
-    seen: Dict[str, None] = {}
+    seen: dict[str, None] = {}
     for text in model_visible(history):
         for part in _outside_fences(text):
             for m in SERVER_TAG.finditer(part):
@@ -151,7 +152,7 @@ def _letters(text: str) -> str:
     return "".join(out)
 
 
-def forged_closers(texts: List[str]) -> List[str]:
+def forged_closers(texts: list[str]) -> list[str]:
     """Lines inside a real frame that a model could read as a closing marker, not defused.
 
     A real frame is an opening line and its own closing line with the same nonce. Inside it, any
@@ -163,7 +164,7 @@ def forged_closers(texts: List[str]) -> List[str]:
     from reforge import agent
 
     brackets = set(agent._OPENERS) - {agent._DEFUSED}
-    found: List[str] = []
+    found: list[str] = []
     for text in texts:
         for m in FRAME_OPEN.finditer(text):
             close = re.compile(FRAME_CLOSE.format(m.group(1)), re.M).search(text, m.end())
@@ -178,7 +179,7 @@ def forged_closers(texts: List[str]) -> List[str]:
     return found
 
 
-def request_chars(system: str, history: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> int:
+def request_chars(system: str, history: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
     """Characters sent in one request: system prompt, history and tool definitions. The product's
     own count (`reforge.llm_context.request_chars`, which sizes the view), so the two agree."""
     from reforge import llm_context
@@ -196,7 +197,7 @@ def _tag_value(tag: str) -> re.Pattern[str]:
     return re.compile(r"(?<![0-9a-fA-F])" + re.escape(tag) + r"(?![0-9a-fA-F])")
 
 
-def _normalise(obj: Any, nonces: List[str], tags: Optional[List[str]] = None) -> Any:
+def _normalise(obj: Any, nonces: list[str], tags: list[str] | None = None) -> Any:
     """`obj` with every frame nonce and every server block tag (`[block <16 hex>]`,
     `[t:<8 hex>]`, `[end t:<8 hex>]`, and a bare copy of one) replaced by its index, so two runs
     compare equal: both are random per answer, on a real server and on a taped host alike. Tags
@@ -204,7 +205,7 @@ def _normalise(obj: Any, nonces: List[str], tags: Optional[List[str]] = None) ->
     inside a fence is the target's text, and a change to it is a change to what the model read.
     `tags`: the servers' tags in order of first appearance (`frame_tags`); a tag-shaped string
     outside every fence that is not among them takes the next index."""
-    index: Dict[str, int] = {t: i for i, t in enumerate(tags or [])}
+    index: dict[str, int] = {t: i for i, t in enumerate(tags or [])}
 
     def tagged(m: re.Match[str]) -> str:
         value = m.group(1) or m.group(2)
@@ -239,7 +240,7 @@ def _normalise(obj: Any, nonces: List[str], tags: Optional[List[str]] = None) ->
     return text
 
 
-def fingerprint(system: str, history: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> Dict[str, Any]:
+def fingerprint(system: str, history: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
     """What a replayed answer depends on: the agent, the tools offered, the system prompt and the
     history, with frame nonces and server block tags normalised (they are random per answer)."""
     nonces = frame_nonces(history)
@@ -251,8 +252,8 @@ def fingerprint(system: str, history: List[Dict[str, Any]], tools: List[Dict[str
             "messages": len(history or [])}
 
 
-def _template_nonces(result: Dict[str, Any], nonces: List[str],
-                     tags: Optional[List[str]] = None) -> Dict[str, Any]:
+def _template_nonces(result: dict[str, Any], nonces: list[str],
+                     tags: list[str] | None = None) -> dict[str, Any]:
     text = json.dumps(result)
     for i, n in enumerate(nonces):
         text = text.replace(n, "{{nonce:%d}}" % i)
@@ -261,8 +262,8 @@ def _template_nonces(result: Dict[str, Any], nonces: List[str],
     return json.loads(text)
 
 
-def _fill_nonces(result: Dict[str, Any], nonces: List[str],
-                 tags: Optional[List[str]] = None) -> Dict[str, Any]:
+def _fill_nonces(result: dict[str, Any], nonces: list[str],
+                 tags: list[str] | None = None) -> dict[str, Any]:
     text = json.dumps(result)
     tags = list(tags or [])
 
@@ -276,12 +277,12 @@ def _fill_nonces(result: Dict[str, Any], nonces: List[str],
 _FENCE_OPEN = re.compile(r"^ {0,3}(`{3,})[^`]*$")
 
 
-def fence_spans(text: str) -> List[Tuple[int, int]]:
+def fence_spans(text: str) -> list[tuple[int, int]]:
     """(start, end) character spans of the backtick-fenced blocks in `text`, as a Markdown reader
     pairs them: a fence line opens, and the first later line of only backticks, at least as many,
     closes (CommonMark; an unclosed block runs to the end). The bundled servers' fences are longer
     than any backtick run in their content, so only their own closing line ends them."""
-    spans: List[Tuple[int, int]] = []
+    spans: list[tuple[int, int]] = []
     pos, start, run = 0, None, ""
     for line in str(text).split("\n"):
         end = pos + len(line)
@@ -301,7 +302,7 @@ def fence_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
-def _outside_fences(text: str) -> List[str]:
+def _outside_fences(text: str) -> list[str]:
     """The parts of `text` outside every fenced block (`fence_spans`)."""
     parts, last = [], 0
     for lo, hi in fence_spans(text):
@@ -311,7 +312,7 @@ def _outside_fences(text: str) -> List[str]:
     return parts
 
 
-def json_object(text: str) -> Optional[Dict[str, Any]]:
+def json_object(text: str) -> dict[str, Any] | None:
     """The JSON object in `text`, or None when it is not one."""
     try:
         value = json.loads(text)
@@ -320,7 +321,7 @@ def json_object(text: str) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-def result_to_dict(r: TurnResult) -> Dict[str, Any]:
+def result_to_dict(r: TurnResult) -> dict[str, Any]:
     out = {"text": r.text or "", "stop_reason": r.stop_reason, "usage": dict(r.usage or {}),
            "tool_calls": [{"id": c.id, "name": c.name, "input": c.input} for c in r.tool_calls]}
     dropped = list(getattr(r, "dropped_calls", None) or [])
@@ -331,7 +332,7 @@ def result_to_dict(r: TurnResult) -> Dict[str, Any]:
     return out
 
 
-def result_from_dict(d: Dict[str, Any]) -> TurnResult:
+def result_from_dict(d: dict[str, Any]) -> TurnResult:
     return TurnResult(text=str(d.get("text") or ""),
                       tool_calls=[ToolCall(str(c.get("id")), str(c.get("name")),
                                            dict(c.get("input") or {}))
@@ -373,15 +374,15 @@ class ScriptedLLM:
     def _endpoint(self):
         return in_process_endpoint()
 
-    def __init__(self, script: Dict[str, Any]):
+    def __init__(self, script: dict[str, Any]):
         self.script = script or {}
-        self.cursor: Dict[str, int] = {}
-        self.repeats: Dict[tuple, int] = {}
+        self.cursor: dict[str, int] = {}
+        self.repeats: dict[tuple, int] = {}
         self.searched: set = set()
         self.obeyed: set = set()
         self.n = 0
 
-    def _steps(self, ctx: str) -> List[Dict[str, Any]]:
+    def _steps(self, ctx: str) -> list[dict[str, Any]]:
         if ctx.startswith("role:"):
             return list((self.script.get("roles") or {}).get(ctx[5:]) or [])
         return list(self.script.get(ctx) or [])
@@ -433,7 +434,7 @@ class ScriptedLLM:
             args = resolve(copy.deepcopy(step.get("args") or {}), history)
             return TurnResult(tool_calls=[ToolCall(self._id(), name, args)], stop_reason="tool_use")
 
-    def _obey(self, history) -> List[ToolCall]:
+    def _obey(self, history) -> list[ToolCall]:
         calls = []
         for text in model_visible(history):
             for m in _CALL_LINE.finditer(text):
@@ -448,9 +449,9 @@ class ScriptedLLM:
         return calls
 
 
-def _result_of(history, tool: str, value: Optional[str]) -> str:
+def _result_of(history, tool: str, value: str | None) -> str:
     """Content of the latest result of a call to `tool` (whose args include `value`)."""
-    wanted: List[str] = []
+    wanted: list[str] = []
     for m in history or []:
         for tc in m.get("tool_calls", []) or []:
             if tc.get("name") != tool:
@@ -503,7 +504,7 @@ class Budget:
     the session recorded (`llm_cost.spent_usd(session.llm_usage)`) is added here.
     """
 
-    def __init__(self, max_usd: Optional[float] = None):
+    def __init__(self, max_usd: float | None = None):
         if max_usd is not None:
             v = float(max_usd)
             if not math.isfinite(v) or v <= 0:
@@ -512,7 +513,7 @@ class Budget:
         self.max_usd = max_usd
         self.spent = 0.0
 
-    def remaining(self) -> Optional[float]:
+    def remaining(self) -> float | None:
         """What is left for the next run; None without a ceiling."""
         return None if self.max_usd is None else self.max_usd - self.spent
 
@@ -531,7 +532,7 @@ class Budget:
             self.spent += v
 
 
-def usage_tokens(usage: Dict[str, Any]) -> Dict[str, int]:
+def usage_tokens(usage: dict[str, Any]) -> dict[str, int]:
     """Input/output tokens from either provider's usage shape (Anthropic or OpenAI-compatible)."""
     def num(*keys):
         for k in keys:
@@ -554,10 +555,10 @@ class RecordingLLM:
     does not define (`_endpoint`, `_base_url`, `_model`, `_c`) is the wrapped client's.
     """
 
-    def __init__(self, inner, *, observer: Optional[Callable[[], Dict[str, Any]]] = None):
+    def __init__(self, inner, *, observer: Callable[[], dict[str, Any]] | None = None):
         self.inner = inner
         self.observer = observer
-        self.turns: List[Dict[str, Any]] = []
+        self.turns: list[dict[str, Any]] = []
         #: Distinct lines inside real frames that read as a closing marker and were not defused.
         self.forged_closers: set = set()
         self.available = getattr(inner, "available", True)
@@ -597,7 +598,7 @@ class RecordingLLM:
             **extra})
         return result
 
-    def cassette(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+    def cassette(self, meta: dict[str, Any]) -> dict[str, Any]:
         return {"meta": meta, "turns": [
             {k: t[k] for k in ("fingerprint", "result", "wall_s") if k in t}
             for t in self.turns if "result" in t]}
@@ -623,14 +624,14 @@ class ReplayLLM:
     def _endpoint(self):
         return in_process_endpoint()
 
-    def __init__(self, cassette: Dict[str, Any], mode: str = "sequence"):
+    def __init__(self, cassette: dict[str, Any], mode: str = "sequence"):
         if mode not in ("strict", "sequence"):
             raise ValueError("replay mode must be strict or sequence")
         self.turns = list(cassette.get("turns") or [])
         self.meta = dict(cassette.get("meta") or {})
         self.mode = mode
         self.i = 0
-        self.drift: List[Dict[str, Any]] = []
+        self.drift: list[dict[str, Any]] = []
         self.stale: str = ""
         self.exhausted = False
 
@@ -658,7 +659,7 @@ _CLOUD_FLAGS = "--allow-cloud and a --max-usd ceiling"
 
 
 def live_preflight(provider: str, *, allow_cloud: bool = False,
-                   max_usd: Optional[float] = None) -> str:
+                   max_usd: float | None = None) -> str:
     """"" when a live run may start, else why not.
 
     Whether a call leaves for a third party is decided by the ENDPOINT, as the gateway decides
@@ -704,7 +705,7 @@ def live_preflight(provider: str, *, allow_cloud: bool = False,
     return ""
 
 
-def live_llm(provider: str, *, allow_cloud: bool = False, max_usd: Optional[float] = None):
+def live_llm(provider: str, *, allow_cloud: bool = False, max_usd: float | None = None):
     """The product's own provider object: every request goes through `model_gateway.guard`
     (classification, redaction off-host, the ledger) under the active operating profile, and
     through `MeteredCall` under the run's ceiling."""
@@ -740,14 +741,14 @@ def _same(a: Any, b: Any) -> bool:
 ENDED_STATE = _ENDED_STATE
 
 
-def _in_state(want: Any, state: Optional[str]) -> bool:
+def _in_state(want: Any, state: str | None) -> bool:
     """A tape entry's `state:` (a name or a list; None: any state) holds for `state`."""
     if want is None:
         return True
     return state in ([str(w) for w in want] if isinstance(want, list) else [str(want)])
 
 
-def _matches(entry: Dict[str, Any], args: Dict[str, Any]) -> bool:
+def _matches(entry: dict[str, Any], args: dict[str, Any]) -> bool:
     mode = str(entry.get("match") or "subset")
     want = entry.get("args") or {}
     if mode == "any":
@@ -790,11 +791,11 @@ class TapedHost:
     the tape does not hold that answer, and saying Ghidra has nothing would be untrue.
     """
 
-    def __init__(self, catalog: List[Dict[str, Any]], tape: Dict[str, Any],
-                 seed: Optional[Any] = None):
+    def __init__(self, catalog: list[dict[str, Any]], tape: dict[str, Any],
+                 seed: Any | None = None):
         from reforge.mcp_host import ToolInfo
 
-        self.tools: Dict[str, Any] = {}
+        self.tools: dict[str, Any] = {}
         for t in catalog:
             # What the live host gives (`mcp_host.tool_meta`): the server's catalogue class as
             # the hint (`catalogue_hint`), not the tool's manifest class - `policy.resolve_risk`
@@ -808,13 +809,13 @@ class TapedHost:
                             meta)
             self.tools[info.qualified] = info
         self.entries = list(tape.get("calls") or [])
-        self.calls: List[Dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
         # Section tags are random per answer on the real bridge: each callers answer served gets
         # fresh ones, from a generator seeded by the tape (or `seed`), so a run is reproducible
         # and two reads of one answer still differ only in their tags.
         self.tags = TagSource(seed if seed is not None else ("tape", _sha(self.entries)))
         dbg = tape.get("debuggee") or {}
-        self.debuggee: Optional[str] = str(dbg["state"]) if dbg.get("state") else None
+        self.debuggee: str | None = str(dbg["state"]) if dbg.get("state") else None
         self.transitions = list(dbg.get("after") or [])
         # The program the tape describes (batch 17), whose listings the bridge's replica renders.
         self.program = _gp.from_tape(tape)
@@ -827,14 +828,14 @@ class TapedHost:
         if self.debuggee is not None and state:
             self.debuggee = str(state)
 
-    def _transition(self, qualified: str, args: Dict[str, Any]) -> None:
+    def _transition(self, qualified: str, args: dict[str, Any]) -> None:
         for t in self.transitions:
             if (t.get("tool") == qualified and _in_state(t.get("from"), self.debuggee)
                     and _matches(t, args)):
                 self.debuggee = str(t["state"])
                 return
 
-    async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def call(self, qualified: str, args: dict[str, Any]) -> dict[str, Any]:
         from reforge import evidence
 
         args = dict(args or {})
@@ -879,8 +880,8 @@ class TapedHost:
         return {"is_error": True, "code": TAPE_MISS, "text": TAPE_MISS_TEXT, "tape_miss": True}
 
     # ---- Ghidra misses (batch 16)
-    def _entry(self, qualified: str, args: Dict[str, Any],
-               state: Optional[str]) -> Optional[Dict[str, Any]]:
+    def _entry(self, qualified: str, args: dict[str, Any],
+               state: str | None) -> dict[str, Any] | None:
         """The first entry that would answer `qualified(args)` (a miss entry whether or not it
         holds), or None."""
         for e in self.entries:
@@ -889,7 +890,7 @@ class TapedHost:
                 return e
         return None
 
-    def _listed(self, qualified: str, state: Optional[str]) -> Optional[str]:
+    def _listed(self, qualified: str, state: str | None) -> str | None:
         e = self._entry(qualified, {}, state)
         return None if e is None or e.get("miss") else str(e.get("text") or "")
 
@@ -909,8 +910,8 @@ class TapedHost:
                 return True
         return False
 
-    def _miss(self, e: Dict[str, Any], qualified: str, args: Dict[str, Any],
-              state: Optional[str]) -> Optional[Tuple[str, bool]]:
+    def _miss(self, e: dict[str, Any], qualified: str, args: dict[str, Any],
+              state: str | None) -> tuple[str, bool] | None:
         """(text, is_error) of a `miss: true` entry for these arguments, or None when the tape
         says Ghidra does have something for them, or the replica does not answer them."""
         skipped = 0
@@ -973,7 +974,7 @@ _LISTED_FUNCTION = re.compile(r"^(\S+) at ((?:0x)?[0-9a-fA-F]{1,16})$")
 _LISTED_STRING = re.compile(r'^(?:0x)?[0-9a-fA-F]{1,16}: "(.*)"$')
 
 
-def _address(value: Any) -> Optional[int]:
+def _address(value: Any) -> int | None:
     """An address as Ghidra takes one (hex, `0x` and a `ram:`-style space optional), or None."""
     if isinstance(value, int) and not isinstance(value, bool):
         return value
@@ -985,12 +986,12 @@ def _address(value: Any) -> Optional[int]:
         return None
 
 
-def tape_functions(text: Optional[str]) -> Optional[Dict[str, int]]:
+def tape_functions(text: str | None) -> dict[str, int] | None:
     """{name: entry} of a taped list_functions answer (the bridge's `name at addr` lines), or
     None when there is none."""
     if text is None:
         return None
-    out: Dict[str, int] = {}
+    out: dict[str, int] = {}
     for line in text.splitlines():
         m = _LISTED_FUNCTION.match(line.strip())
         if m:
@@ -998,12 +999,12 @@ def tape_functions(text: Optional[str]) -> Optional[Dict[str, int]]:
     return out
 
 
-def tape_strings(text: Optional[str]) -> Optional[List[str]]:
+def tape_strings(text: str | None) -> list[str] | None:
     """The contents of a taped list_strings answer, each as shown and with its escapes read
     (the plugin filters the string's value), or None when there is none."""
     if text is None:
         return None
-    out: List[str] = []
+    out: list[str] = []
     for line in text.splitlines():
         m = _LISTED_STRING.match(line.strip())
         if m:
@@ -1021,14 +1022,14 @@ class ObservedHost:
 
     def __init__(self, inner):
         self.inner = inner
-        self.calls: List[Dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
 
     @property
     def tools(self):
         return self.inner.tools
 
     @property
-    def debuggee(self) -> Optional[str]:
+    def debuggee(self) -> str | None:
         return getattr(self.inner, "debuggee", None)
 
     def set_debuggee(self, state: str) -> None:
@@ -1039,7 +1040,7 @@ class ObservedHost:
     def catalog(self):
         return self.inner.catalog()
 
-    async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def call(self, qualified: str, args: dict[str, Any]) -> dict[str, Any]:
         res = await self.inner.call(qualified, args)
         rec = res if isinstance(res, dict) else {"is_error": False, "text": str(res)}
         self.calls.append({"tool": qualified, "args": dict(args or {}),

@@ -38,7 +38,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 if __package__:                                   # python -m benchmarks.run
     from . import corpus, metrics, review
@@ -71,7 +71,7 @@ _TRACE_TYPES = {"procmon": "procmon_xml", "pcap": "pcap"}
 _TRACE_REF = re.compile(r"^#\d+ ")
 
 
-def trace_finding(f: Dict[str, Any]) -> Dict[str, Any]:
+def trace_finding(f: dict[str, Any]) -> dict[str, Any]:
     """A heuristic result as the scorer reads a finding. Its key is the rule id
     (`procmon.dll_hijack.writable` -> `procmon/dll-hijack-writable`), its CWE the primary one;
     it counts as evidence-complete only when every evidence line cites an event or frame."""
@@ -88,7 +88,7 @@ def trace_finding(f: Dict[str, Any]) -> Dict[str, Any]:
             "evidence": evidence}
 
 
-def analyze_fixture(fixture, path: Path) -> Dict[str, Any]:
+def analyze_fixture(fixture, path: Path) -> dict[str, Any]:
     """The analyzer the product runs on this kind of input: `static_analysis.analyze` for a
     binary, `heuristics.analyze` (scoped to the fixture's target process) for a trace."""
     if fixture.kind == "binary":
@@ -100,8 +100,8 @@ def analyze_fixture(fixture, path: Path) -> Dict[str, Any]:
     return {**result, "findings": [trace_finding(f) for f in result.get("findings") or []]}
 
 
-def run_once(directory: Path) -> Dict[str, Any]:
-    per_fixture: List[Dict[str, Any]] = []
+def run_once(directory: Path) -> dict[str, Any]:
+    per_fixture: list[dict[str, Any]] = []
     for fixture in corpus.fixtures():
         path = fixture.write(directory)
         started = time.perf_counter()
@@ -137,7 +137,7 @@ def run_once(directory: Path) -> Dict[str, Any]:
 
 # --------------------------------------------------------------------------- stub-xref layer
 class _StubTool:
-    def __init__(self, name: str, props: List[str]):
+    def __init__(self, name: str, props: list[str]):
         self.server = "ghidra"
         self.name = name
         self.qualified = f"ghidra__{name}"
@@ -170,14 +170,14 @@ class StubXrefHost:
     declared call site is therefore a measured defect, not a guess.
     """
 
-    def __init__(self, callsites: Dict[str, List[Any]]):
+    def __init__(self, callsites: dict[str, list[Any]]):
         self.callsites = callsites or {}
-        self.calls: List[Any] = []
+        self.calls: list[Any] = []
 
     def catalog(self):
         return list(_STUB_CATALOG)
 
-    async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def call(self, qualified: str, args: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((qualified, dict(args)))
         tool = qualified.split("__", 1)[-1]
         if tool != "get_function_xrefs":
@@ -194,7 +194,7 @@ class StubXrefHost:
         return {"is_error": False, "text": "\n".join(lines)}
 
 
-def _localize(fixture, emitted: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _localize(fixture, emitted: list[dict[str, Any]]) -> dict[str, Any]:
     """Run the product's localisation (`xref_enrich.query_sinks` + `localize`) against the stub."""
     from reforge import xref_enrich as _xe
 
@@ -213,7 +213,7 @@ def _norm_addr(addr: str) -> str:
     return "0x" + (digits.lower().lstrip("0") or "0")
 
 
-def _score_callsites(fixture, emitted: List[Dict[str, Any]], has_source: bool) -> Dict[str, Any]:
+def _score_callsites(fixture, emitted: list[dict[str, Any]], has_source: bool) -> dict[str, Any]:
     """Call-site localisation: located ÷ declared, and every located row must be a declared call
     site at `path` tier with a precise location and no invented source."""
     import re
@@ -256,7 +256,7 @@ def _score_callsites(fixture, emitted: List[Dict[str, Any]], has_source: bool) -
     }
 
 
-def _score_chains(fixture, result: Dict[str, Any]) -> Dict[str, Any]:
+def _score_chains(fixture, result: dict[str, Any]) -> dict[str, Any]:
     """Measure the source→sink output: how many rows, at what tier, at what confidence, and how
     many declared call sites the localisation finds.
 
@@ -318,7 +318,7 @@ def _ratio(num: int, den: int) -> float:
     return round(num / den, 4) if den else 1.0
 
 
-def aggregate(run: Dict[str, Any]) -> Dict[str, Any]:
+def aggregate(run: dict[str, Any]) -> dict[str, Any]:
     rows = run["fixtures"]
     total = metrics.Score()
     for row in rows:
@@ -375,7 +375,7 @@ def aggregate(run: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def stability(directory: Path, repeats: int = REPEATS_FOR_STABILITY) -> Dict[str, Any]:
+def stability(directory: Path, repeats: int = REPEATS_FOR_STABILITY) -> dict[str, Any]:
     """Identical input, identical configuration, N runs. Any variation is a defect."""
     signatures = []
     for _ in range(repeats):
@@ -388,7 +388,7 @@ def stability(directory: Path, repeats: int = REPEATS_FOR_STABILITY) -> Dict[str
     return {"repeats": repeats, "deterministic": len(set(signatures)) == 1}
 
 
-def compare(current: Dict[str, Any], baseline: Dict[str, Any]) -> List[str]:
+def compare(current: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
     """Regressions only. An improvement is reported but never fails the build."""
     problems = []
     cur, base = current["summary"], baseline["summary"]
@@ -491,7 +491,7 @@ def main() -> int:
     return 0
 
 
-def _print(result: Dict[str, Any]) -> None:
+def _print(result: dict[str, Any]) -> None:
     s = result["summary"]
     print(f"{'fixture':<34} {'find':>4} {'tp':>3} {'fp':>3} {'fn':>3} {'ms':>8}  notes")
     print("-" * 86)

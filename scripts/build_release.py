@@ -20,8 +20,8 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable, List
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -58,7 +58,7 @@ REQUIRED_IN_WHEEL = (
 CATALOGUE = "reforge/mcp.servers.default.json"
 
 
-def _members(path: Path) -> List[str]:
+def _members(path: Path) -> list[str]:
     if path.suffixes[-2:] == [".tar", ".gz"] or path.suffix == ".gz":
         with tarfile.open(path) as tf:
             return tf.getnames()
@@ -66,11 +66,11 @@ def _members(path: Path) -> List[str]:
         return zf.namelist()
 
 
-def catalogue_scripts(catalogue: bytes) -> List[str]:
+def catalogue_scripts(catalogue: bytes) -> list[str]:
     """The relative `.py` script paths a catalogue's entries run (absolute ones are the
     operator's and are not shipped), in the wheel's `/` form."""
     servers = json.loads(catalogue.decode("utf-8")).get("mcpServers") or {}
-    scripts: List[str] = []
+    scripts: list[str] = []
     for spec in servers.values():
         for arg in (spec or {}).get("args") or []:
             a = str(arg).replace("\\", "/")
@@ -85,8 +85,8 @@ def _strip_root(name: str) -> str:
     return parts[1] if len(parts) == 2 and parts[0].startswith("retrace-") else name
 
 
-def inspect(path: Path) -> List[str]:
-    problems: List[str] = []
+def inspect(path: Path) -> list[str]:
+    problems: list[str] = []
     names = _members(path)
     for name in names:
         inner = _strip_root(name)
@@ -115,7 +115,7 @@ def inspect(path: Path) -> List[str]:
     return problems
 
 
-def build(out: Path) -> List[Path]:
+def build(out: Path) -> list[Path]:
     subprocess.run([sys.executable, "-m", "build", "--outdir", str(out)],
                    cwd=str(ROOT), check=True)
     return sorted(p for p in out.iterdir() if p.suffix in (".whl", ".gz"))
@@ -150,7 +150,7 @@ def main() -> int:
             stale.unlink()
         artifacts = build(out)
 
-    problems: List[str] = []
+    problems: list[str] = []
     for art in artifacts:
         found = inspect(art)
         status = "CONTAMINATED" if found else "clean"

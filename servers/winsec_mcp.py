@@ -15,15 +15,23 @@ import re
 import subprocess
 import sys
 import time
-from typing import Annotated, Any, Dict, List
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import AliasChoices, Field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _out  # noqa: E402
-from _contract import (ToolError, offload, is_network_path, refuse_network_path,  # noqa: E402
-                       NAME_CAP, closing_fence, one_line, target_block)
+from _contract import (  # noqa: E402
+    NAME_CAP,
+    ToolError,
+    closing_fence,
+    is_network_path,
+    offload,
+    one_line,
+    refuse_network_path,
+    target_block,
+)
 from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
 from _toolpath import powershell as _powershell_exe  # noqa: E402
 from _toolpath import system32 as _system32  # noqa: E402
@@ -111,7 +119,7 @@ def _section(part) -> str:
         return f"(not available: {e})"
 
 
-def _run(cmd: List[str], timeout: int = 60) -> Dict[str, Any]:
+def _run(cmd: list[str], timeout: int = 60) -> dict[str, Any]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                            errors="replace")
@@ -124,7 +132,7 @@ def _run(cmd: List[str], timeout: int = 60) -> Dict[str, Any]:
         return {"ok": False, "err": str(e)}
 
 
-def _run_system(name: str, args: List[str], timeout: int = 60) -> Dict[str, Any]:
+def _run_system(name: str, args: list[str], timeout: int = 60) -> dict[str, Any]:
     """Run the Windows system tool `name` (icacls, sc) from the host's absolute
     `%SystemRoot%\\System32` (`_toolpath.system32`), never by bare name: CreateProcess would
     look in the current folder first, where an analysed `icacls.exe` may sit. Off Windows
@@ -148,7 +156,7 @@ def _need_system_tools(*names: str) -> None:
             raise ToolError(f"{why} Nothing was audited.")
 
 
-def _powershell(script: str, timeout: int = 90) -> Dict[str, Any]:
+def _powershell(script: str, timeout: int = 90) -> dict[str, Any]:
     # Windows PowerShell at its fixed place under the host's SystemRoot, else pwsh judged by
     # `_toolpath` (never a plain PATH search: on Windows it tries the current folder first).
     exe = _powershell_exe()
@@ -176,7 +184,7 @@ def _ps_quote(value: str) -> str:
     return "'" + text + "'"
 
 
-def _parse_icacls(output: str, target: str = "") -> List[Dict[str, str]]:
+def _parse_icacls(output: str, target: str = "") -> list[dict[str, str]]:
     """icacls prints `PATH PRINCIPAL:(FLAGS)(RIGHTS)` on the first line, then indented
     continuation lines holding only `PRINCIPAL:(RIGHTS)`.
 
@@ -216,11 +224,11 @@ def _is_untrusted(principal: str) -> bool:
                for u in UNTRUSTED)
 
 
-def _has_write(rights: str) -> List[str]:
+def _has_write(rights: str) -> list[str]:
     return [r for r in DANGEROUS_RIGHTS if r in rights.upper()]
 
 
-def _audit_acl(target: str, timeout: int = 60) -> Dict[str, Any]:
+def _audit_acl(target: str, timeout: int = 60) -> dict[str, Any]:
     r = _run_system("icacls", [target], timeout=max(1, int(timeout)))
     if not r.get("ok"):
         return {"error": r.get("err")}
@@ -298,7 +306,7 @@ def _install_dir_audit(directory: str, max_items: int = 400) -> str:
         raise ToolError(f"directory not found: {directory}. Pass the absolute path of the "
                         "installation directory.")
 
-    weak: List[Dict[str, Any]] = []
+    weak: list[dict[str, Any]] = []
     checked = 0
     deadline = time.monotonic() + INSTALL_DIR_BUDGET
     out_of_time = False
@@ -501,7 +509,7 @@ def dll_hijack_candidates(path: str) -> str:
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
 
-    imports: List[Dict[str, Any]] = _winsurface.dll_imports(pe)
+    imports: list[dict[str, Any]] = _winsurface.dll_imports(pe)
 
     app_dir = os.path.dirname(os.path.abspath(path))
     sys32 = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32"

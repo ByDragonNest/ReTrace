@@ -39,7 +39,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 log = logging.getLogger("reforge.llm_context")
 
@@ -137,8 +137,8 @@ def _int(value: Any) -> int:
         return 0
 
 
-def budget_for(provider: Optional[str], llm: Any = None, cfg: Any = None,
-               session: Any = None) -> Optional[Budget]:
+def budget_for(provider: str | None, llm: Any = None, cfg: Any = None,
+               session: Any = None) -> Budget | None:
     """The budget of the model this agent calls, or None when nothing is known (no shaping).
 
     Local: the context the server serves when it has said (`LocalLLM.served_context`, W2-15),
@@ -200,7 +200,7 @@ def _served(llm: Any) -> int:
         return 0
 
 
-def _calib_key(provider: Optional[str], cfg: Any) -> str:
+def _calib_key(provider: str | None, cfg: Any) -> str:
     provider = provider or getattr(cfg, "LLM_PROVIDER", "")
     attr = {"local": "LOCAL_MODEL", "openrouter": "OPENROUTER_MODEL"}.get(provider,
                                                                         "ANTHROPIC_MODEL")
@@ -208,8 +208,8 @@ def _calib_key(provider: Optional[str], cfg: Any) -> str:
     return f"{provider}:{model}"
 
 
-def calibrate(session: Any, provider: Optional[str], sent_chars: int,
-              usage: Optional[Dict[str, Any]], cfg: Any = None) -> Optional[float]:
+def calibrate(session: Any, provider: str | None, sent_chars: int,
+              usage: dict[str, Any] | None, cfg: Any = None) -> float | None:
     """Record the characters-per-token rate a provider's own count shows for a request.
 
     `usage` is what the provider reported (Anthropic `input_tokens`; a local server's
@@ -236,7 +236,7 @@ def calibrate(session: Any, provider: Optional[str], sent_chars: int,
     return rate
 
 
-def result_cap(session: Any = None) -> Optional[int]:
+def result_cap(session: Any = None) -> int | None:
     """The cap on one framed tool result: the running step's budget, else the configured one."""
     from . import config
     budget = session._ctx_budget if session is not None else None
@@ -260,7 +260,7 @@ def _tok(ch: str) -> bool:
     return bool(_TOKEN_CHAR.match(ch))
 
 
-def safe_bounds(text: str, start: int, end: int, window: int = TOKEN_WINDOW) -> Tuple[int, int]:
+def safe_bounds(text: str, start: int, end: int, window: int = TOKEN_WINDOW) -> tuple[int, int]:
     """`text[start:end]`'s bounds moved so neither falls inside a run of token characters.
 
     A bound inside a run moves outwards to the run's edge when that is within `window`; a run
@@ -302,7 +302,7 @@ def clip(text: str, limit: int) -> str:
 
 
 # --------------------------------------------------------------------------- sizes
-def _message_chars(m: Dict[str, Any]) -> int:
+def _message_chars(m: dict[str, Any]) -> int:
     n = 0
     if isinstance(m.get("content"), str):
         n += len(m["content"])
@@ -314,7 +314,7 @@ def _message_chars(m: Dict[str, Any]) -> int:
     return n
 
 
-def _target_chars(m: Dict[str, Any]) -> int:
+def _target_chars(m: dict[str, Any]) -> int:
     """Characters of target-derived content in one message, counted as the egress gate counts
     them (`model_gateway.classify_parts`): every tool result whole, and the untrusted-data frames
     in what the analyst and the model wrote."""
@@ -325,7 +325,7 @@ def _target_chars(m: Dict[str, Any]) -> int:
     return n + framed_chars(str(m.get("text") or ""))
 
 
-def request_chars(system: str, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> int:
+def request_chars(system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
     """Characters of one request: system prompt, history and tool definitions."""
     return (len(system or "") + sum(_message_chars(m) for m in messages or [])
             + len(json.dumps(tools or [], default=str)))
@@ -337,7 +337,7 @@ def tokens(chars: int) -> int:
 
 
 # --------------------------------------------------------------------------- frames
-def _frames(content: str) -> List[Tuple[int, int, int, int, str]]:
+def _frames(content: str) -> list[tuple[int, int, int, int, str]]:
     """ReTrace's frames in `content`: (open start, open end, close start, close end, nonce)."""
     out = []
     pos = 0
@@ -352,7 +352,7 @@ def _frames(content: str) -> List[Tuple[int, int, int, int, str]]:
         pos = close.end()
 
 
-def evidence_ids_in(content: str) -> List[str]:
+def evidence_ids_in(content: str) -> list[str]:
     """Evidence ids on the opening markers of the frames in `content` (never from the data)."""
     ids = []
     for o_start, o_end, _c_start, _c_end, _nonce in _frames(content):
@@ -373,7 +373,7 @@ def _first_line(payload: str) -> str:
     return ""
 
 
-def stub(content: str, *, lead: bool = False) -> Tuple[str, List[str]]:
+def stub(content: str, *, lead: bool = False) -> tuple[str, list[str]]:
     """`content` shortened for an older step: (text, evidence ids it carries).
 
     A frame keeps its own markers; its data becomes the first line (with an evidence id) or the
@@ -384,14 +384,14 @@ def stub(content: str, *, lead: bool = False) -> Tuple[str, List[str]]:
     """
     content = str(content or "")
     frames = _frames(content)
-    ids: List[str] = []
+    ids: list[str] = []
     again = " project_status lists the current state." if lead else ""
     if not frames:
         if "[UNTRUSTED DATA" in content or len(content) <= HEAD_CHARS * 2:
             return content, ids          # an unparsed frame is never cut through
         return (f"{clip(content, HEAD_CHARS)}\n{STUB_NOTE}{len(content):,} characters.{again}]",
                 ids)
-    parts: List[str] = []
+    parts: list[str] = []
     pos = 0
     for o_start, o_end, c_start, c_end, _nonce in frames:
         parts.append(content[pos:o_start])
@@ -422,14 +422,14 @@ def stub(content: str, *, lead: bool = False) -> Tuple[str, List[str]]:
 @dataclass
 class View:
     """What one step sends: the messages, and what shaping did to them."""
-    messages: List[Dict[str, Any]]
-    budget: Optional[Budget]
+    messages: list[dict[str, Any]]
+    budget: Budget | None
     full_tokens: int = 0            # system + whole history + tools, at the budget's rate
     tokens: int = 0                 # system + view + tools, at the budget's rate
     shaped: bool = False
     stubbed: int = 0
     dropped_steps: int = 0
-    dropped_ids: List[str] = field(default_factory=list)
+    dropped_ids: list[str] = field(default_factory=list)
     orphans: int = 0                # results dropped for having no call before them
     #: Some tool output the model was not shown in full (a stub, a left-out step or a result
     #: ReTrace cut, by the result's own `cut` flag): `read_evidence` is offered.
@@ -441,13 +441,13 @@ def _is_lead(session: Any) -> bool:
                                                                        None)
 
 
-def paired(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+def paired(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     """`messages` with every tool result bound to a call just before it: a tool message that does
     not follow a model turn with calls is dropped (a thread saved by an older version could start
     with one; the API refuses it), and a call left without results loses its calls. Returns the
     same list when nothing needed fixing."""
     bad = 0
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for k, m in enumerate(messages):
         role = m.get("role")
         if role == "tool":
@@ -467,14 +467,14 @@ def _floor_key(session: Any) -> str:
     return str((getattr(session, "active_role", None) or {}).get("name") or "")
 
 
-def _floor_hint(session: Any, messages: List[Dict[str, Any]], budget: Budget) -> int:
+def _floor_hint(session: Any, messages: list[dict[str, Any]], budget: Budget) -> int:
     entry = (session._view_floor or {}).get(_floor_key(session))
     if not entry or entry[0] != id(messages) or entry[2] != budget.context:
         return 0                          # another thread, or the budget changed: start over
     return max(0, min(int(entry[1]), len(messages)))
 
 
-def _set_floor(session: Any, messages: List[Dict[str, Any]], floor: int, budget: Budget) -> None:
+def _set_floor(session: Any, messages: list[dict[str, Any]], floor: int, budget: Budget) -> None:
     session._view_floor[_floor_key(session)] = (id(messages), floor, budget.context)
 
 
@@ -483,8 +483,8 @@ def reset_floor(session: Any, key: str = "") -> None:
     session._view_floor.pop(key, None)
 
 
-def shape(session: Any, messages: List[Dict[str, Any]], *, system: str,
-          tools: List[Dict[str, Any]], budget: Optional[Budget], step: int = 0,
+def shape(session: Any, messages: list[dict[str, Any]], *, system: str,
+          tools: list[dict[str, Any]], budget: Budget | None, step: int = 0,
           max_steps: int = 0) -> View:
     """The view of `messages` this step sends (module docstring). Never mutates `messages`."""
     messages, orphans = paired(messages)
@@ -579,7 +579,7 @@ def shape(session: Any, messages: List[Dict[str, Any]], *, system: str,
     dropped = [m for m in out[:floor] if m.get("role") != "user"]
     if dropped:
         known = {str(e.get("id")) for e in session.evidence or []}
-        ids: List[str] = []
+        ids: list[str] = []
         for m in messages[:floor]:
             for r in m.get("results", []) or []:
                 ids.extend(e for e in evidence_ids_in(str(r.get("content") or ""))
@@ -607,11 +607,11 @@ WM_HEAD = ("[ReTrace working memory, rebuilt every step from the project because
            "the start of this conversation.]")
 
 
-def trace_ids(session: Any) -> List[str]:
+def trace_ids(session: Any) -> list[str]:
     """Procmon trace ids loaded in this project, read from the load results' evidence, that the
     running agent may see (a role outside the Procmon scope gets none: `team.evidence_allowed`)."""
     from . import team
-    out: List[str] = []
+    out: list[str] = []
     for e in session.evidence or []:
         if not str(e.get("tool_name") or "").endswith("procmon_load_xml"):
             continue
@@ -623,7 +623,7 @@ def trace_ids(session: Any) -> List[str]:
     return out
 
 
-def located_callsites(session: Any) -> Tuple[List[Tuple[str, str, str, List[str]]], int]:
+def located_callsites(session: Any) -> tuple[list[tuple[str, str, str, list[str]]], int]:
     """Call sites the xref job located (`xref_enrich`, the graph's `FUNCTION_CALLS_IMPORT` edges
     carrying call sites) that no recorded dataflow chain names yet: ([(sink, function, call site,
     evidence ids)], how many more). At most WM_CALLSITES rows, in the order the job wrote them
@@ -651,8 +651,8 @@ def located_callsites(session: Any) -> Tuple[List[Tuple[str, str, str, List[str]
             return [], 0
         traced = {_address_value(c.get("callsite")) for c in g.chains()} - {None}
         records = {str(e.get("id")): e for e in session.evidence or []}
-        labels: Dict[str, str] = {}
-        rows: List[Tuple[str, str, str, List[str]]] = []
+        labels: dict[str, str] = {}
+        rows: list[tuple[str, str, str, list[str]]] = []
         more = 0
         for e in edges:
             attrs = e["attrs"]
@@ -677,7 +677,7 @@ def located_callsites(session: Any) -> Tuple[List[Tuple[str, str, str, List[str]
         return [], 0
 
 
-def _address_value(value: Any) -> Optional[int]:
+def _address_value(value: Any) -> int | None:
     """An address as a number (`0x00401234`, `0X401234` and `401234h`-free hex alike), or None:
     a chain recorded with `0x00401234` traces the call site the xref job wrote as `0x401234`."""
     text = str(value or "").strip().lower()
@@ -696,7 +696,7 @@ CALLSITE_HINT_HEAD = ("Call sites located by the xref job are listed in the bloc
                       "vulnerability until that path is shown.")
 
 
-def callsite_hint_lines(session: Any) -> List[str]:
+def callsite_hint_lines(session: Any) -> list[str]:
     """The located call sites as data lines (sink and function names are the target's: the
     caller frames them), [] when there are none."""
     sites, more = located_callsites(session)
@@ -767,7 +767,7 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
     if leads and not _is_lead(session):
         lines.append(f"Leads awaiting review: {leads} (review_leads lists them).")
 
-    data: List[str] = []
+    data: list[str] = []
     prof = session.target_profile or {}
     if prof:
         mitig = [m for m in (prof.get("mitigations") or []) if isinstance(m, dict)]

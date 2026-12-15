@@ -30,10 +30,20 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import auth, browser_session, config, harness, model_gateway as mg  # noqa: E402
-from reforge.identity import (HARNESS, HARNESS_PERMISSIONS, LOCAL_OPERATOR,  # noqa: E402
-                              LOOPBACK_OPERATOR, ROLE_PERMISSIONS, SESSION_COOKIE_OPERATOR,
-                              SESSION_ONLY, SESSION_OPERATOR, Permission, Role)
+from reforge import auth, browser_session, config, harness  # noqa: E402
+from reforge import model_gateway as mg
+from reforge.identity import (  # noqa: E402
+    HARNESS,
+    HARNESS_PERMISSIONS,
+    LOCAL_OPERATOR,
+    LOOPBACK_OPERATOR,
+    ROLE_PERMISSIONS,
+    SESSION_COOKIE_OPERATOR,
+    SESSION_ONLY,
+    SESSION_OPERATOR,
+    Permission,
+    Role,
+)
 
 SECRET = "sk-a" "nt-api03-HARNESSGATE0123456789abcdef"
 LOOPBACK_CLIENT = ("127.0.0.1", 50123)
@@ -480,8 +490,9 @@ def test_the_sign_in_link_is_printed_not_logged_and_names_the_served_address(
 
 
 def test_the_access_log_masks_a_sign_in_code():
-    from reforge.server import _TokenQueryFilter
     import logging
+
+    from reforge.server import _TokenQueryFilter
 
     record = logging.LogRecord("uvicorn.access", 20, "", 0, '%s "GET /?login=123.abc.def HTTP"',
                                ("127.0.0.1",), None)

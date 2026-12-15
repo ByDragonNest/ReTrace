@@ -35,7 +35,7 @@ What a secret value is (W2-14), stated because it is a deliberate trade-off:
 """
 import hashlib
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # (label, STRONG-regex, WEAK-regex, cwe, severity, note)
 #   STRONG = an actual crypto API/constant reference (EVP_*, CALG_*, *_Init/_set_key): a real use
@@ -163,12 +163,12 @@ def _unquote(b: bytes) -> bytes:
     return b[1:-1] if len(b) >= 2 and b[:1] in (b'"', b"'") and b[-1:] == b[:1] else b
 
 
-def _mask(value: bytes, fp_key: Optional[bytes]) -> str:
+def _mask(value: bytes, fp_key: bytes | None) -> str:
     from .engine.secrets import mask_value
     return mask_value(value.decode("latin-1"), fp_key)
 
 
-def _redact(m: "re.Match[bytes]", label: str, fp_key: Optional[bytes] = None) -> str:
+def _redact(m: "re.Match[bytes]", label: str, fp_key: bytes | None = None) -> str:
     """A secret match with no character of its value: the key and separator (or the provider's
     format prefix) as written, the value as its length and keyed fingerprint (R1-42)."""
     whole = m.group(0)
@@ -194,7 +194,7 @@ def _key_name(key: bytes) -> str:
     return " ".join(_text(key).replace("_", " ").lower().split())
 
 
-def _pair_context(segment: bytes, fp_key: Optional[bytes]) -> str:
+def _pair_context(segment: bytes, fp_key: bytes | None) -> str:
     """One `key=value` part of a connection string: the value kept only when the key is on the
     allow-list and the value is one plain token - no second pair (`Uid=app Password=x`), no
     quote (a nested `Extended Properties="..."`), no whitespace (`Uid=sa S3cr3t`), no `/` or
@@ -219,7 +219,7 @@ def _pair_context(segment: bytes, fp_key: Optional[bytes]) -> str:
     return _text(segment)
 
 
-def _connection_context(m: "re.Match[bytes]", fp_key: Optional[bytes]) -> str:
+def _connection_context(m: "re.Match[bytes]", fp_key: bytes | None) -> str:
     """A connection string with no secret in it (security M2): its `Pwd=` credential masked,
     every other pair value masked unless its key is on `_NON_SECRET_KEYS` (`_pair_context`),
     then the ingest redaction over the whole as a backstop."""
@@ -266,7 +266,7 @@ def _is_ctrl(b: int) -> bool:
     return b < 0x20 or b == 0x7F
 
 
-def _context(data: bytes, offset: int, span: int = 40, fp_key: Optional[bytes] = None) -> str:
+def _context(data: bytes, offset: int, span: int = 40, fp_key: bytes | None = None) -> str:
     """A short printable window around a weak-crypto match so the analyst can locate/verify it
     immediately. A secret match never gets a window (its context is `_redact`), and none shows
     through this one (R1-42, security L1):
@@ -327,16 +327,16 @@ class _Tally:
     `_MAX_PER_TYPE` entries per type, and at most `_MAX_PER_TYPE` per type plus `_MAX_TRACKED`
     digests in `seen`, whatever the number of matches."""
 
-    def __init__(self, data: bytes, fp_key: Optional[bytes] = None):
+    def __init__(self, data: bytes, fp_key: bytes | None = None):
         self.data = data
         self.fp_key = fp_key
-        self.entries: Dict[str, List[Dict[str, Any]]] = {label: [] for label, *_ in _SECRETS}
+        self.entries: dict[str, list[dict[str, Any]]] = {label: [] for label, *_ in _SECRETS}
         self.meta = {label: (cwe, sev) for label, _pat, cwe, sev in _SECRETS}
         self.seen = set()
         self.tracked = 0
-        self.truncated: Dict[str, int] = {}
+        self.truncated: dict[str, int] = {}
         self.at_least: set = set()
-        self.more_offsets: Dict[str, List[int]] = {}
+        self.more_offsets: dict[str, list[int]] = {}
 
     def add(self, label: str, m: "re.Match[bytes]") -> None:
         key = (label, hashlib.blake2b(m.group(0), digest_size=16).digest())
@@ -365,7 +365,7 @@ class _Tally:
             offsets.append(offset)
 
 
-def _scan_secrets(data: bytes, fp_key: Optional[bytes] = None) -> _Tally:
+def _scan_secrets(data: bytes, fp_key: bytes | None = None) -> _Tally:
     """Every secret rule over `data`, in one linear pass per rule and bounded memory.
 
     * The connection-string matches are walked alongside the `Plaintext password` matches (both
@@ -403,7 +403,7 @@ def _scan_secrets(data: bytes, fp_key: Optional[bytes] = None) -> _Tally:
     return tally
 
 
-def _truncation_note(tally: _Tally) -> Dict[str, Any]:
+def _truncation_note(tally: _Tally) -> dict[str, Any]:
     """One INFO note for every secret type past its cap: how many matches are not shown, and
     where the first ones are. A coverage note, not a weakness: no CWE."""
     parts = []
@@ -426,12 +426,12 @@ def _truncation_note(tally: _Tally) -> Dict[str, Any]:
     }
 
 
-def scan(data: bytes, imports: Optional[List[str]] = None,
-         fp_key: Optional[bytes] = None) -> Dict[str, Any]:
+def scan(data: bytes, imports: list[str] | None = None,
+         fp_key: bytes | None = None) -> dict[str, Any]:
     """Weak crypto, insecure RNG and hardcoded secrets in `data`. `fp_key` is the project's
     fingerprint key: with it a masked secret carries its keyed fingerprint, without it only its
     length."""
-    weak: List[Dict[str, Any]] = []
+    weak: list[dict[str, Any]] = []
     for label, strong_pat, weak_pat, cwe, sev, note in _WEAK:
         m = strong_pat.search(data)
         if m:
@@ -452,7 +452,7 @@ def scan(data: bytes, imports: Optional[List[str]] = None,
     secrets = [entry for label, *_ in _SECRETS for entry in tally.entries[label]]
     truncated = tally.truncated
 
-    findings: List[Dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
     # Weak crypto: ONLY a real crypto-API/constant reference is a lead worth recording. Bare-name
     # matches are context, not findings (see above) — this is the biggest single false-positive
     # source on large real-world binaries.
@@ -540,7 +540,7 @@ _STRONG_SECRETS = {"Private key", "AWS Access Key", "Google API key", "Slack tok
                    "GitHub token", "JWT"}
 
 
-def render(res: Dict[str, Any]) -> str:
+def render(res: dict[str, Any]) -> str:
     L = ["## Weak crypto & hardcoded secrets", ""]
     weak, rng, secrets = res["weak_crypto"], res["rng"], res["secrets"]
     if weak:

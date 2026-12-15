@@ -52,7 +52,7 @@ ranks, but does not count toward `min_score`, the brief preload's floor; nor doe
 import logging
 import re
 import unicodedata
-from typing import List, Optional, Sequence
+from collections.abc import Sequence
 
 from . import policy
 from .mcp_host import MCPHost
@@ -109,7 +109,7 @@ def _declared_read(server: str, tool: str) -> bool:
         mcp_manifest.normalise_class(declared.risk_class) in ("safe_read", "sensitive_read")
 
 
-def state_tool_in(qualified_names) -> Optional[str]:
+def state_tool_in(qualified_names) -> str | None:
     """The qualified name of the debugger state tool among `qualified_names`, or None: the x64dbg
     server's own, else a tool of that name whose server's manifest declares it as a read."""
     names = sorted(str(q) for q in (qualified_names or ()))
@@ -123,7 +123,7 @@ def state_tool_in(qualified_names) -> Optional[str]:
     return None
 
 
-def debugger_reading_tools(state_tool: Optional[str]) -> tuple:
+def debugger_reading_tools(state_tool: str | None) -> tuple:
     """The calls whose answer is a reading of the debuggee: the state tool and its server's
     exit-wait tool."""
     if not state_tool:
@@ -245,7 +245,7 @@ WRITE_QUERY = re.compile(
 _NAME_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 
 
-def ordered_name_segments(name: str) -> List[str]:
+def ordered_name_segments(name: str) -> list[str]:
     """`name_segments` in the name's order: `MiscParseExpression` -> [misc, parse, expression]."""
     return [m.lower() for part in re.split(r"[_.\-]+", str(name or ""))
             for m in _NAME_SEGMENT.findall(part)]
@@ -470,7 +470,7 @@ class ToolRegistry:
         segs = [str(s).lower() for s in segments]
         return any(w.names_one_of(str(x).lower(), segs) for x in words or ())
 
-    def name_parts(self, qualified: str) -> List[str]:
+    def name_parts(self, qualified: str) -> list[str]:
         """The tool name's segments in order (`ordered_name_segments`), [] for an unknown tool."""
         w = self._words.get(qualified)
         return list(w.ordered) if w else []
@@ -479,8 +479,8 @@ class ToolRegistry:
         """The class the gateway enforces for this tool, not the catalogue hint."""
         return str(self._decision(qualified).get("risk_class") or "")
 
-    def _offerable(self, qualified: str, risk_classes: Optional[Sequence[str]],
-                   decision: Optional[dict] = None) -> bool:
+    def _offerable(self, qualified: str, risk_classes: Sequence[str] | None,
+                   decision: dict | None = None) -> bool:
         decision = decision if decision is not None else self._decision(qualified)
         if not decision.get("allowed", True):
             return False                  # the gateway refuses it: listing it wastes a turn
@@ -495,23 +495,23 @@ class ToolRegistry:
                 "description": f"[{info.server}] {self._desc.get(qualified, '')}",
                 "input_schema": info.schema}
 
-    def all_qualified(self) -> List[str]:
+    def all_qualified(self) -> list[str]:
         """Every qualified tool name in the catalog (used to scope team-mode roles)."""
         return list(self._info)
 
-    def always_on(self) -> List[str]:
+    def always_on(self) -> list[str]:
         return [q for q, i in self._info.items() if ALWAYS_ON_RE.match(i.name)]
 
-    def state_tool(self) -> Optional[str]:
+    def state_tool(self) -> str | None:
         """The registered debugger state tool (`DEBUGGER_STATE_TOOL`), or None."""
         return state_tool_in(self._info)
 
     def search(self, query: str, limit: int = 8, *,
-               server: Optional[str] = None,
-               risk_classes: Optional[Sequence[str]] = None,
-               phase: Optional[str] = None,
+               server: str | None = None,
+               risk_classes: Sequence[str] | None = None,
+               phase: str | None = None,
                session=None,
-               min_score: int = 0) -> List[str]:
+               min_score: int = 0) -> list[str]:
         """Hybrid search: exact -> keyword (name x4, tags x2, desc x1; whole words, module
         docstring) -> phase boost and cost penalty. A tool none of the query's words matches is
         not returned, whatever its boost.
@@ -597,21 +597,21 @@ class ToolRegistry:
         scored.sort(key=lambda x: (-x[0], x[1], x[2]))
         return [q for *_, q in scored[:limit]]
 
-    def search_by_phase(self, phase: str, limit: int = 6) -> List[str]:
+    def search_by_phase(self, phase: str, limit: int = 6) -> list[str]:
         hints = _PHASE_HINTS.get(phase, [])
         return self.search(" ".join(hints), limit, phase=phase) if hints else []
 
-    def server_tools(self, server: str, limit: int = 20) -> List[str]:
+    def server_tools(self, server: str, limit: int = 20) -> list[str]:
         """`server`'s tools the gateway would let run, in the server's own order."""
         return [q for q, i in self._info.items()
                 if i.server == server and self._offerable(q, None)][:max(0, limit)]
 
-    def filter_by_risk(self, risk_classes: Sequence[str], limit: int = 20) -> List[str]:
+    def filter_by_risk(self, risk_classes: Sequence[str], limit: int = 20) -> list[str]:
         if not risk_classes:
             return []
         return [q for q in self._info if self._offerable(q, risk_classes)][:limit]
 
-    def describe(self, qualifieds: List[str]) -> str:
+    def describe(self, qualifieds: list[str]) -> str:
         out = []
         for q in qualifieds:
             i = self._info.get(q)
@@ -623,7 +623,7 @@ class ToolRegistry:
             out.append(f"- {q} [{self.risk_class(q)}/{i.cost}]{tags} — {line}")
         return "\n".join(out)
 
-    def metadata_summary(self) -> List[dict]:
+    def metadata_summary(self) -> list[dict]:
         return [{"qualified": q, "server": i.server, "name": i.name,
                  "risk_class": self.risk_class(q), "catalogue_hint": i.risk_class,
                  "cost": i.cost, "tags": i.tags,

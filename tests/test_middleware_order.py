@@ -78,6 +78,7 @@ def door(tmp_path, monkeypatch):
     """A client factory on the workstation profile with authentication required and loopback NOT
     trusted, so a request with no credential is refused 401."""
     from fastapi.testclient import TestClient
+
     from reforge import server
 
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)

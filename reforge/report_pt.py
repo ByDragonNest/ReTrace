@@ -35,7 +35,7 @@ import re as _re
 import threading
 import time
 from collections import Counter, OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from . import findings as fx
 from .report_export import disarm_emphasis, escape_cell, escape_inline_html, lead_escape
@@ -218,7 +218,7 @@ def _paired_backticks(line: str) -> str:
     return line
 
 
-def _inert_lines(lines: List[str]) -> List[str]:
+def _inert_lines(lines: list[str]) -> list[str]:
     """Lines of prose with emphasis disarmed over the whole text (CommonMark pairs markers
     across the lines of a paragraph) and every `](` split, so no bold, italic or link can form.
     Code spans are not exempt: what one reader takes for a code span another may not (CommonMark
@@ -244,7 +244,7 @@ def _trusted_line(text: Any) -> str:
         str(text if text is not None else "")))))
 
 
-def _is_analyst(f: Dict[str, Any]) -> bool:
+def _is_analyst(f: dict[str, Any]) -> bool:
     """Written by the analyst: trusted text (its Markdown is theirs, W1-10 review C5).
 
     Decided by who wrote the text, not by the current origin alone (R1-46): the finding is the
@@ -267,13 +267,13 @@ _DECISION_LABEL = {"accept": "accepted", "reject": "rejected as a false positive
                    "dismiss_dispute": "dismissed the AI model's dispute"}
 
 
-def _review(f: Dict[str, Any]) -> Dict[str, Any]:
+def _review(f: dict[str, Any]) -> dict[str, Any]:
     review = f.get("analyst_review")
     return review if isinstance(review, dict) and review.get("decision") in _DECISION_LABEL \
         else {}
 
 
-def _reviewer(review: Dict[str, Any]) -> str:
+def _reviewer(review: dict[str, Any]) -> str:
     """Who decided: "<name> (`<subject>`)", or the subject alone when no name was recorded
     (W3-2 mission 1). The name comes from a setting or an identity provider: one line, its
     label phrases quoted and `<`/`&` escaped (`_inert_line`); the subject is an identifier."""
@@ -284,7 +284,7 @@ def _reviewer(review: Dict[str, Any]) -> str:
     return name or subject or "an unidentified analyst"
 
 
-def _decision_label(review: Dict[str, Any]) -> str:
+def _decision_label(review: dict[str, Any]) -> str:
     """The decision in the report's words. "Accepted" says what was accepted: the verdict as it
     stood, which on a rejected finding is the rejection (W3-2 mission 2)."""
     from .engine import status as _st
@@ -297,7 +297,7 @@ def _decision_label(review: Dict[str, Any]) -> str:
     return _DECISION_LABEL[decision]
 
 
-def _decision_line(f: Dict[str, Any]) -> str:
+def _decision_line(f: dict[str, Any]) -> str:
     """"Reviewed by <name> (`<subject>`) on <date>: <reason>", labelled with the decision, or
     "". The reason is the analyst's own text."""
     review = _review(f)
@@ -309,7 +309,7 @@ def _decision_line(f: Dict[str, Any]) -> str:
             f"{' on ' + when if when else ''}: {reason}")
 
 
-def _analyst_rejected(f: Dict[str, Any]) -> bool:
+def _analyst_rejected(f: dict[str, Any]) -> bool:
     """Whether an analyst's decision is what keeps `f` rejected: a rejection, a model dispute
     applied to REJECTED, or the analyst agreeing with a rejection."""
     from .engine import status as _st
@@ -318,7 +318,7 @@ def _analyst_rejected(f: Dict[str, Any]) -> bool:
             and _st.normalize(review.get("status")) == _st.REJECTED)
 
 
-def _owner_line(f: Dict[str, Any], value: Any, clip: int = 0) -> str:
+def _owner_line(f: dict[str, Any], value: Any, clip: int = 0) -> str:
     """A text of `f`'s owner on one line: the AI model's through the claim filter, the
     analyst's as written, anyone else's neutralised. `clip` shortens the text BEFORE label
     phrases are quoted and characters escaped, so a cut never drops an attribution or leaves
@@ -425,14 +425,14 @@ _STATUS_LABEL_RX = _re.compile(
     r"|CONFIRMED|PROBABLE|HYPOTHESIS|INDICATOR|OBSERVATION|REJECTED)" + _E)
 
 
-def _label_spans(text: str) -> List[List[int]]:
+def _label_spans(text: str) -> list[list[int]]:
     """Spans of `text` that are ReTrace label phrases (merged when they touch)."""
     from .textfold import fold
     folded, where = fold(text)
     spans = sorted((where[m.start()], where[m.end() - 1] + 1)
                    for rx in (_LABEL_RX, _STATUS_LABEL_RX)
                    for m in rx.finditer(folded) if m.end() > m.start())
-    merged: List[List[int]] = []
+    merged: list[list[int]] = []
     for a, b in spans:
         if merged and a <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], b)
@@ -517,8 +517,8 @@ def _tidy_stripped(text: str) -> str:
     return " ".join(text.split()).strip(" " + _SEP_MARK)
 
 
-def _replace_spans(text: str, spans: List[List[int]], make) -> str:
-    out: List[str] = []
+def _replace_spans(text: str, spans: list[list[int]], make) -> str:
+    out: list[str] = []
     pos = 0
     for start, end in spans:
         out.append(text[pos:start])
@@ -555,7 +555,7 @@ def _origin_label(origin: Any) -> str:
     return _ORIGIN_LABEL.get(o, "unknown origin")
 
 
-def _is_model(f: Dict[str, Any]) -> bool:
+def _is_model(f: dict[str, Any]) -> bool:
     return str(f.get("origin") or "") == "llm"
 
 
@@ -563,7 +563,7 @@ def _is_model(f: Dict[str, Any]) -> bool:
 TITLE_ONLY_LABELS = "(title removed: it consisted only of ReTrace's own label words)"
 
 
-def _title(f: Dict[str, Any], clip: int = 0) -> str:
+def _title(f: dict[str, Any], clip: int = 0) -> str:
     """A finding's title as the report prints it. The AI model's passes the claim filter and
     loses ReTrace's label phrases (`neutralise_labels(strip=True)`). `clip`: see `_owner_line`."""
     if _is_model(f):
@@ -577,12 +577,12 @@ def _title(f: Dict[str, Any], clip: int = 0) -> str:
     return _owner_line(f, f.get("title"), clip=clip) or "(no title)"
 
 
-def _title_cell(f: Dict[str, Any]) -> str:
+def _title_cell(f: dict[str, Any]) -> str:
     """A title for a table cell (escaped by `_row`), marked when the AI model wrote it."""
     return _title(f) + (" (model)" if _is_model(f) else "")
 
 
-def _text_cell(f: Dict[str, Any], key: str, n: int) -> str:
+def _text_cell(f: dict[str, Any], key: str, n: int) -> str:
     """A short owner text (recommendation, next step) for a table cell (escaped by `_row`),
     marked when the AI model wrote it, or "—"."""
     v = f.get(key)
@@ -669,7 +669,7 @@ _SECTION_LETTER = {"confirmed": "A", "unconfirmed": "B", "refuted": "C"}
 STORED_INDEX = "_stored_index"
 
 
-def bucket_of(f: Dict[str, Any]) -> str:
+def bucket_of(f: dict[str, Any]) -> str:
     """The bucket of ONE engine-reviewed finding. The engine lattice is the only classifier.
 
     - `refuted`: REJECTED (first: a rejected hardening item is still a refuted claim);
@@ -694,14 +694,14 @@ def bucket_of(f: Dict[str, Any]) -> str:
     return "unconfirmed"
 
 
-def _worst(found: List[Dict[str, Any]], field: str) -> str:
+def _worst(found: list[dict[str, Any]], field: str) -> str:
     """The worst band of `field` (falling back to `severity`) over `found`; NONE when empty."""
     if not found:
         return "NONE"
     return min((_band(f.get(field) or f.get("severity")) for f in found), key=_SEV_ORDER.get)
 
 
-def _sev_counts(found: List[Dict[str, Any]]) -> Dict[str, int]:
+def _sev_counts(found: list[dict[str, Any]]) -> dict[str, int]:
     c = {b: 0 for b in _BANDS}
     for f in found:
         c[_band(f.get("severity"))] += 1
@@ -747,7 +747,7 @@ def redact_text(value: Any, fp_key: Any = None) -> Any:
     return value
 
 
-def redact_view(findings: List[Dict[str, Any]], fp_key: Any = None) -> None:
+def redact_view(findings: list[dict[str, Any]], fp_key: Any = None) -> None:
     """Mask secrets in the text of the view's COPIES, in place (security review M2): a password,
     an access key or a token an analyst or the model wrote into a finding reaches no client
     deliverable (the report, SARIF, the dashboard, the hand-off export's prose). Evidence was
@@ -793,7 +793,7 @@ def redact_view(findings: List[Dict[str, Any]], fp_key: Any = None) -> None:
             f["deterministic_review"] = dr
 
 
-def report_view(session) -> Dict[str, Any]:
+def report_view(session) -> dict[str, Any]:
     """The single bucketing of a project's findings. Everything that counts findings uses it.
 
     Built once on the engine view (`_engine_view`: each finding reviewed with the project's
@@ -827,14 +827,15 @@ def report_view(session) -> Dict[str, Any]:
       stored              {view id: index in `session.findings` of the entry's base record}, so
                           a reader can name the stored finding behind an entry (W3-4 readiness)
     """
-    from .engine import adapter as _adapter, schema as _esc
+    from .engine import adapter as _adapter
+    from .engine import schema as _esc
     # `_engine_view` carries each stored record's admission-time `declared_status` and
     # `status_capped_note` on its copy (`declared_at_admission`, `admission_capped_note`): the
     # review re-derives the first and, under LLM authority, drops the second.
     findings = _engine_view(session)
     redact_view(findings, project_fp_key(session))
-    buckets: Dict[str, List[Dict[str, Any]]] = {b: [] for b in BUCKETS}
-    stored: Dict[str, int] = {}
+    buckets: dict[str, list[dict[str, Any]]] = {b: [] for b in BUCKETS}
+    stored: dict[str, int] = {}
     for f in findings:
         # The base record of each entry (a merged look-alike is folded into its base and named
         # in `merged_from`). Internal: never part of a view finding a deliverable prints.
@@ -863,7 +864,7 @@ def report_view(session) -> Dict[str, Any]:
                                                _sev(f), conf(f)))
     buckets["observations"].sort(key=_sev)
 
-    sections: Dict[str, str] = {}
+    sections: dict[str, str] = {}
     for name, letter in _SECTION_LETTER.items():
         for i, f in enumerate(buckets[name], 1):
             if f.get("id"):
@@ -925,14 +926,15 @@ def static_pass_limits(session) -> list[str]:
                       "attack surface) are in this report").strip()]
 
 
-def coverage_limits(findings: List[Dict[str, Any]]) -> List[str]:
+def coverage_limits(findings: list[dict[str, Any]]) -> list[str]:
     """Report-level coverage gaps, once each, in finding order: the `coverage_gaps` entries that
     start with `schema.REPORT_COVERAGE_LIMIT`, from every finding a deterministic analyzer wrote
     (`origin` in `intake.ANALYZER_ORIGINS`) that is not refuted. A refuted packing claim limits
     nothing, and a model's or an analyst's text never reaches the client summary this way
     (admission also drops the prefix from untrusted candidates)."""
-    from .engine import intake as _intake, schema as _esc
-    out: List[str] = []
+    from .engine import intake as _intake
+    from .engine import schema as _esc
+    out: list[str] = []
     for f in findings:
         if f.get("origin") not in _intake.ANALYZER_ORIGINS or bucket_of(f) == "refuted":
             continue
@@ -988,7 +990,7 @@ EXAMINED_BY = {"code_tools": "code-level tools", "model": "the AI model",
                "runtime": "a runtime analyzer"}
 
 
-def _split_tool(name: Any) -> Tuple[str, str]:
+def _split_tool(name: Any) -> tuple[str, str]:
     """(server, bare tool name) of `server__tool`, `mcp__server__tool` or a bare name."""
     parts = [p for p in str(name or "").split("__") if p]
     if parts and parts[0].lower() == "mcp":
@@ -1023,13 +1025,13 @@ def _ran(entry: Any) -> bool:
     return not _failed_text(_split_tool(entry.get("tool"))[0], entry.get("result_preview"))
 
 
-def _code_calls(session) -> List[Dict[str, Any]]:
+def _code_calls(session) -> list[dict[str, Any]]:
     """The code-level tool calls of the log that ran."""
     return [e for e in getattr(session, "investigation_log", None) or []
             if _ran(e) and code_tool(e.get("tool"))]
 
 
-def _code_records(session) -> List[Dict[str, Any]]:
+def _code_records(session) -> list[dict[str, Any]]:
     """The evidence records of a code-level tool, a failure reported as text excluded."""
     from . import evidence as _ev
     out = []
@@ -1042,7 +1044,7 @@ def _code_records(session) -> List[Dict[str, Any]]:
     return out
 
 
-def _agent_turns(session) -> List[Dict[str, Any]]:
+def _agent_turns(session) -> list[dict[str, Any]]:
     """The usage rows of the model's own investigation (an agent turn or a team role), not a
     call made for another purpose (report enrichment)."""
     return [u for u in getattr(session, "llm_usage", None) or []
@@ -1055,7 +1057,7 @@ def _model_spoke(session) -> bool:
         for m in getattr(session, "messages", None) or [])
 
 
-def _examined_by(session, *, first: bool = False) -> List[str]:
+def _examined_by(session, *, first: bool = False) -> list[str]:
     """Why the code of the target counts as examined (`EXAMINED_BY` keys), from the stored
     records only: a code-level tool call that ran (the tool log) or a code-level tool record
     (the evidence store); the model's investigation (a model turn in the transcript or the
@@ -1064,7 +1066,7 @@ def _examined_by(session, *, first: bool = False) -> List[str]:
     finding; a runtime analyzer's finding. Nothing else: the static pass reads the file's
     headers and tables, not its code. `first`: stop at the first reason."""
     from .engine import intake as _intake
-    out: List[str] = []
+    out: list[str] = []
     code = bool(_code_calls(session) or _code_records(session))
     if code:
         out.append("code_tools")
@@ -1089,7 +1091,7 @@ def not_assessed(session) -> bool:
     return bool(getattr(session, "target_path", None)) and not _examined_by(session, first=True)
 
 
-def _sink_names(session) -> List[str]:
+def _sink_names(session) -> list[str]:
     """The dangerous sinks of the attack surface (`session.attack_surface["sinks"]`, from the
     import table), sorted, once each."""
     surf = getattr(session, "attack_surface", None) or {}
@@ -1106,7 +1108,7 @@ def _sink_names(session) -> List[str]:
 _TRACE_TEXT_MAX = 4000
 
 
-def _traced_sinks(session, sinks: List[str]) -> set:
+def _traced_sinks(session, sinks: list[str]) -> set:
     """The sinks the code was examined at: named, as an identifier (exact case), by the
     arguments or the output preview of a code-level call that ran, by the summary, location or
     stored output (`raw_excerpt`) of a code-level tool record, or by the location of a finding
@@ -1118,7 +1120,7 @@ def _traced_sinks(session, sinks: List[str]) -> set:
     if not sinks:
         return set()
     from .engine import intake as _intake
-    stems: Dict[str, set] = {}
+    stems: dict[str, set] = {}
     for s in sinks:
         stems.setdefault(s, set()).add(s)
         if len(s) > 2 and s[-1] in "AW" and s[-2].islower():
@@ -1127,8 +1129,8 @@ def _traced_sinks(session, sinks: List[str]) -> set:
     code_rx = _re.compile(r"(?<![A-Za-z0-9])" + alt + r"(?![A-Za-z0-9_])")
     prose_rx = _re.compile(r"(?<=[`.>:&*!])" + alt + r"(?![A-Za-z0-9_])"
                            r"|(?<![A-Za-z0-9])" + alt + r"(?=\s*\(|[`@])")
-    code: List[str] = []
-    prose: List[str] = []
+    code: list[str] = []
+    prose: list[str] = []
     for e in _code_calls(session):
         code.append(json.dumps(e.get("args"), default=str)[:_TRACE_TEXT_MAX])
         code.append(str(e.get("result_preview") or "")[:_TRACE_TEXT_MAX])
@@ -1152,7 +1154,7 @@ def _traced_sinks(session, sinks: List[str]) -> set:
     return out
 
 
-def examination(session) -> Dict[str, Any]:
+def examination(session) -> dict[str, Any]:
     """What this assessment examined, from the stored records (deterministic, no model):
 
       not_assessed   a target is set and nothing examined its code (`not_assessed`)
@@ -1202,7 +1204,7 @@ def examination(session) -> Dict[str, Any]:
     }
 
 
-def examination_data(session) -> Dict[str, Any]:
+def examination_data(session) -> dict[str, Any]:
     """`examination` as JSON data (the dashboard and the findings bundle): the tool and model
     rows as objects."""
     exam = examination(session)
@@ -1218,7 +1220,7 @@ _CVSS_SOURCE_LABEL = {"engine-justified": "engine-justified (every metric cites 
                       "analyst-assessed": "analyst-assessed"}
 
 
-def _tool_justified(f: Dict[str, Any], metrics: Dict[str, str]) -> tuple:
+def _tool_justified(f: dict[str, Any], metrics: dict[str, str]) -> tuple:
     """The metrics a cited host tool record justifies, and the evidence id for each.
 
     Read from `cvss_justified`, which the engine review (`schema.enrich_risk`, run by
@@ -1229,8 +1231,8 @@ def _tool_justified(f: Dict[str, Any], metrics: Dict[str, str]) -> tuple:
     jm = jd.get("metrics") if isinstance(jd.get("metrics"), dict) else {}
     jr = jd.get("refs") if isinstance(jd.get("refs"), dict) else {}
     cited = {str(r) for r in f.get("evidence_refs") or []}
-    kept: Dict[str, str] = {}
-    refs: Dict[str, str] = {}
+    kept: dict[str, str] = {}
+    refs: dict[str, str] = {}
     for m in _CVSS_METRICS:
         if m in metrics and jm.get(m) == metrics[m] and str(jr.get(m)) in cited:
             kept[m] = metrics[m]
@@ -1238,7 +1240,7 @@ def _tool_justified(f: Dict[str, Any], metrics: Dict[str, str]) -> tuple:
     return kept, refs
 
 
-def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
+def cvss_assessment(f: dict[str, Any]) -> dict[str, Any]:
     """What the report says about a finding's CVSS: the one place the report scores a vector.
 
     Every vector and score comes from `engine/cvss.py` (W1-7): `parse` / `from_metrics`
@@ -1263,8 +1265,9 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
     where `label` is the one-cell summary for tables.
     """
     from . import knowledge as _kb
-    from .engine import cvss as _cvss, schema as _esc
-    out: Dict[str, Any] = {"score": None, "vector": None, "source": None, "label": "",
+    from .engine import cvss as _cvss
+    from .engine import schema as _esc
+    out: dict[str, Any] = {"score": None, "vector": None, "source": None, "label": "",
                            "note": "", "rationale": []}
     bucket = bucket_of(f)
     if bucket == "refuted":
@@ -1353,7 +1356,7 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
     out.update(vector=_cvss.vector(parsed), source=source, score=score, rationale=rows)
     bare = "" if any(text or ref for _m, _v, text, ref in rows) else "; no rationale recorded"
     out["label"] = f"{score:.1f} ({short}{bare})"
-    notes: List[str] = []
+    notes: list[str] = []
     unjustified = [m for m in _CVSS_METRICS if justified.get(m) != values[m]]
     if source != "engine-justified":
         if unjustified:
@@ -1376,8 +1379,8 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
 _CVSS_CITED_BY = {"model-authored": "the AI model", "analyst-assessed": "the analyst"}
 
 
-def _rationale_rows(f, values: Dict[str, str], rationale: Dict[str, Any],
-                    refs: Dict[str, str]) -> List[tuple]:
+def _rationale_rows(f, values: dict[str, str], rationale: dict[str, Any],
+                    refs: dict[str, str]) -> list[tuple]:
     rows = []
     for m in _CVSS_METRICS:
         if m not in values:
@@ -1392,7 +1395,7 @@ def _cvss_cell(f) -> str:
     return cvss_assessment(f)["label"]
 
 
-def _profile(session: Session) -> Dict[str, Any]:
+def _profile(session: Session) -> dict[str, Any]:
     return session.target_profile or {}
 
 
@@ -1414,7 +1417,7 @@ def _stored_target_name(session: Session) -> str:
     return clean_name(getattr(session, "target_name", None))
 
 
-def _missing_mitigations(rv: Dict[str, Any]) -> List[str]:
+def _missing_mitigations(rv: dict[str, Any]) -> list[str]:
     """Mitigation gaps that stand: observations only, so a refuted gap ("DEP is enforced by
     policy") is not listed as missing (W1-4 review C3)."""
     return [_neutral(neutralise_labels(f["title"].split(":", 1)[1], QUOTED_WORDS))
@@ -1423,11 +1426,11 @@ def _missing_mitigations(rv: Dict[str, Any]) -> List[str]:
             and str(f.get("title") or "").startswith("Missing mitigation")]
 
 
-def _mitigation_rows(session: Session) -> List[Dict[str, Any]]:
+def _mitigation_rows(session: Session) -> list[dict[str, Any]]:
     return (session.target_profile or {}).get("mitigations") or []
 
 
-def _tool_summary(session: Session) -> List[str]:
+def _tool_summary(session: Session) -> list[str]:
     """Aggregate the investigation log into per-tool call/error counts (deterministic)."""
     log = getattr(session, "investigation_log", []) or []
     calls: Counter[str] = Counter()
@@ -1443,7 +1446,7 @@ def _tool_summary(session: Session) -> List[str]:
 
 
 # ---------------------------------------------------------------- sections
-def _cover(session: Session, app_name: str) -> List[str]:
+def _cover(session: Session, app_name: str) -> list[str]:
     today = time.strftime("%Y-%m-%d")
     return [
         f"# {T['title']}",
@@ -1464,7 +1467,7 @@ def _cover(session: Session, app_name: str) -> List[str]:
     ]
 
 
-def _toc() -> List[str]:
+def _toc() -> list[str]:
     """Table of contents with anchor links to the always-present top-level sections."""
     keys = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"]
     L = [f"## {T['toc']}", ""]
@@ -1477,7 +1480,7 @@ def _toc() -> List[str]:
     return L + [""]
 
 
-def _definitions() -> List[str]:
+def _definitions() -> list[str]:
     rows = [
         ("Vulnerability", "A weakness in a system, procedure or control that can be exploited to compromise security."),
         ("Exploit", "Code or sequence designed to take advantage of a vulnerability."),
@@ -1493,7 +1496,7 @@ def _definitions() -> List[str]:
     return L + [""]
 
 
-def _classification() -> List[str]:
+def _classification() -> list[str]:
     return [
         f"## {T['s2']}", "",
         f"This document is classified as **{T['classif']}** and contains confidential information "
@@ -1510,8 +1513,8 @@ def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def _plain_exec_summary(rv: Dict[str, Any], miss: List[str],
-                        limited_scope: bool = False) -> List[str]:
+def _plain_exec_summary(rv: dict[str, Any], miss: list[str],
+                        limited_scope: bool = False) -> list[str]:
     """High-level, non-technical executive digest. Works fully offline, no LLM needed.
 
     Built from CONFIRMED findings only: an unconfirmed lead is mentioned as something still to
@@ -1592,7 +1595,7 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str],
     return out
 
 
-def _risk_sentence(rv: Dict[str, Any]) -> List[str]:
+def _risk_sentence(rv: dict[str, Any]) -> list[str]:
     """Confirmed risk first; the risk if the open leads were confirmed beside it, labelled."""
     c = rv["counts"]
     conf, pot = risk_label(rv["risk"]["confirmed"]), risk_label(rv["risk"]["potential"])
@@ -1610,7 +1613,7 @@ def _risk_sentence(rv: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
-def authority_in_force(rv: Dict[str, Any]) -> str:
+def authority_in_force(rv: dict[str, Any]) -> str:
     """The authority that decided the statuses this report prints: "llm" only when the
     setting gives the model authority AND a finding of the view is the model's (the model
     decides only the status of the findings it wrote); else "deterministic", whatever the
@@ -1620,8 +1623,8 @@ def authority_in_force(rv: Dict[str, Any]) -> str:
     return "deterministic"
 
 
-def _authority_sentences(rv: Dict[str, Any],
-                         exam: Optional[Dict[str, Any]] = None) -> List[str]:
+def _authority_sentences(rv: dict[str, Any],
+                         exam: dict[str, Any] | None = None) -> list[str]:
     """Who decided the statuses, and where the deterministic engine disagreed (ADR 0006/0007).
     The authority in force (`authority_in_force`), not only the setting: a run in which no
     model wrote a finding was not decided by the model."""
@@ -1631,7 +1634,7 @@ def _authority_sentences(rv: Dict[str, Any],
     # Unconfirmed leads only: 7D has no engine-review line to point to (W1-4 review C7).
     disagree_other = [f for f in rv["unconfirmed"] if id(f) in dis]
     llm = authority_in_force(rv) == "llm"
-    L: List[str] = []
+    L: list[str] = []
     if llm:
         L.append("**Status authority: the AI model (LLM-first).** The model decides the status "
                  "of the findings it wrote; the deterministic engine reviews each one against "
@@ -1678,7 +1681,7 @@ _STATIC_TEXT = {
 }
 
 
-def _names(values: List[str], cap: int) -> str:
+def _names(values: list[str], cap: int) -> str:
     """Identifiers as code spans (`_ident`: a name from the target cannot leave its span),
     at most `cap` of them, then how many more."""
     shown = [_code(_ident(v, 60)) for v in values[:cap]]
@@ -1687,7 +1690,7 @@ def _names(values: List[str], cap: int) -> str:
     return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
 
 
-def _model_line(exam: Dict[str, Any]) -> str:
+def _model_line(exam: dict[str, Any]) -> str:
     """The model the investigation used, as the records show it: no model, no model name."""
     if exam["model"]:
         return "; ".join(f"{_code(_ident(p, 40))} / {_code(_ident(m, 80))}: "
@@ -1700,7 +1703,7 @@ def _model_line(exam: Dict[str, Any]) -> str:
     return "none: no model call is recorded for this project"
 
 
-def _examined_section(exam: Dict[str, Any]) -> List[str]:
+def _examined_section(exam: dict[str, Any]) -> list[str]:
     """What the assessment examined: the static pass, the code-level tools that ran, the
     model, and the dangerous sinks of the attack surface traced and not traced. Counted from
     the stored records (`examination`); tool and sink names as code spans."""
@@ -1736,8 +1739,8 @@ def _examined_section(exam: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
-def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any],
-                       cov: Optional[Dict[str, Any]] = None) -> List[str]:
+def _executive_summary(session: Session, app_name: str, rv: dict[str, Any],
+                       cov: dict[str, Any] | None = None) -> list[str]:
     c = rv["counts"]
     sev = rv["severity"]
     L = [
@@ -1765,8 +1768,8 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any],
         L += [f"**Scope limits.** {scope} Appendix C lists each limit.", ""]
     exam = examination(session)
     L += _authority_sentences(rv, exam)
-    L += [f"The table counts confirmed vulnerabilities and unconfirmed leads by severity; a lead "
-          f"is listed at the severity claimed for it, which is not demonstrated.", "",
+    L += ["The table counts confirmed vulnerabilities and unconfirmed leads by severity; a lead "
+          "is listed at the severity claimed for it, which is not demonstrated.", "",
           f"| {T['sev']} | {T['nvuln']} | {T['confirmed_col']} | {T['tovalidate_col']} |",
           "| --- | --- | --- | --- |"]
     for band, key in (("CRITICAL", "crit"), ("HIGH", "high"), ("MEDIUM", "med"),
@@ -1780,7 +1783,7 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any],
     return L
 
 
-def reproducibility(session: Session) -> Dict[str, Any]:
+def reproducibility(session: Session) -> dict[str, Any]:
     """Everything needed to reproduce this report, as structured data.
 
     Acceptance criterion 9 is that the same artifact, tools, versions and configuration produce the
@@ -1797,7 +1800,7 @@ def reproducibility(session: Session) -> Dict[str, Any]:
     from .engine import intake as _intake
 
     prof = session.target_profile or {}
-    tools: Dict[str, str] = {"retrace": __version__, "finding_schema": str(_intake.SCHEMA_VERSION)}
+    tools: dict[str, str] = {"retrace": __version__, "finding_schema": str(_intake.SCHEMA_VERSION)}
     for finding in (session.findings or []):
         name = finding.get("produced_by_tool")
         if name:
@@ -1820,11 +1823,11 @@ def reproducibility(session: Session) -> Dict[str, Any]:
     }
 
 
-def _step_limits(session: Session) -> List[str]:
+def _step_limits(session: Session) -> list[str]:
     """The step limit each recorded run had: "single: 40 (2 runs)", "static: none", in the
     order first seen. A run recorded before limits were kept is not listed."""
     from . import config
-    seen: Dict[str, Dict[str, int]] = {}
+    seen: dict[str, dict[str, int]] = {}
     rows = [("single", r) for r in getattr(session, "agent_runs", None) or [] if isinstance(r, dict)]
     rows += [(str(r.get("role") or "role"), r)
              for r in getattr(session, "role_reports", None) or [] if isinstance(r, dict)]
@@ -1839,7 +1842,7 @@ def _step_limits(session: Session) -> List[str]:
             for who, limits in seen.items()]
 
 
-def _analysis_config_fingerprint() -> Dict[str, Any]:
+def _analysis_config_fingerprint() -> dict[str, Any]:
     """The configuration that can change a RESULT, plus a hash of it.
 
     Only settings that affect analysis: a different port or log level must not look like a
@@ -1875,7 +1878,7 @@ def _analysis_config_fingerprint() -> Dict[str, Any]:
     return relevant
 
 
-def _provider_cell(cfg: Dict[str, Any]) -> str:
+def _provider_cell(cfg: dict[str, Any]) -> str:
     """The model in force when the report was generated, or why there is none."""
     if cfg.get("model"):
         return f"{cfg['llm_provider']} / {cfg['model']}"
@@ -1884,7 +1887,7 @@ def _provider_cell(cfg: Dict[str, Any]) -> str:
     return "none: no model provider is configured"
 
 
-def _reproducibility_section(session: Session) -> List[str]:
+def _reproducibility_section(session: Session) -> list[str]:
     """Render the reproducibility data as a report section."""
     data = reproducibility(session)
     L = ["## Reproducibility", "",
@@ -1919,7 +1922,7 @@ def _reproducibility_section(session: Session) -> List[str]:
     return L
 
 
-def _methodology(rv: Dict[str, Any]) -> List[str]:
+def _methodology(rv: dict[str, Any]) -> list[str]:
     scored, n_conf = rv["cvss"]["scored"], rv["cvss"]["confirmed"]
     return [
         f"## {T['s4']}", "", f"### {T['obj']}",
@@ -1947,7 +1950,7 @@ def _methodology(rv: Dict[str, Any]) -> List[str]:
     ]
 
 
-def _mitigation_profile(session: Session) -> List[str]:
+def _mitigation_profile(session: Session) -> list[str]:
     mits = _mitigation_rows(session)
     if not mits:
         return []
@@ -1993,7 +1996,7 @@ _WHERE_TEXT = {
 }
 
 
-def _where_of(u: Dict[str, Any]) -> str:
+def _where_of(u: dict[str, Any]) -> str:
     """The egress verdict recorded with a usage row; a row from before W1-10 has none, and only
     a cloud provider's can then be stated."""
     from . import model_gateway as _mg
@@ -2003,7 +2006,7 @@ def _where_of(u: Dict[str, Any]) -> str:
     return "cloud" if _mg.is_remote(str(u.get("provider") or "")) else "unrecorded"
 
 
-def model_use(session: Session) -> Dict[str, Any]:
+def model_use(session: Session) -> dict[str, Any]:
     """What the project records about model use, and the operating profile in force, for the
     scope section. Nothing here is assumed: a call's provider, model, profile and destination
     are those recorded with it when it was made (`session.llm_usage`, `llm_cost.usage_entry`);
@@ -2012,10 +2015,11 @@ def model_use(session: Session) -> Dict[str, Any]:
     Returns {profile, profile_meaning, calls: [{provider, model, n, where, profiles}],
     external_agents: [names], model_findings: n, conversation: bool}.
     """
-    from . import config, model_gateway as _mg
+    from . import config
+    from . import model_gateway as _mg
     profile = _mg.active_profile(config).value
     counts: Counter = Counter()
-    profiles: Dict[tuple, set] = {}
+    profiles: dict[tuple, set] = {}
     for u in getattr(session, "llm_usage", None) or []:
         if isinstance(u, dict):
             key = (str(u.get("provider") or "unknown"), str(u.get("model") or "unknown"),
@@ -2044,7 +2048,7 @@ def model_use(session: Session) -> Dict[str, Any]:
     }
 
 
-def _model_use_rows(session: Session, enrichment: Any = None) -> List[str]:
+def _model_use_rows(session: Session, enrichment: Any = None) -> list[str]:
     """The scope rows on model use and egress (`model_use`). They state what is recorded and
     what the settings permit; they never claim the analysis was offline or local-only unless
     the records show it. `enrichment` is the usage row of the call that drafted the report's
@@ -2102,7 +2106,7 @@ def _activity_window(session: Session) -> str:
     return f"{first} to {last} ({calls})" if last != first else f"{first} ({calls})"
 
 
-def _scope(session: Session, app_name: str, enrichment: Any = None) -> List[str]:
+def _scope(session: Session, app_name: str, enrichment: Any = None) -> list[str]:
     """The scope rows, from the target profile, the project's records and the settings in force.
 
     W1-10: this used to print "Local analysis via ReTrace (offline)" and "White box" whatever
@@ -2130,14 +2134,14 @@ def _scope(session: Session, app_name: str, enrichment: Any = None) -> List[str]
     return L
 
 
-def _cwe_index(rv: Dict[str, Any]) -> List[str]:
+def _cwe_index(rv: dict[str, Any]) -> list[str]:
     """5.1 — confirmed vulnerabilities and unconfirmed leads grouped by CWE, worst first.
 
     Refuted hypotheses and observations are not vulnerabilities and are not indexed here.
     """
     from collections import defaultdict
     no_cwe = "No CWE"
-    by_cwe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_cwe: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for f in rv["confirmed"] + rv["unconfirmed"]:
         by_cwe[_cwe_str(f, no_cwe)].append(f)
     if not by_cwe:
@@ -2152,7 +2156,7 @@ def _cwe_index(rv: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
-def _overview(rv: Dict[str, Any]) -> List[str]:
+def _overview(rv: dict[str, Any]) -> list[str]:
     intro = ("This section summarises the risk-exposure profile. The analysis, however thorough, "
              "cannot be considered exhaustive.")
     L = [f"## {T['s5']}", "", intro, "", f"**{T['distrib']}**", ""]
@@ -2176,7 +2180,7 @@ def _overview(rv: Dict[str, Any]) -> List[str]:
     return L
 
 
-def _engine_cell(f: Dict[str, Any]) -> str:
+def _engine_cell(f: dict[str, Any]) -> str:
     """One-cell form of the engine review, for the summary tables."""
     from .engine import adapter as _adapter
     dr = f.get("deterministic_review") or {}
@@ -2193,8 +2197,7 @@ def _engine_cell(f: Dict[str, Any]) -> str:
     return "engine verdict" if dr.get("applied") else "agrees"
 
 
-def _summary_table(rv: Dict[str, Any]) -> List[str]:
-    notitle = "(no title)"
+def _summary_table(rv: dict[str, Any]) -> list[str]:
     L = [f"## {T['s6']}", "",
          "Confirmed vulnerabilities and unconfirmed leads are listed apart. Refuted hypotheses "
          "(7C) and observations (7D) are not vulnerabilities and are not listed here.", "",
@@ -2231,7 +2234,7 @@ _PRIORITY_RANK = {"P1": 0, "P2": 1, "P3": 2, "P4": 3}
 _BASIS = {"confirmed": "Confirmed", "unconfirmed": "To validate", "observations": "Observation"}
 
 
-def _remediation_plan(rv: Dict[str, Any]) -> List[str]:
+def _remediation_plan(rv: dict[str, Any]) -> list[str]:
     """Deterministic, always-present remediation priority list.
 
     Ordered by the engine's `remediation_priority` (P1..P4: an unconfirmed lead is at best P3,
@@ -2251,7 +2254,6 @@ def _remediation_plan(rv: Dict[str, Any]) -> List[str]:
           f"| # | {T['prio']} | {T['vuln']} | {T['basis_col']} | {T['sev']} | CVSS "
           f"| {T['action']} |",
           "| --- | --- | --- | --- | --- | --- | --- |"]
-    notitle = "(no title)"
     for i, f in enumerate(ordered, 1):
         title = _title(f, clip=48) + (" (model)" if _is_model(f) else "")
         L.append(_row(i, f.get("remediation_priority") or "—", title, _BASIS[bucket_of(f)],
@@ -2272,7 +2274,7 @@ def _when(ts: Any) -> str:
         return ""
 
 
-def _title_of(entry: Dict[str, Any]) -> str:
+def _title_of(entry: dict[str, Any]) -> str:
     """A title shown OUTSIDE its own finding's heading (a merged or related look-alike). A title
     the AI model wrote passes the claim filter there like any other model text."""
     if str(entry.get("origin") or "") == "llm":
@@ -2330,7 +2332,7 @@ def _location_text(loc: Any) -> str:
 PRODUCER_LABEL = {"host": "produced by ReTrace", "bridge": "posted by an external agent"}
 
 
-def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
+def _evidence_items(refs: list[Any], index: dict[str, Any]) -> list[str]:
     from . import evidence as _ev
     out = []
     for r in refs:
@@ -2356,7 +2358,7 @@ def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
     return out
 
 
-def _rejection_line(f: Dict[str, Any]) -> str:
+def _rejection_line(f: dict[str, Any]) -> str:
     """The engine review of a rejected finding, in both authority modes (`adapter.review`: a
     rejection always agrees). Fixed wording: "agrees" would read as independent corroboration,
     and the engine derives nothing that could corroborate or contest a model's or an analyst's
@@ -2375,9 +2377,10 @@ def _rejection_line(f: Dict[str, Any]) -> str:
     return line
 
 
-def _engine_review_line(f: Dict[str, Any]) -> str:
+def _engine_review_line(f: dict[str, Any]) -> str:
     """The engine review, one labelled line (ADR 0006 consequences; ADR 0007 §6)."""
-    from .engine import adapter as _adapter, status as _st
+    from .engine import adapter as _adapter
+    from .engine import status as _st
     dr = f.get("deterministic_review") or {}
     if not dr:
         return "Engine review: not recorded for this finding."
@@ -2408,7 +2411,7 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
             f"{status} does not exceed it ({reasons}).")
 
 
-def _apart_reason(f: Dict[str, Any], other: Dict[str, Any]) -> str:
+def _apart_reason(f: dict[str, Any], other: dict[str, Any]) -> str:
     """Why two look-alikes are separate entries (`dedup._keep_apart`)."""
     from .engine import dedup as _dedup
     if _dedup.decision_of(f) != _dedup.decision_of(other):
@@ -2418,7 +2421,7 @@ def _apart_reason(f: Dict[str, Any], other: Dict[str, Any]) -> str:
     return "a different owner gave a different verdict"
 
 
-def _dispute_line(f: Dict[str, Any]) -> str:
+def _dispute_line(f: dict[str, Any]) -> str:
     from .engine import status as _st
     d = f.get("model_dispute") or {}
     changes = []
@@ -2439,7 +2442,7 @@ def _dispute_line(f: Dict[str, Any]) -> str:
             f"The model's reason: {reason} Evidence it cites: {cited}.")
 
 
-def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) -> List[str]:
+def _provenance(f: dict[str, Any], rv: dict[str, Any], index: dict[str, Any]) -> list[str]:
     """Who claimed the finding, on what evidence, and what the engine and other owners said."""
     from .engine import status as _st
     L = [f"**{T['prov_h']}.**", ""]
@@ -2525,14 +2528,14 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
     return L + [""]
 
 
-def _cvss_block(f: Dict[str, Any]) -> List[str]:
+def _cvss_block(f: dict[str, Any]) -> list[str]:
     """CVSS rationale and source, below the finding table, for a confirmed finding."""
     a = cvss_assessment(f)
     if not a["vector"] and not a["note"]:
         return []
     if not a["vector"]:
         return [f"**CVSS.** {a['note']}", ""]
-    L: List[str] = []
+    L: list[str] = []
     if a["vector"]:
         who = ("the AI model's rationale" if a["source"] == "model-authored"
                else "the analyst's rationale" if a["source"] == "analyst-assessed"
@@ -2555,7 +2558,7 @@ def _cvss_block(f: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
-def _prose(f: Dict[str, Any], key: str) -> str:
+def _prose(f: dict[str, Any], key: str) -> str:
     """The owner's text for `key`, to print after a label. The AI model's (on a finding it owns)
     passes the claim filter and is collapsed to one line (`_model_text`); an analyzer's or
     analyst's keeps its line breaks and is made inert line by line (`_prose_text`: no code
@@ -2570,7 +2573,7 @@ def _prose(f: Dict[str, Any], key: str) -> str:
     return _prose_text(v, trusted=_is_analyst(f))
 
 
-def _prose_line(f: Dict[str, Any], key: str, clip: int = 0) -> str:
+def _prose_line(f: dict[str, Any], key: str, clip: int = 0) -> str:
     """The owner's text for `key` on one line, for a sentence or a list item."""
     v = f.get(key)
     if isinstance(v, (list, tuple)):
@@ -2578,7 +2581,7 @@ def _prose_line(f: Dict[str, Any], key: str, clip: int = 0) -> str:
     return _owner_line(f, v, clip=clip) if v else ""
 
 
-def _limits(f: Dict[str, Any]) -> List[str]:
+def _limits(f: dict[str, Any]) -> list[str]:
     rows = []
     for key, label in (("assumptions", "Assumption"),
                        ("missing_validation_steps", "Still to validate"),
@@ -2596,10 +2599,10 @@ def _limits(f: Dict[str, Any]) -> List[str]:
     return [f"**{T['limits_h']}{who}.**", ""] + rows + [""]
 
 
-def _texts(f: Dict[str, Any]) -> List[str]:
+def _texts(f: dict[str, Any]) -> list[str]:
     """Description, Model note, impact, limits, activity evidence, recommendation."""
     who = " (written by the AI model)" if _is_model(f) else ""
-    L: List[str] = []
+    L: list[str] = []
     text = _prose(f, "description")
     if text:
         L += [f"**{T['descr_l']}{who}.** {text}", ""]
@@ -2619,7 +2622,7 @@ def _texts(f: Dict[str, Any]) -> List[str]:
     return L
 
 
-def _finding_table(f: Dict[str, Any], bucket: str) -> List[str]:
+def _finding_table(f: dict[str, Any], bucket: str) -> list[str]:
     refs = _ids(f.get("evidence_refs")) or "—"
     conf = f.get("confidence", fx.confidence(f))
     pot = _SEV_LABEL[_band(f.get("potential_severity") or f.get("severity"))]
@@ -2647,7 +2650,7 @@ def _finding_table(f: Dict[str, Any], bucket: str) -> List[str]:
             + [_row(k, v) for k, v in pairs] + [""])
 
 
-def _refutation(f: Dict[str, Any]) -> List[str]:
+def _refutation(f: dict[str, Any]) -> list[str]:
     """Who refuted the finding and why, from text the refuter wrote (W1-4 review C1).
 
     The reason is, in order: the analyst's reason when a model dispute was applied
@@ -2699,10 +2702,9 @@ def _refutation(f: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
-def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
+def _detailed(session: Session, rv: dict[str, Any]) -> list[str]:
     from . import evidence as _ev
     index = _ev.index(getattr(session, "evidence", None) or []) or {}
-    notitle = "(no title)"
     L = [f"## {T['s7']}", ""]
     if not rv["findings"]:
         L += [T["no_detail"], ""]
@@ -2754,7 +2756,7 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
-def _conclusions(app_name: str, rv: Dict[str, Any]) -> List[str]:
+def _conclusions(app_name: str, rv: dict[str, Any]) -> list[str]:
     c = rv["counts"]
     conf, pot = risk_label(rv["risk"]["confirmed"]), risk_label(rv["risk"]["potential"])
     if c["confirmed"]:
@@ -2782,7 +2784,7 @@ def _conclusions(app_name: str, rv: Dict[str, Any]) -> List[str]:
     return [f"## {T['s8']}", ""] + body + ["_______________________  ", f"**{T['validation']}**", ""]
 
 
-def _validation_warnings(session: Session, rv: Dict[str, Any]) -> List[Dict[str, str]]:
+def _validation_warnings(session: Session, rv: dict[str, Any]) -> list[dict[str, str]]:
     """`findings.validate` over the confirmed vulnerabilities and unconfirmed leads only.
 
     A refuted hypothesis needs no validation (warning about it repeated the severity it no longer
@@ -2801,7 +2803,7 @@ def _validation_warnings(session: Session, rv: Dict[str, Any]) -> List[Dict[str,
         session.findings = original
 
 
-def _warning_title(f: Dict[str, Any]) -> str:
+def _warning_title(f: dict[str, Any]) -> str:
     raw = _one_line(_strip_controls(str(f.get("title") or "")))
     if _is_model(f):
         return neutralise_labels(raw, strip=True) or TITLE_ONLY_LABELS
@@ -2823,7 +2825,7 @@ def fence_for(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def _excerpt_lines(raw: Any) -> List[str]:
+def _excerpt_lines(raw: Any) -> list[str]:
     """An excerpt as lines (`splitlines`, so CR, CRLF and the other line breaks count), with
     control characters, bidi controls and zero-width characters (`INVISIBLE`) removed, and
     trailing blank lines dropped."""
@@ -2834,7 +2836,7 @@ def _excerpt_lines(raw: Any) -> List[str]:
     return lines
 
 
-def _excerpt_block(rec: Dict[str, Any]) -> List[str]:
+def _excerpt_block(rec: dict[str, Any]) -> list[str]:
     """The first EXCERPT_LINES lines of one evidence record's stored excerpt, for Appendix B.
 
     The excerpt is the target's code or a tool's output, so nothing in it may become report
@@ -2877,11 +2879,11 @@ def _excerpt_block(rec: Dict[str, Any]) -> List[str]:
     return [head, "", fence, *body, fence, ""]
 
 
-def cited_evidence(rv: Dict[str, Any]) -> Dict[str, List[str]]:
+def cited_evidence(rv: dict[str, Any]) -> dict[str, list[str]]:
     """{evidence id: [view finding id, ...]} over the report view: the ids each finding cites,
     and the ids a look-alike merged into it cites (its provenance lists them). One answer for
     the report's Appendix B and the raw export's "Cited by" (W1-8 review C2)."""
-    out: Dict[str, List[str]] = {}
+    out: dict[str, list[str]] = {}
     for f in rv["findings"]:
         fid = str(f.get("id") or "")
         refs = list(f.get("evidence_refs") or [])
@@ -2895,7 +2897,7 @@ def cited_evidence(rv: Dict[str, Any]) -> Dict[str, List[str]]:
     return out
 
 
-def _cited_excerpts(evs: List[Dict[str, Any]], rv: Dict[str, Any]) -> List[str]:
+def _cited_excerpts(evs: list[dict[str, Any]], rv: dict[str, Any]) -> list[str]:
     """Excerpts of the evidence records a reported finding cites, in evidence order (W1-8).
 
     Only cited records (`cited_evidence`): an uncited record supports no claim in this report.
@@ -2913,8 +2915,8 @@ def _cited_excerpts(evs: List[Dict[str, Any]], rv: Dict[str, Any]) -> List[str]:
     return L
 
 
-def _appendices(session: Session, rv: Dict[str, Any],
-                cov: Optional[Dict[str, Any]] = None) -> List[str]:
+def _appendices(session: Session, rv: dict[str, Any],
+                cov: dict[str, Any] | None = None) -> list[str]:
     none_tool = "No tool calls recorded."
     none_ev = "No evidence recorded."
     none_warn = "No validation warnings."
@@ -2976,7 +2978,7 @@ _CLIENT_WARNING_TAIL = {
 }
 
 
-def _client_warning(w: Dict[str, Any]) -> str:
+def _client_warning(w: dict[str, Any]) -> str:
     """A `findings.validate` warning as a client deliverable prints it: a statement of the
     assessment's state, without the analyst's advice (what to do before delivering)."""
     kind = w.get("kind")
@@ -3084,10 +3086,10 @@ _ADVICE_RX = _re.compile(r"servers? panel|platform|\benable\b|enabled\b|mcp\.ser
                          r"--[a-z]|\bopen the target\b|\bremove it\b|details in", _re.I)
 
 
-def _client_reasons(reasons: List[str]) -> List[str]:
+def _client_reasons(reasons: list[str]) -> list[str]:
     """The host's fixed reasons as a client deliverable prints them: each `;`-separated part
     that is advice to the operator (`_ADVICE_RX`) dropped, the rest kept."""
-    out: List[str] = []
+    out: list[str] = []
     for reason in reasons:
         kept = "; ".join(p.strip() for p in str(reason or "").split(";")
                          if p.strip() and not _ADVICE_RX.search(p))
@@ -3096,7 +3098,7 @@ def _client_reasons(reasons: List[str]) -> List[str]:
     return out
 
 
-def client_coverage(cov: Dict[str, Any]) -> Dict[str, Any]:
+def client_coverage(cov: dict[str, Any]) -> dict[str, Any]:
     """`analysis_coverage` for a client deliverable (SARIF): reasons without operator advice
     (`_client_reasons`), and without the informational list of disabled servers."""
     if not isinstance(cov, dict):
@@ -3109,7 +3111,7 @@ def client_coverage(cov: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _approval_outcome(entry: Dict[str, Any]) -> str:
+def _approval_outcome(entry: dict[str, Any]) -> str:
     """The `APPROVAL_OUTCOMES` key of one log entry, or "" when the call ran or was stopped for
     another reason."""
     refused = str(entry.get("refused") or "")
@@ -3141,11 +3143,11 @@ def _runs_target(tool: str) -> bool:
 #: Projects whose log argument digests are kept (least recently used first out).
 ARGS_MEMO_MAX = 16
 #: Per project, by log position: (the entry, its `args` object, the digest of its arguments).
-_ARGS_MEMO: "OrderedDict[str, List[Tuple[Any, Any, str]]]" = OrderedDict()
+_ARGS_MEMO: "OrderedDict[str, list[tuple[Any, Any, str]]]" = OrderedDict()
 _ARGS_LOCK = threading.Lock()
 
 
-def _log_args_keys(pid: str, log: List[Any]) -> List[str]:
+def _log_args_keys(pid: str, log: list[Any]) -> list[str]:
     """`_args_key` of every entry of `log`, by position, reusing the digest computed on an
     earlier call for the SAME entry object holding the SAME `args` object (identity, not
     equality: the memo holds both, so an identity cannot be reused by another object). A log
@@ -3155,7 +3157,7 @@ def _log_args_keys(pid: str, log: List[Any]) -> List[str]:
     with _ARGS_LOCK:
         cached = _ARGS_MEMO.get(pid) if pid else None
     cached = cached or []
-    fresh: List[Tuple[Any, Any, str]] = []
+    fresh: list[tuple[Any, Any, str]] = []
     for i, entry in enumerate(log):
         args = entry.get("args") if isinstance(entry, dict) else None
         if i < len(cached) and cached[i][0] is entry and cached[i][1] is args:
@@ -3177,13 +3179,13 @@ def forget_coverage(pid: str) -> None:
         _ARGS_MEMO.pop(str(pid or ""), None)
 
 
-def _gated_not_run(log: List[Any], pid: str = "") -> List[Dict[str, Any]]:
+def _gated_not_run(log: list[Any], pid: str = "") -> list[dict[str, Any]]:
     """Per tool, the distinct checks (tool and arguments) that needed the operator's approval
     and did not run, by the outcome of their last attempt; a check that ran later, with the
     same arguments, is not counted. A harness's posting (`produced_by`) and pasted output are
     not ReTrace's approval flow: a writer's `approved: false` there says nothing about the
     operator, so they count neither way."""
-    last: Dict[Tuple[str, str], str] = {}
+    last: dict[tuple[str, str], str] = {}
     log = list(log or [])
     digests = _log_args_keys(pid, log)
     for entry, digest in zip(log, digests):
@@ -3196,7 +3198,7 @@ def _gated_not_run(log: List[Any], pid: str = "") -> List[Dict[str, Any]]:
             last[key] = outcome
         elif not entry.get("refused") and entry.get("approved") is not False:
             last.pop(key, None)              # it ran: the earlier refusal is not a limit
-    rows: Dict[str, Dict[str, Any]] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for (tool, _h), outcome in last.items():
         row = rows.get(tool)
         if row is None:
@@ -3209,8 +3211,8 @@ def _gated_not_run(log: List[Any], pid: str = "") -> List[Dict[str, Any]]:
     return [rows[t] for t in sorted(rows, key=lambda t: (not rows[t]["runs_target"], t))]
 
 
-def _server_rows(records: List[Dict[str, Any]], owner: Dict[str, Any], count_key: str,
-                 out: Dict[str, Dict[str, Any]], limits: Optional[frozenset] = None) -> int:
+def _server_rows(records: list[dict[str, Any]], owner: dict[str, Any], count_key: str,
+                 out: dict[str, dict[str, Any]], limits: frozenset | None = None) -> int:
     """Fold the `servers` rows of `records` (role reports or single-agent run records) into
     `out`, per server: runs, runs not connected (in a state of `limits`, or any state but
     connected when `limits` is None), those states and the host's fixed reasons, and the other
@@ -3243,7 +3245,7 @@ def _server_rows(records: List[Dict[str, Any]], owner: Dict[str, Any], count_key
     return missing
 
 
-def _turn_calls(session) -> List[float]:
+def _turn_calls(session) -> list[float]:
     """When the agent's model was called in a turn of its own (usage rows with no team role
     and no other purpose such as report enrichment), oldest first."""
     out = []
@@ -3255,7 +3257,7 @@ def _turn_calls(session) -> List[float]:
     return sorted(out)
 
 
-def analysis_coverage(session) -> Dict[str, Any]:
+def analysis_coverage(session) -> dict[str, Any]:
     """What the analysis runs and their tools covered, and which approval-gated calls did not
     run: the scope limits of this assessment (R2-19b; single-agent runs and approvals since the
     reporting follow-ups of 2026-12).
@@ -3307,13 +3309,13 @@ def analysis_coverage(session) -> Dict[str, Any]:
     from .session import AGENT_RUNS_KEPT
     runs = [r for r in getattr(session, "agent_runs", None) or [] if isinstance(r, dict)]
     trimmed = len(runs) >= AGENT_RUNS_KEPT
-    out: Dict[str, Any] = {"team_mode": team_mode, "roles_run": [], "roles_not_run": [],
+    out: dict[str, Any] = {"team_mode": team_mode, "roles_run": [], "roles_not_run": [],
                            "reports_trimmed": len(reports) >= ROLE_REPORTS_KEPT,
                            "servers_not_connected": [], "delegations_without_server_record": 0,
                            "single_runs": len(runs), "single_runs_trimmed": trimmed,
                            "single_servers_not_connected": [], "single_servers_disabled": [],
                            "single_runs_unrecorded": False, "approvals_not_run": []}
-    single: Dict[str, Dict[str, Any]] = {}
+    single: dict[str, dict[str, Any]] = {}
     _server_rows(runs, {}, "runs", single, limits=SINGLE_RUN_LIMIT_STATES)
     out["single_servers_not_connected"] = [
         {k: v for k, v in single[s].items() if k != "other_states"}
@@ -3339,7 +3341,7 @@ def analysis_coverage(session) -> Dict[str, Any]:
         roster = _team.load_roles() if _team is not None else {}
     except Exception:  # noqa: BLE001 - the report still lists what the reports show
         roster = {}
-    by_role: Dict[str, List[Dict[str, Any]]] = {}
+    by_role: dict[str, list[dict[str, Any]]] = {}
     for rep in reports:
         by_role.setdefault(str(rep.get("role") or ""), []).append(rep)
     for name in sorted(roster):
@@ -3350,7 +3352,7 @@ def analysis_coverage(session) -> Dict[str, Any]:
         reps = by_role[name]
         out["roles_run"].append({"role": name, "delegations": len(reps),
                                  "paused": bool(reps[-1].get("paused"))})
-        seen: Dict[str, Dict[str, Any]] = {}
+        seen: dict[str, dict[str, Any]] = {}
         out["delegations_without_server_record"] += _server_rows(
             reps, {"role": name}, "delegations", seen)
         out["servers_not_connected"] += [
@@ -3359,13 +3361,13 @@ def analysis_coverage(session) -> Dict[str, Any]:
     return out
 
 
-def _team_limited(cov: Dict[str, Any]) -> bool:
+def _team_limited(cov: dict[str, Any]) -> bool:
     return bool(cov.get("team_mode") and (
         cov["roles_not_run"] or any(r["paused"] for r in cov["roles_run"])
         or cov["servers_not_connected"] or cov["delegations_without_server_record"]))
 
 
-def scope_limited(cov: Dict[str, Any]) -> bool:
+def scope_limited(cov: dict[str, Any]) -> bool:
     """Whether `analysis_coverage` names any limit: a team role not run or paused, a tool not
     fully available to a role, an enabled tool not connected for a single-agent run,
     availability not recorded, or a check that needed the operator's approval and did not run.
@@ -3374,12 +3376,12 @@ def scope_limited(cov: Dict[str, Any]) -> bool:
                 or cov.get("single_runs_unrecorded") or cov.get("approvals_not_run"))
 
 
-def scope_summary(cov: Dict[str, Any]) -> str:
+def scope_summary(cov: dict[str, Any]) -> str:
     """The limits of `analysis_coverage` in one plain sentence (no Markdown), for the executive
     summary, the dashboard and SARIF; "" when there is none. Appendix C lists each one."""
     if not scope_limited(cov):
         return ""
-    parts: List[str] = []
+    parts: list[str] = []
     if cov.get("team_mode"):
         n = len(cov["roles_not_run"])
         if n:
@@ -3419,7 +3421,7 @@ def scope_summary(cov: Dict[str, Any]) -> str:
             "report.")
 
 
-def _not_connected_line(s: Dict[str, Any], count_key: str, of_what: str,
+def _not_connected_line(s: dict[str, Any], count_key: str, of_what: str,
                         handoff: bool = False) -> str:
     """"<Tool> was not fully available during k of n <runs of ...> (<states>); reported
     reason: ... What it would have shown ... is not covered." The host's reasons are fixed
@@ -3445,7 +3447,7 @@ def _not_connected_line(s: Dict[str, Any], count_key: str, of_what: str,
     return f"{head}; reported reason: {reasons}{' ' if reasons.endswith('…') else '. '}{end}"
 
 
-def _approval_line(r: Dict[str, Any], handoff: bool) -> str:
+def _approval_line(r: dict[str, Any], handoff: bool) -> str:
     """One tool's checks that needed the operator's approval and did not run, by outcome."""
     tool = _code(_ident(r["tool"], 80)) or "an unnamed tool"
     server = _ident(r.get("server"), 40)
@@ -3468,7 +3470,7 @@ def _approval_line(r: Dict[str, Any], handoff: bool) -> str:
                "posting." if handoff else ""))
 
 
-def _coverage_lines(cov: Dict[str, Any], handoff: bool = False) -> List[str]:
+def _coverage_lines(cov: dict[str, Any], handoff: bool = False) -> list[str]:
     """The scope limits of `analysis_coverage`, for Appendix C: a team run's roles and servers,
     the enabled tools a single-agent run did not have, and the checks that needed the
     operator's approval and did not run. Each limit is the capability first
@@ -3570,7 +3572,7 @@ _MODEL_NOTE_FIELDS = (("description", "Description"), ("impact", "Impact"),
                       ("narrative", "Narrative"))
 
 
-def _model_note(f: Dict[str, Any]) -> str:
+def _model_note(f: dict[str, Any]) -> str:
     """The model's prose on a finding it does not own (`model_enrichment`, ADR 0007 §4), as ONE
     line for the labelled "Model note" block.
 
@@ -3591,7 +3593,7 @@ def _model_note(f: Dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _engine_view(session: Session) -> List[Dict[str, Any]]:
+def _engine_view(session: Session) -> list[dict[str, Any]]:
     """Gated + risk-scored + deduplicated COPIES of the session findings (single choke point).
 
     Never mutates the stored findings: the raw status the analyst typed is preserved on disk; the
@@ -3623,7 +3625,7 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
 
 
 def _deterministic(session: Session, enrichment: Any = None,
-                   out: Optional[Dict[str, Any]] = None) -> str:
+                   out: dict[str, Any] | None = None) -> str:
     """Build the full deterministic report body (no LLM), from the report view (`report_view`).
 
     Every count, band, table and section below is read from the one bucketing; the session's
@@ -3645,7 +3647,7 @@ def _deterministic(session: Session, enrichment: Any = None,
     try:
         session.findings = rv["findings"]
         app = _app_name(session)
-        L: List[str] = []
+        L: list[str] = []
         L += _cover(session, app)
         L += _toc()
         L += _definitions()
@@ -3694,14 +3696,14 @@ class _Snapshot:
 
 
 async def _render(session: Session, enrichment: Any = None,
-                  out: Optional[Dict[str, Any]] = None) -> str:
+                  out: dict[str, Any] | None = None) -> str:
     import asyncio
     snapshot: Any = _Snapshot(session)          # duck-types the Session the report reads
     return await asyncio.to_thread(_deterministic, snapshot, enrichment, out)
 
 
 async def generate(session: Session, lang: str | None = None,
-                   out: Optional[Dict[str, Any]] = None) -> str:
+                   out: dict[str, Any] | None = None) -> str:
     """The single, complete report.
 
     The structure, numbers, tables and CVSS mapping are always deterministic, and built in a
@@ -3729,8 +3731,8 @@ async def generate(session: Session, lang: str | None = None,
     if not getattr(config, "REPORT_USE_LLM_ENRICHMENT", False):
         return base
 
-    from .llm import get_llm
     from .config import system_prompt
+    from .llm import get_llm
     llm = get_llm()
     if not llm.available or not session.findings:
         return base
@@ -3808,7 +3810,7 @@ def _ai_heading(line: str) -> str:
     return _AI_HEADS.get(t, "")
 
 
-def _filter_paragraph(lines: List[str], refs: set) -> tuple:
+def _filter_paragraph(lines: list[str], refs: set) -> tuple:
     """(the lines of one paragraph with the sentences the claim filter removes taken out, the
     number of sentences removed).
 
@@ -3836,7 +3838,7 @@ def _filter_paragraph(lines: List[str], refs: set) -> tuple:
     return [_one_line(ln) for ln in kept.split("\n") if _one_line(ln)], removed
 
 
-def ai_appendix(text: Any, known: Any = (), fp_key: Any = None) -> List[str]:
+def ai_appendix(text: Any, known: Any = (), fp_key: Any = None) -> list[str]:
     """The AI-assisted management summary and remediation plan, as report lines (R1-27).
 
     The model's text goes through the same path as every other model text, paragraph by
@@ -3861,7 +3863,7 @@ def ai_appendix(text: Any, known: Any = (), fp_key: Any = None) -> List[str]:
     if not raw.strip():
         return []
     refs = {str(r) for r in known or []}
-    paragraphs: Dict[str, List[List[str]]] = {"ai_h1": [[]], "ai_h2": [[]]}
+    paragraphs: dict[str, list[list[str]]] = {"ai_h1": [[]], "ai_h2": [[]]}
     current = "ai_h1"
     for line in raw.split("\n"):
         key = _ai_heading(line)
@@ -3875,7 +3877,7 @@ def ai_appendix(text: Any, known: Any = (), fp_key: Any = None) -> List[str]:
         elif paragraphs[current][-1]:
             paragraphs[current].append([])
     removed, used, cut = 0, 0, ""
-    shown: Dict[str, List[str]] = {"ai_h1": [], "ai_h2": []}
+    shown: dict[str, list[str]] = {"ai_h1": [], "ai_h2": []}
     for key in ("ai_h1", "ai_h2"):
         for para in paragraphs[key]:
             if cut or not para:
@@ -3894,7 +3896,7 @@ def ai_appendix(text: Any, known: Any = (), fp_key: Any = None) -> List[str]:
                     break
                 used += len(ln)
                 shown[key].append(ln)
-    L: List[str] = []
+    L: list[str] = []
     for key in ("ai_h1", "ai_h2"):
         lines = shown[key]
         while lines and not lines[-1]:
@@ -3982,11 +3984,11 @@ def template(lang: str | None = None) -> str:
         f"## {T['s6']}", f"### {T['s6_1']}",
         f"| # | {T['vuln']} | {T['sev']} | CVSS | CWE | {T['reco']} |",
         "| --- | --- | --- | --- | --- | --- |",
-        f"| 7A.1 | [TITLE] | [CRITICAL/HIGH/…] | [SCORE (SOURCE)] | [CWE-XXX] | [RECOMMENDATION] |",
+        "| 7A.1 | [TITLE] | [CRITICAL/HIGH/…] | [SCORE (SOURCE)] | [CWE-XXX] | [RECOMMENDATION] |",
         "", f"### {T['s6_2']}",
         f"| # | {T['lead_col']} | {T['claimed_col']} | {T['pot_col']} | CWE | {T['next_col']} |",
         "| --- | --- | --- | --- | --- | --- |",
-        f"| 7B.1 | [TITLE] | [BAND] | [BAND] | [CWE-XXX] | [WHAT TO CHECK] |", "",
+        "| 7B.1 | [TITLE] | [BAND] | [BAND] | [CWE-XXX] | [WHAT TO CHECK] |", "",
         f"### {T['s6_3']}", "[P1..P4, then severity]", "",
         f"## {T['s7']}", f"### {T['s7a']}", "#### 7A.1 [VULNERABILITY TITLE]",
         f"| {T['field']} | {T['value']} |", "| --- | --- |",

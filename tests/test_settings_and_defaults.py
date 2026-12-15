@@ -350,6 +350,7 @@ def test_an_invalid_runtime_change_leaves_the_running_settings_untouched():
 @pytest.fixture()
 def client():
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     with TestClient(app, follow_redirects=False) as c:
         yield c

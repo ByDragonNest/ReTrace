@@ -22,7 +22,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from evals import scenario, x64dbg_format as xf
+from evals import scenario
+from evals import x64dbg_format as xf
 from evals.bridge_format import FormatError
 
 ROOT = Path(__file__).resolve().parent.parent

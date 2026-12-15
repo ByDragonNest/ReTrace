@@ -8,8 +8,8 @@ real system: addresses are documentation ranges (RFC 5737, RFC 3849), host names
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape
 
 # --------------------------------------------------------------------------- Procmon XML
@@ -56,7 +56,7 @@ APP = f"{APP_DIR}\\app.exe"
 
 
 def target_start(pid: int = 1234, cwd: str = APP_DIR + "\\", parent: int = 4000,
-                 name: str = "app.exe", image: str = APP) -> List[Event]:
+                 name: str = "app.exe", image: str = APP) -> list[Event]:
     """The target's own start as Procmon records it: explorer's Process Create, then the
     target's Process Start (with its current directory) and its image load."""
     return [
@@ -69,7 +69,7 @@ def target_start(pid: int = 1234, cwd: str = APP_DIR + "\\", parent: int = 4000,
     ]
 
 
-def loader_probes(pid: int = 1234, name: str = "app.exe", app_dir: str = APP_DIR) -> List[Event]:
+def loader_probes(pid: int = 1234, name: str = "app.exe", app_dir: str = APP_DIR) -> list[Event]:
     """The Windows loader's normal search: each DLL not found in the application directory and
     then loaded from System32."""
     out = []
@@ -81,7 +81,7 @@ def loader_probes(pid: int = 1234, name: str = "app.exe", app_dir: str = APP_DIR
     return out
 
 
-def unrelated_processes() -> List[Event]:
+def unrelated_processes() -> list[Event]:
     """What an unfiltered capture also records: Defender, Teams, explorer, Chrome and a service,
     each doing something a target-blind rule reports."""
     return [
@@ -110,8 +110,8 @@ SYN, ACK, PSH_ACK = 0x02, 0x10, 0x18
 
 @dataclass
 class Segment:
-    src: Tuple[int, int, int, int]
-    dst: Tuple[int, int, int, int]
+    src: tuple[int, int, int, int]
+    dst: tuple[int, int, int, int]
     sport: int
     dport: int
     payload: bytes = b""
@@ -139,14 +139,14 @@ def pcap(segments: Iterable[Segment], *, nanoseconds: bool = False, linktype: in
     return b"".join(out)
 
 
-def tcp_open(server: Tuple[int, int, int, int], port: int, cport: int = 50100) -> List[Segment]:
+def tcp_open(server: tuple[int, int, int, int], port: int, cport: int = 50100) -> list[Segment]:
     """The handshake: no payload, so nothing a rule may report."""
     return [Segment(CLIENT, server, cport, port, flags=SYN),
             Segment(server, CLIENT, port, cport, flags=SYN | ACK),
             Segment(CLIENT, server, cport, port, flags=ACK)]
 
 
-def http_request(method: str, uri: str, host: str, headers: Sequence[Tuple[str, str]] = (),
+def http_request(method: str, uri: str, host: str, headers: Sequence[tuple[str, str]] = (),
                  body: bytes = b"") -> bytes:
     lines = [f"{method} {uri} HTTP/1.1", f"Host: {host}", "User-Agent: AppClient/2.1"]
     lines += [f"{k}: {v}" for k, v in headers]
@@ -167,7 +167,7 @@ def tls_client_hello() -> bytes:
     return b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
 
 
-def tls_server_hello(version: int, cipher: int, selected: Optional[int] = None) -> bytes:
+def tls_server_hello(version: int, cipher: int, selected: int | None = None) -> bytes:
     """A ServerHello; `selected` adds a supported_versions extension (TLS 1.3)."""
     ext = b""
     if selected is not None:

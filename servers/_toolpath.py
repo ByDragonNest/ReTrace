@@ -64,7 +64,7 @@ import os
 import re
 import stat
 import sys
-from typing import List, Optional, Sequence, Tuple
+from collections.abc import Sequence
 
 IS_WIN = sys.platform.startswith("win")
 
@@ -104,13 +104,13 @@ def _within(path: str, root: str) -> bool:
         return False
 
 
-def sealed_dirs() -> List[str]:
+def sealed_dirs() -> list[str]:
     """System folders: never a root, nor anything above or inside one."""
     return ["/bin", "/sbin", "/usr", "/etc", "/System", "/opt/homebrew",
             os.environ.get("SystemRoot", r"C:\Windows")]
 
 
-def install_dirs() -> List[str]:
+def install_dirs() -> list[str]:
     """The home folder and install folders: never a root nor above one (a product folder
     inside an install folder may be a fuzz root: that is where an installed target lives)."""
     return [os.path.expanduser("~"), "/Applications", "/Library",
@@ -118,7 +118,7 @@ def install_dirs() -> List[str]:
             os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
 
 
-def _absolute(dirs: Sequence[str]) -> List[str]:
+def _absolute(dirs: Sequence[str]) -> list[str]:
     # Only names that are absolute on this platform: realpath would anchor `C:\Windows` to the
     # cwd on POSIX, and a root above the cwd would then be refused for no reason.
     return [_real(d) for d in dirs if d and os.path.isabs(d)]
@@ -146,12 +146,12 @@ def holds_no_uploads(root: str) -> bool:
     return any(_within(root, d) for d in _absolute(install_dirs()) if d != home)
 
 
-def tool_roots(extra: Sequence[str] = ()) -> List[str]:
+def tool_roots(extra: Sequence[str] = ()) -> list[str]:
     """The resolved roots no tool may come from: HOST_ROOTS_ENV when the host started this
     server (present, even empty), else TARGET_ROOTS_ENV, plus `extra`; relative entries and
     roots that hold no uploads (`holds_no_uploads`) left out."""
     env = HOST_ROOTS_ENV if HOST_ROOTS_ENV in os.environ else TARGET_ROOTS_ENV
-    out: List[str] = []
+    out: list[str] = []
     for entry in [*os.environ.get(env, "").split(os.pathsep), *extra]:
         if not isinstance(entry, str):
             continue
@@ -253,7 +253,7 @@ def _shared_place(path: str, owner_uid: int) -> str:
 
 
 # --------------------------------------------------------------------------- the lookup
-def _exe_names(name: str) -> List[str]:
+def _exe_names(name: str) -> list[str]:
     """The file names `name` may have: itself on POSIX; on Windows `name` plus each startable
     PATHEXT extension (a name that already has one is tried as is), never the bare name."""
     if not IS_WIN:
@@ -273,12 +273,12 @@ def _executable(path: str) -> bool:
     return os.path.isfile(path) and (IS_WIN or os.access(path, os.X_OK))
 
 
-def _candidates(folder: str, name: str) -> List[str]:
+def _candidates(folder: str, name: str) -> list[str]:
     return [os.path.join(folder, exe) for exe in _exe_names(name)
             if _executable(os.path.join(folder, exe))]
 
 
-def _check(candidate: str, name: str) -> Optional[str]:
+def _check(candidate: str, name: str) -> str | None:
     """The executable a value names: the file itself, or `name` in the folder it names; None
     when it names neither (no judging here: `resolve_detail` judges)."""
     if not candidate:
@@ -292,7 +292,7 @@ def _check(candidate: str, name: str) -> Optional[str]:
     return None
 
 
-def _link_chain(path: str) -> List[str]:
+def _link_chain(path: str) -> list[str]:
     """`path`, every link it goes through (resolved one step at a time, at most 40), and the
     file it finally leads to."""
     hops = [os.path.abspath(path)]
@@ -312,7 +312,7 @@ def _link_chain(path: str) -> List[str]:
     return hops
 
 
-def _judge(path: str, explicit: bool, extra: Sequence[str] = ()) -> Tuple[str, str]:
+def _judge(path: str, explicit: bool, extra: Sequence[str] = ()) -> tuple[str, str]:
     """(the resolved file to start, "") or ("", why it is refused): see the module docstring.
     `extra`: more roots, beside the environment's, a tool must not be inside."""
     try:
@@ -370,12 +370,12 @@ def _inside(path: str, root: str) -> bool:
 
 
 def resolve_detail(name: str, extra_roots: Sequence[str] = ()
-                   ) -> Tuple[Optional[str], List[str]]:
+                   ) -> tuple[str | None, list[str]]:
     """(the resolved path of the executable `name` or None, the refusals met on the way).
     `extra_roots`: folders, beside the environment's roots, no tool may come from (the fuzz
     server passes its target roots, which include reforge's workspace when it runs
     standalone)."""
-    refused: List[str] = []
+    refused: list[str] = []
 
     # 1. per-tool override: the operator's own file, refused only inside the roots, relative,
     # or naming nothing; a refusal stops the search.
@@ -437,7 +437,7 @@ def resolve_detail(name: str, extra_roots: Sequence[str] = ()
     return None, refused
 
 
-def _report(name: str, refused: List[str]) -> None:
+def _report(name: str, refused: list[str]) -> None:
     for why in refused:
         key = (name, why)
         if key in _REPORTED:
@@ -449,7 +449,7 @@ def _report(name: str, refused: List[str]) -> None:
             pass
 
 
-def resolve(name: str, extra_roots: Sequence[str] = ()) -> Optional[str]:
+def resolve(name: str, extra_roots: Sequence[str] = ()) -> str | None:
     """The resolved path of the executable `name`, or None if not found or every candidate was
     refused (each refusal is written once to stderr; `missing_message` names them)."""
     hit, refused = resolve_detail(name, extra_roots)
@@ -458,7 +458,7 @@ def resolve(name: str, extra_roots: Sequence[str] = ()) -> Optional[str]:
     return hit
 
 
-def refusals(name: str, extra_roots: Sequence[str] = ()) -> List[str]:
+def refusals(name: str, extra_roots: Sequence[str] = ()) -> list[str]:
     """The candidates of `name` that were refused, and why ([] when none)."""
     return resolve_detail(name, extra_roots)[1]
 
@@ -492,7 +492,7 @@ def system_root_problem(value: str, pathmod=None) -> str:
     return ""
 
 
-def _system_root() -> Tuple[str, str]:
+def _system_root() -> tuple[str, str]:
     """(the host's %SystemRoot%, "") or ("", why it cannot be used). ReTrace's host passes its
     own SystemRoot to a bundled server, never the catalogue's (`system_root_problem`)."""
     raw = os.environ.get("SystemRoot", "")
@@ -500,7 +500,7 @@ def _system_root() -> Tuple[str, str]:
     return ("", why) if why else (raw, "")
 
 
-def system32(name: str) -> Tuple[Optional[str], str]:
+def system32(name: str) -> tuple[str | None, str]:
     """(the absolute path of the Windows system tool `name` in the host's
     `%SystemRoot%\\System32`, "") or (None, why not, with what to do). `name` is a bare file
     name (`icacls`, `sc`; `.exe` is added when it has no extension).
@@ -526,7 +526,7 @@ def system32(name: str) -> Tuple[Optional[str], str]:
     return path, ""
 
 
-def powershell(extra_roots: Sequence[str] = ()) -> Optional[str]:
+def powershell(extra_roots: Sequence[str] = ()) -> str | None:
     """The PowerShell to start, or None. On Windows: Windows PowerShell at its fixed place,
     `%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` (SystemRoot is the host's:
     ReTrace's host passes its own to a bundled server, never the catalogue's; a relative one is
@@ -567,7 +567,7 @@ def missing_message(name: str, install_hint: str = "", extra_roots: Sequence[str
         "server inherits the client's environment at spawn time, and changes to the Windows PATH",
         "do not reach processes that are already running. Two ways out:",
         "",
-        f"  a) give the path in the MCP config, without touching the PATH:",
+        "  a) give the path in the MCP config, without touching the PATH:",
         f'       "env": {{ "{var}": "C:/tools/{name}.exe" }}',
         "     or one folder for every tool:",
         '       "env": { "VA_TOOLS_DIR": "C:/tools" }',

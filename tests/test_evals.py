@@ -1265,7 +1265,7 @@ def test_the_tool_catalogues_match_the_shipped_servers_and_manifests():
             assert tool["name"] in registered, f"{key}: not registered by the shipped server"
             assert tool["name"] in declared, f"{key}: not declared in the shipped manifest"
             assert tool.get("risk_class", "safe_read") == declared[tool["name"]], key
-            props = set(((tool.get("schema") or {}).get("properties") or {}))
+            props = set((tool.get("schema") or {}).get("properties") or {})
             assert props <= registered[tool["name"]], (key, props - registered[tool["name"]])
     # The state tools the W2-12 pause check reads are on offer to taped dynamic scenarios.
     assert {("x64dbg", "x64dbg_state"), ("x64dbg", "x64dbg_wait_for_exit")} <= seen

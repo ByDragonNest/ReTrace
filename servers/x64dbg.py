@@ -1,20 +1,22 @@
-import sys
-import os
 import functools
 import json
+import os
 import re
+import sys
 import time
-from typing import Annotated, Any, Callable, Dict, List, Optional
-import requests
+from collections.abc import Callable
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
+import requests
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 # The shared tool contract (servers/_contract.py) frames the debuggee's text. Private names: the
 # CLI lists capitalised module globals as tools.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _contract import one_line as _one_line, target_block as _target_block  # noqa: E402
+from _contract import one_line as _one_line  # noqa: E402
+from _contract import target_block as _target_block
 from _contract import visible_data as _visible_data  # noqa: E402
 
 #: The most characters of one plain-text reply shown (its head): a block cut by the host's own
@@ -74,7 +76,7 @@ def _remote_allowed() -> bool:
 
 x64dbg_server_url = _resolve_server_url_from_args_env()
 allow_remote = _remote_allowed()
-_X64DBG_LAST_STATE: Dict[str, Any] = {}
+_X64DBG_LAST_STATE: dict[str, Any] = {}
 
 def set_x64dbg_server_url(url: str) -> None:
     global x64dbg_server_url
@@ -282,7 +284,7 @@ def _jsonish(value: Any) -> Any:
     return value
 
 
-def _probe_bool(value: Any, *keys: str) -> Optional[bool]:
+def _probe_bool(value: Any, *keys: str) -> bool | None:
     """Return True/False only from explicit booleans; timeout/errors/empty output stay None."""
     value = _jsonish(value)
     if isinstance(value, dict):
@@ -315,7 +317,7 @@ def _compact_error(value: Any) -> str:
     return str(value)[:500]
 
 
-def _register_dump_safe() -> Dict[str, Any]:
+def _register_dump_safe() -> dict[str, Any]:
     result = safe_get("RegisterDump")
     if isinstance(result, dict):
         return result
@@ -323,7 +325,7 @@ def _register_dump_safe() -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"error": _compact_error(result)}
 
 
-def _thread_list_safe() -> Dict[str, Any]:
+def _thread_list_safe() -> dict[str, Any]:
     result = safe_get("GetThreadList")
     if isinstance(result, dict):
         return result
@@ -331,21 +333,21 @@ def _thread_list_safe() -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"error": _compact_error(result)}
 
 
-def _debug_status_raw() -> Dict[str, Any]:
+def _debug_status_raw() -> dict[str, Any]:
     return {
         "is_debugging_raw": safe_get("Is_Debugging"),
         "is_debug_active_raw": safe_get("IsDebugActive"),
     }
 
 
-def _classify_process_state(confirm_exit: bool = True) -> Dict[str, Any]:
+def _classify_process_state(confirm_exit: bool = True) -> dict[str, Any]:
     """Deterministic process-state classifier.
 
     Never maps timeout/no-event/empty output to termination. Termination is confirmed only when
     two explicit debugger probes agree that no debuggee is present, or when a future bridge exposes
     a structured exit event.
     """
-    evidence: List[str] = []
+    evidence: list[str] = []
     raw1 = _debug_status_raw()
     dbg1 = _probe_bool(raw1["is_debugging_raw"], "isDebugging")
     active1 = _probe_bool(raw1["is_debug_active_raw"], "isRunning", "isDebugActive")
@@ -603,7 +605,7 @@ def x64dbg_state(include_threads: Annotated[bool, Field(
     two independent probes agree: a timeout or empty output is never termination.
     Next: ReadCallArguments when paused at a call; BreakAndInspect to stop at a sink."""
     verdict = _classify_process_state(confirm_exit=True)
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "state": verdict.get("state"),
         "is_alive": verdict.get("is_alive"),
         "pid": verdict.get("pid"),
@@ -998,7 +1000,7 @@ def StepInWithDisasm() -> dict:
     return {"error": "Unexpected response format"}
 
 
-def _parse_module_list_payload(result: Any) -> Optional[List[Dict[str, Any]]]:
+def _parse_module_list_payload(result: Any) -> list[dict[str, Any]] | None:
     """Normalize HTTP/MCP payloads into a list of module dicts."""
     if isinstance(result, list):
         return [m for m in result if isinstance(m, dict)]
@@ -1039,7 +1041,7 @@ def GetModuleList() -> dict:
 
     # A module's name and path are the debuggee's to choose (a DLL it wrote and loaded): one
     # line each in the summary, so a newline in a name cannot forge a row.
-    lines: List[str] = []
+    lines: list[str] = []
     for m in modules:
         name = _one_line(m.get("name", "?"), 128)
         base = _one_line(m.get("base", ""), 32)
@@ -1080,16 +1082,16 @@ def QuerySymbols(module: str, offset: int = 0, limit: int = 5000) -> dict:
         "offset": str(offset),
         "limit": str(limit),
     }
-    
+
     result = safe_get("SymbolEnum", params)
-    
+
     # Parse JSON response if it's a string
     if isinstance(result, str):
         try:
             return json.loads(result)
         except:
             return {"error": "Failed to parse response", "raw": result}
-    
+
     return result
 
 @mcp.tool()
@@ -1150,7 +1152,7 @@ def MemoryBase(addr: str) -> dict:
     try:
         # Make the request to the endpoint
         result = safe_get("MemoryBase", {"addr": addr})
-        
+
         # Handle different response types
         if isinstance(result, dict):
             return result
@@ -1167,12 +1169,12 @@ def MemoryBase(addr: str) -> dict:
                         "size": parts[1]
                     }
                 return {"raw_response": result}
-        
+
         return {"error": "Unexpected response format"}
-            
+
     except Exception as e:
         return {"error": str(e)}
-        
+
 def SetPageRights(addr: str, rights: str) -> bool:
     """
     Set memory page protection rights at a given address
@@ -1708,6 +1710,7 @@ def EnumHandles() -> dict:
 
 import argparse
 
+
 def main_cli():
     parser = argparse.ArgumentParser(description="x64dbg MCP CLI wrapper")
 
@@ -1764,7 +1767,7 @@ def _vr_is_x64(dump: dict) -> bool:
     return isinstance(dump, dict) and ("r8" in dump or "r15" in dump)
 
 
-def _vr_read_bytes(addr: int, size: int) -> Optional[bytes]:
+def _vr_read_bytes(addr: int, size: int) -> bytes | None:
     raw = MemoryRead(hex(addr), str(size))
     if not isinstance(raw, str):
         return None

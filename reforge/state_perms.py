@@ -23,8 +23,8 @@ from __future__ import annotations
 import logging
 import os
 import stat
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Dict, Iterable, List
 
 log = logging.getLogger("reforge.state")
 
@@ -71,7 +71,7 @@ def private_dir(path, *, tighten: bool = True) -> Path:
     folders) an existing folder is narrowed to 0700 too; without it (a folder the operator may
     have chosen, such as the workspace) an existing one is left as it is."""
     path = Path(path)
-    missing: List[Path] = []
+    missing: list[Path] = []
     for candidate in (path, *path.parents):
         if candidate.exists():
             break
@@ -167,7 +167,7 @@ _OPEN_NOFOLLOW = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NO
                   | getattr(os, "O_CLOEXEC", 0))
 
 
-def _narrow_fd(fd: int, me: int, changed: Dict[str, int]) -> None:
+def _narrow_fd(fd: int, me: int, changed: dict[str, int]) -> None:
     """Narrow the open file or folder `fd` (owned by `me`) through the descriptor: a link
     swapped in after it was opened changes nothing."""
     try:
@@ -189,7 +189,7 @@ def _narrow_fd(fd: int, me: int, changed: Dict[str, int]) -> None:
         pass
 
 
-def _narrow_at(dir_fd: int, name: str, me: int, changed: Dict[str, int]) -> None:
+def _narrow_at(dir_fd: int, name: str, me: int, changed: dict[str, int]) -> None:
     """Open `name` in `dir_fd` WITHOUT following a link (O_NOFOLLOW: a link fails to open) and
     narrow it through the descriptor."""
     try:
@@ -203,7 +203,7 @@ def _narrow_at(dir_fd: int, name: str, me: int, changed: Dict[str, int]) -> None
 
 
 def tighten_state(state_root, *, code_root=None, workspace_default: bool = False
-                  ) -> Dict[str, int]:
+                  ) -> dict[str, int]:
     """Narrow ReTrace's own entries of `state_root` to owner-only: folders 0700, files 0600
     (a file's owner execute bit is kept). Returns {"dirs": n, "files": n}.
 
@@ -292,7 +292,7 @@ def _protected_by_ancestor(directory: Path, me: int) -> str:
     return ""
 
 
-def code_dir_problems(code_dirs: Iterable) -> List[str]:
+def code_dir_problems(code_dirs: Iterable) -> list[str]:
     """Why another account could change ReTrace's code: one line per code folder (`reforge/`,
     `servers/`) in which, or above which, something is writable by others. [] when none.
 
@@ -316,7 +316,7 @@ def code_dir_problems(code_dirs: Iterable) -> List[str]:
         directory = Path(directory)
         if not directory.is_dir():
             continue
-        found: List[str] = []
+        found: list[str] = []
         where = _shared_folder(str(directory / "__init__.py"), owner_uid=_owner(directory))
         if where:
             found.append(where)

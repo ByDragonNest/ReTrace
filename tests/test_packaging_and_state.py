@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import os
-import subprocess
 import json
+import os
 import re
+import subprocess
 import sys
+
 try:
-    import tomllib                      # 3.11+
+    import tomllib  # 3.11+
 except ModuleNotFoundError:          # 3.10: the backport, in the dev extra
     import tomli as tomllib  # type: ignore[no-redef]
 from pathlib import Path

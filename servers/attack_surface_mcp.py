@@ -12,13 +12,12 @@ import re
 import struct
 import sys
 from collections import defaultdict
-from typing import Annotated, Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _catalogue  # noqa: E402 - the sink catalogue, reforge.sinks or a marked fallback
 import _out  # noqa: E402
 from _contract import NAME_CAP, one_line  # noqa: E402
-
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
@@ -37,7 +36,7 @@ _CAT = _catalogue.CAT
 
 #: How untrusted input reaches the process: (title, catalogue classes, what it means). Every
 #: source class of the catalogue belongs to one vector (a test checks it), so none is skipped.
-VECTORS: List[Tuple[str, Tuple[str, ...], str]] = [
+VECTORS: list[tuple[str, tuple[str, ...], str]] = [
     ("Network (remote)", ("socket",), "unauthenticated remote input: top priority"),
     ("HTTP client (remote, semi-trusted)", ("http_client",),
      "server responses are untrusted input; check the TLS validation"),
@@ -85,13 +84,13 @@ def _name(value: Any) -> str:
     return one_line(value, NAME_CAP)
 
 
-def _names(names: List[str], cap: int) -> str:
+def _names(names: list[str], cap: int) -> str:
     """At most `cap` names, each made safe before joining, and how many were left out."""
     more = f" …and {len(names) - cap} more" if len(names) > cap else ""
     return ", ".join(_name(n) for n in names[:cap]) + more
 
 
-def _coverage(names: List[str], presence: bool = False) -> str:
+def _coverage(names: list[str], presence: bool = False) -> str:
     """The closing line of an answer: what was checked against what. A degraded catalogue is
     said first, in full. `presence`: also say that an import is not a finding."""
     note = _catalogue.degraded_note()
@@ -152,7 +151,7 @@ def _load_pe(path: str):
     return pefile.PE(path, fast_load=False)
 
 
-def _pe_imports(pe) -> List[Dict[str, str]]:
+def _pe_imports(pe) -> list[dict[str, str]]:
     out = []
     for attr, kind in (("DIRECTORY_ENTRY_IMPORT", "import"),
                        ("DIRECTORY_ENTRY_DELAY_IMPORT", "delay-import")):
@@ -165,7 +164,7 @@ def _pe_imports(pe) -> List[Dict[str, str]]:
     return out
 
 
-def _pe_exports(pe) -> List[Dict[str, Any]]:
+def _pe_exports(pe) -> list[dict[str, Any]]:
     out = []
     d = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
     if not d:
@@ -179,7 +178,7 @@ def _pe_exports(pe) -> List[Dict[str, Any]]:
     return out
 
 
-def _pe_manifest(pe) -> Optional[str]:
+def _pe_manifest(pe) -> str | None:
     import pefile
     if not hasattr(pe, "DIRECTORY_ENTRY_RESOURCE"):
         return None
@@ -193,7 +192,7 @@ def _pe_manifest(pe) -> Optional[str]:
     return None
 
 
-def _pe_tls_callbacks(pe) -> List[str]:
+def _pe_tls_callbacks(pe) -> list[str]:
     tls = getattr(pe, "DIRECTORY_ENTRY_TLS", None)
     if not tls or not tls.struct.AddressOfCallBacks:
         return []
@@ -216,9 +215,9 @@ def _pe_tls_callbacks(pe) -> List[str]:
 # ---------------------------------------------------------------------------
 # Minimal ELF symbol reader (avoids a hard dependency on pyelftools)
 # ---------------------------------------------------------------------------
-def _elf_symbols(path: str) -> Dict[str, List[str]]:
-    imported: List[str] = []
-    exported: List[str] = []
+def _elf_symbols(path: str) -> dict[str, list[str]]:
+    imported: list[str] = []
+    exported: list[str] = []
     try:
         with open(path, "rb") as fh:
             data = fh.read()
@@ -279,10 +278,10 @@ def _elf_symbols(path: str) -> Dict[str, List[str]]:
     return {"imported": sorted(set(imported)), "exported": sorted(set(exported))}
 
 
-def _classify(names: List[str]) -> Dict[str, List[str]]:
+def _classify(names: list[str]) -> dict[str, list[str]]:
     """Catalogue class -> the imported names in it, sorted (sinks, privilege operations and input
     sources). Matching ignores case, A/W suffixes, leading underscores and `@` decorations."""
-    found: Dict[str, set] = defaultdict(set)
+    found: dict[str, set] = defaultdict(set)
     for n in names:
         hit = _CAT.lookup(n)
         if hit is not None:
@@ -290,7 +289,7 @@ def _classify(names: List[str]) -> Dict[str, List[str]]:
     return {k: sorted(v) for k, v in found.items()}
 
 
-def _split_tiers(names: List[str]) -> Tuple[List[str], List[str]]:
+def _split_tiers(names: list[str]) -> tuple[list[str], list[str]]:
     """(names the engine raises leads on, catalogue-only names) of one class's imports."""
     lead, context = [], []
     for n in names:
@@ -389,7 +388,7 @@ def attack_surface_summary(path: TargetPath) -> str:
     return _cap("\n".join(lines))
 
 
-def _summary_verdict(cats: Dict[str, List[str]]) -> str:
+def _summary_verdict(cats: dict[str, list[str]]) -> str:
     """One line before the detail: how many sink classes with a CWE, context classes and input
     sources the imports hit, so a cut answer still says what matters."""
     sinks = sorted(c for c in cats if _CAT.CLASSES[c].role != "source" and _CAT.CLASSES[c].engine)
@@ -401,9 +400,9 @@ def _summary_verdict(cats: Dict[str, List[str]]) -> str:
             + (f" ({', '.join(sources)})" if sources else "") + ".")
 
 
-def _category_lines(cats: Dict[str, List[str]]) -> List[str]:
+def _category_lines(cats: dict[str, list[str]]) -> list[str]:
     """Sinks and privilege operations first, most imports first; then the input sources."""
-    out: List[str] = []
+    out: list[str] = []
 
     def order(kv):
         return (_CAT.CLASSES[kv[0]].role == "source", -len(kv[1]), kv[0])
@@ -415,7 +414,7 @@ def _category_lines(cats: Dict[str, List[str]]) -> List[str]:
     return out
 
 
-def _api_lines(klass: str, apis: List[str], cap: int) -> List[str]:
+def _api_lines(klass: str, apis: list[str], cap: int) -> list[str]:
     """One class's imports: the engine's sinks, then (in a class the engine raises leads on) its
     catalogue-only names on a line of their own, marked as context."""
     names = sorted(set(apis))

@@ -256,7 +256,6 @@ def test_writes_are_refused_while_retraces_own_agent_is_running(api, pid):
 
 
 def test_bridge_routes_require_a_credential(api, pid):
-    from fastapi.testclient import TestClient
     monkey_token = api.headers.pop("X-Reforge-Token")
     try:
         prior = config.AUTH_TRUST_LOCALHOST

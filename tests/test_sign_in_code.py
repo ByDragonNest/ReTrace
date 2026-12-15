@@ -22,7 +22,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import audit, auth, browser_session, config, harness, route_policy  # noqa: E402
+from reforge import auth, browser_session, config, harness, route_policy  # noqa: E402
 from reforge import model_gateway as mg  # noqa: E402
 
 LOOPBACK = ("127.0.0.1", 50123)
@@ -34,7 +34,8 @@ RETIRED_TITLE = "Sign-in links have changed"
 
 @pytest.fixture()
 def server(tmp_path, monkeypatch):
-    from reforge import agent_bridge, server as srv
+    from reforge import agent_bridge
+    from reforge import server as srv
 
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
     monkeypatch.delenv(harness.TOKEN_ENV, raising=False)

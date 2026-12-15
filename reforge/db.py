@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from . import config
 
@@ -144,7 +144,7 @@ def project_version(pid: str) -> int:
     return int(row[0]) if row and row[0] is not None else 0
 
 
-def save_project(payload: Dict[str, Any], expected_version: Optional[int] = None) -> int:
+def save_project(payload: dict[str, Any], expected_version: int | None = None) -> int:
     init()
     now = time.time()
     pid = payload.get("id")
@@ -204,7 +204,7 @@ def is_soft_deleted(pid: str) -> bool:
     return bool(row) and row[0] is not None
 
 
-def load_project(pid: str, *, include_deleted: bool = False) -> Optional[Dict[str, Any]]:
+def load_project(pid: str, *, include_deleted: bool = False) -> dict[str, Any] | None:
     """The stored payload, or None. A soft-deleted project is None unless `include_deleted`:
     a retention-swept engagement must take no uploads and no model calls until it is restored."""
     init()
@@ -219,8 +219,8 @@ def load_project(pid: str, *, include_deleted: bool = False) -> Optional[Dict[st
         return None
 
 
-def list_projects_owned_by(subjects: List[str], *, include_ownerless: bool = True,
-                           limit: int = 500) -> List[Dict[str, Any]]:
+def list_projects_owned_by(subjects: list[str], *, include_ownerless: bool = True,
+                           limit: int = 500) -> list[dict[str, Any]]:
     """Project summaries visible to these subjects, as a query rather than a scan.
 
     `SessionStore.list_projects_for()` resolved ownership by loading and parsing every project.
@@ -247,7 +247,7 @@ def list_projects_owned_by(subjects: List[str], *, include_ownerless: bool = Tru
     return [_summary(row[0]) for row in rows]
 
 
-def _summary(payload: str) -> Dict[str, Any]:
+def _summary(payload: str) -> dict[str, Any]:
     d = json.loads(payload)
     return {"id": d.get("id"), "name": d.get("name"), "created": d.get("created"),
             "updated": d.get("updated"), "owner": d.get("owner", ""),
@@ -255,9 +255,9 @@ def _summary(payload: str) -> Dict[str, Any]:
             "usage": d.get("llm_usage", [])}
 
 
-def list_projects() -> List[Dict[str, Any]]:
+def list_projects() -> list[dict[str, Any]]:
     init()
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     with _LOCK, _connect() as con:
         rows = con.execute("SELECT id, name, created, updated, payload FROM projects "
                            "WHERE deleted_at IS NULL ORDER BY updated DESC").fetchall()
@@ -331,7 +331,7 @@ def migrate_json_projects(projects_dir: Path | None = None) -> int:
 
 
 # --------------------------------------------------------------------------- retention
-def sweep_expired(retention_days: Optional[int] = None, *, now: Optional[float] = None) -> Dict[str, Any]:
+def sweep_expired(retention_days: int | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Mark projects past their retention window as deleted. Reversible by design.
 
     **Soft-delete.** The row stays, `deleted_at` is set, and the project disappears from listings.
@@ -373,9 +373,9 @@ def restore_project(pid: str) -> bool:
     return cur.rowcount > 0
 
 
-def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
-                  confirm: bool = False, exclude: Optional[set] = None,
-                  prune_backups: bool = False) -> Dict[str, Any]:
+def purge_expired(*, grace_days: int = 30, now: float | None = None,
+                  confirm: bool = False, exclude: set | None = None,
+                  prune_backups: bool = False) -> dict[str, Any]:
     """Permanently remove projects soft-deleted longer than `grace_days` ago.
 
     `confirm=False` reports what WOULD go without touching anything. Irreversible destruction of
@@ -409,7 +409,7 @@ def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
             "SELECT id, name FROM projects WHERE deleted_at IS NOT NULL AND deleted_at < ?",
             (cutoff,)).fetchall()
     candidates = [{"id": r[0], "name": r[1]} for r in rows]
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "purged": 0,
         "would_purge": 0 if confirm else len(candidates),
         "projects": [] if confirm else candidates,
@@ -461,7 +461,7 @@ def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
     return result
 
 
-def invalid_project_ids() -> List[str]:
+def invalid_project_ids() -> list[str]:
     """Stored rows whose id is not a project id (`workspace.is_project_id`).
 
     Nothing can reach them any more - every lookup refuses such an id - so neither the API nor a
@@ -475,7 +475,7 @@ def invalid_project_ids() -> List[str]:
     return [i for i in ids if not is_project_id(i)]
 
 
-def migration_backups() -> List[Path]:
+def migration_backups() -> list[Path]:
     """The pre-migration database copies beside the live database (`migrations.backup`)."""
     path = Path(db_file())
     try:

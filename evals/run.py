@@ -36,7 +36,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from . import HARNESS_VERSION
 from .scenario import EVALS_DIR, REPO_ROOT
@@ -70,7 +70,7 @@ STATE_PREFIX = "retrace-evals-state-"
 STALE_AFTER_S = 24 * 3600
 
 
-def clean_stale_state(root: Optional[Path] = None, *, now: Optional[float] = None) -> int:
+def clean_stale_state(root: Path | None = None, *, now: float | None = None) -> int:
     """Remove state directories earlier runs left behind (a killed run skips its atexit
     cleanup) once they are a day old. Returns how many were removed."""
     root = Path(root or tempfile.gettempdir())
@@ -93,7 +93,7 @@ def clean_stale_state(root: Optional[Path] = None, *, now: Optional[float] = Non
     return removed
 
 
-def _real_settings() -> Dict[str, Any]:
+def _real_settings() -> dict[str, Any]:
     """The operator's settings file, read only (never written), from the state root ReTrace would
     use outside the harness. {} when there is none or it cannot be read."""
     root = os.environ.get("REFORGE_STATE_DIR") or str(REPO_ROOT)
@@ -104,7 +104,7 @@ def _real_settings() -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
+def parse(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="python -m evals.run",
                                  description="Run the ReTrace agentic evaluation.")
     ap.add_argument("--model", default="scripted",
@@ -150,7 +150,7 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def _prepare_environment(a: argparse.Namespace, *, engagement: bool = False) -> Dict[str, Any]:
+def _prepare_environment(a: argparse.Namespace, *, engagement: bool = False) -> dict[str, Any]:
     """Environment for ReTrace, set before it is imported. Returns the model description.
 
     `engagement`: a selected scenario is not synthetic (client data)."""
@@ -176,7 +176,7 @@ def _prepare_environment(a: argparse.Namespace, *, engagement: bool = False) -> 
     state = tempfile.mkdtemp(prefix=STATE_PREFIX)
     atexit.register(shutil.rmtree, state, True)
     os.environ["REFORGE_STATE_DIR"] = state
-    desc: Dict[str, Any] = {"kind": kind, "spec": a.model, "state_dir": state}
+    desc: dict[str, Any] = {"kind": kind, "spec": a.model, "state_dir": state}
     hosts = list(a.local_model_host or [])
     if not hosts and real.get("local_model_hosts"):
         # An engagement run keeps the lab hosts the operator declared (read-only, never copied).
@@ -208,7 +208,7 @@ def _git_commit() -> str:
         return ""
 
 
-def _model_memory(base_url: str) -> Optional[Dict[str, Any]]:
+def _model_memory(base_url: str) -> dict[str, Any] | None:
     """Ollama's own view of the loaded model's memory (`/api/ps`), loopback only."""
     import urllib.request
     from urllib.parse import urlparse
@@ -227,7 +227,7 @@ def _model_memory(base_url: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     a = parse(argv)
     clean_stale_state()
     # Scenario files are read without ReTrace (scenario.py imports none of it), so whether the
@@ -295,8 +295,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         {"cloud": "anthropic", "local": "local"}[a.provider_path] if a.provider_path else None)
     replay_dir = Path(kind == "replay" and desc["spec"].partition(":")[2] or DEFAULT_CASSETTES)
 
-    runs: List[Dict[str, Any]] = []
-    skipped: List[str] = []
+    runs: list[dict[str, Any]] = []
+    skipped: list[str] = []
     model_label = desc.get("model") or desc["spec"]
     started = time.time()
     stopped = ""
@@ -410,7 +410,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     return code
 
 
-def _portable(result: Dict[str, Any], keep_details: bool = True) -> Dict[str, Any]:
+def _portable(result: dict[str, Any], keep_details: bool = True) -> dict[str, Any]:
     """The result as stored. A baseline keeps metrics only (no timings that differ per machine
     would gate anything, and no per-run details to churn)."""
     out = json.loads(json.dumps(result, default=str))
@@ -424,7 +424,7 @@ def _portable(result: Dict[str, Any], keep_details: bool = True) -> Dict[str, An
     return out
 
 
-def summary(result: Dict[str, Any]) -> str:
+def summary(result: dict[str, Any]) -> str:
     from . import stats
     from .score import METRICS
 

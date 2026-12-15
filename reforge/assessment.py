@@ -19,7 +19,7 @@ Three ideas drive the structure:
 3. **Recommended next actions are observations, not suggestions.** Each one is emitted only when
    the underlying count is non-zero, and carries that count so the UI can show its basis.
 """
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from . import findings as fx
 from . import severity as sev
@@ -38,7 +38,7 @@ _PRIORITY_BY_SEVERITY = {"CRITICAL": "high", "HIGH": "high", "MEDIUM": "medium",
 # --------------------------------------------------------------------------------------
 # finding classification
 # --------------------------------------------------------------------------------------
-def classify(f: Dict[str, Any]) -> str:
+def classify(f: dict[str, Any]) -> str:
     """``vulnerability`` | ``hardening`` | ``informational`` | ``rejected``.
 
     The dashboard's names for the report's buckets (`report_pt.bucket_of`), so the dashboard and
@@ -60,9 +60,9 @@ def classify(f: Dict[str, Any]) -> str:
     return "vulnerability"
 
 
-def bucket(found: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+def bucket(found: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Split a finding list into the four top-level buckets, preserving order."""
-    out: Dict[str, List[Dict[str, Any]]] = {
+    out: dict[str, list[dict[str, Any]]] = {
         "vulnerabilities": [], "hardening": [], "informational": [], "rejected": [],
     }
     for f in found or []:
@@ -84,10 +84,10 @@ NOT_EXAMINED_BASIS = ("No code of this target was examined: no code-level tool (
                       "imports and strings, so no clean result can be read from it.")
 
 
-def risk(vulnerabilities: List[Dict[str, Any]],
-         hardening: List[Dict[str, Any]],
+def risk(vulnerabilities: list[dict[str, Any]],
+         hardening: list[dict[str, Any]],
          analyzed: bool = True, incomplete: str | None = None,
-         examined: bool = True) -> Dict[str, Any]:
+         examined: bool = True) -> dict[str, Any]:
     """Overall risk: the CONFIRMED band, and the potential band beside it as a second value.
 
     `band` is the highest severity among *confirmed* vulnerabilities, exactly the report's
@@ -166,7 +166,7 @@ def risk(vulnerabilities: List[Dict[str, Any]],
             "basis": basis, "top_finding": top.get("title"), "amplifiers": _amplifiers(hardening)}
 
 
-def _amplifiers(hardening: List[Dict[str, Any]]) -> List[str]:
+def _amplifiers(hardening: list[dict[str, Any]]) -> list[str]:
     """Missing mitigations, phrased as what they do to an *existing* bug."""
     out = []
     for f in hardening or []:
@@ -179,7 +179,7 @@ def _amplifiers(hardening: List[Dict[str, Any]]) -> List[str]:
 # --------------------------------------------------------------------------------------
 # attack surface
 # --------------------------------------------------------------------------------------
-def attack_surface(session) -> Dict[str, Any]:
+def attack_surface(session) -> dict[str, Any]:
     """Attack surface as dangerous sinks and untrusted input sources.
 
     This is the whole model: operations that break a program when they receive attacker-controlled
@@ -213,7 +213,7 @@ def attack_surface(session) -> Dict[str, Any]:
 
     # Input sources grouped by where the untrusted data comes from, so the analyst can reason about
     # reachability ("is this sink fed by the network, or only by a config file?").
-    by_origin: Dict[str, List[str]] = {}
+    by_origin: dict[str, list[str]] = {}
     for symbol, origin in (sources or {}).items():
         by_origin.setdefault(origin, []).append(symbol)
     source_groups = [{"origin": origin, "symbols": sorted(syms), "count": len(syms)}
@@ -230,13 +230,13 @@ def attack_surface(session) -> Dict[str, Any]:
     }
 
 
-def _sink_meta(klass: str) -> Dict[str, Any]:
+def _sink_meta(klass: str) -> dict[str, Any]:
     """Label, CWE, worst case and plain-language explanation for a sink class.
 
     Read from ``reforge.sinks`` so there is one source of truth: the UI never re-describes a sink
     class in its own words.
     """
-    from .sinks import _CLASS, _PLAIN              # single source of truth, no duplication
+    from .sinks import _CLASS, _PLAIN  # single source of truth, no duplication
     cwe, potential, note, _impact = _CLASS.get(klass, ("", "INFO", "", ""))
     return {"label": klass.replace("_", " "), "cwe": cwe, "potential_severity": potential,
             "note": note, "why": _PLAIN.get(klass, "")}
@@ -245,8 +245,8 @@ def _sink_meta(klass: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------------------
 # coverage
 # --------------------------------------------------------------------------------------
-def coverage(session, buckets: Dict[str, List[Dict[str, Any]]],
-             phases: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def coverage(session, buckets: dict[str, list[dict[str, Any]]],
+             phases: dict[str, Any] | None = None) -> dict[str, Any]:
     """How far the assessment has actually got — all ratios over real records.
 
     ``None`` where a ratio has no denominator (no findings yet), so the UI can show "—" instead of
@@ -284,13 +284,13 @@ def coverage(session, buckets: Dict[str, List[Dict[str, Any]]],
     }
 
 
-def _pct(n: int, total: int) -> Optional[int]:
+def _pct(n: int, total: int) -> int | None:
     if not total:
         return None
     return int(round(100.0 * n / total))
 
 
-def scope_limits(session, rv: Dict[str, Any]) -> Dict[str, Any]:
+def scope_limits(session, rv: dict[str, Any]) -> dict[str, Any]:
     """What the report states as the limits of this assessment, for the dashboard: the static
     coverage limits of the report view, and the analysis coverage (`report_pt.
     analysis_coverage`: a team's roles not run or paused, tools a team role or a single-agent
@@ -330,9 +330,9 @@ def scope_limits(session, rv: Dict[str, Any]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------------------
 # recommended next actions
 # --------------------------------------------------------------------------------------
-def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
-                 surface: Dict[str, Any], cov: Dict[str, Any],
-                 not_assessed: bool = False) -> List[Dict[str, Any]]:
+def next_actions(session, buckets: dict[str, list[dict[str, Any]]],
+                 surface: dict[str, Any], cov: dict[str, Any],
+                 not_assessed: bool = False) -> list[dict[str, Any]]:
     """Context-aware next steps, each backed by a count taken from real project state.
 
     An action is emitted only when its trigger condition holds, so an empty list is a valid and
@@ -340,7 +340,7 @@ def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
     send the analyst; ``prompt`` is an optional agent instruction, present only where asking the
     agent is genuinely the next step.
     """
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
 
     def add(key, title, detail, priority, view, count=None, prompt=None):
         out.append({"key": key, "title": title, "detail": detail, "priority": priority,
@@ -434,7 +434,7 @@ def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
 # --------------------------------------------------------------------------------------
 # recent activity
 # --------------------------------------------------------------------------------------
-def activity(session, limit: int = 12) -> List[Dict[str, Any]]:
+def activity(session, limit: int = 12) -> list[dict[str, Any]]:
     """Most recent investigation events, newest first. Tool calls only — the factual record."""
     log = list(getattr(session, "investigation_log", []) or [])
     rows = []
@@ -451,7 +451,7 @@ def activity(session, limit: int = 12) -> List[Dict[str, Any]]:
     return rows
 
 
-def _examination(session) -> Optional[Dict[str, Any]]:
+def _examination(session) -> dict[str, Any] | None:
     """`report_pt.examination_data`; None when it cannot be read."""
     from . import report_pt as rp
     try:
@@ -463,7 +463,7 @@ def _examination(session) -> Optional[Dict[str, Any]]:
 # --------------------------------------------------------------------------------------
 # the snapshot
 # --------------------------------------------------------------------------------------
-def snapshot(session) -> Dict[str, Any]:
+def snapshot(session) -> dict[str, Any]:
     """The full deterministic assessment state for one project.
 
     Findings are read through the report's view (`report_pt.report_view`): the same engine
@@ -474,7 +474,7 @@ def snapshot(session) -> Dict[str, Any]:
     """
     from .report_pt import report_view
     rv = report_view(session)
-    buckets: Dict[str, List[Dict[str, Any]]] = {
+    buckets: dict[str, list[dict[str, Any]]] = {
         "vulnerabilities": rv["confirmed"] + rv["unconfirmed"],
         "hardening": [f for f in rv["observations"] if classify(f) == "hardening"],
         "informational": [f for f in rv["observations"] if classify(f) == "informational"],

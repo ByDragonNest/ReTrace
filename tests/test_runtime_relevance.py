@@ -17,7 +17,9 @@ import pytest
 
 from benchmarks import synth
 from reforge import evidence
-from reforge.engine import adapter, grounding as g, intake, status as st
+from reforge.engine import adapter, intake
+from reforge.engine import grounding as g
+from reforge.engine import status as st
 
 _CODE, _RDATA = 0x60000020, 0x40000040
 IMPORTS = {"kernel32.dll": ["CreateFileW", "ReadFile", "CreateProcessW"],

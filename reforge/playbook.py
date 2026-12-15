@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import yaml
 
@@ -31,7 +31,7 @@ VALID_MODULES = {
 }
 
 
-def _load_yaml(text: str) -> Dict[str, Any]:
+def _load_yaml(text: str) -> dict[str, Any]:
     """A playbook file's content. PyYAML is a core dependency (pyproject.toml), so there is no
     hand-written fallback parser: one used to half-read malformed YAML into a playbook."""
     try:
@@ -44,7 +44,7 @@ def _load_yaml(text: str) -> Dict[str, Any]:
             raise exc from None
 
 
-def _validate(pb: Dict[str, Any], source: str) -> List[str]:
+def _validate(pb: dict[str, Any], source: str) -> list[str]:
     errs = []
     for f in REQUIRED_FIELDS:
         if not pb.get(f):
@@ -65,7 +65,7 @@ def _validate(pb: Dict[str, Any], source: str) -> List[str]:
     return errs
 
 
-def load_all(directory: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+def load_all(directory: Path | None = None) -> dict[str, dict[str, Any]]:
     """Load every valid playbook (bundled + custom). Returns {id: playbook}.
 
     Playbooks in `playbooks/custom/` are marked `_custom=True`. A custom playbook can NEVER take
@@ -74,8 +74,8 @@ def load_all(directory: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     so letting anyone with `project:write` replace a bundled one install-wide was an injection
     channel into every other analyst's work.
     """
-    out: Dict[str, Dict[str, Any]] = {}
-    errors: List[str] = []
+    out: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
     dirs = [Path(directory)] if directory else [PLAYBOOK_DIR, CUSTOM_DIR]
     bundled: set = set()
     for d in dirs:
@@ -116,11 +116,11 @@ class PlaybookIdTaken(ValueError):
     """A custom playbook asked for the id of a bundled one."""
 
 
-def get(playbook_id: str) -> Optional[Dict[str, Any]]:
+def get(playbook_id: str) -> dict[str, Any] | None:
     return load_all().get(playbook_id)
 
 
-def list_summaries() -> List[Dict[str, Any]]:
+def list_summaries() -> list[dict[str, Any]]:
     """Lightweight summary for the UI (without the full system prompt)."""
     out = []
     for pid, pb in load_all().items():
@@ -140,7 +140,7 @@ def list_summaries() -> List[Dict[str, Any]]:
     return out
 
 
-def for_module(module: str) -> List[Dict[str, Any]]:
+def for_module(module: str) -> list[dict[str, Any]]:
     """Playbook attached to a given UI module (data-driven via each playbook's `modules` field)."""
     module = (module or "").strip().lower()
     return [s for s in list_summaries() if module in (s.get("modules") or [])]
@@ -155,7 +155,7 @@ def _slugify(text: str) -> str:
     return s[:48] or "playbook"
 
 
-def validate_payload(pb: Dict[str, Any]) -> List[str]:
+def validate_payload(pb: dict[str, Any]) -> list[str]:
     """Validate a user-submitted custom playbook before saving (UI editor / API)."""
     errs = _validate(pb, "custom")
     pid = pb.get("id", "")
@@ -166,7 +166,7 @@ def validate_payload(pb: Dict[str, Any]) -> List[str]:
     return errs
 
 
-def save_custom(pb: Dict[str, Any]) -> Dict[str, Any]:
+def save_custom(pb: dict[str, Any]) -> dict[str, Any]:
     """Persist a custom playbook to playbooks/custom/<id>.yaml. Returns the stored record.
 
     Bundled playbooks are never overwritten, and never shadowed: a custom playbook may not take a
@@ -208,6 +208,6 @@ def delete_custom(playbook_id: str) -> bool:
     return False
 
 
-def _dump_yaml(pb: Dict[str, Any]) -> str:
+def _dump_yaml(pb: dict[str, Any]) -> str:
     """Serialize a playbook to YAML."""
     return yaml.safe_dump(pb, allow_unicode=True, sort_keys=False)

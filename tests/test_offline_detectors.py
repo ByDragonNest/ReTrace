@@ -162,7 +162,7 @@ def test_a_component_banner_carries_its_file_offset_and_context(wide):
 
 
 def test_a_component_finding_cites_the_banner_and_stays_an_inventory_indicator(tmp_path):
-    from reforge import libs, leads
+    from reforge import leads, libs
     from reforge.engine import intake
     path = _write(tmp_path, b"\x00" * 64 + b"OpenSSL 3.5.10\x00EVP_sha256\x00", "c.bin")
     finding, = libs.audit(str(path))["findings"]
@@ -761,10 +761,9 @@ def test_s1_overlapping_code_sections_are_read_once_and_the_scan_is_bounded(tmp_
     """PoC: 300 section headers all pointing at the same 2 MB of code."""
     import random
 
-    from reforge import static_analysis
-
     import pefile
 
+    from reforge import static_analysis
     from reforge import winsurface as ws
     rng = random.Random(1)
     code = bytes(rng.getrandbits(8) for _ in range(2 << 20))

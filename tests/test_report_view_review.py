@@ -133,6 +133,7 @@ def test_s1_provenance_normalises_merged_status_origin_and_ids(authority):
 def test_s1_bridge_forgery_and_crash(tmp_path, monkeypatch, authority):
     """poc_bridge: the same attacks through the external-agent bridge."""
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
@@ -702,6 +703,7 @@ def test_r3_fix5_appendix_a_and_b_cells_go_through_cell(authority):
 
 def test_r3_fix6_the_cwe_schema_field_is_described():
     import inspect
+
     from reforge import agent
     assert ('"cwe": {"type": "string", "description": "One or more CWE ids, e.g. CWE-787"}'
             in inspect.getsource(agent))

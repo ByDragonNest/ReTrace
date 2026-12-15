@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from . import status as st
 
@@ -53,7 +53,7 @@ def _looks_like_value(v: str) -> bool:
     return True
 
 
-def mask_value(value: str, fp_key: Optional[bytes] = None) -> str:
+def mask_value(value: str, fp_key: bytes | None = None) -> str:
     """A secret value as ReTrace shows it: no character of it (R1-42), only its length and, with
     the project key, its keyed fingerprint. Keyed, the mask is exactly the one `redact` writes
     into evidence (``[REDACTED len=N hmac:<16 hex>]``), so a finding and its evidence match and
@@ -68,11 +68,11 @@ def mask_value(value: str, fp_key: Optional[bytes] = None) -> str:
     return f"<value withheld, {len(v)} characters>"
 
 
-def _redact(v: str, fp_key: Optional[bytes] = None) -> str:
+def _redact(v: str, fp_key: bytes | None = None) -> str:
     return mask_value(v, fp_key)
 
 
-def _hash(v: str, fp_key: Optional[bytes] = None) -> str:
+def _hash(v: str, fp_key: bytes | None = None) -> str:
     """The value's keyed fingerprint, ``hmac:<16 hex>`` under the project key, exactly as
     `redact.fingerprint` writes it into evidence, so a finding and its evidence match within a
     project and nowhere else. Without a key: "" (never an unsalted digest, which would let anyone
@@ -82,14 +82,14 @@ def _hash(v: str, fp_key: Optional[bytes] = None) -> str:
     return keyed_digest(v, fp_key)
 
 
-def classify_secret(candidate: Dict[str, Any], *,
+def classify_secret(candidate: dict[str, Any], *,
                     xref_to_sensitive_fn: bool = False,
                     is_ui_resource: bool = False,
-                    fp_key: Optional[bytes] = None) -> Dict[str, Any]:
+                    fp_key: bytes | None = None) -> dict[str, Any]:
     """Decide the status of one secret candidate. Returns a finding-shaped dict (no plaintext)."""
     raw = str(candidate.get("value") or "").strip()
     context = candidate.get("context") or ""
-    reasons: List[str] = []
+    reasons: list[str] = []
     bundle = {}
 
     low = raw.lower()

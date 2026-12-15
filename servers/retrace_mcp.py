@@ -64,7 +64,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Literal
 from urllib.parse import quote
 
 import requests
@@ -173,7 +173,7 @@ def _harness_token() -> str:
     return tok
 
 
-def _headers() -> Dict[str, str]:
+def _headers() -> dict[str, str]:
     return {"Content-Type": "application/json", HARNESS_HEADER: "retrace_mcp",
             "X-Reforge-Token": _harness_token()}
 
@@ -194,8 +194,8 @@ def _pid(project: str) -> str:
     return quote(pid, safe="")
 
 
-def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
-          params: Optional[Dict[str, Any]] = None) -> Any:
+def _call(method: str, path: str, body: dict[str, Any] | None = None,
+          params: dict[str, Any] | None = None) -> Any:
     """ReTrace's answer. Raises ToolError when the call did not reach ReTrace (the message is
     this server's own) and ApiRefusal when ReTrace answered with an error."""
     # Second line of defence behind _pid: every path is built here from constants and ids, so a
@@ -273,7 +273,7 @@ def _gateway():
         return None
 
 
-def _ledger_project(kwargs: Dict[str, Any]) -> str:
+def _ledger_project(kwargs: dict[str, Any]) -> str:
     pid = kwargs.get("project") or os.environ.get("RETRACE_PROJECT", "")
     return pid if pid and _PROJECT_ID.fullmatch(pid) else ""
 
@@ -548,7 +548,7 @@ def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = ""
 @_served
 def retrace_add_finding(title: str, cwe: str, location: str, plain: str, description: str,
                         severity: str = "MEDIUM", status: str = "HYPOTHESIS",
-                        evidence_refs: List[str] | None = None, impact: str = "",
+                        evidence_refs: list[str] | None = None, impact: str = "",
                         recommendation: str = "", vuln_type: str = "", agent: str = "",
                         project: str = "") -> str:
     """Propose (or update - same title+location) a finding. ReTrace admits it with an `llm`
@@ -622,7 +622,7 @@ def retrace_source_to_sink(project: str = "") -> str:
 def retrace_record_dataflow(source: str, sink: str, function: str = "", callsite: str = "",
                             argument: str = "", validation_seen: bool = False,
                             confirmed_dynamic: bool = False,
-                            evidence_refs: List[str] | None = None, project: str = "") -> str:
+                            evidence_refs: list[str] | None = None, project: str = "") -> str:
     """Persist a source→sink chain you established with real evidence (xref + decompiled
     caller, or a runtime observation) into the Evidence Graph. Not for the mere presence of a sink."""
     args = {"source": source, "sink": sink, "function": function, "callsite": callsite,

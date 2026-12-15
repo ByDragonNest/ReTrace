@@ -14,11 +14,11 @@ reported at startup by `legacy_drift()`. Editing it is no longer how you configu
 Safety settings are deliberately never migrated; see settings.NEVER_MIGRATED and
 docs/adr/0001-config-and-secrets.md.
 """
-from pathlib import Path
-from typing import Any, Dict
 import json
 import logging
 import os as _os
+from pathlib import Path
+from typing import Any
 
 from . import settings as _settings_mod
 
@@ -228,7 +228,7 @@ SECRETS_FILE = STATE_ROOT / ".reforge_secrets.json"
 LEGACY_SECRETS_FILE = ROOT / ".reforge_secrets.json"
 
 
-def _load_secrets() -> Dict[str, Any]:
+def _load_secrets() -> dict[str, Any]:
     """Read the secrets store, preferring the state-dir location over the legacy source-tree one.
 
     The legacy file is read only when there is no state-dir store (missing, or empty). A
@@ -248,7 +248,7 @@ def _load_secrets() -> Dict[str, Any]:
         return {}
 
 
-def save_secrets(values: Dict[str, Any]) -> None:
+def save_secrets(values: dict[str, Any]) -> None:
     """Merge+write secrets under STATE_ROOT with restrictive permissions.
 
     Never writes into the source tree, and never raises: a failure to persist must not take the
@@ -543,7 +543,7 @@ def auth_token_location() -> str:
     return f"{SECRETS_FILE} (key 'auth_token')"
 
 
-def legacy_drift() -> Dict[str, Any]:
+def legacy_drift() -> dict[str, Any]:
     """Legacy-block values that no longer match the active settings.
 
     The block is only read on first start. Without this, editing it afterwards would silently do
@@ -574,7 +574,7 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
         # Given through Settings: the key the secrets store holds from now on (persist_settings).
         OPENROUTER_API_KEY = openrouter_api_key
         OPENROUTER_KEY_IN_STORE = bool(openrouter_api_key)
-    update: Dict[str, Any] = {}
+    update: dict[str, Any] = {}
     for name, value in (("openrouter_model", openrouter_model),
                         ("openrouter_data_policy", openrouter_data_policy),
                         ("prompt_profile", prompt_profile),
@@ -633,7 +633,7 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
     _export()
 
 
-def persist_settings(values: Dict[str, Any]) -> Path:
+def persist_settings(values: dict[str, Any]) -> Path:
     """Save settings to STATE_ROOT/settings.json. Secrets are routed to the secrets store.
 
     Replaces the old persist_to_file(), which rewrote this source file with regex substitutions.
@@ -677,13 +677,13 @@ def persist_settings(values: Dict[str, Any]) -> Path:
     return SETTINGS.save(STATE_ROOT)
 
 
-def persist_to_file(values: Dict[str, str]) -> None:
+def persist_to_file(values: dict[str, str]) -> None:
     """DEPRECATED alias for persist_settings(). Kept so an older client keeps working."""
     _log.warning("persist_to_file() is deprecated; use persist_settings()")
     persist_settings(values)
 
 
-def current_settings() -> Dict[str, Any]:
+def current_settings() -> dict[str, Any]:
     """What the UI and /api/settings report. Read from the validated object, not the mirrored
     globals, so the reported posture can never drift from the one actually in force."""
     from .redact import mask
@@ -868,7 +868,7 @@ def _open_catalogue(path: Path) -> int:
     return _os.open(str(path), flags)
 
 
-def _catalogue_refused(problem: str) -> Dict[str, Dict[str, Any]]:
+def _catalogue_refused(problem: str) -> dict[str, dict[str, Any]]:
     global SERVERS_CONFIG_PROBLEM, _LOGGED_CATALOGUE_PROBLEM
     SERVERS_CONFIG_PROBLEM = problem
     if problem != _LOGGED_CATALOGUE_PROBLEM:
@@ -877,7 +877,7 @@ def _catalogue_refused(problem: str) -> Dict[str, Dict[str, Any]]:
     return {}
 
 
-def load_server_config() -> Dict[str, Dict[str, Any]]:
+def load_server_config() -> dict[str, dict[str, Any]]:
     """The MCP server catalogue. Never raises.
 
     A missing or malformed catalogue means "no MCP servers", which the product is designed to

@@ -22,7 +22,7 @@ Every conversion is total: unknown/None/garbage inputs return a safe default ins
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 # Canonical bands, ordered most→least severe (index doubles as a sort key).
 BANDS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
@@ -49,7 +49,7 @@ _BAND_FLOOR = {"CRITICAL": 9.0, "HIGH": 7.0, "MEDIUM": 4.0, "LOW": 0.1, "INFO": 
 _BAND_TO_CONF = {"CRITICAL": 0.95, "HIGH": 0.80, "MEDIUM": 0.55, "LOW": 0.30, "INFO": 0.15}
 
 
-def _to_float(v: Any) -> Optional[float]:
+def _to_float(v: Any) -> float | None:
     """Best-effort float parse for numbers, "0.8", "80%", "8,1". Returns None on failure."""
     if v is None or v == "":
         return None

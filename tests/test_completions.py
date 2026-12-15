@@ -23,6 +23,7 @@ from reforge.observability import METRICS
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
@@ -518,7 +519,7 @@ def test_the_bound_counts_utf8_bytes_not_escaped_characters():
     up to 3,000 tokens), not 1,000 characters, and not 6,000 bytes of `\\uXXXX` escapes."""
     from reforge import llm_cost
     assert llm_cost.request_bytes("漢" * 1000) == 3000 + 2            # + the JSON quotes
-    assert llm_cost.request_bytes(["é"]) == len('["é"]'.encode("utf-8"))
+    assert llm_cost.request_bytes(["é"]) == len('["é"]'.encode())
     nested = ["system", [{"role": "user", "content": "Ω" * 10}], [{"name": "t"}]]
     assert llm_cost.request_bytes(nested) >= 10 * 2
 
@@ -1290,7 +1291,8 @@ def test_both_local_llm_paths_are_metered_and_timed(monkeypatch, tmp_path, strea
     streaming, runs inside the loop's meter, so each call has a timed row priced as own compute."""
     from types import SimpleNamespace
 
-    from reforge import agent, llm as llm_mod, llm_cost
+    from reforge import agent, llm_cost
+    from reforge import llm as llm_mod
     from reforge.session import Session
 
     _configure(monkeypatch, tmp_path, provider="local", model="qwen2.5-coder:7b", ceiling=0.01,

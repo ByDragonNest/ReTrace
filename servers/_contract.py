@@ -28,7 +28,8 @@ import re
 import secrets
 import threading
 import unicodedata
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -61,7 +62,7 @@ def is_hidden(ch: str) -> bool:
 NAME_CAP = 128
 
 
-def one_line(value: Any, cap: Optional[int] = None) -> str:
+def one_line(value: Any, cap: int | None = None) -> str:
     """A value from the target (an argument string, a symbol, an import or function name, a
     process name) on one line: newlines, CR, tab, NEL, U+2028/U+2029, bidi and other control or
     format characters are written as escapes, so a target string cannot start a line of its own
@@ -118,7 +119,7 @@ def untrusted_text(value: Any) -> str:
 _LANG = re.compile(r"[A-Za-z0-9_+.-]{1,20}")
 
 
-def untrusted_block(value: Any, label: str, limit: Optional[int] = None, *,
+def untrusted_block(value: Any, label: str, limit: int | None = None, *,
                     verdict: str = "", lang: str = "text", keep: str = "tail") -> str:
     """Output a target or an external tool printed, framed so it cannot pass for the server's own
     words: `untrusted_text`, then a backtick fence longer than any backtick run inside it (the
@@ -150,7 +151,7 @@ def untrusted_block(value: Any, label: str, limit: Optional[int] = None, *,
     return f"{head}\n{fence}{_info(lang)}\n{body}\n{fence}\n{end}."
 
 
-def _body(value: Any, limit: Optional[int], keep: str):
+def _body(value: Any, limit: int | None, keep: str):
     """(sanitised text, characters of the value shown, characters in all) of a block's content:
     the first or last `limit` characters, `untrusted_text`, cut again when escapes lengthened it."""
     raw = str(value)
@@ -190,7 +191,7 @@ def host_frames() -> bool:
     return os.environ.get(HOST_FRAMES_ENV, "") == "1"
 
 
-def fence(value: Any, limit: Optional[int] = None, *, lang: str = "text",
+def fence(value: Any, limit: int | None = None, *, lang: str = "text",
           keep: str = "tail") -> str:
     """The compact frame: `untrusted_text` in a backtick fence longer than any backtick run in
     it, with no label and no tag. The content cannot close the fence; what it says outside the
@@ -200,7 +201,7 @@ def fence(value: Any, limit: Optional[int] = None, *, lang: str = "text",
     return f"{f}{_info(lang)}\n{body}\n{f}"
 
 
-def target_block(value: Any, label: str, limit: Optional[int] = None, *, verdict: str = "",
+def target_block(value: Any, label: str, limit: int | None = None, *, verdict: str = "",
                  lang: str = "text", keep: str = "tail") -> str:
     """Target or tool text as the server's answer should carry it: under ReTrace's host
     (`host_frames`), the bare `fence`, followed by one line saying what was cut when `limit`
@@ -357,7 +358,7 @@ def refuse_network_path(path: str, what: str = "path", *, device: bool = False) 
 DEFAULT_SLOTS = 2
 
 
-def offload(fn: Optional[Callable[..., Any]] = None, *, slots: int = DEFAULT_SLOTS,
+def offload(fn: Callable[..., Any] | None = None, *, slots: int = DEFAULT_SLOTS,
             busy: str = "") -> Any:
     """Register a tool with FastMCP as an async tool that runs it in a worker thread.
 

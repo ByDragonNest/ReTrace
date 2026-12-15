@@ -16,10 +16,9 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import artifact_overview as OV     # noqa: E402
-from reforge import artifacts as A              # noqa: E402
-from reforge import playbook as PB              # noqa: E402
-
+from reforge import artifact_overview as OV  # noqa: E402
+from reforge import artifacts as A  # noqa: E402
+from reforge import playbook as PB  # noqa: E402
 
 # --------------------------------------------------------------------------- artifact overview
 PROCMON_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -170,6 +169,7 @@ def test_a_stored_shadow_of_a_bundled_playbook_is_ignored(tmp_path, monkeypatch,
 
 def test_the_api_answers_409_for_a_bundled_id(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge import config
     from reforge.server import app
 
@@ -213,8 +213,8 @@ def test_neo4j_cypher_export():
 
 
 def test_neo4j_sync_with_fake_driver(monkeypatch):
-    from reforge import neo4j_sync as N
     from reforge import config
+    from reforge import neo4j_sync as N
     calls = []
 
     class FakeSession:
@@ -240,8 +240,8 @@ def test_neo4j_sync_with_fake_driver(monkeypatch):
 
 
 def test_neo4j_sync_disabled_raises(monkeypatch):
-    from reforge import neo4j_sync as N
     from reforge import config
+    from reforge import neo4j_sync as N
     monkeypatch.setattr(config, "NEO4J_ENABLED", False)
     with pytest.raises(RuntimeError):
         N.sync_graph("P1", {"nodes": [], "edges": []})

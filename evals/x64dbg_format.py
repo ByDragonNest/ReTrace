@@ -36,13 +36,12 @@ from __future__ import annotations
 import json
 import math
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 #: What the host answers for a call whose result has no text content (`MCPHost._flatten`).
 from reforge.evidence import NO_OUTPUT
 
-from .bridge_format import (_LANG, SERVERS, FormatError, _body, _constants, fence_for, is_hidden,
-                            one_line)
+from .bridge_format import _LANG, SERVERS, FormatError, _body, _constants, fence_for, is_hidden, one_line
 
 SERVER = SERVERS / "x64dbg.py"
 #: Tool names of this server as the host qualifies them.
@@ -50,7 +49,7 @@ PREFIX = "x64dbg__"
 
 
 @lru_cache(maxsize=1)
-def constants() -> Dict[str, Any]:
+def constants() -> dict[str, Any]:
     """`_TEXT_REPLY_CAP` of servers/x64dbg.py, read from its source."""
     return _constants(SERVER, ("_TEXT_REPLY_CAP",))
 
@@ -84,7 +83,7 @@ def visible_data(value: Any) -> Any:
     return value
 
 
-def target_block(value: Any, limit: Optional[int] = None, *, lang: str = "text",
+def target_block(value: Any, limit: int | None = None, *, lang: str = "text",
                  keep: str = "tail") -> str:
     """`_contract.target_block` under ReTrace's host: the bare fence, and the cut line."""
     body, shown, total = _body(value, limit, keep)
@@ -142,7 +141,7 @@ def shown(result: Any) -> Any:
     return visible_data(result)
 
 
-def contents(value: Any) -> List[str]:
+def contents(value: Any) -> list[str]:
     """FastMCP's `_convert_to_content`: the text contents of what a tool returned."""
     if value is None:
         return []
@@ -161,7 +160,7 @@ def answer(result: Any) -> str:
 
 
 # --------------------------------------------------------------------------- reading answers back
-def _read_fence(text: str) -> Optional[str]:
+def _read_fence(text: str) -> str | None:
     lines = text.split("\n")
     if len(lines) < 3 or not lines[0].startswith("```") or not lines[0].endswith("text"):
         return None
@@ -171,7 +170,7 @@ def _read_fence(text: str) -> Optional[str]:
     return "\n".join(lines[1:-1])
 
 
-def reshape(tool: str, text: str) -> Optional[str]:
+def reshape(tool: str, text: str) -> str | None:
     """The server's answer rebuilt from what `text` holds (a JSON object, a fenced multi-line reply
     or one line of text), or None when `text` holds none of them (a list's several contents, a
     fence the cap cut). Equal to `text` exactly when the taped answer is shaped the way the server

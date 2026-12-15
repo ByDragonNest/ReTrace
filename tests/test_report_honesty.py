@@ -28,14 +28,12 @@ import json
 import re
 
 import pytest
+from test_catalogue_mission import _ctx, _StateHost  # noqa: E402
+from test_local_tool_exposure import _Model, local  # noqa: F401
 
-from reforge import (agent, config, evidence, raw_export, report_export, report_pt, team,
-                     textfold)
+from reforge import agent, config, evidence, raw_export, report_export, report_pt, team, textfold
 from reforge.engine import intake
 from reforge.session import Session
-
-from test_catalogue_mission import _StateHost, _ctx  # noqa: E402
-from test_local_tool_exposure import _Model, local  # noqa: F401
 
 Q = report_pt.MODEL_WORDS
 QT = report_pt.QUOTED_WORDS
@@ -243,6 +241,7 @@ def test_one_look_alike_table_serves_the_agent_and_the_report():
     """Review: one table, in a dependency-free module, at least the union of the agent's and
     redaction's (W25-1)."""
     import inspect
+
     from reforge import redact
     assert agent._CONFUSABLES is textfold.CONFUSABLES
     assert not hasattr(report_pt, "_CONFUSABLES")
@@ -428,7 +427,8 @@ def test_the_appendix_is_capped_as_printed(monkeypatch):
 
 
 def test_the_appendix_is_off_by_default(monkeypatch):
-    from reforge import llm as llm_mod, settings
+    from reforge import llm as llm_mod
+    from reforge import settings
     assert settings.Settings().report_use_llm_enrichment is False
     calls = []
     monkeypatch.setattr(llm_mod, "get_llm", lambda *a, **k: calls.append(1))

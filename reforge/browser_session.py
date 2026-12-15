@@ -28,7 +28,6 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
 
 #: The cookie's name is kept from before; its value is now a session id. A cookie still holding
 #: the access token (set before the upgrade) matches no session and is cleared on the next page
@@ -53,7 +52,7 @@ class BrowserSession:
 
 
 _lock = threading.Lock()
-_sessions: Dict[str, BrowserSession] = {}
+_sessions: dict[str, BrowserSession] = {}
 
 
 def _key(sid: str) -> str:
@@ -61,7 +60,7 @@ def _key(sid: str) -> str:
     return hashlib.sha256(sid.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def create(*, now: Optional[float] = None) -> Tuple[str, str]:
+def create(*, now: float | None = None) -> tuple[str, str]:
     """A new session: (session id for the cookie, check value for the SPA)."""
     now = time.time() if now is None else now
     sid = secrets.token_urlsafe(32)
@@ -75,7 +74,7 @@ def create(*, now: Optional[float] = None) -> Tuple[str, str]:
     return sid, check
 
 
-def lookup(sid: str, *, now: Optional[float] = None) -> Optional[BrowserSession]:
+def lookup(sid: str, *, now: float | None = None) -> BrowserSession | None:
     """The live session `sid` names, or None (unknown, expired, revoked, or not an id at all)."""
     if not sid or len(sid) > 128:
         return None
@@ -90,7 +89,7 @@ def lookup(sid: str, *, now: Optional[float] = None) -> Optional[BrowserSession]
         return found
 
 
-def check_ok(session: Optional[BrowserSession], provided: str) -> bool:
+def check_ok(session: BrowserSession | None, provided: str) -> bool:
     if session is None or not provided:
         return False
     return hmac.compare_digest(session.check.encode(), provided.encode("utf-8", "surrogatepass"))

@@ -55,19 +55,19 @@ import ipaddress
 import re
 import struct
 import xml.etree.ElementTree as ET  # noqa: F401  (kept for element APIs)
-
-from . import safe_xml
 from collections import Counter
-from typing import Any, Dict, Iterable, List, Optional
+from collections.abc import Iterable
+from typing import Any
 
 from . import artifacts as A
+from . import safe_xml
 from . import transport_security as TS
 
 SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 _EVIDENCE_CAP = 12
 
 
-def _finding(fid, title, severity, confidence, cwe, summary, evidence, count=None) -> Dict[str, Any]:
+def _finding(fid, title, severity, confidence, cwe, summary, evidence, count=None) -> dict[str, Any]:
     ev = list(evidence)[:_EVIDENCE_CAP]
     return {
         "id": fid, "title": title, "severity": severity, "confidence": round(confidence, 2),
@@ -76,7 +76,7 @@ def _finding(fid, title, severity, confidence, cwe, summary, evidence, count=Non
     }
 
 
-def _rank(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _rank(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(findings, key=lambda f: (-SEVERITY_ORDER.get(f["severity"], 0), -f["confidence"]))
 
 
@@ -108,9 +108,9 @@ def _norm_tag(tag: str) -> str:
 _PM_WANTED = {key: {_norm_tag(k) for k in keys} for key, keys in _PM.items()}
 
 
-def _pm_fields(elem: ET.Element) -> Dict[str, str]:
+def _pm_fields(elem: ET.Element) -> dict[str, str]:
     """The event's fields this module reads, by canonical name (first matching child wins)."""
-    out: Dict[str, str] = {}
+    out: dict[str, str] = {}
     for child in list(elem):
         tag = _norm_tag(child.tag)
         for key, wanted in _PM_WANTED.items():
@@ -216,10 +216,10 @@ def _dir_of(path: str) -> str:
     return p.rsplit("\\", 1)[0].rstrip("\\").lower() if "\\" in p else ""
 
 
-def scope_names(target_path: Any = "", override: Any = None) -> List[str]:
+def scope_names(target_path: Any = "", override: Any = None) -> list[str]:
     """The process names a trace is scoped to: the per-artifact override (a name or a list of
     names, for a renamed binary) when set, else the project target's file name."""
-    names: List[str] = []
+    names: list[str] = []
     raw = override if override not in (None, "", []) else target_path
     for item in (raw if isinstance(raw, (list, tuple)) else [raw]):
         base = _basename(str(item or ""))
@@ -228,7 +228,7 @@ def scope_names(target_path: Any = "", override: Any = None) -> List[str]:
     return names
 
 
-def _pid(text: str) -> Optional[int]:
+def _pid(text: str) -> int | None:
     try:
         return int(str(text).strip())
     except (TypeError, ValueError):
@@ -236,7 +236,7 @@ def _pid(text: str) -> Optional[int]:
 
 
 def analyze_procmon(path: str, max_events: int = 1000000,
-                    target_names: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+                    target_names: Iterable[str] | None = None) -> dict[str, Any]:
     """Heuristic vulnerability analysis of a Procmon trace of the program under audit.
 
     Scoped to the target: only events of a process named in `target_names`, or of a process it
@@ -253,21 +253,21 @@ def analyze_procmon(path: str, max_events: int = 1000000,
     and Integrity columns. A detail is shown without the environment block and bounded.
     """
     targets = {n.lower() for n in (target_names or []) if n}
-    dll_search: List[str] = []
-    dll_from_writable: List[str] = []
+    dll_search: list[str] = []
+    dll_from_writable: list[str] = []
     dll_cross_user = 0
-    dll_accounts: List[str] = []
-    writable_exec_write: List[str] = []
-    config_from_writable: List[str] = []
-    secret_writes: List[str] = []
-    cmd_spawns: List[str] = []
-    run_ctrl_writes: List[str] = []
-    world_perm: List[str] = []
+    dll_accounts: list[str] = []
+    writable_exec_write: list[str] = []
+    config_from_writable: list[str] = []
+    secret_writes: list[str] = []
+    cmd_spawns: list[str] = []
+    run_ctrl_writes: list[str] = []
+    world_perm: list[str] = []
     probes_protected = 0
     probes_unverified = 0
-    probe_dirs: List[str] = []
+    probe_dirs: list[str] = []
     scope_pids: set = set()
-    cwd_of: Dict[Any, str] = {}
+    cwd_of: dict[Any, str] = {}
     network_events = 0
     total = 0
     in_scope = 0
@@ -423,7 +423,7 @@ def analyze_procmon(path: str, max_events: int = 1000000,
                          "artifacts/<artifact>/overview?process=<name>), or set the project "
                          "target and analyse it again.")}
 
-    findings: List[Dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
     if dll_from_writable:
         dll = _finding(
             "procmon.dll_hijack.writable", "DLL loaded from a user-writable directory",
@@ -504,7 +504,7 @@ LINKTYPE_ETHERNET = 1
 
 
 def _decode_tcp(frame_no: int, data: bytes,
-                counters: Optional[Dict[str, int]] = None) -> Optional[TS.Packet]:
+                counters: dict[str, int] | None = None) -> TS.Packet | None:
     """One Ethernet frame (802.1Q tags skipped) carrying IPv4 or IPv6 TCP, as a `Packet` with its
     payload dissected; None for anything else. A non-first IPv4 fragment is not TCP at all (its
     bytes continue a datagram, they hold no TCP header): skipped and counted in `counters`.
@@ -553,7 +553,7 @@ def _decode_tcp(frame_no: int, data: bytes,
         return None
 
 
-def analyze_pcap(path: str, max_packets: int = 500000) -> Dict[str, Any]:
+def analyze_pcap(path: str, max_packets: int = 500000) -> dict[str, Any]:
     """Transport-security analysis of a classic pcap: the rule set in `transport_security`
     (cleartext application data, credentials and secrets in cleartext, weak TLS negotiation,
     executable downloads over HTTP), each finding citing frame numbers."""
@@ -583,7 +583,7 @@ def analyze_pcap(path: str, max_packets: int = 500000) -> Dict[str, Any]:
 
     auditor = TS.Auditor()
     total = 0
-    counters: Dict[str, int] = {}
+    counters: dict[str, int] = {}
     last_record = ""
     try:
         with open(path, "rb") as fh:
@@ -622,7 +622,7 @@ def analyze_pcap(path: str, max_packets: int = 500000) -> Dict[str, Any]:
 
 
 # ============================================================================ BINARY (PE/ELF)
-def analyze_binary(path: str) -> Dict[str, Any]:
+def analyze_binary(path: str) -> dict[str, Any]:
     """Reuse the static-analysis findings (already vuln-oriented) as heuristic findings."""
     try:
         from . import static_analysis as sa
@@ -657,7 +657,7 @@ def analyze_binary(path: str) -> Dict[str, Any]:
 
 
 # ============================================================================ dispatcher
-def analyze(rec: Dict[str, Any], target_names: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+def analyze(rec: dict[str, Any], target_names: Iterable[str] | None = None) -> dict[str, Any]:
     """Run the offline vulnerability heuristic engine for the artifact type. Never raises.
 
     `target_names` scopes a Procmon trace to the target's process (and its children); without it
@@ -724,7 +724,7 @@ _FIRST_REF = re.compile(r"^#(\d+)\b")
 LEAD_EVIDENCE_SOURCE = "{kind} trace heuristic"
 
 
-def _dll_steps(f: Dict[str, Any]) -> List[str]:
+def _dll_steps(f: dict[str, Any]) -> list[str]:
     accounts = [str(a) for a in f.get("accounts") or []][:4]
     seen = ("; the trace recorded " + " / ".join(accounts)) if accounts else (
         "; the trace has no User/Integrity columns: export them from Procmon")
@@ -738,7 +738,7 @@ def _dll_steps(f: Dict[str, Any]) -> List[str]:
     return steps
 
 
-def heuristic_leads(res: Dict[str, Any], rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+def heuristic_leads(res: dict[str, Any], rec: dict[str, Any]) -> list[dict[str, Any]]:
     """The pending leads a heuristic result yields for its artifact (part 6 of W4-3).
 
     Only a scoped Procmon result (`scoped: True`) or a pcap result yields leads; an unscoped or
@@ -755,7 +755,7 @@ def heuristic_leads(res: Dict[str, Any], rec: Dict[str, Any]) -> List[Dict[str, 
     aid = str(rec.get("id") or "")
     name = str(rec.get("name") or "")[:120]
     unit = "event" if kind == "procmon" else "frame"
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for f in res.get("findings") or []:
         if f.get("severity") == "info":
             continue

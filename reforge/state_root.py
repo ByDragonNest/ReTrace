@@ -18,7 +18,6 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional
 
 #: The marker ReTrace writes in a state folder it created itself (`state_perms.tighten_state`
 #: narrows a folder only when it carries this marker or a `reforge.db`).
@@ -49,7 +48,7 @@ def user_data_dir() -> Path:
     return base / "retrace"
 
 
-def default_state_root(env: Optional[str], root) -> Path:
+def default_state_root(env: str | None, root) -> Path:
     """Where the mutable state lives, from REFORGE_STATE_DIR (`env`) and ROOT."""
     if env:
         return Path(os.path.expanduser(env)).resolve()
@@ -59,7 +58,7 @@ def default_state_root(env: Optional[str], root) -> Path:
     return user_data_dir()
 
 
-def legacy_state_at(root, state_root) -> List[Path]:
+def legacy_state_at(root, state_root) -> list[Path]:
     """State an earlier version left at ROOT (beside an installed package) that the state
     folder in force no longer reads: [] when ROOT is the state folder, or holds none."""
     root, state_root = Path(root), Path(state_root)

@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, Optional
+from typing import Any
 
 RUNNING = "running"
 TERMINATED = "terminated"
@@ -67,7 +67,7 @@ _ALIVE_KEY = re.compile(r'"is_alive"\s*:\s*(true|false|null)')
 _READERS = ("x64dbg_state", "x64dbg_wait_for_exit")
 
 
-def read_state_tool(result: Any, tool: str = "x64dbg_state") -> Dict[str, Any]:
+def read_state_tool(result: Any, tool: str = "x64dbg_state") -> dict[str, Any]:
     """Read an `x64dbg_state` (or `x64dbg_wait_for_exit`) result: {state (RUNNING / TERMINATED /
     UNKNOWN), debugger_state, alive, reason}. RUNNING covers both "running" and "paused".
 
@@ -82,8 +82,8 @@ def read_state_tool(result: Any, tool: str = "x64dbg_state") -> Dict[str, Any]:
         return {"state": UNKNOWN, "debugger_state": None, "alive": None,
                 "reason": "the debugger state check failed or timed out"}
     text = _as_text(result).strip()
-    state: Optional[str] = None
-    alive: Optional[bool] = None
+    state: str | None = None
+    alive: bool | None = None
     try:
         obj = json.loads(text)
     except (ValueError, TypeError):

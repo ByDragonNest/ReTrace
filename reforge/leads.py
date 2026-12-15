@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from collections.abc import Iterable
+from typing import Any
 
 #: The tool names a promoted lead is recorded with (`produced_by_tool`).
 PROMOTED_LEAD_TOOL = "static_analysis:promoted"
@@ -52,7 +53,7 @@ _VIEW_TEXT = 600
 _CALLSITE = re.compile(r"(?:^|@)\s*(0x[0-9a-fA-F]{1,16})\s*$")
 
 
-def callsite_of(location: str) -> Optional[int]:
+def callsite_of(location: str) -> int | None:
     """The call-site address a finding's location names, or None. Only the address after `@`
     (or a location that is only an address) counts: `handler_0x401300` or a location naming
     several addresses does not hide a located call site (W3-2 round 2)."""
@@ -69,13 +70,13 @@ def _digest(*parts: Any) -> str:
     return hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:12]
 
 
-def lead_id(lead: Dict[str, Any]) -> str:
+def lead_id(lead: dict[str, Any]) -> str:
     """A pending lead's id: its (title, location), normalised as admission stores them."""
     return "L-" + _digest(_one_line(lead.get("title")).lower(),
                           _one_line(lead.get("location")).lower())
 
 
-def lead_view(lead: Dict[str, Any]) -> Dict[str, Any]:
+def lead_view(lead: dict[str, Any]) -> dict[str, Any]:
     """What the SPA shows of a pending lead (its text is the analyzer's, bounded)."""
     out = {"id": lead_id(lead), "origin": lead_origin(lead)}
     if lead.get(LEAD_TRACE_KIND):
@@ -90,19 +91,19 @@ def lead_view(lead: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def leads_view(session: Any) -> List[Dict[str, Any]]:
+def leads_view(session: Any) -> list[dict[str, Any]]:
     return [lead_view(lead) for lead in getattr(session, "leads", None) or []
             if isinstance(lead, dict)]
 
 
 # --------------------------------------------------------------------------- located call sites
-def callsite_id(row: Dict[str, Any]) -> str:
+def callsite_id(row: dict[str, Any]) -> str:
     refs = row.get("evidence_refs") or [""]
     return "C-" + _digest(refs[0], str(row.get("callsite") or "").lower(),
                           str(row.get("sink") or "").lower())
 
 
-def located_rows(session: Any) -> List[Dict[str, Any]]:
+def located_rows(session: Any) -> list[dict[str, Any]]:
     """Located call sites from the project's host Ghidra xref records, most promising first.
 
     Each row is `xref_enrich.localize`'s (sink, function, callsite, evidence_refs, tier,
@@ -113,8 +114,11 @@ def located_rows(session: Any) -> List[Dict[str, Any]]:
     analyzer's finding, or a finding an analyst decided, names its exact address; a model's
     undecided finding does not hide it. Empty when nothing can be read.
     """
-    from . import evidence as _ev, source_to_sink as _s2s, xref_enrich as _xe
-    from .engine import grounding as _grounding, intake as _intake
+    from . import evidence as _ev
+    from . import source_to_sink as _s2s
+    from . import xref_enrich as _xe
+    from .engine import grounding as _grounding
+    from .engine import intake as _intake
 
     try:
         known = _ev.index(getattr(session, "evidence", None) or []) or {}
@@ -125,14 +129,14 @@ def located_rows(session: Any) -> List[Dict[str, Any]]:
         if not answers:
             return []
         chains = _s2s.from_session(session)
-        by_canon: Dict[str, List[str]] = {}
+        by_canon: dict[str, list[str]] = {}
         for row in chains:
             if isinstance(row, dict) and not row.get("_meta"):
                 for sym in _xe.split_sinks(row.get("sink", "")):
                     names = by_canon.setdefault(_xe.canonical(sym), [])
                     if sym not in names:
                         names.append(sym)
-        rows: List[Dict[str, Any]] = []
+        rows: list[dict[str, Any]] = []
         seen = set()
         for ans in answers:
             syms = by_canon.get(_xe.canonical(ans.symbol)) or []
@@ -173,7 +177,7 @@ def located_rows(session: Any) -> List[Dict[str, Any]]:
 PROMOTED_REASON = "recorded at the analyst's request"
 
 
-def callsite_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
+def callsite_candidate(row: dict[str, Any]) -> dict[str, Any]:
     """The finding a located call site becomes: an unvalidated lead at that call site.
 
     Like the import inventory (`sinks.inventory`): with an input source imported (`source`) it
@@ -222,7 +226,7 @@ def callsite_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- trace leads (W4-3)
-def lead_origin(lead: Dict[str, Any]) -> str:
+def lead_origin(lead: dict[str, Any]) -> str:
     """The origin a pending lead is admitted with: `heuristics` for a trace lead, else
     `static_analysis`. Only those two: a lead is never admitted as the model or the analyst."""
     from .engine import intake as _intake
@@ -231,7 +235,7 @@ def lead_origin(lead: Dict[str, Any]) -> str:
     return _intake.ORIGIN_STATIC
 
 
-def promoted_tool(lead: Dict[str, Any], fallback: bool = False) -> str:
+def promoted_tool(lead: dict[str, Any], fallback: bool = False) -> str:
     """`produced_by_tool` of a promoted lead: at the analyst's request, or by the fallback."""
     from .engine import intake as _intake
     analyzer = "heuristics" if lead_origin(lead) == _intake.ORIGIN_HEURISTIC else "static_analysis"
@@ -240,11 +244,12 @@ def promoted_tool(lead: Dict[str, Any], fallback: bool = False) -> str:
     return PROMOTED_HEURISTIC_TOOL if analyzer == "heuristics" else PROMOTED_LEAD_TOOL
 
 
-def candidate(lead: Dict[str, Any]) -> Dict[str, Any]:
+def candidate(lead: dict[str, Any]) -> dict[str, Any]:
     """The finding candidate a pending lead is: the lead without its bookkeeping keys. A trace
     lead is a HYPOTHESIS at most and never names a runtime tool as its evidence source, whatever
     the stored lead says (`engine.intake.admit` enforces the status cap again on admission)."""
-    from .engine import intake as _intake, status as _st
+    from .engine import intake as _intake
+    from .engine import status as _st
     cand = {k: v for k, v in lead.items() if k not in _BOOKKEEPING}
     if lead_origin(lead) == _intake.ORIGIN_HEURISTIC:
         if _st.rank(_st.normalize(cand.get("status"))) > _st.rank(_st.HYPOTHESIS) \
@@ -255,13 +260,13 @@ def candidate(lead: Dict[str, Any]) -> Dict[str, Any]:
     return cand
 
 
-def auto_promotable(lead: Dict[str, Any]) -> bool:
+def auto_promotable(lead: dict[str, Any]) -> bool:
     """Whether the automatic fallback may promote this pending lead (not a capture's)."""
     return not (isinstance(lead, dict)
                 and str(lead.get(LEAD_TRACE_KIND) or "") in NOT_AUTO_PROMOTED)
 
 
-def _trace_record_text(res: Dict[str, Any], rec: Dict[str, Any]) -> str:
+def _trace_record_text(res: dict[str, Any], rec: dict[str, Any]) -> str:
     lines = [f"Trace heuristics ({res.get('kind')}) on artifact {rec.get('id')} "
              f"({rec.get('name')}): {res.get('headline') or ''}"]
     for f in res.get("findings") or []:
@@ -284,7 +289,7 @@ def _ingest_redactor(session: Any):
     return clean
 
 
-def add_heuristic_leads(session: Any, rec: Dict[str, Any]) -> int:
+def add_heuristic_leads(session: Any, rec: dict[str, Any]) -> int:
     """Hand a trace artifact's heuristic result to the model as pending leads (W4-3 part 6).
 
     Replaces the pending leads an earlier analysis of the same artifact left (a re-analysis
@@ -297,7 +302,8 @@ def add_heuristic_leads(session: Any, rec: Dict[str, Any]) -> int:
     report leaves no lead. Returns the number of leads added. Never raises: a lead is advice,
     and an upload must not fail on it.
     """
-    from . import evidence as _ev, heuristics as _heuristics
+    from . import evidence as _ev
+    from . import heuristics as _heuristics
     from .engine import intake as _intake
 
     try:
@@ -308,7 +314,7 @@ def add_heuristic_leads(session: Any, rec: Dict[str, Any]) -> int:
                            and lead.get(LEAD_ORIGIN) == _intake.ORIGIN_HEURISTIC
                            and str(lead.get(LEAD_ARTIFACT) or "") == aid)]
         cands = _heuristics.heuristic_leads(res, rec)
-        added: List[Dict[str, Any]] = []
+        added: list[dict[str, Any]] = []
         if cands:
             clean = _ingest_redactor(session)
             kind = str(res.get("kind") or "trace")
@@ -338,10 +344,10 @@ def add_heuristic_leads(session: Any, rec: Dict[str, Any]) -> int:
 
 
 # --------------------------------------------------------------------------- promotion
-def promote(session: Any, *, lead_ids: Iterable[str] = (), callsite: Optional[str] = None,
+def promote(session: Any, *, lead_ids: Iterable[str] = (), callsite: str | None = None,
             reason: str = PROMOTED_REASON,
-            located: Optional[List[Dict[str, Any]]] = None
-            ) -> Tuple[List[Dict[str, Any]], List[str]]:
+            located: list[dict[str, Any]] | None = None
+            ) -> tuple[list[dict[str, Any]], list[str]]:
     """Record the chosen leads as findings through admission. Returns (records, ids not
     promoted: not found, or refused by admission).
 
@@ -352,8 +358,8 @@ def promote(session: Any, *, lead_ids: Iterable[str] = (), callsite: Optional[st
     from . import __version__ as _pkg_version
     from .engine import intake as _intake
 
-    recorded: List[Dict[str, Any]] = []
-    missing: List[str] = []
+    recorded: list[dict[str, Any]] = []
+    missing: list[str] = []
     wanted = [str(i) for i in lead_ids or []]
     if wanted:
         by_id = {lead_id(lead): lead for lead in getattr(session, "leads", None) or []

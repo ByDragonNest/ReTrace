@@ -51,7 +51,8 @@ without call sites, with the reason.
 import asyncio
 import re
 import unicodedata
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from . import evidence_graph as _eg
 from .evidence import is_transport_failure as _is_transport_failure
@@ -160,13 +161,13 @@ def _is_call_ref(rtype: str) -> bool:
     return "CALL" in t or "JUMP" in t
 
 
-def _lines(text: str) -> List[str]:
+def _lines(text: str) -> list[str]:
     """Lines split at "\n" only (a trailing "\r" dropped): `str.splitlines` also breaks at
     U+0085, U+2028 and U+2029, which a function name from the target can contain."""
     return [ln[:-1] if ln.endswith("\r") else ln for ln in (text or "").split("\n")]
 
 
-def _split_ghidra(line: str) -> Optional[Tuple[str, str, str]]:
+def _split_ghidra(line: str) -> tuple[str, str, str] | None:
     """(address, function, reftype) of a GhidraMCP reference line; reftype "" when it cannot be
     read from the end of the line. None when the line is not in that shape at all."""
     m = _GHIDRA_HEAD_RE.match(line)
@@ -189,11 +190,11 @@ def _split_ghidra(line: str) -> Optional[Tuple[str, str, str]]:
     return addr, func, rtype
 
 
-def _parse_xrefs(text: str, symbol: str = "") -> Tuple[List[Dict[str, str]], int]:
+def _parse_xrefs(text: str, symbol: str = "") -> tuple[list[dict[str, str]], int]:
     """Every distinct call site in GhidraMCP xref output, and the count of references that are
     not call sites (DATA/READ references, the sink's own thunk, a line whose type cannot be read).
     Lines in no known shape (headers, error prose) are ignored."""
-    out: List[Dict[str, str]] = []
+    out: list[dict[str, str]] = []
     seen = set()
     other = 0
     for line in _lines(text):
@@ -213,7 +214,7 @@ def _parse_xrefs(text: str, symbol: str = "") -> Tuple[List[Dict[str, str]], int
     return out, other
 
 
-def _parse_callsites(text: str, max_sites: int = 5) -> List[Dict[str, str]]:
+def _parse_callsites(text: str, max_sites: int = 5) -> list[dict[str, str]]:
     """Legacy helper: (function, address) pairs from GhidraMCP lines or from generic xref text
     (`Reference at 0x4012af in FUN_401200`). The job does not use the generic form: only the
     `ghidra` server is queried, and its format is read by `_parse_xrefs`."""
@@ -241,18 +242,18 @@ def _parse_callsites(text: str, max_sites: int = 5) -> List[Dict[str, str]]:
 
 
 # --------------------------------------------------------------------------- tool choice
-def _schema(info) -> Optional[Dict[str, Any]]:
+def _schema(info) -> dict[str, Any] | None:
     schema = getattr(info, "schema", None)
     return schema if isinstance(schema, dict) else None
 
 
-def _schema_props(info) -> Optional[Dict[str, Any]]:
+def _schema_props(info) -> dict[str, Any] | None:
     """The tool's declared argument properties, or None when it declares none (unknown)."""
     props = (_schema(info) or {}).get("properties")
     return props if isinstance(props, dict) and props else None
 
 
-def _name_arg(info) -> Optional[str]:
+def _name_arg(info) -> str | None:
     props = _schema_props(info)
     if props is None:
         return ""                                   # unknown schema: all spellings are sent
@@ -287,25 +288,25 @@ def _pick_xref_tool(host):
     return candidates[0][2] if candidates else None
 
 
-def _find_xref_tool(host) -> Optional[str]:
+def _find_xref_tool(host) -> str | None:
     """Find a Ghidra tool that provides xrefs/callers. Returns its qualified name, or None."""
     info = _pick_xref_tool(host)
     return info.qualified if info else None
 
 
-def _xref_args(info, symbol: str) -> Dict[str, Any]:
+def _xref_args(info, symbol: str) -> dict[str, Any]:
     """The name argument the tool declares (and `limit` when it takes one); all three name
     spellings when it declares nothing."""
     key = _name_arg(info)
     if not key:
         return {"name": symbol, "symbol": symbol, "function": symbol}
-    args: Dict[str, Any] = {key: symbol}
+    args: dict[str, Any] = {key: symbol}
     if "limit" in (_schema_props(info) or {}):
         args["limit"] = QUERY_LIMIT
     return args
 
 
-def gate(info, project_mode: Optional[str]) -> Tuple[bool, str, str]:
+def gate(info, project_mode: str | None) -> tuple[bool, str, str]:
     """(may run, reason, risk class) for a tool this job would call without asking anyone.
 
     The isolation and project-mode check runs first, as for every other tool call (a static
@@ -333,23 +334,23 @@ def _canonical(sym: str) -> str:
     return sorted(hits, key=lambda c: (-len(c), c))[0] if hits else _bare(sym)
 
 
-def select_symbols(symbols: List[str], *, max_symbols: int = MAX_SYMBOLS_QUERIED,
-                   max_variants: int = MAX_VARIANTS_PER_SINK) -> Tuple[List[str], List[str]]:
+def select_symbols(symbols: list[str], *, max_symbols: int = MAX_SYMBOLS_QUERIED,
+                   max_variants: int = MAX_VARIANTS_PER_SINK) -> tuple[list[str], list[str]]:
     """(queried, not queried). Symbols are grouped by canonical sink; at most `max_variants`
     spellings of each are kept (the plainest first), the worst sink classes first, and at most
     `max_symbols` in all."""
     from . import source_to_sink as s2s
 
-    groups: Dict[str, List[str]] = {}
+    groups: dict[str, list[str]] = {}
     for sym in dict.fromkeys(s for s in symbols or [] if s):
         groups.setdefault(_canonical(sym), []).append(sym)
 
-    def rank(canon: str) -> Tuple[int, str]:
+    def rank(canon: str) -> tuple[int, str]:
         klass = s2s.sink_class(canon)
         return (_CLASS_ORDER.index(klass) if klass in _CLASS_ORDER else len(_CLASS_ORDER), canon)
 
-    queried: List[str] = []
-    skipped: List[str] = []
+    queried: list[str] = []
+    skipped: list[str] = []
     for canon in sorted(groups, key=rank):
         variants = sorted(groups[canon], key=lambda s: (len(s), s))
         for i, sym in enumerate(variants):
@@ -360,12 +361,12 @@ def select_symbols(symbols: List[str], *, max_symbols: int = MAX_SYMBOLS_QUERIED
     return queried, sorted(skipped)
 
 
-def split_sinks(sink: str) -> List[str]:
+def split_sinks(sink: str) -> list[str]:
     """The sink symbols of a (possibly grouped) chain row: `"memcpy, strcpy"` -> two symbols."""
     return [s.strip() for s in str(sink or "").split(",") if s.strip()]
 
 
-def sink_symbols(chains: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
+def sink_symbols(chains: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     """(queried, not queried) for a set of candidate chains: every sink symbol of every row
     except `_meta`, one at a time, bounded by `select_symbols`. The job and the benchmark both
     use this, so a regression to grouped queries cannot pass the benchmark."""
@@ -376,16 +377,16 @@ def sink_symbols(chains: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
 
 # --------------------------------------------------------------------------- queries
 #: Called once per answer with call sites, as (symbol, tool, text, sites); returns an evidence id.
-Recorder = Callable[[str, str, str, List[Dict[str, str]]], str]
+Recorder = Callable[[str, str, str, list[dict[str, str]]], str]
 #: Performs one tool call: (info, args) -> the host's reply.
-Caller = Callable[[Any, Dict[str, Any]], Awaitable[Any]]
+Caller = Callable[[Any, dict[str, Any]], Awaitable[Any]]
 
 
-async def query_sinks(info, symbols: List[str], *, call: Optional[Caller],
+async def query_sinks(info, symbols: list[str], *, call: Caller | None,
                       max_sites: int = DEFAULT_SITES_PER_SINK,
-                      record: Optional[Recorder] = None,
+                      record: Recorder | None = None,
                       max_located: int = MAX_LOCATED_ROWS,
-                      max_evidence: int = MAX_EVIDENCE_RECORDS) -> Dict[str, Dict[str, Any]]:
+                      max_evidence: int = MAX_EVIDENCE_RECORDS) -> dict[str, dict[str, Any]]:
     """Ask the xref tool about each symbol once, within every budget. Returns `{symbol: result}`
     with `sites` (kept), `found`, `truncated` (an int, or "≥N" when the tool's page was full),
     `budget_cut`, `other_refs`, `error`, `evidence_id`, and `skipped` with a reason for a symbol
@@ -395,7 +396,7 @@ async def query_sinks(info, symbols: List[str], *, call: Optional[Caller],
     host itself, so the only way to it is a caller that passed the gate (`enrich_chains` builds
     one with `_logged_caller` after `gate`). None means no usable tool."""
     queried, not_queried = select_symbols(list(symbols or []))
-    results: Dict[str, Dict[str, Any]] = {}
+    results: dict[str, dict[str, Any]] = {}
     for sym in not_queried:
         results[sym] = _empty(skipped="query budget (variants per sink or symbols per job)")
     remaining, evidence_left = max_located, max_evidence
@@ -445,12 +446,12 @@ async def query_sinks(info, symbols: List[str], *, call: Optional[Caller],
     return results
 
 
-def _empty(**kw) -> Dict[str, Any]:
+def _empty(**kw) -> dict[str, Any]:
     return {"sites": [], "found": 0, "truncated": 0, "budget_cut": 0, "other_refs": 0,
             "error": False, "evidence_id": "", **kw}
 
 
-def _redact_sites(sites: List[Dict[str, str]]) -> List[Dict[str, str]]:
+def _redact_sites(sites: list[dict[str, str]]) -> list[dict[str, str]]:
     """Ingest redaction of the target-supplied text of the sites that are kept."""
     from . import redact as _redact
     return [{**s, "function": _redact.redact(s["function"], profile="ingest")
@@ -458,7 +459,7 @@ def _redact_sites(sites: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 
 # --------------------------------------------------------------------------- rows
-def _primary_group(groups: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _primary_group(groups: list[dict[str, Any]]) -> dict[str, Any]:
     """The capability row a located call site is attributed to: a direct linkage before a
     conversion, then the higher confidence, then the name (deterministic)."""
     return sorted(groups, key=lambda g: (g.get("linkage") != "direct",
@@ -466,15 +467,15 @@ def _primary_group(groups: List[Dict[str, Any]]) -> Dict[str, Any]:
                                          str(g.get("source") or "")))[0]
 
 
-def _truncated_total(values: List[Any]) -> Any:
+def _truncated_total(values: list[Any]) -> Any:
     """Sum of per-sink truncations; "≥N" when any of them is a lower bound."""
     lower = any(isinstance(v, str) for v in values)
     n = sum(int(str(v).lstrip("≥") or 0) for v in values)
     return f"≥{n}" if lower and n else n
 
 
-def localize(chains: List[Dict[str, Any]], results: Dict[str, Dict[str, Any]],
-             xref_tool: str = "") -> Dict[str, Any]:
+def localize(chains: list[dict[str, Any]], results: dict[str, dict[str, Any]],
+             xref_tool: str = "") -> dict[str, Any]:
     """Build the located rows and the annotated summary rows from per-symbol xref results.
 
     Pure: no I/O. `xref_enrich.enrich_chains` and the benchmark's stub-xref layer both use it.
@@ -483,12 +484,12 @@ def localize(chains: List[Dict[str, Any]], results: Dict[str, Dict[str, Any]],
 
     rows = [c for c in chains if isinstance(c, dict) and not c.get("_meta")]
     meta = next((c for c in chains if isinstance(c, dict) and c.get("_meta")), None)
-    groups_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+    groups_by_sym: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         for sym in split_sinks(row.get("sink", "")):
             groups_by_sym.setdefault(sym, []).append(row)
 
-    located: List[Dict[str, Any]] = []
+    located: list[dict[str, Any]] = []
     for sym in sorted(groups_by_sym):
         res = results.get(sym) or {}
         sites = res.get("sites") or []
@@ -528,8 +529,8 @@ def localize(chains: List[Dict[str, Any]], results: Dict[str, Dict[str, Any]],
     located.sort(key=lambda c: (-float(c.get("confidence") or 0.0), c.get("sink", ""),
                                 int(c.get("callsite", "0x0"), 16)))
 
-    summaries: List[Dict[str, Any]] = []
-    truncated: Dict[str, Any] = {}
+    summaries: list[dict[str, Any]] = []
+    truncated: dict[str, Any] = {}
     for row in rows:
         syms = split_sinks(row.get("sink", ""))
         hit = [s for s in syms if (results.get(s) or {}).get("sites")]
@@ -560,7 +561,7 @@ def localize(chains: List[Dict[str, Any]], results: Dict[str, Dict[str, Any]],
 
 
 # --------------------------------------------------------------------------- the job
-def _evidence_recorder(session) -> Optional[Recorder]:
+def _evidence_recorder(session) -> Recorder | None:
     """A recorder writing host-produced tool records (ADR 0007), or None for a session that
     cannot store evidence. Redaction and the project key are the agent's own evidence seam."""
     add = getattr(session, "add_evidence", None)
@@ -569,7 +570,7 @@ def _evidence_recorder(session) -> Optional[Recorder]:
     from . import evidence
     from .agent import _evidence_redact
 
-    def record(sym: str, tool: str, text: str, sites: List[Dict[str, str]]) -> str:
+    def record(sym: str, tool: str, text: str, sites: list[dict[str, str]]) -> str:
         clean = _evidence_redact(text, session)
         server = tool.split("__", 1)[0]
         ev = evidence.make(source=server, tool_name=tool,
@@ -584,7 +585,7 @@ def _logged_caller(session, host, rclass: str) -> Caller:
     """A tool call that leaves the same trail as the agent's: a `tool_call` event, an
     investigation-log entry (`session.log_tool`) and a `tool_result` event. So every evidence
     record this job writes has a matching log entry."""
-    async def call(info, args: Dict[str, Any]):
+    async def call(info, args: dict[str, Any]):
         from . import config, execution
         # Again on every call, not only at the job's start: the project's mode is read now, so
         # a switch to static while the job runs refuses its next call (W2-16, no cached allow).
@@ -611,7 +612,7 @@ def _logged_caller(session, host, rclass: str) -> Caller:
     return call
 
 
-def _record_graph(session, rows: List[Dict[str, Any]]) -> int:
+def _record_graph(session, rows: list[dict[str, Any]]) -> int:
     """Graph writes, in one transaction (run in a worker thread)."""
     from . import evidence_graph as eg
 
@@ -624,7 +625,7 @@ def _record_graph(session, rows: List[Dict[str, Any]]) -> int:
 
 
 async def enrich_chains(session, host, *,
-                        max_sites_per_sink: int = DEFAULT_SITES_PER_SINK) -> Dict[str, Any]:
+                        max_sites_per_sink: int = DEFAULT_SITES_PER_SINK) -> dict[str, Any]:
     """Locate the call sites of the sinks in the session's candidate chains.
 
     Returns a summary whose first keys read as a job card (`sinks_localized`, `sinks_queried`,
@@ -636,7 +637,7 @@ async def enrich_chains(session, host, *,
     chains = s2s.from_session(session)
     info = _pick_xref_tool(host)
     refused = ""
-    caller: Optional[Caller] = None
+    caller: Caller | None = None
     if info is not None:
         ok, refused, rclass = gate(info, getattr(session, "mode", None))
         if ok:

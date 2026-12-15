@@ -27,10 +27,9 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Literal
 
-from pydantic import (BaseModel, ConfigDict, Field, ValidationInfo, field_validator,
-                      model_validator)
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 log = logging.getLogger("reforge.settings")
 
@@ -57,7 +56,7 @@ NEVER_MIGRATED = frozenset({
 # code to a cloud provider. So an unreadable security setting falls back to its most restrictive
 # value, after the lower configuration layer has been tried (`validate_per_field`). Every other
 # setting keeps the per-field fallback to its default.
-FAIL_CLOSED_VALUES: Dict[str, Any] = {
+FAIL_CLOSED_VALUES: dict[str, Any] = {
     "deployment_profile": "team",
     "operating_profile": "local_only",
     "safety_mode": "safe",
@@ -135,7 +134,7 @@ class Settings(BaseModel):
     llm_provider: Provider = "auto"
     anthropic_model: str = "claude-sonnet-4-5"
     local_base_url: str = "http://127.0.0.1:11434/v1"
-    local_model_hosts: List[str] = Field(
+    local_model_hosts: list[str] = Field(
         default_factory=list,
         description="Hosts, besides loopback, that count as LOCAL for the local model provider: "
                     "host names or IP addresses matched literally (never resolved), or CIDR "
@@ -258,7 +257,7 @@ class Settings(BaseModel):
                     "to it: once a long investigation passes half of it, older tool results are "
                     "shortened to stubs that keep their evidence ids. A local model's figure is "
                     "local_num_ctx, or what the server reports it serves.")
-    preload_queries: List[str] = Field(default_factory=lambda: [
+    preload_queries: list[str] = Field(default_factory=lambda: [
         "decompile function", "list functions", "cross references xref",
         "list imports", "strings"])
     cost_aware_tool_loading: bool = True
@@ -377,7 +376,7 @@ class Settings(BaseModel):
     oidc_roles_claim: str = Field(
         "roles", description="Claim holding the caller's groups; dotted for nested, e.g. "
                              "`realm_access.roles` on Keycloak.")
-    oidc_role_map: Dict[str, str] = Field(
+    oidc_role_map: dict[str, str] = Field(
         default_factory=dict,
         description="Maps provider group names onto ReTrace roles, e.g. "
                     "{\"sec-team\": \"security_manager\"}. An unmapped group grants nothing: "
@@ -399,12 +398,12 @@ class Settings(BaseModel):
                     "An unreadable value falls back to 30, the shortest window.")
 
     # ---- browser-facing request policy -----------------------------------------------------
-    cors_allow_origins: List[str] = Field(
+    cors_allow_origins: list[str] = Field(
         default_factory=list,
         description="Extra origins allowed to call the API from a browser. Empty - the default - "
                     "means same-origin only, which is what a bundled SPA needs. Only set this when "
                     "the UI is genuinely served from another origin.")
-    allowed_hosts: List[str] = Field(
+    allowed_hosts: list[str] = Field(
         default_factory=list,
         description="Extra names the browser may use to reach ReTrace (the HTTP Host header), "
                     "for a reverse proxy or a tunnel: `retrace.example.com`, or `name:port` to "
@@ -429,7 +428,7 @@ class Settings(BaseModel):
         description="FAIL-CLOSED DEFAULT. When off, only the workspace and `external_roots` are "
                     "reachable. Turning it on falls back to a deny-list of sensitive locations, "
                     "which is structurally incomplete - prefer naming the roots you need.")
-    external_roots: List[str] = Field(
+    external_roots: list[str] = Field(
         default_factory=list,
         description="Absolute directories, besides the workspace, whose files may be analyzed.\n\n"
                     "This is the allow-list that replaces the deny-list. A deny-list at a security "
@@ -621,7 +620,7 @@ class Settings(BaseModel):
 
     @field_validator("local_model_hosts", mode="before")
     @classmethod
-    def _hosts_shape(cls, v: Any) -> List[str]:
+    def _hosts_shape(cls, v: Any) -> list[str]:
         """Normalised, never raised: a raise here makes `load()` fall back to the defaults, and
         one bad entry would turn a `local_only` install into `frontier`. Unusable entries are
         dropped (`load()` notes them; a runtime change logs them)."""
@@ -662,7 +661,7 @@ class Settings(BaseModel):
         return ""
 
     @model_validator(mode="after")
-    def _harden_for_profile(self) -> "Settings":
+    def _harden_for_profile(self) -> Settings:
         """A non-workstation profile can only tighten the posture, never relax it.
 
         Enforced in the model rather than at the call sites so there is exactly one place where
@@ -673,7 +672,7 @@ class Settings(BaseModel):
         self._bound_runs()
         if self.deployment_profile == "workstation":
             return self
-        forced: List[str] = []
+        forced: list[str] = []
         if not self.auth_required:
             object.__setattr__(self, "auth_required", True)
             forced.append("auth_required=True")
@@ -770,8 +769,8 @@ class Settings(BaseModel):
         return "compact" if provider == "local" else "full"
 
     # -------------------------------------------------------------------------- persistence
-    def save(self, state_root: Path, changes: Dict[str, Any] | None = None,
-             environ: Dict[str, str] | None = None) -> Path:
+    def save(self, state_root: Path, changes: dict[str, Any] | None = None,
+             environ: dict[str, str] | None = None) -> Path:
         """Write to STATE_ROOT/settings.json. Never touches the source tree.
 
         Writes what the operator set, not every field. It used to dump the whole effective
@@ -815,15 +814,15 @@ class Settings(BaseModel):
             raise
         return path
 
-    def _minimal_file(self, existing: Dict[str, Any],
-                      environ: Dict[str, str] | None) -> Dict[str, Any]:
+    def _minimal_file(self, existing: dict[str, Any],
+                      environ: dict[str, str] | None) -> dict[str, Any]:
         """The settings file content that, under the current environment, gives this object:
         the file as it is, plus the keys in which this object differs from what it gives now,
         minus those the rest of that write produces anyway."""
         env_values, _problems = env_overrides(environ)
         target = self.model_dump(mode="json")
 
-        def simulate(file_values: Dict[str, Any]) -> Dict[str, Any]:
+        def simulate(file_values: dict[str, Any]) -> dict[str, Any]:
             token = _QUIET.set(True)
             try:
                 s, _n, _d = resolve_layers({}, file_values, env_values, [], environ=environ,
@@ -850,7 +849,7 @@ class Settings(BaseModel):
 
 
 # Set while `save` simulates a load, so the simulation does not repeat the profile warnings.
-_QUIET: "contextvars.ContextVar[bool]" = contextvars.ContextVar("reforge_settings_quiet",
+_QUIET: contextvars.ContextVar[bool] = contextvars.ContextVar("reforge_settings_quiet",
                                                                 default=False)
 
 
@@ -945,7 +944,7 @@ BROAD_V4_PREFIX = 16
 BROAD_V6_PREFIX = 48
 
 
-def broad_model_hosts(hosts: Any) -> List[str]:
+def broad_model_hosts(hosts: Any) -> list[str]:
     """The `local_model_hosts` network entries that are too broad to vouch for (see above).
     Single hosts and addresses are never broad."""
     import ipaddress
@@ -966,7 +965,7 @@ def broad_model_hosts(hosts: Any) -> List[str]:
     return out
 
 
-def normalise_model_hosts(values: Any) -> Tuple[List[str], List[str]]:
+def normalise_model_hosts(values: Any) -> tuple[list[str], list[str]]:
     """(kept, dropped) for a `local_model_hosts` value: a list, a JSON array or a comma list."""
     if isinstance(values, str):
         text = values.strip()
@@ -977,8 +976,8 @@ def normalise_model_hosts(values: Any) -> Tuple[List[str], List[str]]:
                 return [], [values]
         else:
             values = [p for p in text.split(",")]
-    kept: List[str] = []
-    dropped: List[str] = []
+    kept: list[str] = []
+    dropped: list[str] = []
     for raw in values or []:
         if not str(raw or "").strip():
             continue
@@ -1017,7 +1016,7 @@ def _coerce(field: str, raw: str) -> Any:
         return int(raw)
     if annotation is float:
         return float(raw)
-    if annotation == List[str]:
+    if annotation == list[str]:
         text = raw.strip()
         if text.startswith("["):
             # A JSON array, as `retrace config show` prints it.
@@ -1032,11 +1031,11 @@ def _coerce(field: str, raw: str) -> Any:
     return raw
 
 
-def env_overrides(environ: Dict[str, str] | None = None) -> Tuple[Dict[str, Any], List[str]]:
+def env_overrides(environ: dict[str, str] | None = None) -> tuple[dict[str, Any], list[str]]:
     """Collect REFORGE_<FIELD> overrides. Returns (values, problems); never raises."""
     env = dict(os.environ if environ is None else environ)
-    out: Dict[str, Any] = {}
-    problems: List[str] = []
+    out: dict[str, Any] = {}
+    problems: list[str] = []
     for field in Settings.model_fields:
         key = f"REFORGE_{field.upper()}"
         if key in env:
@@ -1054,7 +1053,7 @@ def env_overrides(environ: Dict[str, str] | None = None) -> Tuple[Dict[str, Any]
 
 
 # ------------------------------------------------------------------------------ legacy layer
-def read_legacy_block(config_path: Path) -> Dict[str, Any]:
+def read_legacy_block(config_path: Path) -> dict[str, Any]:
     """Parse the literals in the USER SETTINGS block of a legacy reforge/config.py.
 
     Uses `ast` on the source text - the file is never imported or executed, and only plain
@@ -1082,7 +1081,7 @@ def read_legacy_block(config_path: Path) -> Dict[str, Any]:
         "WORKSPACE_DIR_SETTING": "workspace_dir",
         "KNOWLEDGE_DIR_SETTING": "knowledge_dir",
     })
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for node in tree.body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
             continue
@@ -1101,7 +1100,7 @@ def read_legacy_block(config_path: Path) -> Dict[str, Any]:
 
 # ------------------------------------------------------------------------------ loader
 def load(state_root: Path, legacy_config: Path | None = None,
-         environ: Dict[str, str] | None = None) -> Tuple[Settings, List[str]]:
+         environ: dict[str, str] | None = None) -> tuple[Settings, list[str]]:
     """Build the effective Settings from all layers. Returns (settings, notes)."""
     settings, notes, _dropped = load_report(state_root, legacy_config=legacy_config,
                                             environ=environ)
@@ -1109,16 +1108,16 @@ def load(state_root: Path, legacy_config: Path | None = None,
 
 
 def load_report(state_root: Path, legacy_config: Path | None = None,
-                environ: Dict[str, str] | None = None) -> Tuple[Settings, List[str], List[str]]:
+                environ: dict[str, str] | None = None) -> tuple[Settings, list[str], list[str]]:
     """`load`, plus the configured keys that could not be read (`validate_per_field`). `config`
     uses it to know that a configured spend ceiling was lost.
 
     Raises `SettingsFileUnreadable` (a `SystemExit`) when the settings file exists and is not a
     readable JSON object: ReTrace refuses to start rather than run on a configuration nobody chose
     (owner decision Q4)."""
-    notes: List[str] = []
-    legacy_values: Dict[str, Any] = {}
-    file_values: Dict[str, Any] = {}
+    notes: list[str] = []
+    legacy_values: dict[str, Any] = {}
+    file_values: dict[str, Any] = {}
 
     settings_file = Path(state_root) / SETTINGS_FILENAME
     present = settings_file_present(settings_file)
@@ -1147,10 +1146,10 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
     return resolve_layers(legacy_values, file_values, env_values, notes, environ=environ)
 
 
-def resolve_layers(legacy_values: Dict[str, Any], file_values: Dict[str, Any],
-                   env_values: Dict[str, Any], notes: List[str], *,
-                   environ: Dict[str, str] | None = None,
-                   quiet: bool = False) -> Tuple[Settings, List[str], List[str]]:
+def resolve_layers(legacy_values: dict[str, Any], file_values: dict[str, Any],
+                   env_values: dict[str, Any], notes: list[str], *,
+                   environ: dict[str, str] | None = None,
+                   quiet: bool = False) -> tuple[Settings, list[str], list[str]]:
     """The effective Settings from the three configuration layers, lowest first. Returns
     (settings, notes, dropped keys). `quiet` keeps warnings off the log (a simulation by `save`).
     """
@@ -1169,9 +1168,9 @@ def resolve_layers(legacy_values: Dict[str, Any], file_values: Dict[str, Any],
     layers = [("the legacy USER SETTINGS block", legacy_values),
               ("the settings file", file_values),
               ("the environment", env_values)]
-    values: Dict[str, Any] = {}
-    source: Dict[str, str] = {}
-    fallbacks: Dict[str, List[Tuple[str, Any]]] = {}
+    values: dict[str, Any] = {}
+    source: dict[str, str] = {}
+    fallbacks: dict[str, list[tuple[str, Any]]] = {}
     for layer_name, layer in layers:
         for key, value in layer.items():
             if key not in known:
@@ -1234,7 +1233,7 @@ def settings_file_present(path: Path) -> bool:
     return True
 
 
-def read_settings_file(path: Path) -> Dict[str, Any]:
+def read_settings_file(path: Path) -> dict[str, Any]:
     """The settings file as a dict, or `SettingsFileUnreadable` naming the file and where the
     parser stopped. The reason carries the position and the parser's own message, never the
     file's content (it can hold a URL with credentials in it)."""
@@ -1262,7 +1261,7 @@ def read_settings_file(path: Path) -> Dict[str, Any]:
     return parsed
 
 
-def budget_unreadable_message(dropped: List[str]) -> str:
+def budget_unreadable_message(dropped: list[str]) -> str:
     """The operator-facing reason every non-own-compute call is refused, when a configured
     `project_budget_usd` could not be read (`load_report`'s dropped keys); "" otherwise."""
     dropped = list(dropped or [])
@@ -1337,10 +1336,10 @@ def fail_closed_settings() -> Settings:
     return Settings(**copy.deepcopy(FAIL_CLOSED_VALUES))
 
 
-def validate_per_field(values: Dict[str, Any], notes: List[str], *,
-                       fallbacks: Dict[str, List[Tuple[str, Any]]] | None = None,
-                       already_dropped: List[str] | None = None,
-                       quiet: bool = False) -> Tuple[Settings, List[str]]:
+def validate_per_field(values: dict[str, Any], notes: list[str], *,
+                       fallbacks: dict[str, list[tuple[str, Any]]] | None = None,
+                       already_dropped: list[str] | None = None,
+                       quiet: bool = False) -> tuple[Settings, list[str]]:
     """Validate `values`, replacing only the keys that fail and keeping the rest: one unreadable
     field must not reset the deployment profile, the operating profile, the declared model hosts
     or the spend ceiling to the workstation defaults.
@@ -1364,7 +1363,7 @@ def validate_per_field(values: Dict[str, Any], notes: List[str], *,
 
     values = dict(values)
     pending = {k: list(v) for k, v in (fallbacks or {}).items() if k not in FAIL_CLOSED_VALUES}
-    dropped: List[str] = []
+    dropped: list[str] = []
     restricted: set = set()
     bound = len(values) + sum(len(v) for v in pending.values()) + 2 * len(FAIL_CLOSED_VALUES) + 2
     for _attempt in range(bound):

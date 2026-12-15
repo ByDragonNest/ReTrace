@@ -21,7 +21,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # Recognised node types (aligned with the prompt). Free-form strings are still accepted, but
 # these are the "first-class" types the queries and the UI use.
@@ -112,7 +112,7 @@ def function_entry(name: str, entry: Any = None) -> str:
     """A function's entry address (`0x401200`) from `entry` or the address a Ghidra `FUN_`/`sub_`
     name encodes, or "" when neither gives one (GhidraMCP's xref lines name a function without
     its entry, so a named function has none)."""
-    value: Optional[int] = None
+    value: int | None = None
     if isinstance(entry, int) and not isinstance(entry, bool) and entry >= 0:
         value = entry
     elif isinstance(entry, str) and re.fullmatch(r"(?:0x)?[0-9a-fA-F]{1,16}", entry.strip()):
@@ -177,8 +177,8 @@ class EvidenceGraph:
     # ---- node/edge primitives -----------------------------------------------
     @staticmethod
     def _upsert_in(c, node_type: str, key: str, label: str = "",
-                   attrs: Optional[Dict[str, Any]] = None,
-                   new_attrs: Optional[Dict[str, Any]] = None) -> str:
+                   attrs: dict[str, Any] | None = None,
+                   new_attrs: dict[str, Any] | None = None) -> str:
         """`upsert_node` on an open connection, without committing. `new_attrs` are set only when
         the node is created (a default that must not overwrite what is already recorded)."""
         node_id = nid(node_type, key)
@@ -198,14 +198,14 @@ class EvidenceGraph:
         return node_id
 
     def upsert_node(self, node_type: str, key: str, label: str = "",
-                    attrs: Optional[Dict[str, Any]] = None) -> str:
+                    attrs: dict[str, Any] | None = None) -> str:
         """Create or update a node (attributes are merged). Returns the node id."""
         with closing(self._conn()) as c:
             node_id = self._upsert_in(c, node_type, key, label, attrs)
             c.commit()
         return node_id
 
-    def record_callsites(self, binary_id: str, rows: List[Dict[str, Any]]) -> int:
+    def record_callsites(self, binary_id: str, rows: list[dict[str, Any]]) -> int:
         """Persist located call sites (`xref_enrich`) in ONE transaction: function -> sink
         `FUNCTION_CALLS_IMPORT` edges carrying the call sites.
 
@@ -261,7 +261,7 @@ class EvidenceGraph:
         return written
 
     def add_edge(self, src_id: str, dst_id: str, edge_type: str,
-                 attrs: Optional[Dict[str, Any]] = None) -> None:
+                 attrs: dict[str, Any] | None = None) -> None:
         """Create a typed edge (idempotent on the (src, dst, type) triple)."""
         with closing(self._conn()) as c:
             c.execute("INSERT OR IGNORE INTO edge(src,dst,type,attrs,created) VALUES(?,?,?,?,?)",
@@ -269,63 +269,63 @@ class EvidenceGraph:
             c.commit()
 
     # ---- high-level inserts -------------------------------------------------
-    def add_binary(self, b: Dict[str, Any]) -> str:
+    def add_binary(self, b: dict[str, Any]) -> str:
         key = (b.get("sha256") or b.get("md5") or b.get("file") or "binary")[:64]
         return self.upsert_node("binary", key, b.get("file", key), b)
 
     def add_function(self, binary_id: str, addr: str, name: str = "",
-                     attrs: Optional[Dict[str, Any]] = None) -> str:
+                     attrs: dict[str, Any] | None = None) -> str:
         node = self.upsert_node("function", str(addr), name or str(addr), attrs)
         if binary_id:
             self.add_edge(binary_id, node, "BINARY_HAS_FUNCTION")
         return node
 
     def add_import(self, binary_id: str, name: str,
-                   attrs: Optional[Dict[str, Any]] = None) -> str:
+                   attrs: dict[str, Any] | None = None) -> str:
         node = self.upsert_node("import", name.lower(), name, attrs)
         if binary_id:
             self.add_edge(binary_id, node, "BINARY_HAS_IMPORT")
         return node
 
-    def add_sink(self, name: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_sink(self, name: str, attrs: dict[str, Any] | None = None) -> str:
         return self.upsert_node("sink", name.lower(), name,
                                 {"validated": False, **(attrs or {})})
 
-    def add_source(self, name: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_source(self, name: str, attrs: dict[str, Any] | None = None) -> str:
         return self.upsert_node("source", name.lower(), name, attrs)
 
-    def add_evidence(self, eid: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_evidence(self, eid: str, attrs: dict[str, Any] | None = None) -> str:
         return self.upsert_node("evidence", eid, eid, attrs)
 
-    def add_finding(self, fid: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_finding(self, fid: str, attrs: dict[str, Any] | None = None) -> str:
         return self.upsert_node("finding", fid, (attrs or {}).get("title", fid), attrs)
 
     # ---- v5.8: artifact + runtime activity ---------------------------------
-    def add_artifact(self, artifact_id: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_artifact(self, artifact_id: str, attrs: dict[str, Any] | None = None) -> str:
         a = attrs or {}
         label = a.get("name") or artifact_id
         return self.upsert_node("artifact", artifact_id, label, a)
 
-    def add_process(self, name: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_process(self, name: str, attrs: dict[str, Any] | None = None) -> str:
         return self.upsert_node("process", (name or "process").lower(), name, attrs)
 
     def add_procmon_op(self, op: str, count: int = 0,
-                       attrs: Optional[Dict[str, Any]] = None) -> str:
+                       attrs: dict[str, Any] | None = None) -> str:
         label = f"{op} ×{count}" if count else op
         return self.upsert_node("procmon_op", (op or "op").lower(), label,
                                 {"operation": op, "count": count, **(attrs or {})})
 
-    def add_file_path(self, path: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_file_path(self, path: str, attrs: dict[str, Any] | None = None) -> str:
         key = str(abs(hash(path)) % (10 ** 12))
         return self.upsert_node("file_path", key, (path or "")[:120],
                                 {"path": path, **(attrs or {})})
 
-    def add_registry_key(self, key_path: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_registry_key(self, key_path: str, attrs: dict[str, Any] | None = None) -> str:
         key = str(abs(hash(key_path)) % (10 ** 12))
         return self.upsert_node("registry_key", key, (key_path or "")[:120],
                                 {"path": key_path, **(attrs or {})})
 
-    def add_network_endpoint(self, endpoint: str, attrs: Optional[Dict[str, Any]] = None) -> str:
+    def add_network_endpoint(self, endpoint: str, attrs: dict[str, Any] | None = None) -> str:
         return self.upsert_node("network_endpoint", (endpoint or "").lower()[:120],
                                 endpoint, attrs)
 
@@ -352,7 +352,7 @@ class EvidenceGraph:
             self.add_edge(finding_id, evidence_id, "FINDING_VALIDATED_BY_EVIDENCE")
 
     def link_source_to_sink(self, source_id: str, sink_id: str,
-                            attrs: Optional[Dict[str, Any]] = None) -> None:
+                            attrs: dict[str, Any] | None = None) -> None:
         self.add_edge(source_id, sink_id, "SOURCE_FLOWS_TO_SINK", attrs)
 
     def link_finding_to_function(self, finding_id: str, function_id: str) -> None:
@@ -361,7 +361,7 @@ class EvidenceGraph:
     def mark_sink_validated(self, name: str, validated: bool = True) -> None:
         self.upsert_node("sink", name.lower(), name, {"validated": validated})
 
-    def record_chain(self, binary_id: str, chain: Dict[str, Any]) -> Dict[str, str]:
+    def record_chain(self, binary_id: str, chain: dict[str, Any]) -> dict[str, str]:
         """Persist a source→sink chain (possibly refined with real xrefs) as a
         `SOURCE_FLOWS_TO_SINK` edge carrying call site/function/argument in its attributes.
         Creates the missing source/sink/function nodes and, when the chain cites a call site,
@@ -393,7 +393,7 @@ class EvidenceGraph:
             out["function"] = fn
         return out
 
-    def chains(self) -> List[Dict[str, Any]]:
+    def chains(self) -> list[dict[str, Any]]:
         """Every recorded source\u2192sink chain, with its attributes."""
         out = []
         for e in self.query_edges("SOURCE_FLOWS_TO_SINK"):
@@ -403,17 +403,17 @@ class EvidenceGraph:
         return out
 
     # ---- query --------------------------------------------------------------
-    def _nodes(self, c, node_type: str) -> List[Dict[str, Any]]:
+    def _nodes(self, c, node_type: str) -> list[dict[str, Any]]:
         rows = c.execute("SELECT * FROM node WHERE type=? ORDER BY created", (node_type,)).fetchall()
         return [self._row_to_node(r) for r in rows]
 
     @staticmethod
-    def _row_to_node(r: sqlite3.Row) -> Dict[str, Any]:
+    def _row_to_node(r: sqlite3.Row) -> dict[str, Any]:
         return {"id": r["id"], "type": r["type"], "label": r["label"],
                 "attrs": json.loads(r["attrs"] or "{}"),
                 "created": r["created"], "updated": r["updated"]}
 
-    def get_finding_with_evidence(self, finding_id: str) -> Dict[str, Any]:
+    def get_finding_with_evidence(self, finding_id: str) -> dict[str, Any]:
         """A finding with the list of linked evidence and affected functions."""
         with closing(self._conn()) as c:
             row = c.execute("SELECT * FROM node WHERE id=?", (finding_id,)).fetchone()
@@ -430,14 +430,14 @@ class EvidenceGraph:
             f["functions"] = [self._row_to_node(r) for r in fn]
             return f
 
-    def unvalidated_sinks(self) -> List[Dict[str, Any]]:
+    def unvalidated_sinks(self) -> list[dict[str, Any]]:
         """Sinks not yet validated dynamically (e.g. 'CreateProcess not confirmed')."""
         with closing(self._conn()) as c:
             return [n for n in self._nodes(c, "sink")
                     if not n["attrs"].get("validated")]
 
     def findings_lacking_evidence(self, min_evidence: int = 2,
-                                  severities=("HIGH", "CRITICAL")) -> List[Dict[str, Any]]:
+                                  severities=("HIGH", "CRITICAL")) -> list[dict[str, Any]]:
         """High-severity findings with fewer than `min_evidence` linked evidence records."""
         out = []
         with closing(self._conn()) as c:
@@ -452,13 +452,13 @@ class EvidenceGraph:
                     out.append(f)
         return out
 
-    def query_edges(self, edge_type: str) -> List[Dict[str, Any]]:
+    def query_edges(self, edge_type: str) -> list[dict[str, Any]]:
         with closing(self._conn()) as c:
             rows = c.execute("SELECT * FROM edge WHERE type=?", (edge_type,)).fetchall()
             return [{"src": r["src"], "dst": r["dst"], "type": r["type"],
                      "attrs": json.loads(r["attrs"] or "{}")} for r in rows]
 
-    def get_node(self, node_id: str) -> Dict[str, Any]:
+    def get_node(self, node_id: str) -> dict[str, Any]:
         """Return one node with incoming/outgoing relations for side-panel/API use."""
         with closing(self._conn()) as c:
             row = c.execute("SELECT * FROM node WHERE id=?", (node_id,)).fetchone()
@@ -471,12 +471,12 @@ class EvidenceGraph:
             node["outgoing"] = [self._row_to_edge(r) for r in out]
             return node
 
-    def neighborhood(self, node_id: str, depth: int = 1, limit: int = 250) -> Dict[str, Any]:
+    def neighborhood(self, node_id: str, depth: int = 1, limit: int = 250) -> dict[str, Any]:
         """Return a bounded subgraph around a node. Depth is intentionally small for UI safety."""
         depth = max(1, min(int(depth or 1), 3))
         seen = {node_id}
         frontier = {node_id}
-        edges: List[Dict[str, Any]] = []
+        edges: list[dict[str, Any]] = []
         with closing(self._conn()) as c:
             for _ in range(depth):
                 if not frontier or len(seen) >= limit:
@@ -503,7 +503,7 @@ class EvidenceGraph:
         edges = [e for e in edges if e["src"] in ids and e["dst"] in ids]
         return {"nodes": nodes, "edges": edges, "root": node_id, "depth": depth}
 
-    def stats(self) -> Dict[str, int]:
+    def stats(self) -> dict[str, int]:
         with closing(self._conn()) as c:
             out = {}
             for t in sorted(NODE_TYPES):
@@ -512,20 +512,20 @@ class EvidenceGraph:
             return out
 
     @staticmethod
-    def _row_to_edge(r: sqlite3.Row) -> Dict[str, Any]:
+    def _row_to_edge(r: sqlite3.Row) -> dict[str, Any]:
         return {"id": f"edge:{r['id']}", "src": r["src"], "dst": r["dst"],
                 "source": r["src"], "target": r["dst"], "type": r["type"],
                 "attrs": json.loads(r["attrs"] or "{}"), "created": r["created"]}
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self) -> dict[str, Any]:
         """Threat-map summary shaped for dashboards and API consumers."""
         with closing(self._conn()) as c:
             nodes_by_type = {r["type"]: r["k"] for r in
                              c.execute("SELECT type, COUNT(*) AS k FROM node GROUP BY type")}
             edges_by_type = {r["type"]: r["k"] for r in
                              c.execute("SELECT type, COUNT(*) AS k FROM edge GROUP BY type")}
-            findings_by_status: Dict[str, int] = {}
-            findings_by_severity: Dict[str, int] = {}
+            findings_by_status: dict[str, int] = {}
+            findings_by_severity: dict[str, int] = {}
             for r in c.execute("SELECT attrs FROM node WHERE type='finding'").fetchall():
                 a = json.loads(r["attrs"] or "{}")
                 status = str(a.get("status") or "UNKNOWN").upper()
@@ -542,7 +542,7 @@ class EvidenceGraph:
             "artifacts": artifacts,
         }
 
-    def to_json(self) -> Dict[str, Any]:
+    def to_json(self) -> dict[str, Any]:
         """Export the whole graph as {nodes:[...], edges:[...]} (for UI/backup/diff)."""
         with closing(self._conn()) as c:
             nodes = [self._row_to_node(r)
@@ -553,7 +553,7 @@ class EvidenceGraph:
                 "stats": self.stats(), "summary": self.summary()}
 
     # ---- projection from a Session -----------------------------------------
-    def sync_from_session(self, session) -> Dict[str, int]:
+    def sync_from_session(self, session) -> dict[str, int]:
         """Project a Session's state into the graph, idempotently.
 
         Mapping: target_profile->binary, static_imports->import, evidence->evidence,
@@ -620,8 +620,8 @@ class EvidenceGraph:
         return self.stats()
 
     # ---- v5.8: project a compact Procmon summary (anti-noise) ----------------
-    def project_procmon_summary(self, artifact_id: str, summary: Dict[str, Any], *,
-                                top_ops: int = 12, top_paths: int = 15) -> Dict[str, int]:
+    def project_procmon_summary(self, artifact_id: str, summary: dict[str, Any], *,
+                                top_ops: int = 12, top_paths: int = 15) -> dict[str, int]:
         """Project a Procmon summary into the graph WITHOUT exploding 150k raw events.
 
         Only aggregated, high-signal nodes are created: the process, the top operation clusters,

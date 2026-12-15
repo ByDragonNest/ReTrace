@@ -29,7 +29,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from evals import scenario, x64dbg_tapes as xt
+from evals import scenario
+from evals import x64dbg_tapes as xt
 from evals.x64dbg_format import PREFIX
 
 ROOT = Path(__file__).resolve().parent.parent

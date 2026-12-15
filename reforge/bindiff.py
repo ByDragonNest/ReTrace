@@ -8,9 +8,9 @@ flags the security-relevant deltas. Convention: A = old version, B = new version
 Deterministic and offline. Use it to triage "what changed that matters", then drill into the
 specific functions (Ghidra) around the changed imports/strings.
 """
-from typing import Any, Dict, List
+from typing import Any
 
-from . import hardening, sinks, libs, cryptosec
+from . import cryptosec, hardening, libs, sinks
 
 try:
     import pefile  # noqa
@@ -19,6 +19,7 @@ except Exception:  # noqa: BLE001
     _HAVE_PEFILE = False
 
 import re as _re
+
 _STR_RE = _re.compile(rb"[\x20-\x7e]{5,}")
 
 
@@ -47,7 +48,7 @@ def _strings(data: bytes, cap: int = 4000) -> set:
     return out
 
 
-def _profile(path: str) -> Dict[str, Any]:
+def _profile(path: str) -> dict[str, Any]:
     with open(path, "rb") as fh:
         data = fh.read()
     h = hardening.audit(path)
@@ -67,15 +68,15 @@ def _profile(path: str) -> Dict[str, Any]:
     }
 
 
-def diff(path_a: str, path_b: str) -> Dict[str, Any]:
+def diff(path_a: str, path_b: str) -> dict[str, Any]:
     try:
         A = _profile(path_a)
         B = _profile(path_b)
     except OSError as e:
         return {"error": f"cannot read a file: {e}"}
 
-    findings: List[Dict[str, Any]] = []
-    delta: Dict[str, Any] = {}
+    findings: list[dict[str, Any]] = []
+    delta: dict[str, Any] = {}
 
     # mitigations
     mit_lost = sorted(A["mitigations"] - B["mitigations"])
@@ -141,7 +142,7 @@ def _meta(p):
     return {"path": p["path"], "format": p["format"], "arch": p["arch"], "size": p["size"]}
 
 
-def render(res: Dict[str, Any]) -> str:
+def render(res: dict[str, Any]) -> str:
     if "error" in res:
         return f"Diff: {res['error']}"
     d = res["delta"]

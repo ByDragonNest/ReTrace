@@ -24,12 +24,11 @@ import os
 import re
 import struct
 import xml.etree.ElementTree as ET  # noqa: F401  (kept for element APIs)
-
-from . import safe_xml
 from collections import Counter
-from typing import Any, Dict
+from typing import Any
 
 from . import artifacts as A
+from . import safe_xml
 
 # Files larger than this are sampled rather than fully analysed during auto-overview.
 DEFAULT_AUTO_LIMIT = 20 * 1024 * 1024          # 20 MB: auto-run threshold (server decides)
@@ -70,7 +69,7 @@ def _kind_of(path: str, op: str) -> str:
     return "other"
 
 
-def overview_procmon_xml(path: str, max_events: int = 500000) -> Dict[str, Any]:
+def overview_procmon_xml(path: str, max_events: int = 500000) -> dict[str, Any]:
     """Streaming Procmon XML overview: counts by op / process / result / object kind + top objects."""
     ops: Counter[str] = Counter()
     procs: Counter[str] = Counter()
@@ -130,7 +129,7 @@ def overview_procmon_xml(path: str, max_events: int = 500000) -> Dict[str, Any]:
 _LINKTYPES = {0: "NULL", 1: "ETHERNET", 101: "RAW", 105: "IEEE802_11", 113: "LINUX_SLL", 127: "IEEE802_11_RADIO"}
 
 
-def overview_pcap(path: str, max_packets: int = 200000) -> Dict[str, Any]:
+def overview_pcap(path: str, max_packets: int = 200000) -> dict[str, Any]:
     """Dependency-free PCAP/PCAPNG overview: packet count, link type, rough talkers + L4 ports.
 
     Parses the classic libpcap global+record headers (and detects pcapng) without scapy/dpkt. For
@@ -210,7 +209,7 @@ def _decode_eth_ipv4(data: bytes, linktype: int, talkers: Counter, ports: Counte
         return
 
 
-def _overview_pcapng(path: str) -> Dict[str, Any]:
+def _overview_pcapng(path: str) -> dict[str, Any]:
     """Minimal PCAPNG overview: count Enhanced/Simple Packet Blocks. No per-packet decode."""
     try:
         pkts = 0
@@ -238,7 +237,7 @@ def _overview_pcapng(path: str) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- PE / ELF binary
-def overview_binary(path: str) -> Dict[str, Any]:
+def overview_binary(path: str) -> dict[str, Any]:
     """Reuse the offline static triage for a PE/ELF target and compress it to an overview."""
     try:
         from . import static_analysis as sa
@@ -273,7 +272,7 @@ def overview_binary(path: str) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- JSON / CSV / text
-def overview_text_like(path: str, atype: str) -> Dict[str, Any]:
+def overview_text_like(path: str, atype: str) -> dict[str, Any]:
     """Structural summary for json/csv/log/text: size shape, columns/keys, line count, sample."""
     try:
         size = os.path.getsize(path)
@@ -283,7 +282,7 @@ def overview_text_like(path: str, atype: str) -> Dict[str, Any]:
         # bounded line count over the head (exact only when not truncated)
         full = size <= _HEAD_BYTES
         lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
-        ov: Dict[str, Any] = {"kind": atype, "size": size, "line_count": lines,
+        ov: dict[str, Any] = {"kind": atype, "size": size, "line_count": lines,
                               "line_count_exact": full}
         if atype == A.TYPE_JSON:
             import json as _json
@@ -311,7 +310,7 @@ def overview_text_like(path: str, atype: str) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- dispatcher
-def build_overview(rec: Dict[str, Any]) -> Dict[str, Any]:
+def build_overview(rec: dict[str, Any]) -> dict[str, Any]:
     """Compute the offline overview for an artifact record, dispatching on its detected type.
 
     Returns a dict always carrying at least {kind, headline|error}. Never raises.
@@ -336,7 +335,7 @@ def build_overview(rec: Dict[str, Any]) -> Dict[str, Any]:
         return {"kind": atype or "unknown", "error": str(exc)}
 
 
-def should_auto_run(rec: Dict[str, Any], limit: int = DEFAULT_AUTO_LIMIT) -> bool:
+def should_auto_run(rec: dict[str, Any], limit: int = DEFAULT_AUTO_LIMIT) -> bool:
     """Auto-run the overview on upload only for files under the size limit (CPU/time guard)."""
     try:
         return int(rec.get("size", 0)) <= int(limit)

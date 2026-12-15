@@ -14,7 +14,6 @@ Falls back gracefully if python-docx is missing.
 """
 import io
 import re
-from typing import Tuple
 
 # The Markdown dialect is report_export's: one reader for HTML, PDF and Word. `fit_row` and
 # `fenced_block` are re-exported under their old names.
@@ -109,7 +108,7 @@ def header_title(title: str) -> str:
     return text or "ReTrace Report"
 
 
-def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
+def to_docx(md: str, title: str = "ReTrace Report") -> tuple[bytes, str]:
     title = header_title(title)
     try:
         from docx import Document

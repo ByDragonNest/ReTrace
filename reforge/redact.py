@@ -81,8 +81,8 @@ import hmac
 import re
 import secrets as _secrets
 import unicodedata
-from collections.abc import Callable
-from typing import Any, Iterable, List, Optional, Tuple
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from . import textfold as _textfold
 
@@ -154,7 +154,7 @@ def _already_masked(value: str) -> bool:
 
 
 # --------------------------------------------------------------------------- the fingerprint key
-def project_key(pid: Optional[str]) -> Optional[bytes]:
+def project_key(pid: str | None) -> bytes | None:
     """The project's 32-byte fingerprint key, created on first use. None when there is no stored
     project to hold it (the caller then gets plain masks, never an unsalted digest).
 
@@ -189,7 +189,7 @@ def project_key(pid: Optional[str]) -> Optional[bytes]:
         return None
 
 
-def keyed_digest(value: str, fp_key: Optional[bytes]) -> str:
+def keyed_digest(value: str, fp_key: bytes | None) -> str:
     """``hmac:<16 hex>``: HMAC-SHA256 of the value under the project key, or "" without a key."""
     if not fp_key:
         return ""
@@ -197,7 +197,7 @@ def keyed_digest(value: str, fp_key: Optional[bytes]) -> str:
     return "hmac:" + mac.hexdigest()[:16]
 
 
-def fingerprint(value: str, fp_key: Optional[bytes] = None, prefix: str = "") -> str:
+def fingerprint(value: str, fp_key: bytes | None = None, prefix: str = "") -> str:
     """The ingest mask for one secret value: ``<prefix>[REDACTED len=N hmac:<16 hex>]``, or the
     plain ``<prefix>[REDACTED]`` when there is no key."""
     digest = keyed_digest(value, fp_key)
@@ -244,7 +244,7 @@ _NOISE_CH = re.compile(f"[{_NOISE}]")
 _WORD_RE = re.compile(f"[{_WORD_CH}]")
 
 
-def _hex_spans(text: str) -> List[Tuple[int, int]]:
+def _hex_spans(text: str) -> list[tuple[int, int]]:
     """Outbound: the spans of `text` that hold a 40+ hex run once read through `_norm` with the
     `_NOISE` characters left out (each span covers the noise inside its run too)."""
     if text.isascii():
@@ -314,10 +314,10 @@ class _Ctx:
     """One `redact()` call: its profile, key, and the literal scanner of the current rule pass
     (per call, so concurrent calls from worker threads share nothing)."""
 
-    def __init__(self, profile: str, fp_key: Optional[bytes]):
+    def __init__(self, profile: str, fp_key: bytes | None):
         self.profile = profile
         self.fp_key = fp_key
-        self.literal: Optional[_LiteralState] = None
+        self.literal: _LiteralState | None = None
         self.made: set = set()        # outbound / keyless ingest: throw-away digests it wrote
         self.written: set = set()     # every digest a mask of this call carries
         self.base = int.from_bytes(_secrets.token_bytes(8), "big")
@@ -363,7 +363,7 @@ def _value_end(orig: str, vs: int, ve: int, ctx: _Ctx) -> int:
     return ve
 
 
-def _sub_values(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+def _sub_values(m: re.Match, orig: str, ctx: _Ctx) -> str | None:
     """Mask every matched group named `v`, `v2`, ... keeping the rest of the match verbatim; a
     `pfx` group inside a value is a format prefix kept in front of the mask."""
     names = _VGROUPS.get(m.re)
@@ -425,7 +425,7 @@ def _nl_of(body: str) -> str:
     return next((t for t in ("\\r\\n", "\\n", "\r\n") if body.startswith(t)), "\n")
 
 
-def _sub_pem(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+def _sub_pem(m: re.Match, orig: str, ctx: _Ctx) -> str | None:
     bs, be = m.span("body")
     body = orig[bs:be]
     core = _NL_RE.sub("", body)
@@ -450,7 +450,7 @@ def _in_ppk(norm: str, at: int) -> bool:
             or norm.rfind("PuTTY-User-Key-File-", lo, at) >= 0)
 
 
-def _sub_putty(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+def _sub_putty(m: re.Match, orig: str, ctx: _Ctx) -> str | None:
     n = int(m.group("n"))
     if n < 1 or not _in_ppk(m.string, m.start()):
         return None
@@ -509,7 +509,7 @@ def _sub_rows(m: re.Match, orig: str, ctx: _Ctx):
             return unchanged
     bs = m.start("body")
     n = len(norm)
-    chunks: List[Tuple[int, int]] = []
+    chunks: list[tuple[int, int]] = []
     width = 0
     pos = end = bs
     while limit is None or len(chunks) < limit:
@@ -985,7 +985,7 @@ _JWT_SPLIT = re.compile(
 _JNL_RE = re.compile(_JNL)
 
 
-def _sub_jwt_split(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+def _sub_jwt_split(m: re.Match, orig: str, ctx: _Ctx) -> str | None:
     vs, ve = m.span("v")
     value = orig[vs:ve]
     breaks = list(_JNL_RE.finditer(value))
@@ -1119,11 +1119,11 @@ _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _WORD_SPLIT = re.compile(r"[_.\-\s]+")
 
 
-def _words(label: str) -> List[str]:
+def _words(label: str) -> list[str]:
     return [w for w in _WORD_SPLIT.split(_CAMEL.sub("_", label).lower()) if w]
 
 
-def _sub_material(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+def _sub_material(m: re.Match, orig: str, ctx: _Ctx) -> str | None:
     value = m.group("v")
     if value.isalpha() and value.isascii():
         return None                                  # a long identifier, not material
@@ -1142,9 +1142,9 @@ def _sub_material(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     return _sub_values(m, orig, ctx)
 
 
-def _rules() -> List[Tuple[re.Pattern, _Repl, Optional[str]]]:
+def _rules() -> list[tuple[re.Pattern, _Repl, str | None]]:
     """(pattern, replacement, cheap pre-check on the lower-cased text or None)."""
-    rules: List[Tuple[re.Pattern, _Repl, Optional[str]]] = [
+    rules: list[tuple[re.Pattern, _Repl, str | None]] = [
         (_PEM, _sub_pem, "private key"),
         (_PUTTY, _sub_putty, "private-lines"),
         (_KEY_ROWS, _sub_rows, "private"),
@@ -1177,13 +1177,13 @@ _RULES = _rules()
 _KEY_RULES_FROM = _XML_ADD          # the first rule that reads key names through `_key_noise_view`
 
 
-def _apply(orig: str, norm: str, marks: Optional[str], pat: re.Pattern, repl: _Repl,
-           ctx: _Ctx) -> Tuple[str, str, Optional[str]]:
+def _apply(orig: str, norm: str, marks: str | None, pat: re.Pattern, repl: _Repl,
+           ctx: _Ctx) -> tuple[str, str, str | None]:
     """One rule over the text. Matched on the normalised copy, replaced in both (same length per
     character, so spans agree), and in the outbound marks when there are any. A refused match
     lets the scan resume one character later."""
     ctx.literal = _LiteralState(norm) if repl is _kv_repl else None
-    spans: List[Tuple[int, int, str]] = []
+    spans: list[tuple[int, int, str]] = []
     pos = 0
     n = len(norm)
     while pos <= n:
@@ -1218,7 +1218,7 @@ def _replacement_marks(r: str, span: str, old: str) -> str:
     they did not touch is not."""
     if "1" not in old:
         return "0" * len(r)
-    out: List[str] = []
+    out: list[str] = []
     cur = last = 0
     for m in list(_ANY_MASK.finditer(r)) + [None]:
         end = m.start() if m else len(r)
@@ -1236,8 +1236,8 @@ def _replacement_marks(r: str, span: str, old: str) -> str:
     return "".join(out)
 
 
-def _splice(text: str, spans: List[Tuple[int, int, str]]) -> str:
-    parts: List[str] = []
+def _splice(text: str, spans: list[tuple[int, int, str]]) -> str:
+    parts: list[str] = []
     last = 0
     for s, e, r in spans:
         parts += [text[last:s], r]
@@ -1247,7 +1247,7 @@ def _splice(text: str, spans: List[Tuple[int, int, str]]) -> str:
 
 
 def _sub_marked(pattern: re.Pattern, func: Callable[[re.Match], str], text: str,
-                marks: Optional[str]) -> Tuple[str, Optional[str]]:
+                marks: str | None) -> tuple[str, str | None]:
     """`pattern.sub(func, text)`, keeping the outbound marks aligned (a replacement is unmarked)."""
     spans = []
     for m in pattern.finditer(text):
@@ -1260,16 +1260,16 @@ def _sub_marked(pattern: re.Pattern, func: Callable[[re.Match], str], text: str,
     return _splice(text, spans), new_m
 
 
-def _pre_w15_marks(text: str) -> Optional[str]:
+def _pre_w15_marks(text: str) -> str | None:
     """Outbound: every character the catch-alls (`_CATCH_ALL`: the pre-W1-5 rules, applied one
     after the other exactly as before W1-5, then `_HEX_RUN`) mask in the input as it came, as a
     `0`/`1` string aligned with the text (W1-5 review N3). A later rule never matches inside an
     earlier mask (`[` is in none of their classes), so each match maps back to one span of the
     input."""
-    marks: Optional[bytearray] = None
+    marks: bytearray | None = None
     cur = text
     # Masks in `cur`: start in `cur`, and the input span it replaced.
-    masks: List[Tuple[int, int, int]] = []
+    masks: list[tuple[int, int, int]] = []
     for pattern in _CATCH_ALL:
         found = [m.span() for m in pattern.finditer(cur)]
         if not found:
@@ -1286,8 +1286,8 @@ def _pre_w15_marks(text: str) -> Optional[str]:
             b = ce + shift[k]
             marks[a:b] = b"1" * (b - a)
         # Rebuild `cur` and the mask list with this pattern's matches replaced.
-        merged: List[Tuple[int, int, int]] = []
-        parts: List[str] = []
+        merged: list[tuple[int, int, int]] = []
+        parts: list[str] = []
         last = 0
         k = 0
         offset = 0                                    # len(new) - len(old) so far
@@ -1309,7 +1309,7 @@ def _pre_w15_marks(text: str) -> Optional[str]:
     return None if marks is None else marks.decode("ascii")
 
 
-def _outbound_marks(text: str) -> Optional[str]:
+def _outbound_marks(text: str) -> str | None:
     """The pre-W1-5 marks, plus every hex run as `_hex_spans` reads it (through look-alikes,
     invisible characters and combining marks) in the input as it came: a rule that masks the
     head of such a run cannot leave a tail shorter than 40 in clear (review L5)."""
@@ -1357,7 +1357,7 @@ def _known_secrets() -> Iterable[str]:
     return out
 
 
-def redact(text: str, profile: str = "outbound", fp_key: Optional[bytes] = None) -> str:
+def redact(text: str, profile: str = "outbound", fp_key: bytes | None = None) -> str:
     """Return text with known secrets and secret-looking values masked.
 
     `profile` is ``"outbound"`` (default: text leaving the host; plain masks, a superset of

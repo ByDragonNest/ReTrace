@@ -503,6 +503,7 @@ def test_appendix_b_excerpt_cannot_forge_structure_in_any_renderer(authority):
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
@@ -671,6 +672,7 @@ def _has_docx() -> bool:
 
 def _assert_docx_inert(data: bytes):
     import io
+
     import docx
     doc = docx.Document(io.BytesIO(data))
     assert not [r.text for p in doc.paragraphs for r in p.runs

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, List
+from typing import Any
 
 from . import status as st
 
@@ -68,7 +68,7 @@ def _norm_text(s: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(s or "").strip().lower()).strip("-")
 
 
-def _root_cause(f: Dict[str, Any]) -> str:
+def _root_cause(f: dict[str, Any]) -> str:
     hay = " ".join(str(f.get(k) or "") for k in ("root_cause", "title", "vuln_type", "cwe"))
     for rx, canon in _ROOT_SYNONYMS:
         if rx.search(hay):
@@ -77,7 +77,7 @@ def _root_cause(f: Dict[str, Any]) -> str:
     return _norm_text(f.get("root_cause") or f.get("vuln_type") or f.get("title"))
 
 
-def _component(f: Dict[str, Any]) -> str:
+def _component(f: dict[str, Any]) -> str:
     hay = " ".join(str(f.get(k) or "") for k in ("component", "title", "vuln_type"))
     for rx, canon in _COMPONENT_SYNONYMS:
         if rx.search(hay):
@@ -85,7 +85,7 @@ def _component(f: Dict[str, Any]) -> str:
     return _norm_text(f.get("component") or "")
 
 
-def _location(f: Dict[str, Any]) -> str:
+def _location(f: dict[str, Any]) -> str:
     """Normalize location to the containing function, ignoring exact byte offsets so two hits in
     the same function collapse. 'import table' / 'strings' locations normalize to a shared token."""
     loc = str(f.get("location") or "").lower()
@@ -97,7 +97,7 @@ def _location(f: Dict[str, Any]) -> str:
     return _norm_text(loc) or "unknown"
 
 
-def _cwe(f: Dict[str, Any]) -> str:
+def _cwe(f: dict[str, Any]) -> str:
     cwe = f.get("cwe")
     if isinstance(cwe, (list, tuple)):
         cwe = cwe[0] if cwe else ""
@@ -105,7 +105,7 @@ def _cwe(f: Dict[str, Any]) -> str:
     return f"cwe-{m.group(1)}" if m else ""
 
 
-def finding_id(f: Dict[str, Any], binary_sha256: str = "") -> str:
+def finding_id(f: dict[str, Any], binary_sha256: str = "") -> str:
     root = _root_cause(f)
     # Exploit-mitigation / hardening gaps are binary-wide properties uniquely identified by WHICH
     # mitigation they concern: their location ("PE headers") and CWE vary between the offline audit
@@ -123,7 +123,7 @@ def finding_id(f: Dict[str, Any], binary_sha256: str = "") -> str:
     return "F-" + digest
 
 
-def _list_field(f: Dict[str, Any], key: str, create: bool = True) -> List[Any]:
+def _list_field(f: dict[str, Any], key: str, create: bool = True) -> list[Any]:
     """`f[key]` as a list, replacing anything else (a string, a dict) with an empty list.
 
     Admission strips these fields from candidates, but a record loaded from a project file can
@@ -140,7 +140,7 @@ def _list_field(f: Dict[str, Any], key: str, create: bool = True) -> List[Any]:
     return value
 
 
-def _verdict(f: Dict[str, Any]) -> tuple:
+def _verdict(f: dict[str, Any]) -> tuple:
     return (st.normalize(f.get("status")), str(f.get("severity") or "").strip().upper())
 
 
@@ -149,14 +149,14 @@ def _verdict(f: Dict[str, Any]) -> tuple:
 _DECISIVE = frozenset({"accept", "reject", "apply_dispute", "dismiss_dispute"})
 
 
-def decision_of(f: Dict[str, Any]) -> str:
+def decision_of(f: dict[str, Any]) -> str:
     """The analyst's settling decision on `f` (W3-2), or "" when none."""
     review = f.get("analyst_review")
     decision = review.get("decision") if isinstance(review, dict) else ""
     return decision if decision in _DECISIVE else ""
 
 
-def _keep_apart(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+def _keep_apart(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """True when the two have different owners (origins) and different verdicts, or when an
     analyst decided one and not the other, or decided them differently.
 
@@ -177,14 +177,14 @@ def _keep_apart(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return (a.get("origin") or "") != (b.get("origin") or "") and _verdict(a) != _verdict(b)
 
 
-def _prefer_as_base(candidate: Dict[str, Any], base: Dict[str, Any]) -> bool:
+def _prefer_as_base(candidate: dict[str, Any], base: dict[str, Any]) -> bool:
     """True when `candidate` should replace `base` as the merge base: the base is the model's
     and the candidate belongs to a different, non-model owner."""
     return (base.get("origin") == "llm"
             and (candidate.get("origin") or "") not in ("", "llm"))
 
 
-def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
+def _merge_two(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
     """Merge `other` into `base`: keep strongest status, union evidence/assumptions/gaps, record
     the merged children so the count logic can ignore them. Cross-owner merges only happen for
     the same verdict (`_keep_apart`).
@@ -238,10 +238,10 @@ def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     return base
 
 
-def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List[Dict[str, Any]]:
+def deduplicate(findings: list[dict[str, Any]], binary_sha256: str = "") -> list[dict[str, Any]]:
     """Collapse equivalent findings. Returns the unique list; each carries `id` and `merged_from`."""
-    by_id: Dict[str, Dict[str, Any]] = {}
-    order: List[str] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
     for f in findings:
         fid = finding_id(f, binary_sha256)
         if fid in by_id and _keep_apart(by_id[fid], f):
@@ -281,6 +281,6 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
     return [by_id[i] for i in order]
 
 
-def unique_count(findings: List[Dict[str, Any]]) -> int:
+def unique_count(findings: list[dict[str, Any]]) -> int:
     """Number of UNIQUE findings (aggregated children never inflate this)."""
     return len({f.get("id") for f in findings})

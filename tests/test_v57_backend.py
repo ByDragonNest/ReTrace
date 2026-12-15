@@ -19,11 +19,11 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import severity as S          # noqa: E402
-from reforge import artifacts as A         # noqa: E402
-from reforge import dbg_state as D         # noqa: E402
-from reforge import intent as I            # noqa: E402
-from reforge import workspace              # noqa: E402
+from reforge import artifacts as A  # noqa: E402
+from reforge import dbg_state as D  # noqa: E402
+from reforge import intent as I  # noqa: E402
+from reforge import severity as S  # noqa: E402
+from reforge import workspace  # noqa: E402
 
 
 # --------------------------------------------------------------------------- severity / report
@@ -53,6 +53,7 @@ def test_cvss_score_never_raises(val):
 def test_report_does_not_crash_on_label_strings():
     """The exact prompt bug: confidence/cvss/severity carrying labels must not crash the report."""
     import asyncio
+
     from reforge import config
     config.REPORT_USE_LLM_ENRICHMENT = False           # force the static path
     from reforge import report_pt
@@ -68,6 +69,7 @@ def test_report_does_not_crash_on_label_strings():
 
 def test_report_is_static_even_with_provider_on():
     import asyncio
+
     from reforge import config
     config.REPORT_USE_LLM_ENRICHMENT = False
     config.LLM_PROVIDER = "local"                       # provider "on" but enrichment off
@@ -244,11 +246,12 @@ def test_summarize_for_llm_is_bounded(tmp_path, monkeypatch):
 
 def test_read_artifact_handler(tmp_path, monkeypatch):
     import asyncio
+
     from reforge import config
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
-    from reforge.session import Session
     from reforge import agent
     from reforge.llm import ToolCall
+    from reforge.session import Session
 
     s = Session(name="rd")
     rec = A.store_upload(s.id, "trace.XML", PROCMON_SAMPLE.encode("utf-8"))
@@ -274,6 +277,7 @@ def test_read_artifact_handler(tmp_path, monkeypatch):
 def test_store_stream_writes_full_file(tmp_path, monkeypatch):
     """Streaming upload must persist the whole file and detect its type (no in-memory full copy)."""
     import io
+
     from reforge import config
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     from reforge.session import Session
@@ -288,11 +292,12 @@ def test_store_stream_writes_full_file(tmp_path, monkeypatch):
 def test_parse_artifact_bridges_path_to_mcp(tmp_path, monkeypatch):
     """parse_artifact must resolve the artifact path and pass it to the MCP tool's path arg."""
     import asyncio
+
     from reforge import config
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
-    from reforge.session import Session
     from reforge import agent
     from reforge.llm import ToolCall
+    from reforge.session import Session
 
     s = Session(name="pa")
     rec = A.store_stream(s.id, "trace.XML",
@@ -330,11 +335,12 @@ def test_parse_artifact_bridges_path_to_mcp(tmp_path, monkeypatch):
 
 def test_parse_artifact_errors_when_server_not_connected(tmp_path, monkeypatch):
     import asyncio
+
     from reforge import config
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
-    from reforge.session import Session
     from reforge import agent
     from reforge.llm import ToolCall
+    from reforge.session import Session
 
     s = Session(name="pa2")
     rec = A.store_stream(s.id, "x.xml", __import__("io").BytesIO(PROCMON_SAMPLE.encode("utf-8")))
@@ -358,8 +364,8 @@ def test_parse_artifact_errors_when_server_not_connected(tmp_path, monkeypatch):
 def test_graph_projects_artifacts(tmp_path, monkeypatch):
     from reforge import config
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
-    from reforge.session import Session
     from reforge import evidence_graph as eg
+    from reforge.session import Session
     s = Session(name="g")
     rec = A.store_stream(s.id, "trace.XML", __import__("io").BytesIO(PROCMON_SAMPLE.encode("utf-8")))
     A.register(s, rec)
@@ -396,7 +402,8 @@ def test_graph_projects_procmon_summary_antinoise(tmp_path):
 
 def test_procmon_load_summary_has_path_breakdown(tmp_path):
     """The enriched load summary must include file/registry breakdowns for graph projection."""
-    import importlib.util, json as _json
+    import importlib.util
+    import json as _json
     spec = importlib.util.spec_from_file_location(
         "procmon_srv2", str(ROOT / "servers" / "procmon_mcp.py"))
     m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)

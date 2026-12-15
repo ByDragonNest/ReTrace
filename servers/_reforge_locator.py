@@ -49,13 +49,13 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import List, Optional, Tuple
 
-def _candidate_roots() -> List[str]:
+
+def _candidate_roots() -> list[str]:
     """Directories that may hold the `reforge` package, in priority order."""
-    roots: List[str] = []
+    roots: list[str] = []
 
-    def add(p: Optional[str]) -> None:
+    def add(p: str | None) -> None:
         if not p:
             return
         p = os.path.abspath(p)
@@ -97,7 +97,7 @@ def _settings_policy(settings: bool) -> None:
         sys.modules[SETTINGS_MODULE] = None  # type: ignore[assignment]
 
 
-def ensure_reforge(*, settings: bool = False) -> Tuple[Optional[str], List[str]]:
+def ensure_reforge(*, settings: bool = False) -> tuple[str | None, list[str]]:
     """Add the directory containing `reforge` to sys.path.
 
     Returns (root_found_or_None, list_of_paths_tried).
@@ -119,7 +119,7 @@ def ensure_reforge(*, settings: bool = False) -> Tuple[Optional[str], List[str]]
     return None, tried
 
 
-def missing_reforge_message(module: str, tried: List[str], original_error: str = "") -> str:
+def missing_reforge_message(module: str, tried: list[str], original_error: str = "") -> str:
     """Diagnostic message a tool returns when `reforge` is unavailable."""
     lines = [
         f"⚠ The `reforge` package was not found, so `{module}` cannot be used.",

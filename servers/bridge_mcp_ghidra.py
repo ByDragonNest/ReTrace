@@ -43,7 +43,8 @@ import sys
 import threading
 import time
 import unicodedata
-from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple
+from collections.abc import Callable
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import requests
@@ -64,8 +65,12 @@ try:
     # Decompiled code is framed as the program's text, not the bridge's words (batch 11).
     # Optional like `offload`: a copy of this bridge without servers/_contract.py returns the
     # code bare, as before.
-    from _contract import NAME_CAP as _NAME_CAP, one_line as _label_text, untrusted_block
-    from _contract import fence as _fence, host_frames as _host_frames, new_tag as _new_tag
+    from _contract import NAME_CAP as _NAME_CAP
+    from _contract import fence as _fence
+    from _contract import host_frames as _host_frames
+    from _contract import new_tag as _new_tag
+    from _contract import one_line as _label_text
+    from _contract import untrusted_block
 except ImportError:  # pragma: no cover - the bridge copied without servers/_contract.py
     untrusted_block = _fence = _new_tag = None
     _NAME_CAP = 128
@@ -124,7 +129,7 @@ _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 #: Plugin URL -> "v1" or "v2". Detected on first use; forgotten when the plugin stops answering
 #: or answers in the other API, so a Ghidra restarted with the other plugin is detected again.
-_API: Dict[str, str] = {}
+_API: dict[str, str] = {}
 _API_LOCK = threading.Lock()
 
 
@@ -137,7 +142,7 @@ def _new_session() -> requests.Session:
 
 
 #: One HTTP session for every call to the plugin, made on first use.
-_SESSION: Optional[requests.Session] = None
+_SESSION: requests.Session | None = None
 _SESSION_LOCK = threading.Lock()
 
 
@@ -216,7 +221,7 @@ def _plugin_path(endpoint: str) -> str:
     return endpoint
 
 
-def _request(method: str, endpoint: str, *, params: Optional[dict] = None,
+def _request(method: str, endpoint: str, *, params: dict | None = None,
              data: Any = None) -> _Reply:
     """One HTTP request to the plugin: no proxy, no redirects, at most MAX_REPLY_BYTES read.
     The URL is the plugin URL (which ends in '/') plus a checked relative endpoint."""
@@ -277,7 +282,7 @@ def _visible(line: str) -> str:
                    else ch for ch in line)
 
 
-def _v1_lines(text: str) -> List[str]:
+def _v1_lines(text: str) -> list[str]:
     """A 1.x reply's lines. Split on "\\n" only, a trailing "\\r" dropped, then `_visible`."""
     lines = (text or "").split("\n")
     if lines and lines[-1] == "":
@@ -327,7 +332,7 @@ def _ref_type(value: Any) -> str:
 #: like them (an xref line starts "From ", a function description "Function: ", C code with a
 #: type). A function named "Error:" therefore lists normally (W2-10 review).
 _NO_PROGRAM = "No program loaded"
-_V1_FAILURES: Dict[str, Tuple[frozenset, Tuple[str, ...]]] = {
+_V1_FAILURES: dict[str, tuple[frozenset, tuple[str, ...]]] = {
     "searchFunctions": (frozenset({"Search term is required"}), ()),
     "decompile": (frozenset({"Function not found", "Decompilation failed"}), ()),
     "renameFunction": (frozenset({"Rename failed"}), ()),
@@ -383,7 +388,7 @@ def _v1_failure(endpoint: str, text: str) -> None:
 
 
 # --------------------------------------------------------------------------- which plugin API
-def _envelope(text: str) -> Optional[Dict[str, Any]]:
+def _envelope(text: str) -> dict[str, Any] | None:
     """The 2.x JSON envelope in a reply's text, or None when it is not one."""
     try:
         body = json.loads(text)
@@ -435,7 +440,7 @@ _V2_HINTS = {
 }
 
 
-def _v2_call(method: str, path: str, params: Dict[str, Any]) -> Any:
+def _v2_call(method: str, path: str, params: dict[str, Any]) -> Any:
     """One 2.x request; the envelope's `data`, or ToolError with the plugin's error. An empty
     string is sent as such: it is how a comment is cleared."""
     sent = {k: v for k, v in params.items() if v is not None}
@@ -458,7 +463,7 @@ def _v2_call(method: str, path: str, params: Dict[str, Any]) -> Any:
 
 
 # --------------------------------------------------------------------------- 2.x -> 1.x text
-def _items(data: Any) -> Tuple[List[Any], str]:
+def _items(data: Any) -> tuple[list[Any], str]:
     """(items, paging note) of a 2.x page; the note says when there is more and the offset
     that reads it (every paged tool takes `offset`)."""
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
@@ -484,8 +489,8 @@ def _func(item: Any, key: str) -> str:
     return _one_line(ref.get("name")) if isinstance(ref, dict) else ""
 
 
-def _page(fmt: Callable[[Any], str]) -> Callable[[Any], List[str]]:
-    def render(data: Any) -> List[str]:
+def _page(fmt: Callable[[Any], str]) -> Callable[[Any], list[str]]:
+    def render(data: Any) -> list[str]:
         items, note = _items(data)
         lines = [fmt(i) for i in items]
         return lines + ([note] if note else [])
@@ -509,7 +514,7 @@ def _fmt_name(item: Any) -> str:
     return _one_line(item) if not isinstance(item, dict) else _field(item, "name")
 
 
-def _fmt_function(data: Any) -> List[str]:
+def _fmt_function(data: Any) -> list[str]:
     if not isinstance(data, dict):
         return [_one_line(data)]
     return [f"Function: {_field(data, 'name')} at {_field(data, 'address')}",
@@ -518,7 +523,7 @@ def _fmt_function(data: Any) -> List[str]:
             f"Body: {_field(data, 'body_start')} - {_field(data, 'body_end')}"]
 
 
-def _fmt_decompile(data: Any) -> List[str]:
+def _fmt_decompile(data: Any) -> list[str]:
     code = data.get("code") if isinstance(data, dict) else data
     lines = _v1_lines(str(code or ""))
     if isinstance(data, dict) and data.get("truncated"):
@@ -532,12 +537,12 @@ def _fmt_disasm(item: Any) -> str:
             + (f" ; {comment}" if comment else ""))
 
 
-def _fmt_done(data: Any) -> List[str]:
+def _fmt_done(data: Any) -> list[str]:
     return ["Done: " + _one_line(json.dumps(data, sort_keys=True, default=str))[:1000]]
 
 
 #: 1.x endpoint -> (method, 2.x path, {1.x parameter: 2.x parameter}, renderer).
-_V2_ROUTES: Dict[str, Tuple[str, str, Dict[str, str], Callable[[Any], List[str]]]] = {
+_V2_ROUTES: dict[str, tuple[str, str, dict[str, str], Callable[[Any], list[str]]]] = {
     "methods": ("GET", "functions", {}, _page(_fmt_name)),
     "classes": ("GET", "classes", {}, _page(_fmt_name)),
     "namespaces": ("GET", "namespaces", {}, _page(_fmt_name)),
@@ -582,7 +587,7 @@ _V2_ROUTES: Dict[str, Tuple[str, str, Dict[str, str], Callable[[Any], List[str]]
 _V2_ONLY = {"list_functions": ("offset", "limit"), "disassemble_function": ("offset", "limit")}
 
 
-def _via_v2(endpoint: str, params: Dict[str, Any]) -> List[str]:
+def _via_v2(endpoint: str, params: dict[str, Any]) -> list[str]:
     route = _V2_ROUTES.get(endpoint)
     if route is None:
         raise ToolError(f"'{endpoint}' has no GhidraMCP 2.x equivalent in this bridge.")
@@ -594,7 +599,7 @@ def _via_v2(endpoint: str, params: Dict[str, Any]) -> List[str]:
 
 
 # --------------------------------------------------------------------------- the two primitives
-def _v1_reply(endpoint: str, reply: _Reply) -> Optional[str]:
+def _v1_reply(endpoint: str, reply: _Reply) -> str | None:
     """A 1.x reply's text, or None when it is a 2.x envelope (the cached version was wrong: it is
     forgotten and the caller retries once with the version detected again)."""
     if _envelope(reply.text) is not None:
@@ -671,7 +676,7 @@ def _page_size(description: str, maximum: int = MAX_PAGE):
     return Annotated[int, Field(ge=1, le=maximum, description=description)]
 
 
-def _more(start: int, shown: int, total: Optional[int], unit: str) -> str:
+def _more(start: int, shown: int, total: int | None, unit: str) -> str:
     if _out is not None:
         return _out.more(start, shown, total, unit)
     return (f"…(truncated: showing {shown} {unit} from offset {start}; "
@@ -689,7 +694,7 @@ _MARKER_TEXT = _out.MARKER if _out is not None else "…(truncated: "
 _MIN_CODE_SHOWN = 1000
 
 
-def _code_block(code: str, label: str, room: Optional[int] = None) -> str:
+def _code_block(code: str, label: str, room: int | None = None) -> str:
     """Decompiled code as the program's text: an `untrusted_block` with a `c` fence. A comment,
     a string or a name in the code (Ghidra prints what the binary, its symbols and the project's
     comments hold) cannot close the fence or forge a heading, a `## Caller` section or a verdict
@@ -705,7 +710,7 @@ def _code_block(code: str, label: str, room: Optional[int] = None) -> str:
     return untrusted_block(code, label, limit, lang="c", keep="head")
 
 
-def _fit_block(code: str, label: str, budget: int) -> Tuple[Optional[str], int]:
+def _fit_block(code: str, label: str, budget: int) -> tuple[str | None, int]:
     """(the code's block in at most `budget` characters, how many characters of code it shows),
     or (None, 0) when not even _MIN_CODE_SHOWN characters fit. A cut falls at a line end when
     one is near. The block's fences grow with the longest backtick run in the code, so the size
@@ -751,7 +756,7 @@ _MORE_NOTE = _re.compile(r"\(more results: ([0-9]{1,12}|[^;]{0,20}) in all; call
                          r"offset=[0-9]{1,12}\)")
 
 
-def _split_note(lines: List[str]) -> Tuple[List[str], Optional[int], bool]:
+def _split_note(lines: list[str]) -> tuple[list[str], int | None, bool]:
     """(the lines of a 2.x page without its paging note, the total it names, whether there is
     more)."""
     if lines and _MORE_NOTE.fullmatch(lines[-1]):
@@ -761,15 +766,15 @@ def _split_note(lines: List[str]) -> Tuple[List[str], Optional[int], bool]:
     return lines, None, False
 
 
-def _listing(endpoint: str, params: Dict[str, Any], offset: int, limit: int, unit: str, *,
-             whole: bool = False) -> List[str]:
+def _listing(endpoint: str, params: dict[str, Any], offset: int, limit: int, unit: str, *,
+             whole: bool = False) -> list[str]:
     """One page of a listing, ending with the shared marker when there is more. `whole`: a 1.x
     plugin returns the whole list at this endpoint (list_functions), so the page is cut here and
     the total is known; elsewhere a 1.x page is the plugin's own and its total is not."""
     offset, limit = max(0, int(offset)), max(1, min(int(limit), MAX_PAGE))
     api = plugin_api()
     lines = safe_get(endpoint, {**params, "offset": offset, "limit": limit})
-    total: Optional[int] = None
+    total: int | None = None
     if api == "v2":
         lines, total, more = _split_note(lines)
     elif whole:
@@ -782,7 +787,7 @@ def _listing(endpoint: str, params: Dict[str, Any], offset: int, limit: int, uni
     else:
         more = len(lines) >= limit
         lines = lines[:limit]
-    kept: List[str] = []
+    kept: list[str] = []
     size = 0
     for line in lines:                 # whole lines, below the cap with room for the marker
         size += len(line) + 1
@@ -958,12 +963,12 @@ def disassemble_function(address: str, offset: int = 0) -> list:
 _DISASM_ROW = _re.compile(r"([ \t]*)((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?)((?:0x)?)([0-9a-fA-F]{1,16}):[ \t]")
 
 
-def _row_shape(line: str) -> Optional[Tuple[str, str, str, int]]:
+def _row_shape(line: str) -> tuple[str, str, str, int] | None:
     m = _DISASM_ROW.match(line)
     return (m.group(1), m.group(2), m.group(3), len(m.group(4))) if m else None
 
 
-def _one_row_per_instruction(lines: List[str]) -> List[str]:
+def _one_row_per_instruction(lines: list[str]) -> list[str]:
     """A 1.x plugin writes an instruction's comment as it is, so a comment of several lines
     (anyone with the project, or an earlier `set_disassembly_comment`, can write one) came back
     as rows of their own, and could pass for an instruction or a heading. A row starts only at a
@@ -973,7 +978,7 @@ def _one_row_per_instruction(lines: List[str]) -> List[str]:
     shape = _row_shape(lines[0]) if lines else None
     if shape is None:
         return list(lines)
-    rows: List[str] = []
+    rows: list[str] = []
     for line in lines:
         if rows and _row_shape(line) != shape:
             rows[-1] += "\\n" + line
@@ -1085,7 +1090,7 @@ _FROM_HEAD = _re.compile(r"[ \t]*From[ \t]+((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:
 _STRING_ADDR = _re.compile(r"[ \t]*((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16}):[ \t]")
 
 
-def parse_ref_line(line: str) -> Optional[Tuple[str, str, str]]:
+def parse_ref_line(line: str) -> tuple[str, str, str] | None:
     """(address, function, type) of a `From ...` reference line, or None. Function "" when no
     function contains the reference; type "" when it cannot be read."""
     m = _FROM_HEAD.match(line or "")
@@ -1143,7 +1148,7 @@ def decompile_callers(name: FunctionName,
     # way on every call and an offset past the first page is never a dead end.
     fetch = CALLER_REFS_CAP
     refs = safe_get("function_xrefs", {"name": name, "offset": 0, "limit": fetch})
-    sites: List[Tuple[str, str]] = []
+    sites: list[tuple[str, str]] = []
     seen_funcs = set()
     skipped = 0
     for line in refs:

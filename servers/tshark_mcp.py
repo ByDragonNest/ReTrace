@@ -20,15 +20,15 @@ import tempfile
 import threading
 import time
 import unicodedata
-from typing import Annotated, Dict, List, Optional
+from typing import Annotated
 
 from pydantic import Field
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _toolpath import resolve as _tool  # noqa: E402
 from _contract import ToolError, offload, one_line, refuse_network_path  # noqa: E402
 from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
+from _toolpath import resolve as _tool  # noqa: E402
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 
@@ -61,7 +61,7 @@ _STDERR_KEPT = 16 * 1024
 #: The fields read per frame, in output order. Values that could carry a credential (the
 #: Authorization header, the LDAP simple-bind password, the TCP payload) are reduced to a scheme,
 #: a presence flag or a marker name as soon as they are read and never printed.
-FIELDS: List[str] = [
+FIELDS: list[str] = [
     "frame.number", "ip.src", "ipv6.src", "ip.dst", "ipv6.dst", "tcp.srcport", "tcp.dstport",
     "tcp.len", "tls.record.content_type", "tls.handshake.type", "tls.handshake.version",
     "tls.handshake.extensions.supported_version", "tls.handshake.ciphersuite",
@@ -105,7 +105,7 @@ class _Run:
         self.malformed = 0
 
 
-def _clean_env(confdir: str) -> Dict[str, str]:
+def _clean_env(confdir: str) -> dict[str, str]:
     """tshark's environment with an empty personal configuration: no preferences, no personal
     Lua plugins or dissectors from the account that runs the server."""
     env = dict(os.environ)
@@ -116,7 +116,7 @@ def _clean_env(confdir: str) -> Dict[str, str]:
     return env
 
 
-def _stream(pcap: str, fields: List[str], timeout: float, row) -> _Run:
+def _stream(pcap: str, fields: list[str], timeout: float, row) -> _Run:
     """Run tshark on `pcap` and hand each well-formed fields row (exactly one value per field)
     to `row`. Bounded: `timeout` seconds, MAX_ROWS rows, MAX_OUTPUT_BYTES bytes, MAX_LINE per
     line; past a bound tshark is stopped and `_Run.stopped` says which."""
@@ -181,7 +181,7 @@ def _stream(pcap: str, fields: List[str], timeout: float, row) -> _Run:
     return out
 
 
-def _field_args(fields: List[str]) -> List[str]:
+def _field_args(fields: list[str]) -> list[str]:
     args = ["-n", "-Y", DISPLAY_FILTER, "-T", "fields", "-E", "header=n", "-E", "separator=/t",
             "-E", "occurrence=f", "-E", "quote=n"]
     for f in fields:
@@ -189,7 +189,7 @@ def _field_args(fields: List[str]) -> List[str]:
     return args
 
 
-def _invalid_fields(stderr: str, fields: List[str]) -> List[str]:
+def _invalid_fields(stderr: str, fields: list[str]) -> list[str]:
     """The requested fields an older tshark reports as unknown (it lists them one per line)."""
     if _INVALID_FIELDS_HINT not in (stderr or ""):
         return []
@@ -197,7 +197,7 @@ def _invalid_fields(stderr: str, fields: List[str]) -> List[str]:
     return [f for f in fields if f in named]
 
 
-def _int(value: str, base: int = 10) -> Optional[int]:
+def _int(value: str, base: int = 10) -> int | None:
     value = (value or "").strip()
     if not value:
         return None
@@ -207,7 +207,7 @@ def _int(value: str, base: int = 10) -> Optional[int]:
         return None
 
 
-def _capped(row: Dict[str, str]) -> Dict[str, str]:
+def _capped(row: dict[str, str]) -> dict[str, str]:
     return {k: (v or "")[:_FIELD_CAPS.get(k, FIELD_CAP)] for k, v in row.items()}
 
 
@@ -222,7 +222,7 @@ def _payload_bytes(value: str) -> bytes:
         return b""
 
 
-def packet_from_fields(row: Dict[str, str]):
+def packet_from_fields(row: dict[str, str]):
     """One tshark fields row as the rule set's `Packet`. Every field is capped first; values that
     can carry a credential are reduced to what a rule needs (a scheme, a presence flag, a marker
     name) here, before anything else sees them, and the payload bytes are dropped."""
@@ -284,7 +284,7 @@ def _shown_name(path: str) -> str:
         or "capture"
 
 
-def _render(name: str, findings: List[dict], stats: Dict[str, int]) -> str:
+def _render(name: str, findings: list[dict], stats: dict[str, int]) -> str:
     excluded = (f"excluded: {stats.get('excluded_certificate_infrastructure', 0)} certificate-"
                 f"infrastructure request(s) (OCSP/CRL), "
                 f"{stats.get('excluded_connectivity_probes', 0)} OS connectivity probe(s), "
@@ -332,7 +332,7 @@ def transport_security_audit(pcap: str, timeout: Timeout = 120) -> str:
     fields = list(FIELDS)
     auditor = TS.Auditor()
 
-    def feed(row: Dict[str, str]) -> None:
+    def feed(row: dict[str, str]) -> None:
         auditor.add(packet_from_fields(row))
 
     run = _stream(pcap, fields, timeout, feed)

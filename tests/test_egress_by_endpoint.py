@@ -19,7 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from reforge import config, llm, model_gateway as mg
+from reforge import config, llm
+from reforge import model_gateway as mg
 from reforge.model_gateway import EgressDenied
 from reforge.settings import Settings
 

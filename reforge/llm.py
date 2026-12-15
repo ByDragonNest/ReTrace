@@ -14,8 +14,9 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 from . import config
 
@@ -54,7 +55,7 @@ def _iter_json_objects(text: str):
                     pass
 
 
-def _first_json_object(text: str) -> Dict[str, Any]:
+def _first_json_object(text: str) -> dict[str, Any]:
     """Best-effort: return the first top-level JSON object found in `text` (dict), else {}.
 
     Tolerant to models that wrap JSON in ```json fences or surround it with prose. Tries the whole
@@ -81,7 +82,7 @@ _WHOLE_TAGS = re.compile(r"(?:\s*<tool_call>(?:(?!</?tool_call>).)*</tool_call>\
 _WHOLE_FENCE = re.compile(r"\s*```[A-Za-z0-9_+-]*\s*(.*?)```\s*", re.S)
 
 
-def _whole_reply_call(text: str) -> List[str]:
+def _whole_reply_call(text: str) -> list[str]:
     """The JSON of a reply that consists of nothing but a call: one JSON object, one fence, or
     <tool_call> tags with only whitespace between them. Empty for anything with prose around."""
     t = text or ""
@@ -98,7 +99,7 @@ def _whole_reply_call(text: str) -> List[str]:
     return [stripped] if whole else []
 
 
-def _json_calls(text: str, *, whole_reply_only: bool = False) -> List[Dict[str, Any]]:
+def _json_calls(text: str, *, whole_reply_only: bool = False) -> list[dict[str, Any]]:
     """Calls written as JSON. `whole_reply_only`: only where the reply IS the call: the whole
     stripped reply is one JSON object, one <tool_call> tag or one fence (nothing around it). JSON
     a model quotes inside prose, fenced or not (often a string it read in the target), is then
@@ -139,10 +140,10 @@ def _parse_flags(s: str):
     return args, n
 
 
-def _cli_calls(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
+def _cli_calls(text: str, valid: set | None) -> list[dict[str, Any]]:
     """Recover pseudo-CLI invocations like `server__tool ghidra__x --name main`.
     Only names in `valid` are accepted; outside code fences a flag is required."""
-    found: Dict[tuple, Dict[str, Any]] = {}
+    found: dict[tuple, dict[str, Any]] = {}
 
     def add(name, args):
         if valid is not None and name not in valid:
@@ -194,8 +195,8 @@ def salvageable(name: str) -> bool:
     return policy.risk_class(name) == "safe_read"
 
 
-def salvage_split(text: str, valid: Optional[set] = None
-                  ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def salvage_split(text: str, valid: set | None = None
+                  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Calls recovered from TEXT, split into (salvageable, dropped).
 
     `dropped` are calls the model wrote as text to tools that are not `salvageable` (state-
@@ -210,7 +211,7 @@ def salvage_split(text: str, valid: Optional[set] = None
     out = _salvage_all(text, valid)
     kept = [r for r in out if _salvage_ok(r)]
     unsafe = [r for r in out if not _salvage_ok(r)]
-    dropped: List[Dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
     if unsafe:
         logging.getLogger("reforge.llm").info(
             "ignored salvaged call(s) to %s: a state-changing tool must be a real tool call, "
@@ -227,7 +228,7 @@ def salvage_split(text: str, valid: Optional[set] = None
 _STATE_ARGS = {"workflow_status": ("set",)}
 
 
-def _salvage_ok(call: Dict[str, Any]) -> bool:
+def _salvage_ok(call: dict[str, Any]) -> bool:
     name = str(call.get("name") or "")
     if not salvageable(name):
         return False
@@ -236,7 +237,7 @@ def _salvage_ok(call: Dict[str, Any]) -> bool:
     return not any(args.get(a) not in (None, "") for a in _STATE_ARGS.get(base, ()))
 
 
-def _salvage_all(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
+def _salvage_all(text: str, valid: set | None) -> list[dict[str, Any]]:
     out = _json_calls(text)
     if not out:
         out = _cli_calls(text, valid)
@@ -245,8 +246,8 @@ def _salvage_all(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
     return out
 
 
-def salvage_tool_calls(text: str, valid: Optional[set] = None,
-                       *, allow_state_changing: bool = False) -> List[Dict[str, Any]]:
+def salvage_tool_calls(text: str, valid: set | None = None,
+                       *, allow_state_changing: bool = False) -> list[dict[str, Any]]:
     """Recover tool calls a weak model emitted as TEXT (JSON, <tool_call>, or pseudo-CLI).
 
     A COMPATIBILITY FALLBACK, not a parsing strategy. It exists because small local models often
@@ -258,7 +259,7 @@ def salvage_tool_calls(text: str, valid: Optional[set] = None,
     return salvage_split(text, valid)[0]
 
 
-def _salvaged(text: str, tools: List[Dict[str, Any]]) -> Tuple[List["ToolCall"], List["ToolCall"]]:
+def _salvaged(text: str, tools: list[dict[str, Any]]) -> tuple[list["ToolCall"], list["ToolCall"]]:
     """`salvage_split` over the offered tools, as ToolCalls. A dropped call keeps its name only:
     its arguments are already in the reply text and are never executed."""
     kept, dropped = salvage_split(text, {t["name"] for t in tools})
@@ -270,19 +271,19 @@ def _salvaged(text: str, tools: List[Dict[str, Any]]) -> Tuple[List["ToolCall"],
 class ToolCall:
     id: str
     name: str
-    input: Dict[str, Any]
+    input: dict[str, Any]
 
 
 @dataclass
 class TurnResult:
     text: str = ""
-    tool_calls: List[ToolCall] = field(default_factory=list)
+    tool_calls: list[ToolCall] = field(default_factory=list)
     stop_reason: str = "end"
-    usage: Dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
     #: Calls the model wrote as TEXT to a tool salvage may not run (add_finding and anything not
     #: a safe read, see `salvageable`). Not executed; the agent loop answers each with a tool
     #: error so the model can emit a real call. Only the name is kept.
-    dropped_calls: List[ToolCall] = field(default_factory=list)
+    dropped_calls: list[ToolCall] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- offered tools
@@ -291,7 +292,7 @@ class TurnResult:
 # Studio, llama.cpp) returns whatever name the model wrote in `tool_calls`. Without a check on our
 # side, a team-mode lead that was offered only `delegate` and `project_status` could drive Ghidra
 # directly, and text planted in the target could name a tool the step never offered.
-def offered_names(tools: List[Dict[str, Any]]) -> frozenset:
+def offered_names(tools: list[dict[str, Any]]) -> frozenset:
     """Names of the tools sent to the model for one step."""
     return frozenset(str(t.get("name")) for t in (tools or []) if t.get("name"))
 
@@ -316,13 +317,13 @@ def unoffered_refusal(name: str, offered) -> str:
     return head + "Call one of the offered tools."
 
 
-def tool_result(call_id: str, content: Any, is_error: bool = False) -> Dict[str, Any]:
+def tool_result(call_id: str, content: Any, is_error: bool = False) -> dict[str, Any]:
     """One well-formed neutral tool result: `{"id", "content", "is_error"}`."""
     return {"id": str(call_id or ""), "content": "" if content is None else str(content),
             "is_error": bool(is_error)}
 
 
-def as_tool_result(call: "ToolCall", result: Any) -> Dict[str, Any]:
+def as_tool_result(call: "ToolCall", result: Any) -> dict[str, Any]:
     """Normalise whatever a dispatcher returned into a result bound to `call.id`.
 
     Both providers index `r["id"]` and `r["content"]` when they build the next request, and a
@@ -350,18 +351,18 @@ class BaseLLM:
     #: `test_every_remote_provider_declares_itself` exists.
     is_remote = False
     provider_name = "none"
-    async def run(self, system: str, history: List[Dict], tools: List[Dict],
+    async def run(self, system: str, history: list[dict], tools: list[dict],
                   on_delta: OnDelta) -> TurnResult:
         raise NotImplementedError
-    async def complete(self, system: str, history: List[Dict], extra_user: str) -> str:
+    async def complete(self, system: str, history: list[dict], extra_user: str) -> str:
         raise NotImplementedError
 
-    def served_context(self) -> Dict[str, Any]:
+    def served_context(self) -> dict[str, Any]:
         """The context window the model server actually serves, when this provider can tell
         (`LocalLLM` on Ollama, W2-15); {} otherwise."""
         return {}
 
-    async def complete_json(self, system: str, extra_user: str) -> Dict[str, Any]:
+    async def complete_json(self, system: str, extra_user: str) -> dict[str, Any]:
         """Return a parsed JSON object from the model (tolerant; `{}` when nothing parses).
 
         This is the TRANSPORT. It is tolerant on purpose - it strips fences and surrounding prose -
@@ -378,7 +379,7 @@ class BaseLLM:
 
 # --------------------------------------------------------------------------
 
-def _model_obj_to_dict(obj: Any) -> Dict[str, Any]:
+def _model_obj_to_dict(obj: Any) -> dict[str, Any]:
     """Convert SDK usage objects into plain JSON-serializable dicts."""
     if obj is None:
         return {}
@@ -391,7 +392,7 @@ def _model_obj_to_dict(obj: Any) -> Dict[str, Any]:
                 return dict(fn())
             except Exception:
                 pass
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                 "cache_read_input_tokens", "server_tool_use"):
         if hasattr(obj, key):
@@ -416,7 +417,7 @@ def _block_text(block: Any) -> str:
     return "\n".join(parts)
 
 
-def _payload_text(system: str, messages: List[Dict]) -> str:
+def _payload_text(system: str, messages: list[dict]) -> str:
     """Everything that would be sent, as one string: what the ledger measures (`payload_chars`,
     `sent_chars`) and what redaction is counted on.
 
@@ -443,10 +444,10 @@ def _payload_text(system: str, messages: List[Dict]) -> str:
 _LISTING_TOOLS = frozenset({"findings_review", "project_status"})
 
 
-def _calls_of(message: Dict) -> List[tuple]:
+def _calls_of(message: dict) -> list[tuple]:
     """(id, name, arguments) of every call in one assistant message, in either provider's shape.
     The arguments are the decoded value (a dict), or the raw string when it is not JSON."""
-    out: List[tuple] = []
+    out: list[tuple] = []
     content = message.get("content")
     if isinstance(content, list):
         for block in content:
@@ -464,7 +465,7 @@ def _calls_of(message: Dict) -> List[tuple]:
     return out
 
 
-def _string_values(value: Any, out: Optional[List[str]] = None) -> List[str]:
+def _string_values(value: Any, out: list[str] | None = None) -> list[str]:
     """Every string in a JSON-like value, decoded (keys included): what the model WROTE into
     its call arguments, without the envelope (`{"a": "x; y"}` is not a C block, and a listing
     written into an argument is judged with its real newlines)."""
@@ -483,7 +484,7 @@ def _string_values(value: Any, out: Optional[List[str]] = None) -> List[str]:
     return out
 
 
-def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = False):
+def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = False):
     """The request as parts for the egress gate (`model_gateway.classify_parts`), in either
     provider's message shape (Anthropic blocks, OpenAI messages).
 
@@ -499,7 +500,7 @@ def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = Fal
     whole, as it always was."""
     from .model_gateway import PART_LISTING, PART_TARGET, Part, authored_parts
 
-    names: Dict[str, str] = {}
+    names: dict[str, str] = {}
 
     def result_part(call_id: Any, text: str) -> "Part":
         tool = names.get(str(call_id or ""), "")
@@ -515,7 +516,7 @@ def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = Fal
         calls = _calls_of(message) if role == "assistant" else []
         if calls:
             names = {}
-            seen: Dict[str, int] = {}
+            seen: dict[str, int] = {}
             for cid, name, _args in calls:
                 seen[cid] = seen.get(cid, 0) + 1
                 names[cid] = name if seen[cid] == 1 else ""
@@ -541,7 +542,7 @@ def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = Fal
     return parts
 
 
-def unique_call_ids(calls: List["ToolCall"], taken: Any = ()) -> List["ToolCall"]:
+def unique_call_ids(calls: list["ToolCall"], taken: Any = ()) -> list["ToolCall"]:
     """`calls` with every id unique, among themselves and against `taken` (the ids already in the
     history): a repeated id gets a suffix. A local model may number its calls "call_0" every
     step, or give two calls one id; a result must bind to exactly one call (its tool decides how
@@ -590,7 +591,7 @@ def _redact_block(block: Any, redact) -> Any:
     return out
 
 
-def _apply_redaction(system: str, messages: List[Dict]):
+def _apply_redaction(system: str, messages: list[dict]):
     """Redact every part of a request, in the shapes both providers send.
 
     Handles a plain string, a list of blocks (text, tool_result with string or list content,
@@ -638,6 +639,7 @@ class AnthropicLLM(BaseLLM):
 
     def __init__(self):
         from anthropic import AsyncAnthropic
+
         from . import model_gateway
 
         timeout = float(getattr(config, 'LLM_TIMEOUT_S', 120))
@@ -652,7 +654,7 @@ class AnthropicLLM(BaseLLM):
                                                                        trust_env=True))
         self._model = config.DEFAULT_MODEL
 
-    def _guard(self, payload: str, purpose: str, sent: Optional[str] = None,
+    def _guard(self, payload: str, purpose: str, sent: str | None = None,
                parts=None) -> str:
         """Classify, redact and record before anything leaves the host.
 
@@ -670,8 +672,8 @@ class AnthropicLLM(BaseLLM):
         return outbound
 
     @staticmethod
-    def _to_messages(history: List[Dict]) -> List[Dict]:
-        out: List[Dict[str, Any]] = []
+    def _to_messages(history: list[dict]) -> list[dict]:
+        out: list[dict[str, Any]] = []
         for m in history:
             if m["role"] == "user":
                 c = m["content"]
@@ -778,16 +780,16 @@ class _OpenAICompatLLM(BaseLLM):
     def _endpoint(self):
         raise NotImplementedError
 
-    def _opts(self) -> Dict[str, Any]:
+    def _opts(self) -> dict[str, Any]:
         return {}
 
     def _note_response(self, resp) -> None:
         """A provider's look at a successful response (LocalLLM: which server answered)."""
 
-    def _usage(self, resp) -> Dict[str, Any]:
+    def _usage(self, resp) -> dict[str, Any]:
         return _model_obj_to_dict(getattr(resp, "usage", None))
 
-    def _guarded(self, msgs: List[Dict], purpose: str, *, target_tail: bool = False) -> List[Dict]:
+    def _guarded(self, msgs: list[dict], purpose: str, *, target_tail: bool = False) -> list[dict]:
         """The messages to send, after the model gateway: classified part by part, redacted when
         the request leaves this machine, recorded with its real destination. Raises EgressDenied.
 
@@ -809,7 +811,7 @@ class _OpenAICompatLLM(BaseLLM):
         return out
 
     @staticmethod
-    def _to_messages(system: str, history: List[Dict]) -> List[Dict]:
+    def _to_messages(system: str, history: list[dict]) -> list[dict]:
         out = [{"role": "system", "content": system}]
         for m in history:
             if m["role"] == "user":
@@ -829,7 +831,7 @@ class _OpenAICompatLLM(BaseLLM):
         return out
 
     @staticmethod
-    def _to_tools(tools: List[Dict]) -> List[Dict]:
+    def _to_tools(tools: list[dict]) -> list[dict]:
         return [{"type": "function",
                  "function": {"name": t["name"], "description": t["description"],
                               "parameters": t["input_schema"]}} for t in tools]
@@ -861,7 +863,7 @@ class _OpenAICompatLLM(BaseLLM):
                                       tc.function.name, args))
 
             # Fallback: model wrote the call as text (common with qwen / smaller models).
-            dropped: List[ToolCall] = []
+            dropped: list[ToolCall] = []
             if not calls and text:
                 calls, dropped = _salvaged(text, tools)
 
@@ -875,8 +877,8 @@ class _OpenAICompatLLM(BaseLLM):
             tools=local_tools or None,
             tool_choice="auto" if local_tools else None,
             stream=True, **kw)
-        parts: List[str] = []
-        acc: Dict[int, Dict[str, str]] = {}
+        parts: list[str] = []
+        acc: dict[int, dict[str, str]] = {}
         async for chunk in stream:
             if not chunk.choices:
                 continue
@@ -958,10 +960,10 @@ class LocalLLM(_OpenAICompatLLM):
                                                                     trust_env=False))
         self._model = config.LOCAL_MODEL
         # Not known until the first call asks the server (`llm_ollama.server_kind`).
-        self._server: Optional[str] = None
+        self._server: str | None = None
         self._server_version = ""
 
-    def served_context(self) -> Dict[str, Any]:
+    def served_context(self) -> dict[str, Any]:
         """{configured, served, verified, server, warning} for this client's endpoint and model:
         `served` is Ollama's `/api/ps` `context_length` once a call has been made (W2-15). What an
         eval run records next to its results, so a truncated run cannot pass for a full one."""
@@ -978,12 +980,12 @@ class LocalLLM(_OpenAICompatLLM):
         from . import llm_ollama
         llm_ollama.note_openai_endpoint(self, resp)
 
-    def _opts(self) -> Dict[str, Any]:
-        kw: Dict[str, Any] = {}
+    def _opts(self) -> dict[str, Any]:
+        kw: dict[str, Any] = {}
         t = getattr(config, "LOCAL_TEMPERATURE", None)
         if t is not None:
             kw["temperature"] = t
-        eb: Dict[str, Any] = {}
+        eb: dict[str, Any] = {}
         ctx = getattr(config, "LOCAL_NUM_CTX", 0)
         if ctx:
             eb["options"] = {"num_ctx": ctx}
@@ -1023,7 +1025,7 @@ class LocalLLM(_OpenAICompatLLM):
     def _native_turn(text, raw, usage, tools) -> TurnResult:
         """The TurnResult of a native Ollama reply, built as `_run_sent` builds one from /v1."""
         calls = [ToolCall(cid, name, args) for cid, name, args in raw]
-        dropped: List[ToolCall] = []
+        dropped: list[ToolCall] = []
         if not calls and text:
             calls, dropped = _salvaged(text, tools)
         return TurnResult(text, calls, "tool_use" if calls else "end", usage,
@@ -1121,28 +1123,28 @@ class OpenRouterLLM(_OpenAICompatLLM):
                               max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)),
                               http_client=self._http)
         self._model = str(getattr(config, "OPENROUTER_MODEL", "") or "")
-        self.last_usage: Dict[str, Any] = {}
+        self.last_usage: dict[str, Any] = {}
 
     def _endpoint(self):
         from . import model_gateway
         return model_gateway.classify_endpoint(self._base_url, provider=self.provider_name)
 
-    def _opts(self) -> Dict[str, Any]:
+    def _opts(self) -> dict[str, Any]:
         from . import llm_openrouter
         return {"max_tokens": int(getattr(config, "MAX_TOKENS", 4096)),
                 "extra_body": llm_openrouter.request_extras(self._model, config)}
 
-    def _usage(self, resp) -> Dict[str, Any]:
+    def _usage(self, resp) -> dict[str, Any]:
         from . import llm_openrouter
         return llm_openrouter.normalise_usage(_model_obj_to_dict(getattr(resp, "usage", None)))
 
-    def served_context(self) -> Dict[str, int]:
+    def served_context(self) -> dict[str, int]:
         """The context length the model's endpoint list gave (`llm_openrouter.served_context`),
         0 when no listing was read: `llm_context.budget_for` then uses `openrouter_context_tokens`."""
         from . import llm_openrouter
         return {"served": llm_openrouter.served_context(self._model)}
 
-    async def ensure_price(self) -> Optional[Dict[str, float]]:
+    async def ensure_price(self) -> dict[str, float] | None:
         """The model's price row, fetched once and cached (`llm_openrouter.ensure_price`): what
         the spend ceiling bounds a call with before it is sent."""
         from . import llm_openrouter
@@ -1235,8 +1237,8 @@ def provider_problem() -> str:
     return inst.problem() if isinstance(inst, NoLLM) else ""
 
 
-_INSTANCE: Optional[BaseLLM] = None            # the configured provider, built on first use
-_ROUTE_INSTANCES: Dict[str, BaseLLM] = {}      # per explicit route (anthropic / local)
+_INSTANCE: BaseLLM | None = None            # the configured provider, built on first use
+_ROUTE_INSTANCES: dict[str, BaseLLM] = {}      # per explicit route (anthropic / local)
 
 
 def _safe_construct(factory, provider: str) -> BaseLLM:
@@ -1254,7 +1256,7 @@ def _safe_construct(factory, provider: str) -> BaseLLM:
 # question: Ollama installed and not running looks identical to Ollama running, so the UI showed
 # no banner and the first turn died with the SDK's "Connection error". The status endpoint now
 # asks the local server whether it is there. Cached, because the SPA polls status.
-_PROBE_CACHE: Dict[str, Any] = {"at": 0.0, "url": "", "ok": None, "error": ""}
+_PROBE_CACHE: dict[str, Any] = {"at": 0.0, "url": "", "ok": None, "error": ""}
 _PROBE_TTL_S = 10.0
 
 
@@ -1279,7 +1281,7 @@ def model_missing_message(model: str, listing: Any) -> str:
             f"Pull it with `ollama pull {model}` or set `local_model` to one of the available ones.")
 
 
-def _probe_url(base_url: str, timeout: float) -> Tuple[bool, str]:
+def _probe_url(base_url: str, timeout: float) -> tuple[bool, str]:
     """GET <base_url>/models (OpenAI-compatible; Ollama answers it). Blocking; run in a thread.
 
     Returns (reachable, error). `error` is set while reachable when the configured model is not
@@ -1311,7 +1313,7 @@ def _probe_url(base_url: str, timeout: float) -> Tuple[bool, str]:
         return False, f"{type(exc).__name__}: {exc}"
 
 
-async def local_reachable(timeout: float = 2.0) -> Tuple[Optional[bool], str]:
+async def local_reachable(timeout: float = 2.0) -> tuple[bool | None, str]:
     """(reachable, error) for the configured provider.
 
     None when the question does not apply: no provider, or a cloud provider that is not probed
@@ -1408,7 +1410,7 @@ def explain_error(exc: BaseException, provider_name: str) -> str:
     return f"{name}: {text}"
 
 
-def get_llm(provider: Optional[str] = None) -> BaseLLM:
+def get_llm(provider: str | None = None) -> BaseLLM:
     global _INSTANCE
     if provider:
         if provider not in _ROUTE_INSTANCES:

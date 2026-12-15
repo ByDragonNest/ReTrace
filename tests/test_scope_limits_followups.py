@@ -321,6 +321,7 @@ def test_the_assessment_reads_the_coverage_once_for_panel_and_readiness(monkeypa
 
 def test_the_readiness_route_carries_the_scope_advisory(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge.server import app, store
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)

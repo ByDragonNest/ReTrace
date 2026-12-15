@@ -33,7 +33,8 @@ from pathlib import Path
 import pytest
 
 from reforge import config, evidence, readiness, report_pt, route_policy, workflow
-from reforge.engine import intake, status as st
+from reforge.engine import intake
+from reforge.engine import status as st
 from reforge.identity import Permission, Principal, Role
 from reforge.session import Session, clean_name
 
@@ -57,6 +58,7 @@ def authority(request, monkeypatch):
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from reforge.server import app
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)

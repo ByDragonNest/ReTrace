@@ -37,7 +37,8 @@ import logging
 import re
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from collections.abc import AsyncIterator
+from typing import Any
 
 from . import config
 
@@ -108,7 +109,7 @@ def _base_url(provider) -> str:
     return getattr(provider, "_base_url", None) or config.LOCAL_BASE_URL
 
 
-def _headers() -> Dict[str, str]:
+def _headers() -> dict[str, str]:
     """The `local_api_key` bearer, as the OpenAI SDK sends it on `/v1` - probes included, so it
     goes to the configured host only (no redirect is followed)."""
     key = getattr(config, "LOCAL_API_KEY", "") or ""
@@ -122,7 +123,7 @@ def _client(timeout: float):
     return model_gateway.http_client(timeout=timeout, trust_env=False)
 
 
-def _loads(raw: bytes) -> Tuple[bool, Any]:
+def _loads(raw: bytes) -> tuple[bool, Any]:
     """(parsed, value). A body that is not JSON, or nests deeper than the parser can follow, is
     (False, None)."""
     try:
@@ -182,7 +183,7 @@ def _may_probe(provider) -> bool:
 
 
 async def _probe_once(provider, method: str, path: str,
-                      body: Optional[Dict[str, Any]]) -> Tuple[int, Any]:
+                      body: dict[str, Any] | None) -> tuple[int, Any]:
     from . import model_gateway
 
     model_gateway.guard("", provider="local", model=getattr(provider, "_model", ""),
@@ -200,8 +201,8 @@ async def _probe_once(provider, method: str, path: str,
         model_gateway.end_send()
 
 
-async def _probe(provider, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
-                 deadline: Optional[float] = None) -> Tuple[int, Any]:
+async def _probe(provider, method: str, path: str, body: dict[str, Any] | None = None, *,
+                 deadline: float | None = None) -> tuple[int, Any]:
     """One gated request without project data. Returns (status, parsed JSON or None).
 
     `deadline` bounds the whole request (connect, every read), not each read. Outside the metered
@@ -215,7 +216,7 @@ async def _probe(provider, method: str, path: str, body: Optional[Dict[str, Any]
                                       _PROBE_TIMEOUT_S if deadline is None else deadline)
 
 
-def _detected(status: int, data: Any) -> Tuple[Optional[str], str]:
+def _detected(status: int, data: Any) -> tuple[str | None, str]:
     """(kind, version) from an `/api/version` answer; kind None when the answer is not conclusive.
 
     Ollama: a 2xx whose `version` is a plain version string. Not Ollama: 404 or 405 (no such
@@ -285,16 +286,16 @@ def _text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
-def to_native_messages(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def to_native_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """OpenAI-shaped messages (as `LocalLLM._to_messages` builds them, after the gateway) in
     `/api/chat`'s shape: arguments as objects, a tool reply naming its tool, as Ollama's own `/v1`
     translation does (`nameFromToolCallID`)."""
-    names: Dict[str, str] = {}
-    out: List[Dict[str, Any]] = []
+    names: dict[str, str] = {}
+    out: list[dict[str, Any]] = []
     for m in msgs or []:
         role = m.get("role")
         if role == "assistant":
-            msg: Dict[str, Any] = {"role": "assistant", "content": _text(m.get("content"))}
+            msg: dict[str, Any] = {"role": "assistant", "content": _text(m.get("content"))}
             calls = []
             for tc in m.get("tool_calls") or []:
                 fn = (tc or {}).get("function") or {}
@@ -308,7 +309,7 @@ def to_native_messages(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 name = str(fn.get("name") or "")
                 if tc.get("id"):
                     names[str(tc["id"])] = name
-                call: Dict[str, Any] = {"function": {"name": name, "arguments": args}}
+                call: dict[str, Any] = {"function": {"name": name, "arguments": args}}
                 if tc.get("id"):
                     call["id"] = tc["id"]
                 calls.append(call)
@@ -328,17 +329,17 @@ def to_native_messages(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-def request_body(model: str, msgs: List[Dict[str, Any]], tools: Optional[List[Dict]] = None,
-                 *, stream: bool = False, json_format: bool = False) -> Dict[str, Any]:
+def request_body(model: str, msgs: list[dict[str, Any]], tools: list[dict] | None = None,
+                 *, stream: bool = False, json_format: bool = False) -> dict[str, Any]:
     """The `/api/chat` body: the same settings `/v1` was given, with the context Ollama honours."""
-    options: Dict[str, Any] = {}
+    options: dict[str, Any] = {}
     ctx = int(getattr(config, "LOCAL_NUM_CTX", 0) or 0)
     if ctx:
         options["num_ctx"] = ctx
     t = getattr(config, "LOCAL_TEMPERATURE", None)
     if t is not None:
         options["temperature"] = t
-    body: Dict[str, Any] = {"model": model, "messages": to_native_messages(msgs),
+    body: dict[str, Any] = {"model": model, "messages": to_native_messages(msgs),
                             "stream": bool(stream)}
     if tools:
         body["tools"] = tools
@@ -352,14 +353,14 @@ def request_body(model: str, msgs: List[Dict[str, Any]], tools: Optional[List[Di
     return body
 
 
-def _count(value: Any) -> Optional[int]:
+def _count(value: Any) -> int | None:
     """A token counter: a non-negative int (not a bool) below `_MAX_TOKEN_COUNT`, else None."""
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value if 0 <= value <= _MAX_TOKEN_COUNT else None
 
 
-def _usage(data: Any) -> Dict[str, Any]:
+def _usage(data: Any) -> dict[str, Any]:
     """Ollama's counts under the names `/v1` reports them (Ollama's own translation). Counters
     that are not counts are left out; with neither, no usage."""
     if not isinstance(data, dict):
@@ -372,7 +373,7 @@ def _usage(data: Any) -> Dict[str, Any]:
             "total_tokens": prompt + completion}
 
 
-def _calls(raw_calls: Any) -> List[Tuple[str, str, Dict[str, Any]]]:
+def _calls(raw_calls: Any) -> list[tuple[str, str, dict[str, Any]]]:
     """Tool calls from a reply, each checked for shape; a call without a name is dropped."""
     out = []
     if not isinstance(raw_calls, list):
@@ -406,7 +407,7 @@ def _error_of(status: int, body: bytes) -> OllamaError:
     return (NotFoundError if status == 404 else OllamaError)(status, message)
 
 
-async def _send(client, url: str, body: Dict[str, Any]):
+async def _send(client, url: str, body: dict[str, Any]):
     """POST with the retries the OpenAI SDK makes on `/v1` (`llm_max_retries`): transport errors,
     timeouts, 408/409/429 and 5xx. Each attempt passes `attempt_hook`, which records it.
     Returns an open, streamed 2xx response (the caller closes it); anything else raises: a 3xx is
@@ -440,7 +441,7 @@ async def _send(client, url: str, body: Dict[str, Any]):
         attempt += 1
 
 
-def _message_of(data: Any) -> Dict[str, Any]:
+def _message_of(data: Any) -> dict[str, Any]:
     """The `message` of a non-streamed reply. A reply that is not an object, carries an `error`,
     or has no message object is an error, not an empty turn."""
     if not isinstance(data, dict):
@@ -453,9 +454,9 @@ def _message_of(data: Any) -> Dict[str, Any]:
     return msg
 
 
-async def chat(provider, msgs: List[Dict[str, Any]], tools: Optional[List[Dict]] = None, *,
+async def chat(provider, msgs: list[dict[str, Any]], tools: list[dict] | None = None, *,
                stream: bool = False, json_format: bool = False, on_delta=None
-               ) -> Tuple[str, List[Tuple[str, str, Dict[str, Any]]], Dict[str, Any]]:
+               ) -> tuple[str, list[tuple[str, str, dict[str, Any]]], dict[str, Any]]:
     """One `/api/chat` call on messages that already passed the gateway (`LocalLLM._guarded`).
 
     Returns (text, [(id, name, arguments)], usage). Streaming emits each content delta through
@@ -474,9 +475,9 @@ async def chat(provider, msgs: List[Dict[str, Any]], tools: Optional[List[Dict]]
                     raise OllamaError(0, "the reply is not JSON")
                 msg = _message_of(data)
                 return _text(msg.get("content")), _calls(msg.get("tool_calls")), _usage(data)
-            parts: List[str] = []
-            raw_calls: List[Dict[str, Any]] = []
-            usage: Dict[str, Any] = {}
+            parts: list[str] = []
+            raw_calls: list[dict[str, Any]] = []
+            usage: dict[str, Any] = {}
             async for line in _lines(resp):
                 if not line.strip():
                     continue
@@ -508,15 +509,15 @@ async def chat(provider, msgs: List[Dict[str, Any]], tools: Optional[List[Dict]]
 #: (base_url, model, configured num_ctx) -> what the last check found. Module-level so the status
 #: endpoint can read it; keyed by the configured value, so changing `local_num_ctx` or the model
 #: starts from a clean slate.
-_CHECKS: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+_CHECKS: dict[tuple[str, str, int], dict[str, Any]] = {}
 _WARNED: set = set()
 
 
-def _key(base_url: str, model: str, configured: int) -> Tuple[str, str, int]:
+def _key(base_url: str, model: str, configured: int) -> tuple[str, str, int]:
     return (str(base_url or ""), str(model or ""), int(configured or 0))
 
 
-def _served_context(ps: Any, model: str) -> Optional[int]:
+def _served_context(ps: Any, model: str) -> int | None:
     """`context_length` of `model` in an `/api/ps` answer; None when absent (not loaded, or an
     Ollama too old to report it)."""
     if not isinstance(ps, dict) or not isinstance(ps.get("models"), list):
@@ -530,7 +531,7 @@ def _served_context(ps: Any, model: str) -> Optional[int]:
     return None
 
 
-def _trained_context(show: Any) -> Optional[int]:
+def _trained_context(show: Any) -> int | None:
     """The model's own maximum, `<arch>.context_length` in `/api/show`'s model_info."""
     info = show.get("model_info") if isinstance(show, dict) else None
     if not isinstance(info, dict):
@@ -542,7 +543,7 @@ def _trained_context(show: Any) -> Optional[int]:
 
 
 def shortfall_message(model: str, served: int, configured: int,
-                      trained: Optional[int] = None) -> str:
+                      trained: int | None = None) -> str:
     """What the analyst reads when Ollama serves less context than `local_num_ctx`."""
     if trained and served >= trained:
         return (f"Ollama serves {model} with a {served}-token context, below local_num_ctx "
@@ -575,7 +576,7 @@ def _warn(key, message: str) -> None:
         log.warning("local model context: %s", message)
 
 
-async def _check(provider, key, configured: int, model: str, now: float) -> Dict[str, Any]:
+async def _check(provider, key, configured: int, model: str, now: float) -> dict[str, Any]:
     status, ps = await _probe(provider, "GET", "/api/ps", deadline=_VERIFY_DEADLINE_S)
     state = {"at": now, "configured": configured, "served": None, "message": "",
              "final": False, "server": OLLAMA,
@@ -666,7 +667,7 @@ def note_openai_endpoint(provider, response: Any) -> None:
         log.debug("could not note the endpoint: %s", type(exc).__name__)
 
 
-def _status_of(state: Optional[Dict[str, Any]], configured: int) -> Dict[str, Any]:
+def _status_of(state: dict[str, Any] | None, configured: int) -> dict[str, Any]:
     if not state:
         return {"configured": configured, "served": None, "verified": False, "server": "",
                 "warning": ""}
@@ -675,7 +676,7 @@ def _status_of(state: Optional[Dict[str, Any]], configured: int) -> Dict[str, An
             "server": state.get("server", ""), "warning": state.get("message", "")}
 
 
-def provider_context(provider) -> Dict[str, Any]:
+def provider_context(provider) -> dict[str, Any]:
     """The context of one provider instance: configured, served (when known), whether verified,
     the server kind and the warning. For `LocalLLM.served_context()` (the W2-2 harness)."""
     configured = int(getattr(config, "LOCAL_NUM_CTX", 0) or 0)
@@ -683,7 +684,7 @@ def provider_context(provider) -> Dict[str, Any]:
     return _status_of(_CHECKS.get(_key(_base_url(provider), model, configured)), configured)
 
 
-def context_status() -> Dict[str, Any]:
+def context_status() -> dict[str, Any]:
     """For `/api/status`: the same, for the provider as configured now. Empty when it does not
     apply."""
     if getattr(config, "LLM_PROVIDER", "") != "local":

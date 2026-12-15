@@ -1,7 +1,8 @@
 """Test dei moduli v5.6: arricchimento xref Ghidra, CVE in CycloneDX, parsing callsite."""
 import asyncio
 
-from reforge import xref_enrich as xe, sbom_sarif as ss
+from reforge import sbom_sarif as ss
+from reforge import xref_enrich as xe
 
 
 # --------------------------- parsing callsite ------------------------------

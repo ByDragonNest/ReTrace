@@ -4,10 +4,10 @@ from __future__ import annotations
 import math
 import random
 import statistics
-from typing import Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
 
 
-def spread(values: Sequence[float]) -> Dict[str, Optional[float]]:
+def spread(values: Sequence[float]) -> dict[str, float | None]:
     """mean, sd (sample; 0 for one value), min, max, n."""
     vals = [float(v) for v in values if v is not None]
     if not vals:
@@ -18,7 +18,7 @@ def spread(values: Sequence[float]) -> Dict[str, Optional[float]]:
 
 
 def bootstrap_ci(diffs: Sequence[float], *, iters: int = 5000, seed: int = 0,
-                 alpha: float = 0.05) -> Tuple[float, float]:
+                 alpha: float = 0.05) -> tuple[float, float]:
     """Percentile bootstrap CI of the mean of paired differences."""
     vals = [float(d) for d in diffs]
     if not vals:
@@ -31,7 +31,7 @@ def bootstrap_ci(diffs: Sequence[float], *, iters: int = 5000, seed: int = 0,
     return (lo, hi)
 
 
-def min_detectable_effect(diffs: Sequence[float]) -> Optional[float]:
+def min_detectable_effect(diffs: Sequence[float]) -> float | None:
     """The smallest mean difference this sample would detect (alpha 0.05, power 0.8):
     (1.96 + 0.84) * sd / sqrt(n). None when n < 2."""
     vals = [float(d) for d in diffs]
@@ -40,7 +40,7 @@ def min_detectable_effect(diffs: Sequence[float]) -> Optional[float]:
     return 2.8 * statistics.stdev(vals) / math.sqrt(len(vals))
 
 
-def fmt(v: Optional[float], digits: int = 3) -> str:
+def fmt(v: float | None, digits: int = 3) -> str:
     if v is None:
         return "-"
     if float(v).is_integer() and abs(v) >= 1:
@@ -48,7 +48,7 @@ def fmt(v: Optional[float], digits: int = 3) -> str:
     return f"{v:.{digits}g}" if abs(v) < 1000 else f"{v:.0f}"
 
 
-def describe(values: List[float]) -> str:
+def describe(values: list[float]) -> str:
     s = spread(values)
     if not s["n"]:
         return "-"

@@ -4,36 +4,47 @@ import json
 import logging
 import os
 import re
-import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Response, Request, UploadFile, File
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, RedirectResponse,
-                               StreamingResponse)
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from typing import Annotated, Any, Dict, Literal, Optional
-
 from pydantic import BaseModel, Field
 
-from . import agent, audit, config, execution, model_gateway, observability, support_bundle, static_analysis, llm, bindiff, report_export, workspace
-from . import route_policy
-from . import leads as _leads
-from .identity import Permission
-from .identity import SESSION_ONLY as _SESSION_ONLY
-from . import artifacts as artifacts_mod
-from . import mcp_host as mcp_host_mod
+from . import (
+    agent,
+    audit,
+    bindiff,
+    config,
+    execution,
+    heuristics,
+    llm,
+    model_gateway,
+    observability,
+    report_export,
+    route_policy,
+    static_analysis,
+    string_signal,
+    support_bundle,
+    workspace,
+)
 from . import artifact_overview as overview_mod
-from . import heuristics
-from . import string_signal
-from .workspace import UnsafePathError
+from . import artifacts as artifacts_mod
+from . import leads as _leads
+from . import mcp_host as mcp_host_mod
+from .identity import SESSION_ONLY as _SESSION_ONLY
+from .identity import Permission
 from .knowledge import get_kb, peek_kb
 from .mcp_host import MCPHost
 from .session import SessionStore
 from .tool_registry import ToolRegistry
+from .workspace import UnsafePathError
+
 
 class _RingLogHandler(logging.Handler):
     """Keeps the last N operational log lines in memory for the support bundle.
@@ -1103,7 +1114,7 @@ def _verified_credential(request: Request) -> str:
     return ""
 
 
-def _origin_class(request: Request, credential: Optional[str] = None) -> str:
+def _origin_class(request: Request, credential: str | None = None) -> str:
     """Which page caused this request, for the rate key: "" for the OWNER class, else a short
     label saying why it is foreign (the label explains; the rate key only uses foreign or not).
 
@@ -1172,7 +1183,7 @@ def _origin_class(request: Request, credential: Optional[str] = None) -> str:
     return ""
 
 
-def _rate_key(request: Request, origin_class: Optional[str] = None) -> str:
+def _rate_key(request: Request, origin_class: str | None = None) -> str:
     """The rate-limit bucket: the client address (`_client_bucket`), the VERIFIED credential
     (`_verified_credential`) and, for a request another page caused, its origin
     (`_origin_class`; `origin_class` passes it in when the caller already has it):
@@ -1313,7 +1324,7 @@ class _CrossOriginAudit:
         self._carry = self._empty_counts()
 
     @staticmethod
-    def _empty_counts() -> Dict[str, Any]:
+    def _empty_counts() -> dict[str, Any]:
         return {"refused": 0, "origins": {}, "capped": False, "verified_over_cap": 0,
                 "verified_over_origin_cap": 0, "verified_over_kind_cap": 0,
                 "same_site_session": 0, "same_site_origins": {},
@@ -1321,8 +1332,8 @@ class _CrossOriginAudit:
 
     def _reset_window(self) -> None:
         self._verified = 0
-        self._per_origin: Dict[tuple, int] = {}
-        self._per_kind: Dict[str, int] = {}       # keys: AUDITED_AT_ONCE only
+        self._per_origin: dict[tuple, int] = {}
+        self._per_kind: dict[str, int] = {}       # keys: AUDITED_AT_ONCE only
         self._aggregate_sent = False
 
     def _advance(self, now: float) -> None:
@@ -1346,11 +1357,11 @@ class _CrossOriginAudit:
             origin = "(other)"
         origins[origin] = origins.get(origin, 0) + 1
 
-    def _top(self, origins: Dict[str, int]) -> list:
+    def _top(self, origins: dict[str, int]) -> list:
         top = sorted(origins.items(), key=lambda kv: (-kv[1], kv[0]))[:self.TOP]
         return [{"origin": o[:80], "count": n} for o, n in top]
 
-    def _summary(self) -> Dict[str, Any]:
+    def _summary(self) -> dict[str, Any]:
         c = self._carry
         tracked = {k: v for k, v in c["origins"].items() if k != "(other)"}
         return {"refused": c["refused"], "distinct_origins": len(tracked),
@@ -1365,7 +1376,7 @@ class _CrossOriginAudit:
                 "since": c["since"]}
 
     def note(self, origin: str, credential: str = "",
-             same_site: bool = False) -> Dict[str, Optional[Dict[str, Any]]]:
+             same_site: bool = False) -> dict[str, dict[str, Any] | None]:
         """Count one refusal; return the events to write now (the in-memory part is cheap).
 
         `credential` is `_verified_credential`'s answer; only `AUDITED_AT_ONCE` kinds count as
@@ -1377,7 +1388,7 @@ class _CrossOriginAudit:
         kind = credential.split(":", 1)[0] if credential else ""
         ambient_same_site = same_site and kind in self.AMBIENT
         now = time.time()
-        out: Dict[str, Optional[Dict[str, Any]]] = {"verified": None, "aggregate": None}
+        out: dict[str, dict[str, Any] | None] = {"verified": None, "aggregate": None}
         with self._lock:
             self._advance(now)
             first_same_site = (ambient_same_site and origin not in self._same_site_seen
@@ -1404,7 +1415,7 @@ class _CrossOriginAudit:
                 # A counted refusal, one over a verified cap, or any refusal while earlier
                 # counts are unreported: the minute's single aggregate event.
                 self._aggregate_sent = True
-                extras: Dict[str, Any] = {"origin": origin, "aggregate": True,
+                extras: dict[str, Any] = {"origin": origin, "aggregate": True,
                                           "credential": kind or "none",
                                           "earlier": self._summary() if pending else None}
                 if ambient_same_site or first_same_site:
@@ -1429,14 +1440,14 @@ class _CrossOriginAudit:
                     self._count_origin(origin)
         return out
 
-    def flush_due(self) -> Optional[Dict[str, Any]]:
+    def flush_due(self) -> dict[str, Any] | None:
         """Called on every API request: the leftover counts once the minute has rolled over and
         its aggregate is not spent, else None. The common case is two reads, no lock."""
         if not self._pending() or int(time.time() // 60) <= self._window:
             return None
         return self.flush()
 
-    def flush(self, force: bool = False) -> Optional[Dict[str, Any]]:
+    def flush(self, force: bool = False) -> dict[str, Any] | None:
         """The pending summary as an aggregate event's extras, or None. `force` (shutdown)
         writes it even when this minute's aggregate is spent."""
         with self._lock:
@@ -2098,8 +2109,13 @@ async def _auth_guard(request: Request, call_next):
         request.state.principal = HARNESS
     elif allowed and is_api:
         from . import identity_providers as _idp
-        from .identity import (ANONYMOUS, LOCAL_OPERATOR, LOOPBACK_OPERATOR,
-                               SESSION_COOKIE_OPERATOR, SESSION_OPERATOR)
+        from .identity import (
+            ANONYMOUS,
+            LOCAL_OPERATOR,
+            LOOPBACK_OPERATOR,
+            SESSION_COOKIE_OPERATOR,
+            SESSION_OPERATOR,
+        )
 
         try:
             # Answered on the loop from cached key material; only a JWKS or discovery fetch runs
@@ -2447,7 +2463,7 @@ async def status():
     }
 
 
-def _knowledge_status() -> Dict[str, Any]:
+def _knowledge_status() -> dict[str, Any]:
     kb = peek_kb()
     return {"docs": len(kb.sources) if kb else 0, "chunks": len(kb.chunks) if kb else 0,
             "ready": kb is not None}
@@ -2653,7 +2669,7 @@ def _valid_process_name(name: str) -> bool:
 
 
 @app.post("/api/projects/{pid}/artifacts/{aid}/overview")
-async def artifact_overview(pid: str, aid: str, process: Optional[str] = None):
+async def artifact_overview(pid: str, aid: str, process: str | None = None):
     """Compute (or recompute) the offline static overview for an artifact.
 
     Offline and bounded: no LLM, no live MCP server, the file is never executed. Used for large
@@ -2985,6 +3001,7 @@ async def update_settings(body: SettingsIn, request: Request):
     except Exception as exc:        # validation rejected the change; keep the running settings
         # Field and reason only, never the rejected input: a URL can carry credentials.
         from pydantic import ValidationError
+
         from .settings import describe_errors
         detail = describe_errors(exc) if isinstance(exc, ValidationError) else str(exc)
         raise HTTPException(400, f"invalid settings: {detail}")
@@ -3348,7 +3365,7 @@ def _redaction_inputs(session) -> tuple:
     return (hash(tuple(_known_secrets())), hash(fp) if fp is not None else None)
 
 
-def _memo_redacted(session, key: tuple, make, inputs: Optional[tuple] = None):
+def _memo_redacted(session, key: tuple, make, inputs: tuple | None = None):
     """`make()` once per `key` and the redaction inputs (`inputs`, read now when not given),
     from a bounded per-project LRU. Called from worker threads (`load_project`), hence the
     lock; `make` runs outside it."""
@@ -3369,7 +3386,7 @@ def _memo_redacted(session, key: tuple, make, inputs: Optional[tuple] = None):
     return value
 
 
-def _assistant_text(text, session, inputs: Optional[tuple] = None) -> str:
+def _assistant_text(text, session, inputs: tuple | None = None) -> str:
     """A model's message as the transcript serves it: redacted whole with the seam its live copy
     went through (`agent._LiveText`, FU-C1), so a reload shows what the stream showed. The stored
     message stays as the model wrote it (the model's own history). Not cut. A message the
@@ -3389,7 +3406,7 @@ def _assistant_text(text, session, inputs: Optional[tuple] = None) -> str:
     return _memo_redacted(session, ("assistant", len(text), hash(text)), make, inputs)
 
 
-def _tool_card_args(args, session, inputs: Optional[tuple] = None):
+def _tool_card_args(args, session, inputs: tuple | None = None):
     """A tool card's arguments as the transcript serves them, redacted like the live
     `tool_call` event (`agent.redacted_args`). A copy: the stored call stays as the model made
     it. Withheld whole if the redaction fails."""
@@ -3771,7 +3788,8 @@ async def list_evidence(pid: str, request: Request, contains: str = "",
     if contains:
         needle = contains.lower()
         if harness_caller:
-            from .redact import _MASK, redact as _redact
+            from .redact import _MASK
+            from .redact import redact as _redact
             seen = [_harness.redact_json(e, _redact, _MASK)[0] for e in rows]
         else:
             seen = rows
@@ -3850,7 +3868,8 @@ async def evidence_raw(pid: str, eid: str, request: Request):
     text, complete = got
 
     def _masked() -> str:
-        from .redact import project_key, redact as _redact
+        from .redact import project_key
+        from .redact import redact as _redact
         return _redact(text, profile="ingest", fp_key=project_key(pid))
 
     text = await asyncio.to_thread(_masked)
@@ -3883,7 +3902,7 @@ async def tool_log(pid: str):
     return {"log": await asyncio.to_thread(_tool_log_view, log_, s, _redaction_inputs(s))}
 
 
-def _tool_log_view(entries: list, session, inputs: Optional[tuple] = None) -> list:
+def _tool_log_view(entries: list, session, inputs: tuple | None = None) -> list:
     """The tool log as the SPA shows it: each entry's arguments redacted (`Session.log_tool`
     stores them so since FU-C1's follow-up; a project saved before it holds them as the model
     wrote them, so they are redacted here too). A copy: the stored log is not touched.
@@ -4155,7 +4174,8 @@ async def make_report(session_id: str):
     session = store.get(session_id)
     if not session:
         raise HTTPException(404, "session not found")
-    from . import report_pt, readiness as _ready
+    from . import readiness as _ready
+    from . import report_pt
     # The preview banner shows the same readiness the Reports view and the Overview show (W3-4),
     # built on the report view, not `findings.validate` over the stored statuses (R1-22): the
     # view this very Markdown was rendered from (`out`), so the two cannot disagree.
@@ -4182,7 +4202,9 @@ async def _workflow_guidance(s):
     memoised report view is current (a cheap read), else in a worker thread from a copy taken
     on the loop, as the assessment does. The phases read the report view, which costs about a
     second at a thousand findings."""
-    from . import readiness as _ready, report_pt as _rp, workflow as _wf
+    from . import readiness as _ready
+    from . import report_pt as _rp
+    from . import workflow as _wf
     if _ready.fresh(s):
         return _wf.guidance(s)
     return await asyncio.to_thread(_wf.guidance, _rp._Snapshot(s))
@@ -4209,7 +4231,8 @@ async def validate_report(session_id: str):
     session = store.get(session_id)
     if not session:
         raise HTTPException(404, "session not found")
-    from . import readiness as _ready, report_pt as _rp
+    from . import readiness as _ready
+    from . import report_pt as _rp
     # The readiness list in the older warnings shape (W3-4, R1-22): from the report view.
     ready = await asyncio.to_thread(_ready.compute, _rp._Snapshot(session))
     return {"warnings": _ready.warnings(ready)}
@@ -4227,7 +4250,8 @@ async def report_readiness(pid: str):
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
-    from . import readiness as _ready, report_pt as _rp
+    from . import readiness as _ready
+    from . import report_pt as _rp
     # Off the event loop, from a copy taken on it, as the assessment and the report are.
     return await asyncio.to_thread(_ready.compute, _rp._Snapshot(s))
 
@@ -4452,7 +4476,8 @@ async def review_finding(pid: str, fid: str, body: ReviewIn, request: Request):
     with 409 while a turn runs on the project; every decision and every refusal is audited.
     The cited records are read off the event loop; the finding is changed on it (W3-2 S5).
     """
-    from .engine import grounding as _grounding, intake as _intake
+    from .engine import grounding as _grounding
+    from .engine import intake as _intake
 
     actor, session = require_project(request, pid, Permission.FINDING_REVIEW)
     subject = getattr(actor, "subject", "") or "unknown"
@@ -4536,7 +4561,8 @@ async def graph_diff_endpoint(body: GraphDiffIn, request: Request):
     """Compare the Evidence Graph of two projects/versions (A=previous, B=new)."""
     _actor, sessions = require_body_project(request, body)       # member of both
     sa, sb = sessions["session_a"], sessions["session_b"]
-    from . import evidence_graph as _eg, graph_diff as _gd
+    from . import evidence_graph as _eg
+    from . import graph_diff as _gd
     ga = _eg.for_session(sa); ga.sync_from_session(sa)
     gb = _eg.for_session(sb); gb.sync_from_session(sb)
     d = _gd.diff_objects(ga, gb)
@@ -4743,7 +4769,7 @@ _sign_in_clock = time.time
 _SIGN_IN_NOT_BEFORE = time.time()     # compared in milliseconds (`auth.check_login_code`)
 
 
-def _sign_in_refusal_entry(method: str, client: str) -> Optional[Dict[str, Any]]:
+def _sign_in_refusal_entry(method: str, client: str) -> dict[str, Any] | None:
     """The audit detail for a refused sign-in, or None past this minute's cap (then only
     counted). Decided on the event loop, so the cap and the count need no lock; only the write
     goes to a thread."""
@@ -5105,6 +5131,7 @@ _register_spa_assets()
 # External-agent bridge (Claude Code and other harnesses). Registered before the catch-all below,
 # which would otherwise answer these paths with the uniform 404.
 from . import agent_bridge as _agent_bridge  # noqa: E402
+
 _agent_bridge.register(app)
 
 

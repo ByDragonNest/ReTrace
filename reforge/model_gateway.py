@@ -40,7 +40,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 log = logging.getLogger("reforge.model_gateway")
 
@@ -64,7 +64,7 @@ _SENSITIVITY = [DataClass.METADATA, DataClass.FINDINGS,
                 DataClass.DERIVED_ANALYSIS, DataClass.ARTIFACT_BYTES]
 
 #: What each profile permits to leave the host. A profile absent from this map sends nothing.
-_ALLOWED_REMOTE: Dict[Profile, List[DataClass]] = {
+_ALLOWED_REMOTE: dict[Profile, list[DataClass]] = {
     Profile.OFFLINE_DETERMINISTIC: [],
     Profile.LOCAL_ONLY: [],
     # Hybrid is the shared-install default: context and conclusions may go, the customer's code
@@ -108,7 +108,7 @@ _C_BLOCK = re.compile(r"\{[^{}]*;[^{}]*\}", re.DOTALL)
 BULK_EXTRACT_CHARS = 8000
 
 
-def classify(text: str, *, declared: Optional[DataClass] = None,
+def classify(text: str, *, declared: DataClass | None = None,
              by_size: bool = True) -> DataClass:
     """Classify an outbound payload. `declared` wins - a caller that knows is more reliable.
 
@@ -326,7 +326,7 @@ REREAD_TOOLS = frozenset({"read_evidence"})
 _FRAME_LABEL = re.compile(r"\[UNTRUSTED DATA [0-9a-f]{16} from ([^\]\s]+)")
 
 
-def tool_output_class(name: str) -> Optional[DataClass]:
+def tool_output_class(name: str) -> DataClass | None:
     """The class a tool's result has by provenance, or None when only its content can say."""
     base = str(name or "").rsplit("__", 1)[-1].strip().lower()
     if base in BYTES_OUTPUT_TOOLS:
@@ -336,7 +336,7 @@ def tool_output_class(name: str) -> Optional[DataClass]:
     return None
 
 
-def provenance_class(text: str, tool: str = "") -> Optional[DataClass]:
+def provenance_class(text: str, tool: str = "") -> DataClass | None:
     """The strictest class the producers of `text` give it: `tool` (the call's name) and every
     frame label in it (`read_evidence` frames a page under the tool that made the record). None
     when no producer is a known code or bytes source."""
@@ -381,11 +381,11 @@ def withheld_tool(cfg, provider: str, name: str) -> bool:
 _FRAME_OPEN = re.compile(r"\[UNTRUSTED DATA ([0-9a-f]{16}) from [^\]\n]*\]")
 
 
-def split_frames(text: str) -> Tuple[str, List[str]]:
+def split_frames(text: str) -> tuple[str, list[str]]:
     """(the text outside every untrusted-data frame, [each frame with its opening marker])."""
     text = str(text or "")
-    outside: List[str] = []
-    framed: List[str] = []
+    outside: list[str] = []
+    framed: list[str] = []
     pos = 0
     while True:
         m = _FRAME_OPEN.search(text, pos)
@@ -417,7 +417,7 @@ class Part:
     tool: str = ""       # for a tool result: the tool that produced it ("" when unknown)
 
 
-def authored_parts(text: str, label: str, *, kind: str = PART_AUTHORED) -> List[Part]:
+def authored_parts(text: str, label: str, *, kind: str = PART_AUTHORED) -> list[Part]:
     """Authored or product text as parts: itself without its frames, and each frame as target
     content (judged by the target rules, which are the stricter: a frame opener a reply forged
     cannot weaken what follows it)."""
@@ -435,7 +435,7 @@ def classify_part(part: Part) -> DataClass:
     return classify_result(part.tool, part.text)
 
 
-def classify_parts(parts: List[Part]) -> Tuple[DataClass, Dict[str, Any]]:
+def classify_parts(parts: list[Part]) -> tuple[DataClass, dict[str, Any]]:
     """The most sensitive class among `parts`, and what decided it (shape only: counts, kinds
     and sizes, never text). Target-derived parts together above `TARGET_TOTAL_CHARS` are an
     extract of the artifact. No parts at all is METADATA, like an empty payload."""
@@ -447,7 +447,7 @@ def classify_parts(parts: List[Part]) -> Tuple[DataClass, Dict[str, Any]]:
     target_total = sum(len(p.text or "") for p in parts or [] if p.kind == PART_TARGET)
     if target_total > TARGET_TOTAL_CHARS and worst is not DataClass.ARTIFACT_BYTES:
         worst, decided_by = DataClass.ARTIFACT_BYTES, "target_total"
-    detail: Dict[str, Any] = {"classified_parts": len(parts or []),
+    detail: dict[str, Any] = {"classified_parts": len(parts or []),
                               "largest_part_chars": max((len(p.text or "") for p in parts or []),
                                                         default=0),
                               "target_chars": target_total}
@@ -511,7 +511,7 @@ class Endpoint:
         """Whether the bytes leave this machine at all (declared hosts included)."""
         return not self.loopback
 
-    def as_ledger(self) -> Dict[str, Any]:
+    def as_ledger(self) -> dict[str, Any]:
         return {"destination": self.destination, "scheme": self.scheme,
                 "remote": self.remote, "off_host": self.off_host,
                 "declared_local": self.declared}
@@ -580,7 +580,7 @@ def classify_endpoint(url: str, declared_hosts=None, *, provider: str = "local")
                     refusal=refusal)
 
 
-def configured_local_endpoint(cfg) -> Optional[Endpoint]:
+def configured_local_endpoint(cfg) -> Endpoint | None:
     """The local provider's endpoint from configuration, or None when `cfg` does not say."""
     url = getattr(cfg, "LOCAL_BASE_URL", None)
     if url is None:
@@ -641,9 +641,9 @@ class EgressDecision:
     redacted_chars: int = 0
     payload_chars: int = 0
     reason: str = ""
-    extra: Dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
 
-    def as_ledger_entry(self) -> Dict[str, Any]:
+    def as_ledger_entry(self) -> dict[str, Any]:
         """What goes in the ledger. Shape and provenance only - never the payload."""
         return {
             "allowed": self.allowed,
@@ -659,7 +659,7 @@ class EgressDecision:
         }
 
 
-def _endpoint_for(provider: str, cfg, endpoint: Optional[Endpoint]) -> Endpoint:
+def _endpoint_for(provider: str, cfg, endpoint: Endpoint | None) -> Endpoint:
     """The endpoint a decision is about. The `local` provider is classified by its configured
     URL whenever configuration names one, whoever the caller is; a caller-supplied endpoint wins."""
     if endpoint is not None:
@@ -674,9 +674,9 @@ def _endpoint_for(provider: str, cfg, endpoint: Optional[Endpoint]) -> Endpoint:
 
 
 def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
-             declared: Optional[DataClass] = None,
-             endpoint: Optional[Endpoint] = None,
-             parts: Optional[List[Part]] = None) -> EgressDecision:
+             declared: DataClass | None = None,
+             endpoint: Endpoint | None = None,
+             parts: list[Part] | None = None) -> EgressDecision:
     """Decide whether this payload may go to this endpoint under the active profile.
 
     `parts`, when given, is the payload split into its parts (`Part`): the class is then the most
@@ -684,7 +684,7 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
     `text` is classified as one payload. `declared` wins over both. `text` is still the whole
     payload: its length is what the ledger records as `payload_chars`."""
     profile = active_profile(cfg)
-    part_detail: Dict[str, Any] = {}
+    part_detail: dict[str, Any] = {}
     if declared is not None:
         data_class = declared
     elif parts is not None:
@@ -723,10 +723,10 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
 
 
 def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
-          declared: Optional[DataClass] = None,
-          sent: Optional[str] = None,
-          endpoint: Optional[Endpoint] = None,
-          parts: Optional[List[Part]] = None) -> Tuple[str, EgressDecision]:
+          declared: DataClass | None = None,
+          sent: str | None = None,
+          endpoint: Endpoint | None = None,
+          parts: list[Part] | None = None) -> tuple[str, EgressDecision]:
     """Evaluate, redact and record. Returns the text to actually send.
 
     Raises EgressDenied when the profile forbids it. Both outcomes are recorded: a refusal is as
@@ -788,7 +788,7 @@ _SEND: _contextvars.ContextVar = _contextvars.ContextVar("retrace_egress_send", 
 class EgressMismatch(EgressDenied):
     """A request about to go somewhere the gateway did not decide on."""
 
-    def __init__(self, decision: "EgressDecision", reason: str):
+    def __init__(self, decision: EgressDecision, reason: str):
         PermissionError.__init__(self, f"refused at send time: {reason}")
         self.profile, self.data_class = decision.profile, decision.data_class
         self.provider = decision.provider
@@ -891,7 +891,7 @@ def begin_transport_record():
     return _TRANSPORT.set(record_), record_
 
 
-def billed_attempts(record_: Optional[Dict[str, int]]) -> Optional[int]:
+def billed_attempts(record_: dict[str, int] | None) -> int | None:
     """Attempts a provider may bill: every 2xx, plus every attempt that connected and got no
     response. None when nothing was recorded (a client that does not use `http_client`)."""
     if not record_ or int(record_.get("attempts", 0)) <= 0:
@@ -986,7 +986,7 @@ def http_client(*, timeout: float, trust_env: bool = False, transport=None):
     still run on every request, so a test exercises the same send-time checks."""
     import httpx
 
-    kwargs: Dict[str, Any] = {"transport": transport} if transport is not None else {}
+    kwargs: dict[str, Any] = {"transport": transport} if transport is not None else {}
     client = httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
                                event_hooks={"request": [attempt_hook],
                                             "response": [response_hook]}, **kwargs)
@@ -1022,7 +1022,7 @@ def record(decision: EgressDecision) -> None:
         log.error("egress ledger write failed: %s", exc)
 
 
-def ledger(limit: int = 200) -> List[Dict[str, Any]]:
+def ledger(limit: int = 200) -> list[dict[str, Any]]:
     """What has been sent off this host, newest first."""
     from . import audit
 
@@ -1031,10 +1031,10 @@ def ledger(limit: int = 200) -> List[Dict[str, Any]]:
             if e.get("action") in ("llm.egress", "llm.egress_denied")][:limit]
 
 
-_SUMMARY_CACHE: Dict[str, Any] = {}
+_SUMMARY_CACHE: dict[str, Any] = {}
 
 
-def _all_egress_entries() -> List[Dict[str, Any]]:
+def _all_egress_entries() -> list[dict[str, Any]]:
     """Every egress entry in the ledger, oldest first. Cached on the audit file's size and mtime:
     the file is append-only, so an unchanged size means unchanged contents."""
     from . import audit
@@ -1053,7 +1053,7 @@ def _all_egress_entries() -> List[Dict[str, Any]]:
     return entries
 
 
-def summary() -> Dict[str, Any]:
+def summary() -> dict[str, Any]:
     """Aggregate for the UI: has anything left this machine, and of what kind.
 
     Computed over the WHOLE ledger, not a window: a window can be flushed (a thousand loopback
@@ -1066,12 +1066,12 @@ def summary() -> Dict[str, Any]:
     # deployment could never demonstrate that nothing left, which is the one claim this exists
     # to support. Whether a send left is the endpoint's verdict recorded with it (`remote`,
     # `off_host`); entries written before endpoints were recorded fall back to the provider name.
-    def _remote(detail: Dict[str, Any]) -> bool:
+    def _remote(detail: dict[str, Any]) -> bool:
         if "remote" in detail:
             return bool(detail["remote"])
         return is_remote(detail.get("provider", ""))
 
-    def _off_host(detail: Dict[str, Any]) -> bool:
+    def _off_host(detail: dict[str, Any]) -> bool:
         if "off_host" in detail:
             return bool(detail["off_host"])
         return _remote(detail)
@@ -1081,9 +1081,9 @@ def summary() -> Dict[str, Any]:
     declared = [e for e in ok if not _remote(e.get("detail", {}))
                 and _off_host(e.get("detail", {}))]
     refused = [e for e in sent if e.get("action") == "llm.egress_denied"]
-    by_class: Dict[str, int] = {}
-    by_provider: Dict[str, int] = {}
-    by_destination: Dict[str, int] = {}
+    by_class: dict[str, int] = {}
+    by_provider: dict[str, int] = {}
+    by_destination: dict[str, int] = {}
     for entry in allowed + declared:
         detail = entry.get("detail", {})
         by_class[detail.get("data_class", "?")] = by_class.get(detail.get("data_class", "?"), 0) + 1
@@ -1130,7 +1130,7 @@ class BudgetExceeded(PermissionError):
     or the next request cannot be priced while a ceiling is set (`next_call` None)."""
 
     def __init__(self, project_id: str, spent: float, ceiling: float, *,
-                 next_call: Optional[float] = 0.0, model: str = "", invalid: str = ""):
+                 next_call: float | None = 0.0, model: str = "", invalid: str = ""):
         if invalid:
             text = (f"project '{project_id}' has a spend ceiling, but {invalid}, so the spend "
                     "cannot be checked against it; the request was not sent")
@@ -1174,8 +1174,8 @@ def project_spend(project_id: str) -> float:
     return round(total, 4) if math.isfinite(total) else total
 
 
-def check_budget(project_id: str, cfg, *, spent: Optional[float] = None,
-                 next_call_usd: Optional[float] = 0.0, model: str = "") -> Dict[str, Any]:
+def check_budget(project_id: str, cfg, *, spent: float | None = None,
+                 next_call_usd: float | None = 0.0, model: str = "") -> dict[str, Any]:
     """Raise BudgetExceeded when the project is over its ceiling, or when the next request could
     take it past the ceiling. Returns the accounting.
 

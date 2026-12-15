@@ -42,15 +42,15 @@ An error result is never evidence: `agent._gated_mcp_call` records an evidence o
 """
 import asyncio
 import contextvars
-import re
-import sys
-import shutil
-import os
 import logging
+import os
+import re
+import shutil
+import sys
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -82,7 +82,7 @@ RETIRED_SERVERS = {
 }
 
 
-def check_not_retired(name: str, spec: Dict[str, Any]) -> None:
+def check_not_retired(name: str, spec: dict[str, Any]) -> None:
     """Raise ServerSpecError for a catalogue entry that names, or runs, a retired server."""
     scripts = {os.path.basename(str(a)).lower() for a in (spec.get("args") or [])}
     for server, why in RETIRED_SERVERS.items():
@@ -146,7 +146,7 @@ def _holds(root: Any, inner: Any) -> bool:
     return False
 
 
-def host_roots_list(quiet: bool = False) -> List[str]:
+def host_roots_list(quiet: bool = False) -> list[str]:
     """The resolved workspace, then each `external_roots` entry that does not hold the
     workspace; [] when the workspace cannot be found. `quiet`: no warning logged (a check that
     runs on every call)."""
@@ -158,7 +158,7 @@ def host_roots_list(quiet: bool = False) -> List[str]:
     except Exception as exc:  # noqa: BLE001 - no roots: the server runs nothing
         logger.warning("could not compute the roots for %s: %s", HOST_ROOTS_ENV, exc)
         return []
-    out: List[str] = [str(ws)]
+    out: list[str] = [str(ws)]
     for root in external:
         text = str(root)
         if _holds(root, ws):
@@ -296,7 +296,7 @@ def _host_only_env(name: str) -> bool:
     return name.upper() in BUNDLED_ENV_HOST_ONLY
 
 
-def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
+def server_env(spec: dict[str, Any], name: str = "") -> dict[str, str]:
     """The environment a stdio server is started with: the catalogue's `env` (the SDK adds its
     default safe variables: HOME, PATH, USER, ... from the host), plus TOOL_TIMEOUT_ENV, plus
     HOST_ROOTS_ENV, plus HOST_FRAMES_ENV for a bundled server script.
@@ -348,7 +348,7 @@ WRAPPER_WARNING = ("started through a wrapper: ReTrace cannot send it the approv
                    "identity; give the bundled script to a Python interpreter directly")
 
 
-def untrusted_interpreter_warning(spec: Dict[str, Any]) -> str:
+def untrusted_interpreter_warning(spec: dict[str, Any]) -> str:
     """Why an entry that runs a bundled script is still not treated as bundled: its interpreter
     fails `interpreter_problem` (a shim, a planted `python3`, a shared folder). "" when the
     entry runs no bundled script or its interpreter is trusted. Distinct from WRAPPER_WARNING:
@@ -364,7 +364,7 @@ def untrusted_interpreter_warning(spec: Dict[str, Any]) -> str:
             "sys; print(sys.executable)\"` prints one)")
 
 
-def wrapper_warning(name: str, spec: Dict[str, Any]) -> str:
+def wrapper_warning(name: str, spec: dict[str, Any]) -> str:
     """When the manifest of `name` declares a run file (`runs_files`) and `spec` is not a
     bundled server script (`bundled_script`): `untrusted_interpreter_warning` when the script is
     bundled but its interpreter is not trusted, else WRAPPER_WARNING; "" otherwise."""
@@ -392,7 +392,7 @@ def wrapper_warning(name: str, spec: Dict[str, Any]) -> str:
 #: the run file right before running it and refuse on any mismatch.
 CALL_META_KEY = "retrace/call"
 #: The `_meta` of the next call made in this context (`_Connection.call` reads it), or None.
-CALL_META: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.ContextVar(
+CALL_META: "contextvars.ContextVar[dict[str, Any] | None]" = contextvars.ContextVar(
     "retrace_call_meta", default=None)
 
 
@@ -410,8 +410,8 @@ def _sdk_call_tool_takes_meta() -> bool:
 CALL_TOOL_TAKES_META = _sdk_call_tool_takes_meta()
 
 
-async def _call_tool(session: ClientSession, tool: str, args: Dict[str, Any],
-                     meta: Optional[Dict[str, Any]]):
+async def _call_tool(session: ClientSession, tool: str, args: dict[str, Any],
+                     meta: dict[str, Any] | None):
     """`session.call_tool`, with `meta` as the request's `_meta` when given. An SDK whose
     `call_tool` has no `meta` keyword (CALL_TOOL_TAKES_META) gets the same request built by
     hand."""
@@ -427,7 +427,7 @@ async def _call_tool(session: ClientSession, tool: str, args: Dict[str, Any],
     return await session.send_request(request, _types.CallToolResult)
 
 
-def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
+def resolve_stdio_command(spec: dict[str, Any]) -> tuple[str, list[str]]:
     """Turn a catalogue entry's `command`/`args` into something that will actually spawn.
 
     The catalogue says `"command": "python"` for every bundled server, which is what a Windows
@@ -512,11 +512,11 @@ GHIDRA_PLUGIN_DEFAULT = "http://127.0.0.1:8080/"
 PLUGIN_PROBE_TIMEOUT = 0.25
 #: Seconds a probe answer is reused: the Servers panel and every role report ask again.
 PLUGIN_PROBE_TTL = 5.0
-_PROBES: Dict[Tuple[str, int], Tuple[float, bool]] = {}
+_PROBES: dict[tuple[str, int], tuple[float, bool]] = {}
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def _ghidra_plugin(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int, bool]]:
+def _ghidra_plugin(name: str, spec: dict[str, Any]) -> tuple[str, int, bool] | None:
     """(host, port, remote allowed) of the plugin behind a Ghidra bridge entry, else None.
 
     A bridge entry is one named `ghidra` or one whose script is `bridge_mcp_ghidra.py` (the
@@ -541,7 +541,7 @@ def _ghidra_plugin(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int, 
     return host, port, "--allow-remote-ghidra" in args
 
 
-def ghidra_plugin_address(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+def ghidra_plugin_address(name: str, spec: dict[str, Any]) -> tuple[str, int] | None:
     """(host, port) of the GhidraMCP plugin behind a Ghidra bridge entry, when it is on this
     machine; else None. A remote plugin is not probed, so the report never waits on the
     network."""
@@ -549,7 +549,7 @@ def ghidra_plugin_address(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str
     return (plugin[0], plugin[1]) if plugin and plugin[0] in _LOOPBACK_HOSTS else None
 
 
-def ghidra_remote_refused(name: str, spec: Dict[str, Any]) -> bool:
+def ghidra_remote_refused(name: str, spec: dict[str, Any]) -> bool:
     """A Ghidra bridge pointed at a plugin on another machine without --allow-remote-ghidra:
     the bundled bridge refuses every call (`_check_target`)."""
     plugin = _ghidra_plugin(name, spec)
@@ -788,7 +788,7 @@ X64DBG_REMOTE_REFUSED = ("the x64dbg plugin is on another machine and remote use
 _PLATFORM_PREFIX = {"windows": "win", "macos": "darwin", "linux": "linux"}
 
 
-def platform_supported(spec: Dict[str, Any], platform: Optional[str] = None) -> bool:
+def platform_supported(spec: dict[str, Any], platform: str | None = None) -> bool:
     """Whether a catalogue entry's `platforms` (e.g. ["windows"]) includes this host. An entry
     without `platforms` runs everywhere. Unknown values are ignored."""
     wanted = spec.get("platforms") if isinstance(spec, dict) else None
@@ -824,7 +824,7 @@ _PY_NO_SCRIPT_OPTS = frozenset("cm")
 _PY_LONG_VALUE_OPTS = frozenset({"--check-hash-based-pycs"})
 
 
-def script_arg_index(args: List[str]) -> Optional[int]:
+def script_arg_index(args: list[str]) -> int | None:
     """The index in a stdio entry's `args` of the script the interpreter runs: the first
     argument after the interpreter's own options (`-u`, `-I`, `-X utf8`, `-W ignore`, `--`), when
     it is a `.py` path. None when there is none: only options, or `-c`/`-m` (code or a module,
@@ -872,7 +872,7 @@ def is_python_launcher(command: Any) -> bool:
     return bool(_PYTHON_LAUNCHER.fullmatch(name))
 
 
-def _effective_path(spec: Dict[str, Any]) -> Optional[str]:
+def _effective_path(spec: dict[str, Any]) -> str | None:
     """The PATH the server's process gets: the catalogue's `env.PATH` when it sets one (any
     case on Windows), else the host's (the MCP SDK passes it on). A bare `command` is looked up
     on THIS, as the process launch would; the host's own PATH could name another file."""
@@ -882,7 +882,7 @@ def _effective_path(spec: Dict[str, Any]) -> Optional[str]:
     return os.environ.get("PATH")
 
 
-def locate_command(spec: Dict[str, Any]) -> str:
+def locate_command(spec: dict[str, Any]) -> str:
     """The absolute path of the program a stdio entry's `command` names, links NOT resolved
     (a venv's `bin/python` must start as itself, or it loses its venv), or "": a bare name
     through the effective PATH (`_effective_path`; a Python name found nowhere becomes
@@ -995,7 +995,7 @@ def _others_write(st: os.stat_result, owner_uid: int) -> str:
     return ""
 
 
-def _shared_folder(path: str, owner_uid: Optional[int] = None) -> str:
+def _shared_folder(path: str, owner_uid: int | None = None) -> str:
     """The first folder above `path` that another account could write to, with who, or ""
     (POSIX mode bits; Windows ACLs are not read). `owner_uid`: the owner of the interpreter
     file (default: whoever owns `path`).
@@ -1042,7 +1042,7 @@ def _shared_folder(path: str, owner_uid: Optional[int] = None) -> str:
         cur, depth = parent, depth + 1
 
 
-def interpreter_problem(spec: Dict[str, Any]) -> Tuple[str, str]:
+def interpreter_problem(spec: dict[str, Any]) -> tuple[str, str]:
     """(the located command, "" when it is a trusted interpreter, else why not).
 
     A name is not enough (any program can be called `python3`). The command is located the way
@@ -1100,7 +1100,7 @@ def interpreter_problem(spec: Dict[str, Any]) -> Tuple[str, str]:
     return located, ""
 
 
-def trusted_interpreter(spec: Dict[str, Any]) -> bool:
+def trusted_interpreter(spec: dict[str, Any]) -> bool:
     """Whether a stdio entry's `command` is a Python interpreter the host may hand a bundled
     script to, tell the roots and send the per-call record (`interpreter_problem` finds no
     problem). Anything else is simply not bundled: the server is told no root and sent no
@@ -1114,7 +1114,7 @@ def trusted_interpreter(spec: Dict[str, Any]) -> bool:
 _KEPT_INTERPRETER_FLAGS = ("u", "B")
 
 
-def _kept_interpreter_options(options: List[str]) -> List[str]:
+def _kept_interpreter_options(options: list[str]) -> list[str]:
     """The `_KEPT_INTERPRETER_FLAGS` among the interpreter options before the script, each once,
     in that order; the values of `-X`/`-W` and of the long options that take one are skipped."""
     seen = set()
@@ -1138,7 +1138,7 @@ def _kept_interpreter_options(options: List[str]) -> List[str]:
     return [f"-{ch}" for ch in _KEPT_INTERPRETER_FLAGS if ch in seen]
 
 
-def bundled_launch(spec: Dict[str, Any]) -> Optional[Tuple[str, List[str]]]:
+def bundled_launch(spec: dict[str, Any]) -> tuple[str, list[str]] | None:
     """The exact command line a bundled server is started with, or None (not bundled).
 
     The host builds it, from what it checked, never from the catalogue's text:
@@ -1160,7 +1160,7 @@ def bundled_launch(spec: Dict[str, Any]) -> Optional[Tuple[str, List[str]]]:
     return located, ["-s", *_kept_interpreter_options(args[:at]), script, *args[at + 1:]]
 
 
-def _script_index(command: str, args: List[str]) -> Optional[int]:
+def _script_index(command: str, args: list[str]) -> int | None:
     """The index of the script a stdio entry runs: Python's own options skipped
     (`script_arg_index`) for a Python launcher only. Any other command keeps the plain rule (a
     first argument that is a `.py` path): `wsl -e /home/u/srv.py` or `sh -e x.py` are not
@@ -1177,7 +1177,7 @@ def _same_dir(a: str, b: str) -> bool:
         return False
 
 
-def bundled_script(spec: Dict[str, Any]) -> str:
+def bundled_script(spec: dict[str, Any]) -> str:
     """The resolved path of the bundled server script a stdio catalogue entry runs, or "".
 
     Identified by the RESOLVED path of the script the interpreter runs (`script_arg_index`:
@@ -1195,7 +1195,7 @@ def bundled_script(spec: Dict[str, Any]) -> str:
     return script if script and trusted_interpreter(spec) else ""
 
 
-def _bundled_script_path(spec: Dict[str, Any]) -> str:
+def _bundled_script_path(spec: dict[str, Any]) -> str:
     """`bundled_script` without the interpreter check: the resolved bundled script the entry
     names, or ""."""
     if not isinstance(spec, dict) or str(spec.get("transport") or "stdio") != "stdio":
@@ -1220,10 +1220,10 @@ def _bundled_script_path(spec: Dict[str, Any]) -> str:
 #: operator override (`tool_meta`) from the product's defaults.
 _SHIPPED_CATALOGUE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                   "mcp.servers.default.json")
-_shipped_cache: Optional[Dict[str, Any]] = None
+_shipped_cache: dict[str, Any] | None = None
 
 
-def _shipped_entry(server: str) -> Dict[str, Any]:
+def _shipped_entry(server: str) -> dict[str, Any]:
     """The shipped catalogue's entry for `server`, or {} (not shipped, or unreadable)."""
     global _shipped_cache
     if _shipped_cache is None:
@@ -1248,7 +1248,7 @@ def _slower(a: str, b: str) -> str:
 
 
 def tool_meta(server: str, tool: str,
-              server_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+              server_meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """The metadata the host gives one tool: its server's catalogue entry (`server_meta`, from
     mcp.servers.json), with the tool's own `tags` and `cost` from the server's manifest wherever
     the manifest declares them (`mcp_manifest.ToolDeclaration`). The one place that merge is
@@ -1295,8 +1295,8 @@ def tool_meta(server: str, tool: str,
 
 
 class ToolInfo:
-    def __init__(self, server: str, name: str, description: str, schema: Dict[str, Any],
-                 server_meta: Optional[Dict[str, Any]] = None):
+    def __init__(self, server: str, name: str, description: str, schema: dict[str, Any],
+                 server_meta: dict[str, Any] | None = None):
         self.server = server
         self.name = name
         self.qualified = f"{server}{NS_SEP}{name}"
@@ -1309,9 +1309,9 @@ class ToolInfo:
         m = server_meta or {}
         # Topic tags: the tool's own from its manifest, else its server's from mcp.servers.json
         # (`tool_meta` makes that choice; a bare server entry here means the server's).
-        self.tags: List[str] = list(m.get("tags") or [])
+        self.tags: list[str] = list(m.get("tags") or [])
         # The server's catalogue tags, whatever the tool's own are: what kind of server it is.
-        self.server_tags: List[str] = list(m.get("server_tags", m.get("tags")) or [])
+        self.server_tags: list[str] = list(m.get("server_tags", m.get("tags")) or [])
         # The CATALOGUE HINT, one class for the whole server, from mcp.servers.json. It is an
         # input to `policy.resolve_risk`, never the class itself: what the gateway enforces is
         # the resolved class (the manifest, raised by the name heuristic; see tool_registry).
@@ -1354,33 +1354,33 @@ class _Request:
 
     __slots__ = ("tool", "args", "fut", "task", "request_id", "meta")
 
-    def __init__(self, tool: str, args: Dict[str, Any], fut: asyncio.Future,
-                 meta: Optional[Dict[str, Any]] = None):
+    def __init__(self, tool: str, args: dict[str, Any], fut: asyncio.Future,
+                 meta: dict[str, Any] | None = None):
         self.tool = tool
         self.args = args
         self.meta = meta                          # the request's `_meta` (CALL_META), or None
         self.fut = fut
-        self.task: Optional[asyncio.Task] = None
-        self.request_id: Optional[Any] = None     # the JSON-RPC id, once the request is sent
+        self.task: asyncio.Task | None = None
+        self.request_id: Any | None = None     # the JSON-RPC id, once the request is sent
 
 
 class _Connection:
     """A single MCP server connection driven by its own long-lived task."""
 
-    def __init__(self, name: str, spec: Dict[str, Any]):
+    def __init__(self, name: str, spec: dict[str, Any]):
         self.name = name
         self.spec = spec
         #: Whether this connection runs a bundled server script (`bundled_script`): only then
         #: is the per-call record (CALL_META) sent with its requests.
         self.receives_call_record = bool(bundled_script(spec))
-        self.tools: Dict[str, ToolInfo] = {}
-        self.error: Optional[str] = None
+        self.tools: dict[str, ToolInfo] = {}
+        self.error: str | None = None
         self.missing: str = ""          # a dependency the server said at start it lacks
         self._requests: asyncio.Queue = asyncio.Queue()
         self._ready = asyncio.Event()
-        self._task: Optional[asyncio.Task] = None
-        self._session: Optional[ClientSession] = None
-        self._inflight: Dict[asyncio.Task, _Request] = {}   # children of the owning task
+        self._task: asyncio.Task | None = None
+        self._session: ClientSession | None = None
+        self._inflight: dict[asyncio.Task, _Request] = {}   # children of the owning task
         self._aux: set = set()          # cancellation notices being sent
         self.slots = asyncio.Semaphore(MAX_INFLIGHT_PER_SERVER)
 
@@ -1537,7 +1537,7 @@ class _Connection:
     def connected(self) -> bool:
         return bool(self.tools) and self.error is None
 
-    async def call(self, tool_name: str, args: Dict[str, Any]):
+    async def call(self, tool_name: str, args: dict[str, Any]):
         """Send one request and wait for its reply. Cancelling the wait (the host's timeout)
         cancels the request: see `_abandon`. A stop of the connection answers ServerStopped."""
         if not self.connected:
@@ -1566,14 +1566,14 @@ class _Connection:
 
 
 class MCPHost:
-    def __init__(self, servers: Dict[str, Dict[str, Any]]):
+    def __init__(self, servers: dict[str, dict[str, Any]]):
         self._servers = servers
-        self._conns: Dict[str, _Connection] = {}
-        self.tools: Dict[str, ToolInfo] = {}
-        self.errors: Dict[str, str] = {}
-        self._fail: Dict[str, int] = {}          # consecutive failures per server (status)
-        self._window: Dict[str, Deque[bool]] = {}  # recent outcomes per server, True = failure
-        self._open_until: Dict[str, float] = {}  # circuit-breaker: server disabled until ts
+        self._conns: dict[str, _Connection] = {}
+        self.tools: dict[str, ToolInfo] = {}
+        self.errors: dict[str, str] = {}
+        self._fail: dict[str, int] = {}          # consecutive failures per server (status)
+        self._window: dict[str, deque[bool]] = {}  # recent outcomes per server, True = failure
+        self._open_until: dict[str, float] = {}  # circuit-breaker: server disabled until ts
 
     def _record(self, server: str, *, failed: bool) -> None:
         """Record one call's outcome for the breaker.
@@ -1603,7 +1603,7 @@ class MCPHost:
         per-call record (CALL_META) is sent to."""
         return bool(bundled_script(self._servers.get(server) or {}))
 
-    def health(self) -> Dict[str, Dict[str, Any]]:
+    def health(self) -> dict[str, dict[str, Any]]:
         """Per-server reliability view for the status endpoint."""
         now = time.monotonic()
         return {name: {"consecutive_failures": self._fail.get(name, 0),
@@ -1613,7 +1613,7 @@ class MCPHost:
                            name, self._servers.get(name) or {})) else {})}
                 for name in self._servers}
 
-    async def connect_all(self, enabled: Optional[set] = None) -> None:
+    async def connect_all(self, enabled: set | None = None) -> None:
         names = [n for n in self._servers if (enabled is None or n in enabled)]
         self._conns = {name: _Connection(name, self._servers[name]) for name in names}
         await asyncio.gather(*(c.start() for c in self._conns.values()), return_exceptions=True)
@@ -1651,12 +1651,12 @@ class MCPHost:
         if conn:
             await conn.stop()
 
-    def server_names(self) -> List[str]:
+    def server_names(self) -> list[str]:
         """Every server of the catalogue, enabled or not, sorted (a single-agent run's
         coverage record, `team.run_server_report`)."""
         return sorted(str(n) for n in self._servers)
 
-    def server_state(self, name: str) -> Tuple[str, str]:
+    def server_state(self, name: str) -> tuple[str, str]:
         """(state, reason) of one server, in ReTrace's words: `connected`, `degraded` (up, but
         a dependency it reported missing, or the plugin behind a Ghidra or x64dbg bridge not
         answering on its loopback port), `offline` (it was started and failed, or stopped),
@@ -1725,7 +1725,7 @@ class MCPHost:
                 return "offline", reason
         return "offline", "failed to start (details in the Servers panel)"
 
-    def server_status(self, configured: Dict[str, Dict[str, Any]], enabled: set) -> List[Dict[str, Any]]:
+    def server_status(self, configured: dict[str, dict[str, Any]], enabled: set) -> list[dict[str, Any]]:
         """Per-server status for the UI: enabled/connected/error + its tools (name+description)."""
         out = []
         for name, spec in configured.items():
@@ -1742,10 +1742,10 @@ class MCPHost:
                         "state": state, "state_reason": reason})
         return out
 
-    def catalog(self) -> List[ToolInfo]:
+    def catalog(self) -> list[ToolInfo]:
         return list(self.tools.values())
 
-    async def call(self, qualified: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    async def call(self, qualified: str, arguments: dict[str, Any]) -> dict[str, Any]:
         info = self.tools.get(qualified)
         if not info:
             return {"is_error": True, "code": "unknown_tool",
@@ -1934,7 +1934,7 @@ class MCPHost:
             out["code"] = "tool_error"
         return out
 
-    def timeout_for(self, qualified: str, decision: Optional[Dict[str, Any]] = None) -> float:
+    def timeout_for(self, qualified: str, decision: dict[str, Any] | None = None) -> float:
         """Seconds the host waits for one call. A tool's manifest `timeout_seconds` is capped by
         the operator's catalogue `timeout` for its server (the lower wins: a manifest cannot lift
         a limit the operator set); without a manifest value the catalogue's applies, else
@@ -1953,7 +1953,7 @@ class MCPHost:
 
     @staticmethod
     def _flatten(result: Any) -> str:
-        parts: List[str] = []
+        parts: list[str] = []
         for block in getattr(result, "content", []) or []:
             if getattr(block, "type", None) == "text":
                 parts.append(block.text)

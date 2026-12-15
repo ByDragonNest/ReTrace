@@ -39,8 +39,8 @@ binary with sinks and no recognised source gets **sink-only** rows: `source` emp
 `source_kind: "unknown"`. They are still where the call sites get located (`xref_enrich`), but
 they never claim an origin for the data, and their confidence pays for the missing source.
 """
-from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, List, Optional
+from dataclasses import asdict, dataclass, field
+from typing import Any
 
 # The typically "dangerous" argument of well-known sinks (used to suggest `argument`).
 _SINK_ARG = {
@@ -86,7 +86,7 @@ _SOURCE_KIND = {
 # "direct": the data can be used as-is. "conversion": physically possible, but something has to
 # parse or reinterpret it first - which is a real step an analyst must find, not an assumption we
 # make for them. Absent: implausible; no chain is emitted.
-_PLAUSIBLE: Dict[str, Dict[str, str]] = {
+_PLAUSIBLE: dict[str, dict[str, str]] = {
     "string": {"exec": "direct", "load": "direct", "file": "direct", "format": "direct",
                "mem_copy": "direct", "unbounded": "direct", "alloc_int": "conversion"},
     "bytes":  {"mem_copy": "direct", "unbounded": "direct", "alloc_int": "direct",
@@ -134,16 +134,16 @@ class Chain:
     confidence: float = 0.0
     notes: str = ""
     confirmed_dynamic: bool = False
-    evidence_refs: List[str] = field(default_factory=list)
+    evidence_refs: list[str] = field(default_factory=list)
     # --- P1-S5: what is actually known, as data rather than as prose ---
     tier: str = TIER_CAPABILITY
     sink_class: str = ""
     source_kind: str = ""
     linkage: str = ""                 # "direct" | "conversion"
     dataflow_traced: bool = False
-    mitigating_symbols: List[str] = field(default_factory=list)
+    mitigating_symbols: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -189,7 +189,7 @@ def linkage(source: str, sink: str) -> str:
     return _PLAUSIBLE.get(kind, {}).get(klass, "")
 
 
-def mitigating_symbols(klass: str, symbols: List[str]) -> List[str]:
+def mitigating_symbols(klass: str, symbols: list[str]) -> list[str]:
     """Bounded counterparts of `klass` present in the same binary."""
     wanted = _MITIGATING.get(klass, set())
     if not wanted:
@@ -245,9 +245,9 @@ def compute_confidence(chain: Chain) -> float:
     return round(max(0.0, min(_TIER_CEILING.get(tier, 0.97), c)), 2)
 
 
-def build_candidate_chains(sources: List[str], sinks: List[str],
+def build_candidate_chains(sources: list[str], sinks: list[str],
                            max_chains: int = 200,
-                           all_symbols: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+                           all_symbols: list[str] | None = None) -> list[dict[str, Any]]:
     """Plausible source→sink candidates. Implausible pairings are not emitted at all.
 
     `all_symbols` is the full import list, used to spot bounded counterparts of each sink class.
@@ -266,11 +266,11 @@ def build_candidate_chains(sources: List[str], sinks: List[str],
     #
     # Symbol-level identity returns as soon as there is a call site, because from then on the rows
     # are about distinct code locations and the distinction is real.
-    groups: Dict[tuple, Dict[str, Any]] = {}
+    groups: dict[tuple, dict[str, Any]] = {}
     dropped_implausible = 0
     # Per class, not per sink: per sink it scanned the whole import list once per sink symbol,
     # 3 s for a crafted table of 4,000 spellings (W2-4 review).
-    by_class: Dict[str, List[str]] = {}
+    by_class: dict[str, list[str]] = {}
     for snk in sinks or []:
         klass = sink_class(snk)
         if klass not in by_class:
@@ -288,7 +288,7 @@ def build_candidate_chains(sources: List[str], sinks: List[str],
             slot["sinks"].add(snk)
             slot["mitigations"].update(mitigations)
 
-    out: List[Chain] = []
+    out: list[Chain] = []
     for (kind, klass, link), slot in groups.items():
         srcs = sorted(slot["sources"])
         snks = sorted(slot["sinks"])
@@ -348,9 +348,9 @@ _CHAIN_FIELDS = ("source", "sink", "function", "callsite", "argument", "validati
                  "sink_class", "source_kind", "linkage", "dataflow_traced", "mitigating_symbols")
 
 
-def _rehydrate(chain: Dict[str, Any]) -> Chain:
+def _rehydrate(chain: dict[str, Any]) -> Chain:
     """Rebuild a Chain from a dict, tolerating one stored before the P1-S5 fields existed."""
-    kwargs: Dict[str, Any] = {k: chain.get(k) for k in _CHAIN_FIELDS if chain.get(k) is not None}
+    kwargs: dict[str, Any] = {k: chain.get(k) for k in _CHAIN_FIELDS if chain.get(k) is not None}
     obj = Chain(**kwargs)
     if not obj.sink_class:
         obj.sink_class = sink_class(obj.sink)
@@ -361,10 +361,10 @@ def _rehydrate(chain: Dict[str, Any]) -> Chain:
     return obj
 
 
-def refine_chain(chain: Dict[str, Any], *, function: str = "", callsite: str = "",
-                 argument: str = "", validation_seen: Optional[bool] = None,
-                 dataflow_traced: Optional[bool] = None,
-                 callsite_reviewed: Optional[bool] = None) -> Dict[str, Any]:
+def refine_chain(chain: dict[str, Any], *, function: str = "", callsite: str = "",
+                 argument: str = "", validation_seen: bool | None = None,
+                 dataflow_traced: bool | None = None,
+                 callsite_reviewed: bool | None = None) -> dict[str, Any]:
     """Enrich a chain with the observed call site / function / argument (static).
 
     `validation_seen` alone is not a review: pass `callsite_reviewed=True` only when the code at
@@ -388,7 +388,7 @@ def refine_chain(chain: Dict[str, Any], *, function: str = "", callsite: str = "
     return ch.to_dict()
 
 
-def confirm_chain(chain: Dict[str, Any], evidence_ref: str = "") -> Dict[str, Any]:
+def confirm_chain(chain: dict[str, Any], evidence_ref: str = "") -> dict[str, Any]:
     """Mark a chain as dynamically confirmed (raises its confidence)."""
     ch = chain.copy()
     ch["confirmed_dynamic"] = True
@@ -400,18 +400,18 @@ def confirm_chain(chain: Dict[str, Any], evidence_ref: str = "") -> Dict[str, An
     return ch
 
 
-def build_sink_only_chains(sinks: List[str],
-                           all_symbols: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+def build_sink_only_chains(sinks: list[str],
+                           all_symbols: list[str] | None = None) -> list[dict[str, Any]]:
     """Rows for a binary that imports sinks but no recognised input source.
 
     One capability row per sink class, `source` empty and `source_kind: "unknown"`: the sinks
     are real (they are imported) and their call sites are worth locating, but nothing says where
     their data comes from, and inventing `recv` or `argv[1]` for them would be a fabricated source.
     """
-    groups: Dict[str, set] = {}
+    groups: dict[str, set] = {}
     for snk in sinks or []:
         groups.setdefault(sink_class(snk) or "unknown", set()).add(snk)
-    out: List[Chain] = []
+    out: list[Chain] = []
     for klass, names in groups.items():
         snks = sorted(names)
         ch = Chain(source="", sink=", ".join(snks),
@@ -438,7 +438,7 @@ def build_sink_only_chains(sinks: List[str],
     return result
 
 
-def candidate_chains(imports: List[Any]) -> List[Dict[str, Any]]:
+def candidate_chains(imports: list[Any]) -> list[dict[str, Any]]:
     """Candidate chains for an import list. The one path `from_session` and the benchmark use.
 
     Sources are only ever the imported ones. With none imported, the rows are sink-only.
@@ -457,7 +457,7 @@ def candidate_chains(imports: List[Any]) -> List[Dict[str, Any]]:
     return build_candidate_chains(source_names, sink_names, all_symbols=names)
 
 
-def from_session(session) -> List[Dict[str, Any]]:
+def from_session(session) -> list[dict[str, Any]]:
     """Build candidate chains from the sinks and sources derived from the session's imports.
 
     No source is ever assumed: a binary that imports none gets sink-only rows, not `recv`.

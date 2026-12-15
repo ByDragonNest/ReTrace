@@ -30,7 +30,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from reforge import agent, artifacts as A, config, llm as llm_mod, policy
+from reforge import agent, config, policy
+from reforge import artifacts as A
+from reforge import llm as llm_mod
 from reforge.llm import AnthropicLLM, LocalLLM, ToolCall, TurnResult
 from reforge.session import Session
 
@@ -1176,7 +1178,8 @@ def test_the_gateway_redacts_every_block_shape():
 
 
 def test_the_ledger_counts_the_redactions_actually_sent(env, monkeypatch):
-    from reforge import model_gateway, redact as R
+    from reforge import model_gateway
+    from reforge import redact as R
 
     monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
     sent = {}

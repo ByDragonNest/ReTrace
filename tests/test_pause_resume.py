@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from reforge import agent, config, dbg_state, intent, llm, team, tool_registry
+from reforge import agent, config, dbg_state, intent, team, tool_registry
 from reforge.llm import ToolCall, TurnResult
 from reforge.mcp_host import ToolInfo
 from reforge.session import Session

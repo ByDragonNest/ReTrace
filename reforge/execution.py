@@ -30,11 +30,12 @@ import re
 import shutil
 import tempfile
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any
 
 log = logging.getLogger("reforge.execution")
 
@@ -60,12 +61,12 @@ def at_least(available: Isolation, required: Isolation) -> bool:
 class Quotas:
     """Ceilings for one job. `None` means unbounded, which is only acceptable in-process."""
 
-    wall_clock_seconds: Optional[int] = 900
-    cpu_seconds: Optional[int] = 600
-    memory_bytes: Optional[int] = 4 * 1024 ** 3
-    disk_bytes: Optional[int] = 8 * 1024 ** 3
+    wall_clock_seconds: int | None = 900
+    cpu_seconds: int | None = 600
+    memory_bytes: int | None = 4 * 1024 ** 3
+    disk_bytes: int | None = 8 * 1024 ** 3
 
-    def describe(self) -> Dict[str, Any]:
+    def describe(self) -> dict[str, Any]:
         return {"wall_clock_seconds": self.wall_clock_seconds, "cpu_seconds": self.cpu_seconds,
                 "memory_bytes": self.memory_bytes, "disk_bytes": self.disk_bytes}
 
@@ -196,7 +197,7 @@ def refused_in_mode(risk_class: str, project_mode: Any) -> bool:
     return normalise_mode(project_mode) == STATIC_MODE and runs_target(risk_class)
 
 
-def static_refusal(risk_class: str, project_mode: Any, tool: Optional[str]) -> str:
+def static_refusal(risk_class: str, project_mode: Any, tool: str | None) -> str:
     """"" when the project's mode allows this call, else the fixed refusal text.
 
     In a static project a tool is refused when its resolved class runs the target, when the
@@ -231,7 +232,7 @@ def unisolated(risk_class: str) -> bool:
     return best_target_for(risk_class) is None
 
 
-def targets() -> List[ExecutionTarget]:
+def targets() -> list[ExecutionTarget]:
     """Execution targets available to this deployment.
 
     Two now: the process itself, and a child process. Neither is a privilege boundary, so
@@ -240,7 +241,7 @@ def targets() -> List[ExecutionTarget]:
     return [IN_PROCESS, SUBPROCESS_TARGET]
 
 
-def best_target_for(risk_class: str) -> Optional[ExecutionTarget]:
+def best_target_for(risk_class: str) -> ExecutionTarget | None:
     """The WEAKEST target that satisfies the requirement, not the strongest available.
 
     Isolation costs something - a subprocess means a spawn per call - and paying it where it buys
@@ -252,8 +253,8 @@ def best_target_for(risk_class: str) -> Optional[ExecutionTarget]:
     return min(candidates, key=lambda t: _STRENGTH[t.isolation]) if candidates else None
 
 
-def check(risk_class: str, cfg, *, project_mode: Optional[str],
-          tool: Optional[str]) -> ExecutionTarget:
+def check(risk_class: str, cfg, *, project_mode: str | None,
+          tool: str | None) -> ExecutionTarget:
     """Where this class of work may run. Raises ExecutionRefused when nowhere will do.
 
     `project_mode` is the project's analysis mode (`session.mode`), read by the caller at the
@@ -307,7 +308,7 @@ class Lease:
 
 
 @contextmanager
-def job_workspace(job_id: str, root: Optional[Path] = None) -> Iterator[Lease]:
+def job_workspace(job_id: str, root: Path | None = None) -> Iterator[Lease]:
     """A per-job directory, removed and the removal checked when the job ends.
 
     Verified because "we call rmtree in a finally" is not the same as "it is gone": a file held
@@ -339,14 +340,14 @@ def job_workspace(job_id: str, root: Optional[Path] = None) -> Iterator[Lease]:
 
 # --------------------------------------------------------------------------- quotas
 @contextmanager
-def enforce_quotas(quotas: Quotas) -> Iterator[Dict[str, Any]]:
+def enforce_quotas(quotas: Quotas) -> Iterator[dict[str, Any]]:
     """Apply CPU and memory ceilings to the current process where the OS allows it.
 
     POSIX only, and honestly partial: `setrlimit` bounds this process, so it bounds a job only
     because a job currently *is* this process. That is the limitation an isolated worker removes,
     and it is why the limits are applied and then restored rather than left in place.
     """
-    applied: Dict[str, Any] = {"cpu_seconds": None, "memory_bytes": None, "supported": False}
+    applied: dict[str, Any] = {"cpu_seconds": None, "memory_bytes": None, "supported": False}
     try:
         import resource
     except ImportError:                       # Windows
@@ -375,7 +376,7 @@ def enforce_quotas(quotas: Quotas) -> Iterator[Dict[str, Any]]:
                 pass
 
 
-def describe(cfg) -> Dict[str, Any]:
+def describe(cfg) -> dict[str, Any]:
     """The execution posture, for the startup banner and /api/status."""
     profile = str(getattr(cfg, "DEPLOYMENT_PROFILE", "workstation"))
     available = max((t.isolation for t in targets()), key=lambda i: _STRENGTH[i],
@@ -474,15 +475,15 @@ _CHILD_ENV_KEEP = frozenset({"REFORGE_STATE_DIR", "REFORGE_PATH", "PATH", "HOME"
                              "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH", "SYSTEMROOT"})
 
 
-def child_environment() -> Dict[str, str]:
+def child_environment() -> dict[str, str]:
     """This process's environment without the credentials in it."""
     return {k: v for k, v in os.environ.items()
             if k.upper() in _CHILD_ENV_KEEP or not _CREDENTIAL_ENV.search(k.upper())}
 
 
-def run_isolated(fn_module: str, fn_name: str, payload: Optional[Dict[str, Any]] = None,
-                 quotas: Optional[Quotas] = None, cwd: Optional[Path] = None,
-                 args: Optional[List[Any]] = None) -> Any:
+def run_isolated(fn_module: str, fn_name: str, payload: dict[str, Any] | None = None,
+                 quotas: Quotas | None = None, cwd: Path | None = None,
+                 args: list[Any] | None = None) -> Any:
     """Run `fn_module.fn_name(*args, **payload)` in a child process under `quotas`.
 
     The function is named rather than passed, so nothing relies on pickling a closure: a target

@@ -16,7 +16,7 @@ import math
 import re
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any
 
 log = logging.getLogger("reforge.llm_cost")
 
@@ -56,7 +56,7 @@ _VERSION_AFTER = re.compile(r"^[-.]?(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?")
 _VERSION_BEFORE = re.compile(r"(?:^|[-.])(\d{1,2})(?:[-.](\d{1,2}))?[-.]?$")
 
 
-def _price_key(model: str) -> Optional[str]:
+def _price_key(model: str) -> str | None:
     """The price-table key for a model id, or None.
 
     Reads the family and its version, whatever the separators: `claude-haiku-4-5`,
@@ -78,13 +78,13 @@ def _price_key(model: str) -> Optional[str]:
     return key if key in _MODEL_PRICES else None
 
 
-def price_for_model(model: str) -> Optional[Dict[str, float]]:
+def price_for_model(model: str) -> dict[str, float] | None:
     """Return the first-party Claude API price row for a model id (`_price_key`), or None."""
     key = _price_key(model)
     return _MODEL_PRICES[key] if key else None
 
 
-def estimate_usd(model: str, usage: Dict[str, Any]) -> Optional[float]:
+def estimate_usd(model: str, usage: dict[str, Any]) -> float | None:
     """Estimate first-party Claude API token cost in USD, or None for unknown models."""
     price = price_for_model(model)
     if not price:
@@ -102,7 +102,7 @@ def estimate_usd(model: str, usage: Dict[str, Any]) -> Optional[float]:
     return round(total, 8)
 
 
-def egress_at_call(provider: str) -> Dict[str, str]:
+def egress_at_call(provider: str) -> dict[str, str]:
     """Where a request to `provider` goes, judged NOW, from the configuration in force when the
     call is made: {"egress": "cloud" | "loopback" | "declared" | "network" | "unknown",
     "endpoint_host", "profile"}. A local provider's endpoint is classified by the gateway's own
@@ -152,9 +152,9 @@ COST_FALLBACK = "fallback_bound"
 _FRAMING_TOKENS = 1024
 
 
-def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | None = None, *,
+def usage_entry(provider: str, model: str, usage: dict[str, Any], step: int | None = None, *,
                 duration_ms: float | None = None, role: str | None = None,
-                phase: str | None = None, own_compute: Optional[bool] = None) -> Dict[str, Any]:
+                phase: str | None = None, own_compute: bool | None = None) -> dict[str, Any]:
     """Build a persistable usage row for the current model call, with where it went
     (`egress_at_call`).
 
@@ -179,7 +179,7 @@ def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | No
         note = COST_LOCAL_COMPUTE
     else:
         note = COST_UNPRICED
-    row: Dict[str, Any] = {
+    row: dict[str, Any] = {
         "ts": time.time(),
         "provider": provider,
         "model": model,
@@ -198,7 +198,7 @@ def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | No
     return row
 
 
-def _openrouter_cost(model: str, usage: Dict[str, Any]) -> tuple:
+def _openrouter_cost(model: str, usage: dict[str, Any]) -> tuple:
     """(cost, note) of an OpenRouter call: what it reported, else its tokens at the model's
     cached prices, else (None, "")."""
     from . import llm_openrouter
@@ -214,7 +214,7 @@ def _openrouter_cost(model: str, usage: Dict[str, Any]) -> tuple:
     return round(total, 8), COST_PROVIDER_PRICES
 
 
-def _cost(value: Any) -> Optional[float]:
+def _cost(value: Any) -> float | None:
     """A recorded cost as a finite, non-negative float, or None (absent, NaN, infinite, negative,
     not a number)."""
     if value is None or isinstance(value, bool):
@@ -226,7 +226,7 @@ def _cost(value: Any) -> Optional[float]:
     return v if math.isfinite(v) and v >= 0 else None
 
 
-def spent_usd(entries: list[Dict[str, Any]]) -> float:
+def spent_usd(entries: list[dict[str, Any]]) -> float:
     """Estimated spend recorded in these usage rows. Local and unpriced rows count as 0; a value
     that is not a finite, non-negative number is skipped (a negative figure must not lower the
     spend). The total can still overflow to infinity, which `check_budget` refuses."""
@@ -252,7 +252,7 @@ def request_bytes(payload: Any) -> int:
 
 
 def projected_call_usd(provider: str, model: str, *, request_bytes: int, max_output_tokens: int,
-                       own_compute: bool = False) -> Optional[float]:
+                       own_compute: bool = False) -> float | None:
     """Upper bound, in USD, on what one model request may cost, judged BEFORE it is sent.
 
     What is guaranteed: for a tokenizer that is byte-level BPE (every token covers at least one
@@ -300,7 +300,7 @@ _COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
              "cache_read_input_tokens")
 
 
-def _usage_is_sane(usage: Dict[str, Any]) -> bool:
+def _usage_is_sane(usage: dict[str, Any]) -> bool:
     """Whether every token counter the provider reported is a finite, non-negative number."""
     for key in _COUNTERS:
         if key not in usage or usage[key] is None:
@@ -339,7 +339,7 @@ def _journal_int(value: Any) -> bool:
             and 0 <= value <= 10 ** 9)
 
 
-def journal_row(raw: Any) -> Optional[Dict[str, Any]]:
+def journal_row(raw: Any) -> dict[str, Any] | None:
     """A usage row from the journal, checked, or None. Fixed keys only; the id, provider, model,
     role, phase and purpose drawn from known shapes or values; the cost through `_cost`; the
     token counters finite and non-negative. Anything else rejects the row."""
@@ -398,7 +398,7 @@ def journal_row(raw: Any) -> Optional[Dict[str, Any]]:
     return row
 
 
-def _billed(record_: Optional[Dict[str, int]]) -> Optional[int]:
+def _billed(record_: dict[str, int] | None) -> int | None:
     from . import model_gateway as _mg
     return _mg.billed_attempts(record_)
 
@@ -420,8 +420,8 @@ class MeteredCall:
     (`Session.journal_usage`), so a crash mid-turn does not lose it."""
 
     def __init__(self, session, *, llm, provider: str, model: str, payload: Any,
-                 step: Optional[int] = None, role: Optional[str] = None,
-                 phase: Optional[str] = None, purpose: Optional[str] = None, cfg=None):
+                 step: int | None = None, role: str | None = None,
+                 phase: str | None = None, purpose: str | None = None, cfg=None):
         self.session = session
         self.llm = llm
         self.provider = provider
@@ -436,12 +436,12 @@ class MeteredCall:
             self.model = sent_model
         self.call_id = uuid.uuid4().hex
         self.own_compute = False
-        self.bound: Optional[float] = 0.0
-        self.row: Optional[Dict[str, Any]] = None
+        self.bound: float | None = 0.0
+        self.row: dict[str, Any] | None = None
         self._opened = False
         self._settled = False
         self._t0 = 0.0
-        self._transport: Optional[Dict[str, int]] = None
+        self._transport: dict[str, int] | None = None
         self._transport_token = None
 
     def _config(self):
@@ -462,7 +462,7 @@ class MeteredCall:
             aside = 0.0
         return _ms(max(0.0, time.perf_counter() - self._t0 - aside) * 1000)
 
-    def _stamp(self, row: Dict[str, Any]) -> Dict[str, Any]:
+    def _stamp(self, row: dict[str, Any]) -> dict[str, Any]:
         row["call_id"] = self.call_id
         if self.role:
             row["role"] = str(self.role)
@@ -472,13 +472,13 @@ class MeteredCall:
             row["purpose"] = self.purpose
         return row
 
-    def _bound_row(self, note: str, *, duration_ms: Optional[int] = None) -> Dict[str, Any]:
+    def _bound_row(self, note: str, *, duration_ms: int | None = None) -> dict[str, Any]:
         """A row priced at the bound, built without anything that can fail."""
         try:
             where = egress_at_call(self.provider)
         except Exception:  # noqa: BLE001
             where = {"egress": "unknown", "endpoint_host": "", "profile": ""}
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "ts": time.time(), "provider": self.provider, "model": self.model,
             "step": self.step, "usage": {},
             "estimated_cost_usd": None if self.own_compute else self.bound,
@@ -506,7 +506,7 @@ class MeteredCall:
         except Exception as exc:  # noqa: BLE001
             log.warning("price lookup failed (%s); the call is unpriced", type(exc).__name__)
 
-    def open(self) -> "MeteredCall":
+    def open(self) -> MeteredCall:
         if self._opened:
             return self
         from . import model_gateway as _mg
@@ -529,7 +529,7 @@ class MeteredCall:
         self._t0 = time.perf_counter()
         return self
 
-    def __enter__(self) -> "MeteredCall":
+    def __enter__(self) -> MeteredCall:
         return self.open()
 
     def _journal(self, op: str) -> None:
@@ -556,7 +556,7 @@ class MeteredCall:
             _mg.end_transport_record(self._transport_token)
             self._transport_token = None
 
-    def settle(self, usage: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    def settle(self, usage: dict[str, Any] | None) -> dict[str, Any]:
         """Record the call's real figure; returns its row (the same dict the provisional row was)."""
         ms = self._elapsed_ms()
         usage = dict(usage or {}) if isinstance(usage, dict) or usage is None else {}
@@ -649,7 +649,7 @@ class MeteredLLM:
         self._model = model
         self._purpose = purpose
         self._cfg = cfg
-        self.last_row: Optional[Dict[str, Any]] = None
+        self.last_row: dict[str, Any] | None = None
 
     def _meter(self, payload: Any) -> MeteredCall:
         return MeteredCall(self._session, llm=self._llm, provider=self._provider,
@@ -664,7 +664,7 @@ class MeteredLLM:
             self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
         return text
 
-    async def complete_json(self, system: str, extra_user: str) -> Dict[str, Any]:
+    async def complete_json(self, system: str, extra_user: str) -> dict[str, Any]:
         meter = self._meter([system, extra_user])
         await meter.prepare()
         with meter:
@@ -676,7 +676,7 @@ class MeteredLLM:
         return getattr(self._llm, name)
 
 
-def totals(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
+def totals(entries: list[dict[str, Any]]) -> dict[str, Any]:
     """Token, cost and time totals over usage rows.
 
     `estimated_cost_usd` is None when no row carries a price. `local_calls` ran on local compute
@@ -734,14 +734,14 @@ def totals(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _grouped(entries: list[Dict[str, Any]], label) -> Dict[str, Dict[str, Any]]:
-    groups: Dict[str, list] = {}
+def _grouped(entries: list[dict[str, Any]], label) -> dict[str, dict[str, Any]]:
+    groups: dict[str, list] = {}
     for e in entries:
         groups.setdefault(label(e), []).append(e)
     return {name: totals(rows) for name, rows in groups.items()}
 
 
-def summarize(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
+def summarize(entries: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate usage rows: the totals (`totals`), then the same totals by who made the call
     (`by_role`: a team role, `lead`, `single`, or the row's `purpose` for a call made outside the
     agent loop) and by workflow phase key (`by_phase`)."""

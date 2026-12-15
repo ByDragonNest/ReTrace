@@ -53,8 +53,8 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFESTS = ROOT / "reforge" / "manifests"
@@ -162,7 +162,7 @@ def _whole_server(rule: str, servers: set) -> bool:
 
 
 def merge(current: dict, generated: dict,
-          owned: Optional[Dict[str, Iterable[str]]] = None) -> Tuple[dict, Dict[str, List[str]]]:
+          owned: dict[str, Iterable[str]] | None = None) -> tuple[dict, dict[str, list[str]]]:
     """Put `generated` into a settings dict. Returns (settings, {"allow": [...], "ask": [...]} that
     this merge added).
 
@@ -191,7 +191,7 @@ def merge(current: dict, generated: dict,
               f"these servers or tools ({', '.join(sorted({r.split('__')[1] for r in retired}))}); "
               f"an old copy must not run unattended", file=sys.stderr)
     deny = set(perms.get("deny", []))
-    added: Dict[str, List[str]] = {"allow": [], "ask": []}
+    added: dict[str, list[str]] = {"allow": [], "ask": []}
 
     ask = list(user["ask"])
     for rule in generated["permissions"]["ask"]:
@@ -216,7 +216,7 @@ def sidecar(settings: Path) -> Path:
     return settings.with_name(settings.name + ".retrace-rules.json")
 
 
-def read_sidecar(side: Path) -> Dict[str, List[str]]:
+def read_sidecar(side: Path) -> dict[str, list[str]]:
     """Owned rules from the sidecar; {} when there is none. Raises SidecarError when malformed."""
     if not side.is_file():
         return {}
@@ -231,7 +231,7 @@ def read_sidecar(side: Path) -> Dict[str, List[str]]:
     return rules
 
 
-def _write_sidecar(side: Path, mode: str, rules: Dict[str, List[str]]) -> None:
+def _write_sidecar(side: Path, mode: str, rules: dict[str, list[str]]) -> None:
     side.write_text(json.dumps({"generated_by": "scripts/claude_permissions.py", "mode": mode,
                                 "rules": rules}, indent=2) + "\n", encoding="utf-8")
 

@@ -25,7 +25,7 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from .tool_registry import BOILERPLATE_WORDS, WRITE_QUERY, WRITE_REQUEST
 
@@ -75,7 +75,7 @@ def _static_project(session) -> bool:
     return execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE
 
 
-def _parse(path: Path) -> Optional[Dict[str, Any]]:
+def _parse(path: Path) -> dict[str, Any] | None:
     try:
         import yaml
         text = path.read_text(encoding="utf-8")
@@ -128,7 +128,7 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
 _MAX_STEPS_DEFAULT = 25
 
 
-def role_step_limit(role: Dict[str, Any], ctx: Dict[str, Any]) -> int:
+def role_step_limit(role: dict[str, Any], ctx: dict[str, Any]) -> int:
     """The step limit a role runs under; 0 is no limit.
 
     `team_role_max_steps`, when set, is every role's limit (0: none). Unset, the role's own
@@ -149,7 +149,7 @@ def role_step_limit(role: Dict[str, Any], ctx: Dict[str, Any]) -> int:
     return min(own, lead) if lead > 0 else own
 
 
-def _str_list(meta: Dict[str, Any], key: str, role: str) -> List[str]:
+def _str_list(meta: dict[str, Any], key: str, role: str) -> list[str]:
     """A front-matter list of names. Anything but a list or tuple is logged and taken as empty."""
     value = meta.get(key)
     if value is None:
@@ -160,7 +160,7 @@ def _str_list(meta: Dict[str, Any], key: str, role: str) -> List[str]:
     return [str(v) for v in value]
 
 
-def _max_steps(meta: Dict[str, Any], role: str) -> int:
+def _max_steps(meta: dict[str, Any], role: str) -> int:
     value = meta.get("max_steps")
     if value is None:
         return _MAX_STEPS_DEFAULT
@@ -182,9 +182,9 @@ ARTIFACT_SCOPES = ("all", "routed", "none")
 ARTIFACT_SCOPE_DEFAULT = "routed"
 
 
-def load_roles() -> Dict[str, Dict[str, Any]]:
+def load_roles() -> dict[str, dict[str, Any]]:
     """Built-in roles, overridden by same-named roles in the state directory."""
-    roles: Dict[str, Dict[str, Any]] = {}
+    roles: dict[str, dict[str, Any]] = {}
     dirs = [_BUILTIN_DIR]
     try:
         from . import config
@@ -201,7 +201,7 @@ def load_roles() -> Dict[str, Dict[str, Any]]:
     return roles
 
 
-def effective_mode(session, requested: Optional[str] = None) -> str:
+def effective_mode(session, requested: str | None = None) -> str:
     from . import config
     for value in (requested, getattr(session, "agent_mode", None), getattr(config, "AGENT_MODE", "single")):
         if value in ("single", "team"):
@@ -215,7 +215,7 @@ STATIC_DELEGATE_NOTE = (" This project is in static mode: the target is never ru
                         "only read state and propose runtime checks.")
 
 
-def delegate_spec(roles: Dict[str, Dict[str, Any]], session=None) -> Dict[str, Any]:
+def delegate_spec(roles: dict[str, dict[str, Any]], session=None) -> dict[str, Any]:
     listing = "; ".join(f"{n}: {r['description']}" for n, r in sorted(roles.items()))
     static = session is not None and _static_project(session)
     return {
@@ -250,7 +250,7 @@ def project_status(session) -> str:
     summaries are model-written after reading the target."""
     from . import agent
 
-    lines: List[str] = []
+    lines: list[str] = []
     prof = getattr(session, "target_profile", None) or {}
     if prof:
         lines.append(f"Target: {prof.get('file') or session.target_path} "
@@ -323,15 +323,15 @@ def lead_system_prompt(base: str) -> str:
             "the findings and what was not covered.")
 
 
-def role_system_prompt(role: Dict[str, Any], base: str) -> str:
+def role_system_prompt(role: dict[str, Any], base: str) -> str:
     return (base + "\n\n## Your role: " + role["name"] + "\n" + role["prompt"]
             + "\n\nYou were given ONE task by the lead. Do it with your tools, record findings with "
               "add_finding, then finish with a short result: what you did, what you found "
               "(titles, status, evidence ids), what remains open, and what the next step should be.")
 
 
-async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
-                   resume: bool = False, call_id: Optional[str] = None) -> str:
+async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
+                   resume: bool = False, call_id: str | None = None) -> str:
     """Run one role with a fresh (or resumed) history and only its servers' tools. `call_id`:
     the lead's `delegate` tool call this run answers, kept on its events and its report so the
     transcript pairs the two exactly (W3-8)."""
@@ -405,7 +405,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # matches the most recent (the first server's best match last), as in agent.run_turn.
     pins = agent.resolve_mode_tools(registry, role.get("mode", "static"), session=session,
                                     allowed=allowed)
-    brief: List[str] = brief_tools(registry, task, role, allowed, session=session)
+    brief: list[str] = brief_tools(registry, task, role, allowed, session=session)
     if resume:
         # The operator acted: the debuggee may have been relaunched or have exited, and the state
         # tool is the role's first read (W2-12). What the role loaded before the pause does not
@@ -505,7 +505,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
                                        session=session)
 
 
-def _has_brief(thread: List[Dict[str, Any]]) -> bool:
+def _has_brief(thread: list[dict[str, Any]]) -> bool:
     """The thread opens with what ReTrace knows of its task: the brief of the delegation it
     started with, the task restored from a report, or the note that it was lost (so a thread
     resumed again does not stack a second copy)."""
@@ -546,7 +546,7 @@ def _paused_task(session, role_name: str):
 PAUSE_RECALL_CHARS = 600
 
 
-def _pause_recall(thread: List[Dict[str, Any]], session, role_name: str) -> str:
+def _pause_recall(thread: list[dict[str, Any]], session, role_name: str) -> str:
     """What the role asked the operator and planned to do next, from its last wait_for_reload
     call, restated at the top of the resume message: a small model reads its next step there
     instead of hunting for it in a tool call many messages up. The role wrote it after reading
@@ -582,7 +582,7 @@ THREAD_MAX_MESSAGES = 240
 THREAD_MAX_CHARS = 400_000
 
 
-def thread_to_save(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def thread_to_save(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The conversation a paused role is resumed from (W2-8).
 
     It used to be the last 60 messages; a role paused after about 30 steps lost the lead's brief
@@ -610,7 +610,7 @@ def thread_to_save(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return llm_context.paired(kept)[0]
 
 
-def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> Dict[str, Any]:
+def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> dict[str, Any]:
     """What one delegation cost: model calls (`steps`), tokens, estimated cost, model and tool
     time, and the role's wall time (`duration_ms`); `budget_stopped` when the spend ceiling ended
     it. Read from the usage rows the role's loop wrote (`agent._loop`)."""
@@ -626,14 +626,14 @@ def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> Dict
             "budget_stopped": getattr(session, "_budget_refusal", None) is not None}
 
 
-def _last_text(messages: List[Dict[str, Any]]) -> str:
+def _last_text(messages: list[dict[str, Any]]) -> str:
     for m in reversed(messages):
         if m.get("role") == "assistant" and m.get("text"):
             return str(m["text"])
     return ""
 
 
-def _runs_blind(role: Dict[str, Any], servers: List[Dict[str, Any]]) -> bool:
+def _runs_blind(role: dict[str, Any], servers: list[dict[str, Any]]) -> bool:
     """A role names servers, none of them is connected and ready, and it has nothing else to
     work with: no artifact it may read and no role meta tool that does real work (the
     validator's findings_review reads the recorded findings). A role that names no servers is
@@ -649,7 +649,7 @@ def _runs_blind(role: Dict[str, Any], servers: List[Dict[str, Any]]) -> bool:
     return not reads_artifacts(role)
 
 
-def server_report(ctx: Dict[str, Any], role: Dict[str, Any]) -> List[Dict[str, Any]]:
+def server_report(ctx: dict[str, Any], role: dict[str, Any]) -> list[dict[str, Any]]:
     """Per server the role names: {server, state, tools, reason} (W2-10).
 
     `state` is connected / degraded / offline / disabled / not_configured, from the host when
@@ -683,13 +683,13 @@ def server_report(ctx: Dict[str, Any], role: Dict[str, Any]) -> List[Dict[str, A
     return rows
 
 
-def run_server_report(ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
+def run_server_report(ctx: dict[str, Any]) -> list[dict[str, Any]]:
     """`server_report` over every server a single-agent run could use: the host's catalogue
     (`MCPHost.server_names`), else the servers the registry holds tools of. Recorded at the
     start of each single-agent turn (`Session.note_agent_run`), so the report can say which
     tools it did not have."""
     host, registry = ctx.get("host"), ctx.get("registry")
-    names: List[str] = []
+    names: list[str] = []
     lister = getattr(host, "server_names", None)
     if callable(lister):
         try:
@@ -705,7 +705,7 @@ def run_server_report(ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
     return server_report(ctx, {"servers": names})
 
 
-def format_server_report(rows: List[Dict[str, Any]]) -> str:
+def format_server_report(rows: list[dict[str, Any]]) -> str:
     """`ghidra connected (30 tools), reach offline (its script is missing)`. A connected
     server with a reason (an x64dbg plugin on another machine, whose readiness nobody checked)
     shows both: `x64dbg connected (25 tools; the x64dbg plugin is on another machine, ...)`."""
@@ -753,7 +753,7 @@ def brief_query(task: str) -> str:
     whole brief used to be the query, so its every word was a match: "while a long name field
     is sent" preloaded ghidra's `rename_function` for the dynamic role."""
     from .tool_registry import _FUNCTION_WORDS
-    terms: List[str] = []
+    terms: list[str] = []
     for word in _BRIEF_WORD.findall(str(task or "")[:BRIEF_SCAN_CHARS]):
         w = word.lower()
         if w in _FUNCTION_WORDS or w in _BRIEF_BOILERPLATE or w in terms:
@@ -768,7 +768,7 @@ def brief_query(task: str) -> str:
 _CONNECTIVES = frozenset({"by", "at", "to", "from", "of", "in", "on", "for", "and"})
 
 
-def written_objects(segments: List[str]) -> List[str]:
+def written_objects(segments: list[str]) -> list[str]:
     """The segments of a write tool's name that name what it writes, not the writing.
 
     A name with an edit verb (`tool_registry.WRITE_QUERY`: set, write, delete, rename, comment,
@@ -792,7 +792,7 @@ def written_objects(segments: List[str]) -> List[str]:
     return list(segments[-1:])
 
 
-def _brief_keeps(registry, q: str, terms: List[str], writes: bool) -> bool:
+def _brief_keeps(registry, q: str, terms: list[str], writes: bool) -> bool:
     """A brief match the preload keeps. A write_or_patch tool (the class the gateway enforces,
     `ToolRegistry.risk_class`) only when the brief asks for writing (`_BRIEF_ASKS_WRITE`) or one
     of the query's words names what the tool writes (`written_objects`, through
@@ -815,7 +815,7 @@ def _brief_keeps(registry, q: str, terms: List[str], writes: bool) -> bool:
     return registry.names_tool(q, words, segments=written_objects(registry.name_parts(q)))
 
 
-def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=None) -> List[str]:
+def brief_tools(registry, task: str, role: dict[str, Any], allowed, *, session=None) -> list[str]:
     """Per server of the role, in the role's order, its best BRIEF_TOOLS_PER_SERVER matches of
     `brief_query(task)` of at least BRIEF_MIN_SCORE inside `allowed`, write tools as
     `_brief_keeps` says."""
@@ -824,7 +824,7 @@ def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=N
         return []
     terms = query.split()
     writes = bool(_BRIEF_ASKS_WRITE.search(str(task or "")))
-    out: List[str] = []
+    out: list[str] = []
     for server in role.get("servers") or []:
         try:
             hits = registry.search(query, BRIEF_TOOLS_PER_SERVER + 4, server=server,
@@ -836,7 +836,7 @@ def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=N
     return out
 
 
-def _allowed_tools(registry, role: Dict[str, Any]) -> set:
+def _allowed_tools(registry, role: dict[str, Any]) -> set:
     servers = set(role.get("servers") or [])
     out = set()
     for q in getattr(registry, "all_qualified", lambda: [])():
@@ -853,7 +853,7 @@ def _artifact_servers() -> set:
         return set()
 
 
-def reads_artifacts(role: Optional[Dict[str, Any]]) -> bool:
+def reads_artifacts(role: dict[str, Any] | None) -> bool:
     """Whether a role could read any artifact at all (so read_artifact is worth offering)."""
     if not role:
         return True
@@ -865,7 +865,7 @@ def reads_artifacts(role: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
-def artifact_allowed(session, rec: Dict[str, Any]) -> str:
+def artifact_allowed(session, rec: dict[str, Any]) -> str:
     """"" when the active role may read this artifact, else why not. No role: always allowed."""
     role = getattr(session, "active_role", None)
     if not role:
@@ -881,7 +881,7 @@ def artifact_allowed(session, rec: Dict[str, Any]) -> str:
             "result what you need from it; the lead can delegate it to the artifacts role.")
 
 
-def evidence_allowed(session, rec: Dict[str, Any]) -> str:
+def evidence_allowed(session, rec: dict[str, Any]) -> str:
     """"" when the active role may read this evidence record again (agent.read_evidence), else
     why not. Evidence is the memory roles share: a role reads what another role's tools produced
     (the validator checks a dynamic finding's runtime record). The exception is output of an
