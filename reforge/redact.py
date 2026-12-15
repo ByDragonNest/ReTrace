@@ -611,6 +611,86 @@ _MIN_VALUE = 4
 #: masked) is no value.
 _ESCAPED_BREAKS = re.compile(r"(?:\\[rnt])+")
 
+#: A value that is a literal, not a credential (`{"token": null}`, `"auth": false`): never masked.
+_LITERAL_VALUE = re.compile(r"(?i)(?:null|none|nil|true|false)\Z")
+#: Keys whose word also names an everyday thing (a Frida session, an auth step, a PIN prompt, a
+#: signature, a pass over the code): behind them a sentence is prose, not a credential. Not
+#: `password`, `passphrase` or `secret`: a passphrase is words (`correct horse battery staple`).
+_PROSE_KEY = re.compile(r"(?i)(?:session(?:[_.\-]?(?:id|key|token))?|sessid|auth|token|pin|sig|"
+                        r"(?<![A-Za-z0-9])pass|(?-i:(?<=[a-z0-9])Pass))\Z")
+#: Function words: a sentence holds several, a passphrase or a token does not.
+_FUNCTION_WORDS = frozenset(
+    "a an the to of in on at by for from with without because is are was were be been not no "
+    "it its this that and or but as into than then when while there".split())
+#: A first word of a sentence that is plainly a word, not a secret (`failed`, `Please`).
+_PLAIN_WORD = re.compile(r"[A-Za-z][a-z]*[.,:;!?]?\Z")
+#: A word inside such a sentence that still looks generated: 16 characters or more with a digit
+#: and a letter, or 12 or more with a digit, an upper- and a lower-case letter. An address
+#: (`0x00401234`), a PID or a word is none.
+_GENERATED_WORD = re.compile(r"(?=\S*?\d)(?:(?=\S*?[A-Za-z])\S{16,}|(?=\S*?[A-Z])(?=\S*?[a-z])\S{12,})\Z")
+#: A word of such a sentence; a mask (an earlier pass's, or an earlier rule's) is one word.
+_WORD_SPAN = re.compile(r"(?P<mask>" + _MASK_TOKEN + r")|\S+")
+
+
+def _prose_spans(key: str, value: str) -> list[tuple[int, int]] | None:
+    """For a value behind a `_PROSE_KEY` key that reads as a sentence (more than four words, or
+    longer than 64 characters with spaces, and two function words or more): the spans of it that
+    are still credentials, to mask one by one; an empty list when there are none. Such a span is
+    the first word when it is no plain word (`PIN: 4711 was rejected by the device`), and any word
+    that looks generated (`session: the 5f2b9c0e7a1d4c3b8e6f session expired because …`). None
+    when the value is no sentence, or the key is not such a key: the value is masked whole, as
+    before."""
+    if not _PROSE_KEY.search(key.strip("\\\"'` \t")):
+        return None
+    tokens = list(_WORD_SPAN.finditer(value))
+    if any(t.group("mask") and not _MASK_END.match(value, t.end()) for t in tokens):
+        return None                                  # a mask glued to more text: masked whole
+    words = [t.group() for t in tokens if not t.group("mask")]
+    if len(tokens) < 2 or not (len(tokens) > 4 or len(value) > 64):
+        return None
+    if len({w.strip(".,;:!?()").lower() for w in words} & _FUNCTION_WORDS) < 2:
+        return None
+    spans = []
+    for i, w in enumerate(tokens):
+        if w.group("mask"):
+            continue                                 # kept as it is: idempotent
+        ws, we = w.span()
+        while we > ws and value[we - 1] in ".,;:!?)":
+            we -= 1                                  # the sentence's punctuation stays
+        word = value[ws:we]
+        if (i == 0 and len(word) >= _MIN_VALUE and not _PLAIN_WORD.match(word)) \
+                or _GENERATED_WORD.match(word):
+            spans.append((ws, we))
+    return spans
+
+
+def _mask_spans(orig: str, vs: int, ve: int, spans: list[tuple[int, int]], ctx: _Ctx) -> str:
+    """`orig[vs:ve]` with each of `spans` (relative to `vs`) masked."""
+    out, last = [], vs
+    for a, b in spans:
+        out += [orig[last:vs + a], ctx.mask(orig[vs + a:vs + b])]
+        last = vs + b
+    out.append(orig[last:ve])
+    return "".join(out)
+
+
+def _closers(norm: str, key_start: int, value: str) -> int:
+    """How many closing braces or brackets end `value` that close an opener on the key's line
+    before the key (`{"token": abc}`, `[{"pin": 1234}]`): JSON or a dict's syntax, not the value.
+    A closer with no opener before it stays (`password=Ab1}`)."""
+    if not value.endswith(("}", "]")):
+        return 0                                     # cheap: most values end in neither
+    ls = norm.rfind("\n", max(0, key_start - 4096), key_start) + 1
+    head = norm[max(ls, key_start - 4096):key_start]
+    opens = {"}": head.count("{") - head.count("}"), "]": head.count("[") - head.count("]")}
+    n = 0
+    for ch in reversed(value):
+        if opens.get(ch, 0) <= 0:
+            break
+        opens[ch] -= 1
+        n += 1
+    return n
+
 # Code behind a credential key, anywhere: decompiler names, constants, Win32 API names,
 # printf conversions, template placeholders, a cast, a member access through `->`.
 _CODE_ANY = re.compile(r"""(?x)(?:
@@ -887,18 +967,33 @@ def _kv_repl(m: re.Match, orig: str, ctx: _Ctx):
                 return inner
         value = orig[vs:ve]
         if (_already_masked(value) or _PLACEHOLDER.match(norm[vs:ve])
-                or _FORMAT_ONLY.match(norm, vs, ve)):
+                or _FORMAT_ONLY.match(norm, vs, ve) or _LITERAL_VALUE.match(value)):
             return None
+        prose = _prose_spans(m.group("key"), norm[vs:ve])
+        if prose == []:
+            return None                              # a sentence: `"session": "failed to …"`
+        if prose:
+            return (key + sep_o + orig[m.start("cp"):m.end("q")]
+                    + _mask_spans(orig, vs, ve, prose, ctx) + orig[m.start("qe"):m.end("qe")])
         return (key + sep_o + orig[m.start("cp"):m.end("q")] + ctx.mask(value)
                 + orig[m.start("qe"):m.end("qe")])
     vs, ve = m.span("v")
     ve = _value_end(orig, vs, ve, ctx)
+    # `{"token": null}`: the brace closes the object, it is not the value's.
+    ve -= _closers(norm, m.start("key"), norm[vs:ve])
+    if _LITERAL_VALUE.match(norm[vs:ve]):
+        return None
     inner = _inner_kv(m, orig, ctx, key + sep_o, vs)
     if inner is not None:
         return inner
     value = orig[vs:ve]
     if len(value) < _MIN_VALUE or _already_masked(value) or _ESCAPED_BREAKS.fullmatch(value):
         return None
+    prose = _prose_spans(m.group("key"), norm[vs:ve])
+    if prose == []:
+        return None                                  # a sentence: `Frida session: failed to …`
+    if prose:
+        return key + sep_o + _mask_spans(orig, vs, ve, prose, ctx) + orig[ve:m.end()]
     # `PWD=/home/user` is the shell's working directory, not an ODBC password.
     if key.lower() in ("pwd", "oldpwd") and value.startswith(("/", "~")):
         return None
@@ -1106,8 +1201,18 @@ _MATERIAL = re.compile(
     r"[\"']?(?:[ \t]*(?::=|=>|[:=])[ \t]*|[ \t]+)[\"']?(?:0x)?"
     + _NOT_A_MASK +
     r"(?P<v>[0-9A-Fa-f]{32,}|[A-Za-z0-9+/]{32,}={0,2})(?![A-Za-z0-9+/=])")
-_MAT_STRONG = ("key", "secret", "token", "salt", "hmac", "sign", "validation", "decryption",
-               "machine", "oauth", "auth", "passw", "pwd", "credential")
+#: A label word that names key material (batch 21: whole words, no longer substrings, which
+#: read `signature`, `authority` or `keyboard` as "sign", "auth" or "key" and masked a function's
+#: signature bytes). A word ending in a credential noun, glued or not (`key`, `apikey`,
+#: `awssecretaccesskey`, `githubtoken`, `hmacsecret`, `keyblob`), or one of the words that name
+#: key material only as a whole word (`signing`, `validation`, `machine`, `auth`, `jwtsign`).
+_MAT_TAIL = r"(?:data|blob|material|bytes|value|val|b64|hex|base64|str|buf|buffer|\d+)?"
+_MAT_STRONG = re.compile(
+    r"(?:[a-z0-9]*?(?:key|keys|secrets?|tokens?|salt|hmac|passw(?:or)?d?|pwd|credentials?|"
+    r"passphrase)|(?:jwt|hmac|oauth|api|key)?(?:sign|signing|validation|decryption|machine|oauth|"
+    r"auth))" + _MAT_TAIL + r"\Z")
+#: Words that end in "key" and name no key material (`subkey` and `hkey` are in `_MAT_EXCLUDE`).
+_MAT_NOT_KEY = re.compile(r"(?:mon|don|tur|hot|hoc|joc|whis)keys?\Z")
 _MAT_EXACT = re.compile(r"(?:aes|des|3des|tdes|iv|rc4)\d*\Z")
 _MAT_EXCLUDE = ("hash", "digest", "checksum", "fingerprint", "thumbprint", "cache", "registry",
                 "public", "pubkey", "clsid", "guid", "uuid", "subkey", "hkey")
@@ -1136,8 +1241,15 @@ def _sub_material(m: re.Match, orig: str, ctx: _Ctx) -> str | None:
         return _sub_values(m, orig, ctx)             # `NTHash:` is a credential, not a digest
     if any(_MAT_EXCLUDE_EXACT.match(w) or any(x in w for x in _MAT_EXCLUDE) for w in words):
         return None
-    own = _words(m.group("label")) + _words(" ".join(before.split()[-1:]))
-    if not any(_MAT_EXACT.match(w) or any(s in w for s in _MAT_STRONG) for w in own):
+    label = _words(m.group("label"))
+    if "subkey" in "".join(label):
+        return None                                  # `lpSubKey`: a registry path, split by case
+    # Behind a separator the word before the label counts (`AES key: …`); behind a space alone
+    # only the label does: in `signing key at /Users/…` the label is `at`.
+    spaced = not any(c in ":=" for c in norm[m.end("label"):m.start("v")])
+    own = label if spaced else label + _words(" ".join(before.split()[-1:]))
+    if not any(_MAT_EXACT.match(w) or (_MAT_STRONG.match(w) and not _MAT_NOT_KEY.match(w))
+               for w in own):
         return None
     return _sub_values(m, orig, ctx)
 
