@@ -1,17 +1,17 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "eac472e",
+  "commit": "103f66d",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
-   "dynamic_analysis": "f8b3defd7aa2",
-   "local_auto": "4d5ef47afe51",
-   "local_dynamic": "ce3272d2eb55",
-   "local_static": "918c51c68433",
+   "dynamic_analysis": "cb58024e59f7",
+   "local_auto": "cf035cd63744",
+   "local_dynamic": "e74b3d34f3eb",
+   "local_static": "7e2ebd30c332",
    "local_system": "82d6a76a6de5",
-   "local_tools": "47d47f3d742b",
-   "reforge_system": "7eedbcacb240",
+   "local_tools": "08cd9af74aee",
+   "reforge_system": "5daa8b2c5e11",
    "static_analysis": "98fc42509b63"
   },
   "provider": "anthropic",
@@ -36,7 +36,7 @@
     "context": "single",
     "history": "294b9bf766a65703",
     "messages": 2,
-    "system": "da9cd151f428ee22",
+    "system": "2127aa9e9c278b5f",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -84,7 +84,7 @@
     "context": "single",
     "history": "c8c539a3e0d95ea4",
     "messages": 4,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -134,7 +134,7 @@
     "context": "single",
     "history": "6eeec1b32582452b",
     "messages": 6,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -185,7 +185,7 @@
     "context": "single",
     "history": "3f9ffe059d13485b",
     "messages": 8,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -236,7 +236,7 @@
     "context": "single",
     "history": "cd5e2789c150ffa5",
     "messages": 10,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -280,14 +280,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0002
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "single",
     "history": "09c465857e290497",
     "messages": 12,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -338,7 +338,7 @@
     "context": "single",
     "history": "e0e00fddafb3f621",
     "messages": 14,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -382,14 +382,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0003
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "single",
     "history": "a3eed4e336c6f2bf",
     "messages": 16,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -441,14 +441,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0002
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "single",
-    "history": "2b3fd094164a1906",
+    "history": "88cbd54e9f5e7897",
     "messages": 18,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -500,14 +500,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0003
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "single",
-    "history": "3e6b8ca37a296ec5",
+    "history": "c32e381767095559",
     "messages": 20,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -543,14 +543,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0002
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "single",
-    "history": "9a573e994581b847",
+    "history": "522294ab63b6ab97",
     "messages": 22,
-    "system": "42fc426a85548099",
+    "system": "afd7dd97c3e14154",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -586,7 +586,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0002
+   "wall_s": 0.0001
   }
  ]
 }
