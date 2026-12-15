@@ -560,6 +560,67 @@ def resolve_class(name: Any) -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------- checklists missed
+#: The shape a requested checklist key must have to be recorded as missing: what `_norm` leaves
+#: of a class name, at most MISS_KEY_WORDS words of at most MISS_WORD_CHARS characters each. A
+#: request of any other shape (a sentence, a quoted string, anything long enough to carry what
+#: the target holds) is only counted (`malformed`), never stored.
+MISS_KEY = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+){0,5}")
+MISS_KEY_CHARS = 48
+MISS_WORD_CHARS = 20
+#: Distinct keys kept per project; asks for a key beyond them are counted (`dropped`).
+MISSES_MAX = 50
+#: Ceiling of each counter, so a stored project cannot carry an absurd number.
+MISS_COUNT_MAX = 1_000_000
+
+
+def miss_key(asked: Any) -> str | None:
+    """The checklist key a model asked for, as it is recorded when no checklist matches it, or
+    None when the request does not have a key's shape (`MISS_KEY`)."""
+    key = _norm(asked)
+    if (not key or len(key) > MISS_KEY_CHARS or not MISS_KEY.fullmatch(key)
+            or any(len(w) > MISS_WORD_CHARS for w in key.split("_"))):
+        return None
+    return key
+
+
+def load_misses(raw: Any) -> dict[str, Any]:
+    """The project's record of checklists the model asked for and ReTrace does not have:
+    {"keys": {key: times asked}, "malformed": n, "dropped": n}. A stored record is not trusted:
+    keys of another shape are left out, counts are bounded integers, at most MISSES_MAX keys."""
+    raw = raw if isinstance(raw, dict) else {}
+
+    def count(v: Any) -> int:
+        return (min(int(v), MISS_COUNT_MAX)
+                if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0)
+
+    keys: dict[str, int] = {}
+    stored = raw.get("keys") if isinstance(raw.get("keys"), dict) else {}
+    for k, v in stored.items():
+        if len(keys) >= MISSES_MAX:
+            break
+        if isinstance(k, str) and miss_key(k) == k and count(v):
+            keys[k] = count(v)
+    return {"keys": keys, "malformed": count(raw.get("malformed")),
+            "dropped": count(raw.get("dropped"))}
+
+
+def note_miss(record: Any, asked: Any) -> dict[str, Any]:
+    """`record` (as `load_misses` reads it) with one more request for a checklist that does not
+    exist: its key counted, or the request counted as `malformed` or `dropped`."""
+    out = load_misses(record)
+    key = miss_key(asked)
+    if key is None:
+        out["malformed"] = min(out["malformed"] + 1, MISS_COUNT_MAX)
+    elif key in out["keys"]:
+        out["keys"][key] = min(out["keys"][key] + 1, MISS_COUNT_MAX)
+    elif len(out["keys"]) < MISSES_MAX:
+        out["keys"][key] = 1
+    else:
+        out["dropped"] = min(out["dropped"] + 1, MISS_COUNT_MAX)
+    return out
+
+
 # --------------------------------------------------------------------------- CVSS guidance guard
 #: The eight CVSS 3.1 base metrics a rationale must cover for a guidance vector to be scored.
 _BASE_METRICS = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")

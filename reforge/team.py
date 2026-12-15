@@ -21,6 +21,7 @@ Role definitions are Markdown files with YAML front matter in `reforge/roles/` (
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -122,6 +123,10 @@ def _parse(path: Path) -> dict[str, Any] | None:
         "max_steps": _max_steps(meta, name),
         "prompt": body.strip(),
         "source": str(path),
+        # The role as it runs: the whole file, front matter (servers, tools, limits) and text.
+        # Recorded in each delegation's report, so the reproducibility section names the exact
+        # role text a run used (`role_identity`).
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
 
 
@@ -182,8 +187,17 @@ ARTIFACT_SCOPES = ("all", "routed", "none")
 ARTIFACT_SCOPE_DEFAULT = "routed"
 
 
+#: Where a role's text came from (`origin` on a loaded role and on its delegation reports).
+ORIGIN_BUILTIN = "built-in"
+#: An analyst's file in `$REFORGE_STATE_DIR/roles/` that replaces the built-in role of its name.
+ORIGIN_OVERRIDE = "analyst override"
+#: An analyst's file there for a role ReTrace does not ship.
+ORIGIN_ANALYST = "analyst-defined"
+
+
 def load_roles() -> dict[str, dict[str, Any]]:
-    """Built-in roles, overridden by same-named roles in the state directory."""
+    """Built-in roles, overridden by same-named roles in the state directory. Each carries its
+    `origin` (ORIGIN_*) and the SHA-256 of its file (`sha256`)."""
     roles: dict[str, dict[str, Any]] = {}
     dirs = [_BUILTIN_DIR]
     try:
@@ -194,11 +208,22 @@ def load_roles() -> dict[str, dict[str, Any]]:
     for d in dirs:
         if not d.is_dir():
             continue
+        builtin = d == _BUILTIN_DIR
         for p in sorted(d.glob("*.md")):
             r = _parse(p)
             if r:
+                prior = roles.get(r["name"])
+                r["origin"] = (ORIGIN_BUILTIN if builtin
+                               else ORIGIN_OVERRIDE if prior and prior["origin"] == ORIGIN_BUILTIN
+                               else ORIGIN_ANALYST)
                 roles[r["name"]] = r
     return roles
+
+
+def role_identity(role: dict[str, Any]) -> dict[str, str]:
+    """Which text of a role ran: {"role_origin", "role_sha256"}, for its delegation report."""
+    return {"role_origin": str(role.get("origin") or ""),
+            "role_sha256": str(role.get("sha256") or "")}
 
 
 def effective_mode(session, requested: str | None = None) -> str:
@@ -543,6 +568,8 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
               "servers": [dict(r) for r in servers],
               # The step limit it ran under (0: none), for the report's reproducibility section.
               "step_limit": step_limit,
+              # Which text of the role ran (built-in or the analyst's file, and its hash).
+              **role_identity(role),
               **_role_usage(session, role_name, usage_from, t_role)}
     session.role_reports.append(report)
     await session.emit("role_end", **report)
@@ -662,16 +689,22 @@ def thread_to_save(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> dict[str, Any]:
-    """What one delegation cost: model calls (`steps`), tokens, estimated cost, model and tool
-    time, and the role's wall time (`duration_ms`); `budget_stopped` when the spend ceiling ended
-    it. Read from the usage rows the role's loop wrote (`agent._loop`)."""
+    """What one delegation cost: model calls (`steps`), who answered them (`models`: provider,
+    model, calls), input, output and cache tokens, estimated cost with the calls it does not
+    price (`local_calls`, `unpriced_calls`: never counted as 0), model and tool time, and the
+    role's wall time (`duration_ms`); `budget_stopped` when the spend ceiling ended it. Read from
+    the usage rows the role's loop wrote (`agent._loop`), through `llm_cost.totals`."""
     from . import llm_cost
 
     rows = [r for r in (getattr(session, "llm_usage", []) or [])[usage_from:]
-            if r.get("role") == role_name]
+            if isinstance(r, dict) and r.get("role") == role_name]
     t = llm_cost.totals(rows)
-    return {"steps": t["calls"], "input_tokens": t["input_tokens"],
-            "output_tokens": t["output_tokens"], "estimated_cost_usd": t["estimated_cost_usd"],
+    return {"steps": t["calls"], "models": t["models"], "input_tokens": t["input_tokens"],
+            "output_tokens": t["output_tokens"],
+            "cache_creation_input_tokens": t["cache_creation_input_tokens"],
+            "cache_read_input_tokens": t["cache_read_input_tokens"],
+            "estimated_cost_usd": t["estimated_cost_usd"],
+            "local_calls": t["local_calls"], "unpriced_calls": t["unpriced_calls"],
             "model_ms": t["model_ms"], "tool_ms": t["tool_ms"],
             "duration_ms": int(round((time.perf_counter() - t_role) * 1000)),
             "budget_stopped": getattr(session, "_budget_refusal", None) is not None}

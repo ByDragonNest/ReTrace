@@ -327,7 +327,7 @@ def test_the_usage_section_prints_zero_totals_calls_and_cost():
     usage = md[md.index("## 10. LLM usage"):]
     assert "- **Model calls recorded (one per agent step):** 2" in usage
     assert "- **Total input tokens:** 0" in usage and "- **Total output tokens:** 0" in usage
-    assert "- **Estimated cost:** not priced (2 on the analyst's own compute not priced)" in usage
+    assert "- **Estimated cost:** not priced (2 calls on the analyst's own compute)" in usage
     s.llm_usage = [_usage(1200, 300, cost=0.0125, note=llm_cost.COST_PROVIDER_REPORTED,
                           role="lead"),
                    _usage(800, 200, cost=0.0075, note=llm_cost.COST_PROVIDER_REPORTED,
@@ -337,7 +337,8 @@ def test_the_usage_section_prints_zero_totals_calls_and_cost():
     assert "- **Total input tokens:** 2000" in usage
     assert "- **Total output tokens:** 500" in usage
     assert "- **Estimated cost:** USD 0.0200 (estimated)" in usage
-    assert "| static | 1 | 800 | 200 | USD 0.0075 (estimated) |" in usage
+    assert ("| static | local · qwen3:8b | 1 | 800 | 200 | 0 / 0 | USD 0.0075 (estimated) |"
+            in usage)
     bundle = raw_export.build_bundle(s)
     assert bundle["llm_usage"]["calls"] == 2 and bundle["llm_usage"]["input_tokens"] == 2000
     assert bundle["llm_usage"]["estimated_cost_usd"] == pytest.approx(0.02)

@@ -572,9 +572,12 @@ truth):
   one by one (`{"lead_ids": [...]}`) or all at once (no body). UI: the case file's footer and
   the **Findings** view.
 - **Playbooks** (`reforge/playbook.py` + `reforge/playbooks/*.yaml`) — repeatable procedures, each
-  declaring steps, required safety mode, expected outputs, minimum validation criteria and a
-  system prompt. API: `GET /api/playbooks`, `POST /api/playbooks/run`. UI: **Playbook** tab (a
-  `safe`-mode session refuses dynamic playbooks).
+  declaring its steps, the UI modules it is offered in and a system prompt. A playbook runs under
+  the install's safety mode; whether it requires dynamic tools is derived from its steps (a step
+  that drives the debugger) and shown as a read-only label. Fields older playbooks carry
+  (`safety_mode`, `expected_outputs`, `min_validation`, `requires_dynamic`) had no effect and
+  are ignored on load. API: `GET /api/playbooks`, `POST /api/playbooks/run`. UI: **Playbook**
+  tab (a `safe`-mode session refuses a playbook that requires dynamic tools).
 - **Job system** (`reforge/job_manager.py` + `reforge/jobs.py`) — decouples long-running work from
   the chat. States: `queued → running → completed | failed | cancelled`, persisted to
   `config.JOBS_DIR` and reloaded at startup. API: `GET/POST /api/jobs`, `GET /api/jobs/{id}`,

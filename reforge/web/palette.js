@@ -49,7 +49,7 @@ function paletteCommands() {
       run: () => exportGraphArtifact("cyclonedx") },
     { label: "Export raw investigation", hint: "Everything, as one Markdown document",
       run: () => exportRaw() },
-    { label: "Toggle theme", hint: "Switch between dark and light", run: () => toggleTheme() },
+    { label: "Change theme", hint: "Dark, light, or system (follows your computer)", run: () => toggleTheme() },
     { label: "Open settings", hint: "LLM provider, safety mode",
       run: () => { const b = $("#settingsBtn"); if (b) b.click(); } },
   ];

@@ -265,7 +265,7 @@ const I18N = {
     "common.close":"Close","common.full":"Full","common.loading":"Loading...",
     "findings.noValidate":"No findings to validate: set a target or start an analysis.",
     "graph.dossier.empty":"Click a map node to open the investigative dossier: why it matters, relationships, linked evidence, and quick actions.",
-    "playbooks.run":"Run","playbooks.dynamic":"dynamic","playbooks.loadError":"Error loading playbooks.",
+    "playbooks.run":"Run","playbooks.dynamic":"requires dynamic tools","playbooks.loadError":"Error loading playbooks.",
     "playbooks.startError":"Could not start the playbook.","playbooks.networkError":"Network error.",
     "projects.target.button":"Set & analyze",
   }
@@ -346,10 +346,6 @@ function playbookStepLabel(step){
   if(row) return row;
   return String(step || "").replace(/_/g, " ");
 }
-function safetyModeLabel(mode){
-  const labels = {safe:"Safe", assisted:"Assisted", autonomous:"Autonomous", dangerous:"Dangerous"};
-  return labels[mode] || mode || "";
-}
 function findingStatusLabel(status){
   const s = String(status || "").toLowerCase();
   const labels = {
@@ -368,28 +364,62 @@ function findingStatusLabel(status){
    one library at one size instead of drifting back into emoji. */
 function icon(name, cls){ return `<svg class="ic ${cls||"ic-sm"}" aria-hidden="true"><use href="#i-${name}"/></svg>`; }
 
-/* ---------- theme ---------- */
-function applyTheme(t){
-  document.documentElement.setAttribute("data-theme", t);
+/* ---------- theme ----------
+   The analyst picks light, dark or system. "system" follows the operating system's appearance
+   (prefers-color-scheme) and changes with it live. The page itself only ever carries the resolved
+   theme (`data-theme` light or dark), so the token sets in styles.css stay the only two. */
+const THEMES = ["dark", "light", "system"];
+const THEME_WORDS = {dark:"dark", light:"light", system:"system (follows your computer's appearance)"};
+const THEME_ICON = {dark:"moon", light:"sun", system:"monitor"};
+let themePref = "dark";
+let _themeQuery = null;
+function themeQuery(){
+  if(_themeQuery===null){
+    try{ _themeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : false; }
+    catch(e){ _themeQuery = false; }
+  }
+  return _themeQuery || null;
+}
+/* The theme shown for a preference: system resolves to what the computer asks for now. */
+function resolveTheme(pref){
+  if(pref==="light" || pref==="dark") return pref;
+  const q=themeQuery();
+  return q && !q.matches ? "light" : "dark";
+}
+function nextTheme(pref){
+  return THEMES[(THEMES.indexOf(pref)+1) % THEMES.length];
+}
+function applyTheme(pref){
+  themePref = THEMES.includes(pref) ? pref : "dark";
+  document.documentElement.setAttribute("data-theme", resolveTheme(themePref));
   const btn = $("#themeToggle");
   if(btn){
-    // The control shows the theme you would switch TO, which is the thing
-    // the operator is deciding about.
-    btn.innerHTML = icon(t==="dark" ? "sun" : "moon", "ic");
-    btn.setAttribute("aria-label", t==="dark" ? "Switch to the light theme" : "Switch to the dark theme");
+    // The control shows the theme in force and says what a click switches to.
+    const next = nextTheme(themePref);
+    btn.innerHTML = icon(THEME_ICON[themePref], "ic");
+    btn.setAttribute("aria-label", `Theme: ${THEME_WORDS[themePref]}. Switch to ${THEME_WORDS[next]}`);
     btn.title = btn.getAttribute("aria-label");
   }
+}
+/* A change of the computer's appearance repaints at once while the preference is system. */
+function themeSystemChanged(){
+  if(themePref==="system") applyTheme("system");
 }
 (function initTheme(){
   let t;
   try { t = localStorage.getItem("reforge-theme"); } catch(e){}
-  if(!t) t = "dark"; // graphite is the primary working theme
-  document.documentElement.setAttribute("data-theme", t);
+  themePref = THEMES.includes(t) ? t : "dark"; // graphite is the primary working theme
+  document.documentElement.setAttribute("data-theme", resolveTheme(themePref));
+  const q=themeQuery();
+  if(q){
+    if(q.addEventListener) q.addEventListener("change", themeSystemChanged);
+    else if(q.addListener) q.addListener(themeSystemChanged);
+  }
 })();
 function toggleTheme(){
-  const cur = document.documentElement.getAttribute("data-theme")==="dark" ? "light":"dark";
-  applyTheme(cur);
-  try { localStorage.setItem("reforge-theme", cur); } catch(e){}
+  const next = nextTheme(themePref);
+  applyTheme(next);
+  try { localStorage.setItem("reforge-theme", next); } catch(e){}
 }
 
 const stream = $("#stream");
@@ -539,49 +569,136 @@ function fmtUsd(v){
   const n = Number(v);
   return n < 0.01 ? "$" + n.toFixed(6) : "$" + n.toFixed(4);
 }
-function usageSummaryFromRows(rows){
-  const out={calls:0,input_tokens:0,output_tokens:0,cache_creation_input_tokens:0,cache_read_input_tokens:0,estimated_cost_usd:null};
-  let cost=0, hasCost=false;
-  for(const r of (rows||[])){
-    out.calls++;
-    const u=r.usage||{};
-    out.input_tokens += Number(u.input_tokens||0);
-    out.output_tokens += Number(u.output_tokens||0);
-    out.cache_creation_input_tokens += Number(u.cache_creation_input_tokens||0);
-    out.cache_read_input_tokens += Number(u.cache_read_input_tokens||0);
-    if(r.estimated_cost_usd!=null){ hasCost=true; cost += Number(r.estimated_cost_usd||0); }
-  }
-  if(hasCost) out.estimated_cost_usd = cost;
-  return out;
+/* Who answered: the provider a usage row recorded, then its model ("OpenRouter · anthropic/
+   claude-sonnet-4.5", "local · qwen3:8b", "none"), as llm_cost.model_label says it. Never a
+   default: a provider not on record is said to be one. */
+const USAGE_PROVIDER={anthropic:"Anthropic", openrouter:"OpenRouter", local:"local", none:"none"};
+function usageName(v){ return String(v ?? "").replace(/[^A-Za-z0-9_.:\/@+-]/g, "").slice(0, 120); }
+function usageWho(provider, model){
+  const p=usageName(provider), m=usageName(model);
+  if(p==="none") return "none";
+  const label=USAGE_PROVIDER[p] || (p ? `unknown provider ${p}` : "provider not recorded");
+  return m ? `${label} · ${m}` : label;
 }
-// Who the cost is for and what kind of figure it is: Anthropic's is estimated from token counts,
-// OpenRouter's is the cost it reported for the call, or an estimate from its published prices.
-const _PROVIDER_LABEL={anthropic:"Claude API", openrouter:"OpenRouter"};
+function usageNum(v){ const n=Number(v); return Number.isFinite(n) && n>0 ? Math.floor(n) : 0; }
+function usageCalls(n){ return `${n} call${n===1?"":"s"}`; }
+/* The `models` of a usage summary in words: one alone, else each with its calls. */
+function usageModelsText(models){
+  const ms=(Array.isArray(models) ? models : []).filter(m=>m && typeof m==="object");
+  if(!ms.length) return "model not recorded";
+  if(ms.length===1) return usageWho(ms[0].provider, ms[0].model);
+  return ms.map(m=>`${usageWho(m.provider, m.model)} (${usageCalls(usageNum(m.calls))})`).join("; ");
+}
+/* A cost in words. A call with no price is counted and said, never shown as $0. */
+function usageCostText(t){
+  t=t||{};
+  const cost=t.estimated_cost_usd;
+  const priced=cost!=null && Number.isFinite(Number(cost)) && Number(cost)>=0;
+  const local=usageNum(t.local_calls), unpriced=usageNum(t.unpriced_calls);
+  const not=[];
+  if(local) not.push(`${usageCalls(local)} on your own compute`);
+  if(unpriced) not.push(`${usageCalls(unpriced)} with no recorded price`);
+  if(!priced) return "not priced" + (not.length ? ` (${not.join("; ")})` : "");
+  return `${fmtUsd(cost)} estimated` + (not.length ? ` (${not.join("; ")} not included)` : "");
+}
+/* A cost note after a model call: who, and what kind of figure it is. Anthropic's is estimated
+   from token counts, OpenRouter's is the cost it reported or one from its published prices. */
 function costLabel(last){
-  const who=_PROVIDER_LABEL[(last&&last.provider)||""]||"Model API";
+  const who=usageWho(last && last.provider, last && last.model);
   const how=(last&&last.cost_note)==="provider_reported"?"as reported by OpenRouter"
     :(last&&last.cost_note)==="provider_price_estimate"?"estimated from OpenRouter's published prices"
     :"estimated";
   return {who, how};
 }
-function renderUsage(summary, last){
-  summary = summary || {};
+/* The configured provider and model (status and settings), for a project with no model call. */
+let usageConfigured = {provider:"", model:""};
+let usageLast = {};
+/* The cost badge: who answered the project's latest model call (summary.latest), "+N" when
+   other models answered too, and the estimated spend; calls that are not priced are said. With
+   no call yet it names the configured provider ("none" when none is). Pure, for the tests. */
+function costBadgeParts(summary, configured){
+  summary=summary||{};
+  const calls=usageNum(summary.calls);
+  const nf="en-US";
+  if(!calls){
+    const c=configured||{};
+    if(!c.provider) return {hidden:true, text:"", title:""};
+    const who=usageWho(c.provider, c.model);
+    return {hidden:false, text:who, cost:"",
+      title: c.provider==="none" ? "No model is configured: no model call is made."
+        : `${who}: no model call recorded for this project yet.`};
+  }
+  const models=Array.isArray(summary.models) ? summary.models : [];
+  const latest=summary.latest || models[models.length-1] || {};
+  const others=Math.max(0, models.length-1);
+  const who=usageWho(latest.provider, latest.model) + (others ? ` +${others}` : "");
+  const notPriced=usageNum(summary.local_calls)+usageNum(summary.unpriced_calls);
+  const cost=summary.estimated_cost_usd;
+  const costText=cost!=null
+    ? fmtUsd(cost) + (notPriced ? ` + ${notPriced} not priced` : "")
+    : `${usageCalls(calls)}, not priced`;
+  const title=[`${usageCalls(calls)} · ${usageNum(summary.input_tokens).toLocaleString(nf)} input tokens · `+
+    `${usageNum(summary.output_tokens).toLocaleString(nf)} output tokens`,
+    `Models: ${usageModelsText(models)}`, `Cost: ${usageCostText(summary)}`,
+    "Open the model use by role"].join("\n");
+  return {hidden:false, text:who, cost:costText, title};
+}
+function renderCostBadge(){
   const badge = $("#costBadge"); if(!badge) return;
-  const calls = Number(summary.calls||0);
-  if(!calls){ badge.hidden=true; return; }
-  const cost = summary.estimated_cost_usd;
-  const nf = "en-US";
-  const inTok = Number(summary.input_tokens||0).toLocaleString(nf);
-  const outTok = Number(summary.output_tokens||0).toLocaleString(nf);
-  badge.hidden=false;
-  badge.innerHTML = cost!=null
-    ? `${esc(costLabel(last).who.replace(" API",""))}&nbsp;<b>${esc(fmtUsd(cost))}</b>`
-    : `LLM&nbsp;<b>${calls}</b>&nbsp;${"calls"}`;
-  badge.title = `${calls} calls · ${inTok} input tokens · ${outTok} output tokens`;
+  const b=costBadgeParts(usageLast, usageConfigured);
+  badge.hidden=b.hidden;
+  if(b.hidden){ const p=$("#usagePanel"); if(p) p.hidden=true; return; }
+  badge.innerHTML = `<span class="cost-who">${esc(b.text)}</span>` + (b.cost ? `&nbsp;<b>${esc(b.cost)}</b>` : "");
+  badge.title = b.title;
+  const panel=$("#usagePanel");
+  if(panel && !panel.hidden) panel.innerHTML=usagePanelHtml(usageLast);
+}
+/* Model use by role: the lead, each team role, a single agent, or a call made outside the agent
+   loop (summary.by_role), lead first, with who answered, calls, tokens and cost. */
+function usagePanelHtml(summary){
+  summary=summary||{};
+  const nf="en-US", n=(v)=>usageNum(v).toLocaleString(nf);
+  const roles=Object.entries(summary.by_role||{}).filter(([, r])=>r && typeof r==="object")
+    .sort((a, b)=>(a[0]!=="lead")-(b[0]!=="lead") || a[0].localeCompare(b[0]));
+  const head=`<div class="usage-head"><h3 class="sub-h">Model use by role</h3>`+
+    `<button class="btn-sm" type="button" data-usage-close="1">Close</button></div>`;
+  if(!roles.length) return head+`<p class="faint-note">No model call recorded for this project.</p>`;
+  const rows=roles.map(([name, r])=>`<tr><th scope="row">${esc(String(name).slice(0,40))}</th>`+
+    `<td>${esc(usageModelsText(r.models))}</td><td>${n(r.calls)}</td>`+
+    `<td>${n(r.input_tokens)}</td><td>${n(r.output_tokens)}</td>`+
+    `<td>${n(r.cache_creation_input_tokens)} / ${n(r.cache_read_input_tokens)}</td>`+
+    `<td>${esc(usageCostText(r))}</td></tr>`).join("");
+  return head+`<table class="usage-table"><thead><tr><th scope="col">Role</th>`+
+    `<th scope="col">Provider · model</th><th scope="col">Calls</th><th scope="col">Input tokens</th>`+
+    `<th scope="col">Output tokens</th><th scope="col">Cache (written / read)</th>`+
+    `<th scope="col">Estimated cost</th></tr></thead><tbody>${rows}</tbody></table>`+
+    `<p class="faint-note">Project total: ${esc(usageCostText(summary))}. Costs are estimates; `+
+    `a call with no price is counted, never added as $0.</p>`;
+}
+function toggleUsagePanel(open){
+  const panel=$("#usagePanel"), badge=$("#costBadge"); if(!panel || !badge) return;
+  const show=open==null ? panel.hidden : !!open;
+  panel.hidden=!show;
+  badge.setAttribute("aria-expanded", String(show));
+  if(show){ panel.innerHTML=usagePanelHtml(usageLast); const c=panel.querySelector("[data-usage-close]"); if(c) c.focus(); }
+  else badge.focus();
+}
+{
+  const b=$("#costBadge"); if(b) b.addEventListener("click", ()=>toggleUsagePanel());
+  const p=$("#usagePanel");
+  if(p){
+    p.addEventListener("click", (e)=>{ if(e.target.closest("[data-usage-close]")) toggleUsagePanel(false); });
+    p.addEventListener("keydown", (e)=>{ if(e.key==="Escape") toggleUsagePanel(false); });
+  }
+}
+function renderUsage(summary, last){
+  usageLast = summary || {};
+  renderCostBadge();
   if(last && last.estimated_cost_usd!=null){
+    const nf = "en-US";
     const u=last.usage||{};
     const {who, how}=costLabel(last);
-    addNote(`${who}: ${fmtUsd(last.estimated_cost_usd)} ${how} (${Number(u.input_tokens||0).toLocaleString(nf)} input tokens, ${Number(u.output_tokens||0).toLocaleString(nf)} output tokens). Project total: ${fmtUsd(cost)}.`);
+    addNote(`${who}: ${fmtUsd(last.estimated_cost_usd)} ${how} (${Number(u.input_tokens||0).toLocaleString(nf)} input tokens, ${Number(u.output_tokens||0).toLocaleString(nf)} output tokens). Project total: ${fmtUsd(usageLast.estimated_cost_usd)}.`);
   }
 }
 
@@ -649,7 +766,7 @@ async function injectModulePlaybooks(module){
     const r=await (await fetch(`/api/playbooks/for-module/${module}`)).json();
     const pbs=r.playbooks||[];
     if(!pbs.length){ bar.innerHTML=`<span class="faint-note">${esc("No playbook for this module.")}</span>`; return; }
-    const opts=pbs.map(p=>`<option value="${esc(p.id)}">${esc(playbookLabel(p.id,"name",p.name))}${p.requires_dynamic?` · ${"dynamic"}`:""}${p.custom?` · ${"custom"}`:""}</option>`).join("");
+    const opts=pbs.map(p=>`<option value="${esc(p.id)}">${esc(playbookLabel(p.id,"name",p.name))}${p.requires_dynamic?` · ${t("playbooks.dynamic")}`:""}${p.custom?` · ${"custom"}`:""}</option>`).join("");
     bar.innerHTML=`<span class="faint-note">${esc("Playbook:")}</span>`+
       `<select class="module-pb-select">${opts}</select>`+
       `<button class="btn-sm module-pb-run" type="button">${esc("Run")}</button>`;
@@ -708,7 +825,11 @@ function renderSafety(mode){
                      : "Assisted mode: risky actions require your approval.");
 }
 function renderModel(provider, model){
-  $("#model").innerHTML = `<span class="pill">${esc(provider)}</span>${esc(model||"")}`;
+  // No provider in force: no model name either (the configured default is never called).
+  const m = provider==="none" ? "" : (model||"");
+  $("#model").innerHTML = `<span class="pill">${esc(provider)}</span>${esc(m)}`;
+  usageConfigured = {provider:String(provider||""), model:m};
+  renderCostBadge();
 }
 /* Every way a turn can end goes through here: "done", "error", "stopped", a refused POST, and a
    stream that reconnects to a server with no turn running (a restart mid-turn left the bar on
@@ -1039,6 +1160,7 @@ function runCreate(o){
       `<span class="run-role">${esc(label.name)}</span>`+
       (label.given ? `<span class="run-given">“${esc(label.given)}”</span>` : "")+
       `<span class="run-meta"></span><span class="run-found" hidden></span></button>`+
+    `<p class="run-usage" hidden></p>`+
     `<div class="run-brief" hidden><div class="run-label">Task from the lead`+
       `<span class="run-who">Written by the lead AI model.</span></div>`+
       `<p class="run-brief-text run-clamp"></p>`+
@@ -1049,7 +1171,7 @@ function runCreate(o){
       `<div class="run-summary md"></div></div>`;
   const run={el, role:String(o.role ?? ""), name:label.name, call:o.call ? String(o.call) : "",
     status:o.status||"running", resume:!!o.resume, tools:o.restored ? null : 0, found:0,
-    foundOwn:true, duration:null, budget:false, summary:null, endText:"", waiting:false,
+    foundOwn:true, duration:null, budget:false, summary:null, endText:"", waiting:false, usage:null,
     lastCard:null, brief:""};
   el.__run=run;
   el.querySelector(".run-head").addEventListener("click", ()=>runSetOpen(run, el.querySelector(".run-body").hidden));
@@ -1112,6 +1234,9 @@ function runPaint(run){
   found.hidden=!(run.found>0);
   found.textContent=`+${run.found} finding${run.found===1?"":"s"}`+(run.foundOwn ? "" : " while this role ran");
   found.title=run.foundOwn ? "Findings this role recorded" : "Findings added to the project while this role ran";
+  const usage=el.querySelector(".run-usage");
+  usage.hidden=!run.usage;
+  usage.textContent=run.usage ? runUsageText(run.usage) : "";
   const live=el.querySelector(".run-live");
   if(run.status!=="running"){ live.hidden=true; live.textContent=""; }
   const res=el.querySelector(".run-result");
@@ -1250,6 +1375,19 @@ function runFromReport(run, r){
   else if(num(r.findings_added)!=null){ run.found=num(r.findings_added); run.foundOwn=false; }
   run.budget=!!r.budget_stopped;
   run.summary=typeof r.summary==="string" && r.summary.trim() ? r.summary : null;
+  // Who answered the role's model calls and what they cost (a report written before this was
+  // recorded has no `models`: nothing is shown rather than a guess).
+  run.usage=Array.isArray(r.models) ? r : null;
+}
+/* "OpenRouter · anthropic/claude-sonnet-4.5 · 8 model calls · 12,345 in / 2,100 out / 0 / 0
+   cache tokens · $0.0451 estimated": the role delegation's model use, from its report. */
+function runUsageText(r){
+  const nf="en-US", n=(v)=>usageNum(v).toLocaleString(nf);
+  const calls=usageNum(r.steps);
+  if(!calls) return "No model call recorded for this delegation.";
+  return [usageModelsText(r.models), `${n(calls)} model call${calls===1?"":"s"}`,
+    `${n(r.input_tokens)} in / ${n(r.output_tokens)} out / ${n(r.cache_creation_input_tokens)} written / `+
+    `${n(r.cache_read_input_tokens)} read cache tokens`, usageCostText(r)].join(" · ");
 }
 /* The running role ended without its report: the turn was stopped, failed or ended. */
 function runClose(why){
@@ -2163,34 +2301,6 @@ async function loadProjectFallbackGraph(){
 }
 
 /* ---------- playbook runner ---------- */
-const SAFETY_LBL={safe:"Safe",assisted:"Assisted",autonomous:"Autonomous",dangerous:"Dangerous"};
-async function loadPlaybooks(){
-  const box=$("#playbooksList"); if(!box) return;
-  try{
-    const r=await (await fetch("/api/playbooks")).json();
-    const pbs=r.playbooks||[];
-    if(!pbs.length){ box.innerHTML='<div class="findings-empty">No playbooks.</div>'; return; }
-    box.innerHTML=pbs.map(p=>`<div class="pb-card">
-      <div class="pb-top"><span class="pb-name">${esc(p.name)}</span>
-        <span class="pb-safe safe-${esc(p.safety_mode)}">${esc(SAFETY_LBL[p.safety_mode]||p.safety_mode)}</span>
-        ${p.requires_dynamic?'<span class="pb-dyn">dynamic</span>':""}</div>
-      <div class="pb-desc">${esc(p.description||"")}</div>
-      <div class="pb-steps">${(p.steps||[]).map(s=>`<span class="pb-step">${esc(s)}</span>`).join(`<span class="pb-sep">${icon("chevron-right","ic ic-sm")}</span>`)}</div>
-      <button class="solid-btn pb-run" data-pb="${esc(p.id)}" type="button">${icon("playbooks")}${esc("Run")}</button>
-    </div>`).join("");
-    box.querySelectorAll(".pb-run").forEach(b=>b.addEventListener("click",()=>runPlaybook(b.dataset.pb)));
-  }catch(e){ box.innerHTML='<div class="findings-empty">Error loading the playbooks.</div>'; }
-}
-async function runPlaybook(id){
-  if(!sessionId) return;
-  try{
-    const r=await fetch("/api/playbooks/run",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({session_id:sessionId,playbook_id:id})});
-    if(!r.ok){ const e=await r.json(); alert(e.detail||"Could not start the playbook."); return; }
-    switchTab("chat");
-  }catch(e){ alert("Network error."); }
-}
-
 let playbooksData = [];
 function renderPlaybooks(){
   const box=$("#playbooksList"); if(!box) return;
@@ -2209,15 +2319,12 @@ function renderPlaybooks(){
     const steps = (p.steps||[]).map(s=>`<span class="pb-step">${esc(playbookStepLabel(s))}</span>`)
       .join(`<span class="pb-sep">${icon("chevron-right","ic ic-sm")}</span>`);
     const mods = (p.modules||[]).map(m=>`<span class="pb-mod">${esc(m)}</span>`).join("");
-    const outs = (p.expected_outputs||[]).map(o=>`<span class="pb-out">${esc(String(o).replace(/_/g," "))}</span>`).join("");
     return `<div class="pb-card">
       <div class="pb-top"><span class="pb-name">${esc(playbookLabel(id, "name", p.name))}</span>
-        <span class="pb-safe safe-${esc(p.safety_mode)}">${esc(safetyModeLabel(p.safety_mode))}</span>
-        ${p.requires_dynamic?`<span class="pb-dyn">${esc(t("playbooks.dynamic"))}</span>`:""}
+        ${pbDynamicLabel(p)}
         ${p.custom?`<span class="pb-custom">custom</span>`:""}</div>
       <div class="pb-desc">${esc(playbookLabel(id, "description", p.description||""))}</div>
       <div class="pb-steps">${steps}</div>
-      ${outs?`<div class="pb-outs"><span class="pb-meta-k">${esc("Produces:")}</span> ${outs}</div>`:""}
       ${mods?`<div class="pb-mods"><span class="pb-meta-k">${esc("Modules:")}</span> ${mods}</div>`:""}
       ${p.requires_dynamic?`<p class="pb-warn">
         <strong>${esc("Runs dynamic analysis.")}</strong>
@@ -2232,7 +2339,7 @@ function renderPlaybooks(){
   box.querySelectorAll(".pb-run").forEach(b=>b.addEventListener("click",()=>runPlaybook(b.dataset.pb)));
   box.querySelectorAll(".pb-del").forEach(b=>b.addEventListener("click",()=>deleteCustomPlaybook(b.dataset.pb)));
 }
-loadPlaybooks = async function(){
+async function loadPlaybooks(){
   const box=$("#playbooksList"); if(!box) return;
   try{
     const r=await (await fetch("/api/playbooks")).json();
@@ -2240,7 +2347,14 @@ loadPlaybooks = async function(){
     _pbModules=r.modules||[];
     renderPlaybooks();
   }catch(e){ box.innerHTML=`<div class="findings-empty">${esc(t("playbooks.loadError"))}</div>`; }
-};
+}
+/* Read-only: ReTrace derives it from the playbook's steps (playbook.requires_dynamic); the
+   install's safety mode governs what runs, never the playbook. */
+function pbDynamicLabel(p){
+  return p && p.requires_dynamic
+    ? `<span class="pb-dyn" title="One of its steps drives the debugger. Refused in safe mode; each risky action still asks for your approval.">${esc(t("playbooks.dynamic"))}</span>`
+    : "";
+}
 let _pbModules=[];
 function pbModuleChecks(){
   const box=$("#pbModules"); if(!box) return;
@@ -2250,7 +2364,6 @@ function openPbEditor(){
   const ed=$("#pbEditor"); if(!ed) return;
   pbModuleChecks();
   ["#pbName","#pbId","#pbDesc","#pbSteps","#pbPrompt"].forEach(s=>{const e=$(s); if(e) e.value="";});
-  const dyn=$("#pbDynamic"); if(dyn) dyn.checked=false;
   const msg=$("#pbEditorMsg"); if(msg) msg.textContent="";
   ed.hidden=false; ed.scrollIntoView({behavior:"smooth",block:"nearest"});
 }
@@ -2264,8 +2377,6 @@ async function saveCustomPlaybook(){
   const modules=[...document.querySelectorAll("#pbModules input:checked")].map(c=>c.value);
   const payload={name, id:($("#pbId")?.value||"").trim()||undefined,
     description:($("#pbDesc")?.value||"").trim(),
-    safety_mode:$("#pbSafety")?.value||"safe",
-    requires_dynamic:!!$("#pbDynamic")?.checked,
     steps, modules,
     system_prompt:($("#pbPrompt")?.value||"").trim()||undefined};
   if(msg) msg.textContent="Saving...";
@@ -2287,7 +2398,7 @@ async function deleteCustomPlaybook(id){
 {const b=$("#pbNewBtn"); if(b) b.addEventListener("click",openPbEditor);}
 {const b=$("#pbSaveBtn"); if(b) b.addEventListener("click",saveCustomPlaybook);}
 {const b=$("#pbCancelBtn"); if(b) b.addEventListener("click",closePbEditor);}
-runPlaybook = async function(id){
+async function runPlaybook(id){
   if(!sessionId) return;
   try{
     const r=await fetch("/api/playbooks/run",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -2295,7 +2406,7 @@ runPlaybook = async function(id){
     if(!r.ok){ const e=await r.json(); alert(e.detail||t("playbooks.startError")); return; }
     switchTab("chat");
   }catch(e){ alert(t("playbooks.networkError")); }
-};
+}
 
 /* ---------- job system ---------- */
 const JOB_ST={queued:"Queued",running:"Running",completed:"Completed",failed:"Failed",cancelled:"Cancelled"};
@@ -6183,7 +6294,7 @@ async function openProject(id){
   hydrateStringOverrides(p.string_overrides||{});
   importsData = p.static_imports||[]; importsShown=IMPORTS_PAGE; setCount("#icount",importsData.length);
   artifactsData = p.artifacts||[]; setCount("#acount",artifactsData.length||"");
-  renderUsage(p.usage_summary || usageSummaryFromRows(p.llm_usage||[]));
+  renderUsage(p.usage_summary || {});
   // The global search index is a snapshot of one project: drop it so a search never returns
   // findings belonging to the project the operator just left.
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
@@ -6600,7 +6711,8 @@ $("#saveSettings").addEventListener("click",async()=>{
       $("#setMsg").textContent="Not applied: "+((r.error&&r.error.message)||r.detail||("HTTP "+resp.status)); return;
     }
     _reviewerAsked=false; _reviewerName=null;      // the name decisions are recorded under may have changed
-    const model=r.provider_resolved==="local"?r.local_model:r.provider_resolved==="openrouter"?r.openrouter_model:r.anthropic_model;
+    const model=r.provider_resolved==="local"?r.local_model:r.provider_resolved==="openrouter"?r.openrouter_model
+      :r.provider_resolved==="anthropic"?r.anthropic_model:"";
     renderModel(r.provider_resolved,model); renderSafety(r.safety_mode); $("#llmBanner").hidden=r.provider_resolved!=="none"?true:false;
     if(r.persist_error) $("#setMsg").textContent="Error: "+r.persist_error;
     else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning].filter(Boolean).join(" "),
@@ -6610,7 +6722,7 @@ $("#saveSettings").addEventListener("click",async()=>{
 });
 
 $("#themeToggle").addEventListener("click", toggleTheme);
-applyTheme(document.documentElement.getAttribute("data-theme")||"light");
+applyTheme(themePref);
 
 boot();
 

@@ -688,14 +688,18 @@ def totals(entries: list[dict[str, Any]]) -> dict[str, Any]:
     end (a lead's step
     excludes the steps of the role it delegated to, so nothing is counted twice). `timed_calls`
     says how many rows carry a duration: rows written before timing existed, or outside the agent
-    loop, do not."""
+    loop, do not. `models` names who answered: each provider and model the rows record, with its
+    calls, in the order first seen (`model_label` says them in words)."""
     entries = entries or []
     input_tokens = output_tokens = cache_write = cache_read = 0
     cost = 0.0
     has_cost = False
     local_calls = unpriced_calls = timed_calls = provisional_calls = 0
     model_ms = tool_ms = wall_ms = 0
+    models: dict[tuple[str, str], int] = {}
     for e in entries:
+        who = (_name(e.get("provider")), _name(e.get("model")))
+        models[who] = models.get(who, 0) + 1
         c = _cost(e.get("estimated_cost_usd"))
         if c is None:
             if e.get("cost_note") == COST_LOCAL_COMPUTE:
@@ -731,7 +735,63 @@ def totals(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "model_ms": model_ms,
         "tool_ms": tool_ms,
         "wall_ms": wall_ms,
+        "models": [{"provider": p, "model": m, "calls": n} for (p, m), n in models.items()],
     }
+
+
+#: A provider or model id as a usage row may carry it: printable, one line, bounded. These are
+#: configuration values (never target text), but a row read back from disk is not trusted.
+_NAME_DROP = re.compile(r"[^A-Za-z0-9_.:/@+-]")
+
+
+def _name(value: Any) -> str:
+    return _NAME_DROP.sub("", str(value or ""))[:120]
+
+
+#: How a provider is named wherever ReTrace says who answered (report, export; the SPA has the
+#: same table). Only these: an unknown provider is said to be one, never another's name.
+PROVIDER_LABELS = {"anthropic": "Anthropic", "openrouter": "OpenRouter", "local": "local",
+                   "none": "none"}
+
+
+def model_label(provider: Any, model: Any) -> str:
+    """"OpenRouter · anthropic/claude-sonnet-4.5", "local · qwen2.5-coder:14b", "none": the
+    provider a usage row recorded, then its model. Nothing recorded reads "not recorded"."""
+    p, m = _name(provider), _name(model)
+    if p == "none":
+        return "none"
+    label = PROVIDER_LABELS.get(p, f"unknown provider {p}" if p else "provider not recorded")
+    return f"{label} · {m}" if m else label
+
+
+def models_text(models: list[dict[str, Any]] | None) -> str:
+    """The `models` of a `totals` in words: one model alone, else each with its calls."""
+    models = [m for m in models or [] if isinstance(m, dict)]
+    if not models:
+        return "not recorded"
+    if len(models) == 1:
+        return model_label(models[0].get("provider"), models[0].get("model"))
+    return "; ".join(f"{model_label(m.get('provider'), m.get('model'))} "
+                     f"({_num(m.get('calls'))} call{'' if _num(m.get('calls')) == 1 else 's'})"
+                     for m in models)
+
+
+def cost_text(t: dict[str, Any]) -> str:
+    """A `totals` cost in words. A call with no price is counted and said, never added as 0: "USD
+    0.0123 (estimated; 2 calls with no recorded price not included)", "not priced (3 calls on
+    the analyst's own compute)"."""
+    cost = _cost(t.get("estimated_cost_usd"))
+    unpriced = []
+    if _num(t.get("local_calls")):
+        n = _num(t["local_calls"])
+        unpriced.append(f"{n} call{'' if n == 1 else 's'} on the analyst's own compute")
+    if _num(t.get("unpriced_calls")):
+        n = _num(t["unpriced_calls"])
+        unpriced.append(f"{n} call{'' if n == 1 else 's'} with no recorded price")
+    if cost is None:
+        return "not priced" + (f" ({'; '.join(unpriced)})" if unpriced else "")
+    return (f"USD {cost:.4f} (estimated"
+            + (f"; {'; '.join(unpriced)} not included" if unpriced else "") + ")")
 
 
 def _grouped(entries: list[dict[str, Any]], label) -> dict[str, dict[str, Any]]:
@@ -744,9 +804,13 @@ def _grouped(entries: list[dict[str, Any]], label) -> dict[str, dict[str, Any]]:
 def summarize(entries: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate usage rows: the totals (`totals`), then the same totals by who made the call
     (`by_role`: a team role, `lead`, `single`, or the row's `purpose` for a call made outside the
-    agent loop) and by workflow phase key (`by_phase`)."""
+    agent loop) and by workflow phase key (`by_phase`). `latest` is the provider and model of the
+    newest row (the SPA's cost badge names it), None when there is no row."""
     entries = entries or []
     out = totals(entries)
+    last = entries[-1] if entries and isinstance(entries[-1], dict) else None
+    out["latest"] = ({"provider": _name(last.get("provider")), "model": _name(last.get("model"))}
+                     if last else None)
     out["by_role"] = _grouped(entries, lambda e: str(e.get("role") or e.get("purpose") or "other"))
     out["by_phase"] = _grouped(entries, lambda e: str(e.get("phase") or "unknown"))
     return out

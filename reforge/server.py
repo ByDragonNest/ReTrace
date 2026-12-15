@@ -3458,13 +3458,24 @@ def _fill_from_report(it: dict, rep: dict, session) -> None:
     it["status"] = "paused" if rep.get("paused") else "finished"
     it["resume"] = rep.get("resume") is True
     it["budget_stopped"] = bool(rep.get("budget_stopped"))
-    for key in ("findings_added", "duration_ms", "tool_calls", "role_findings"):
+    for key in ("findings_added", "duration_ms", "tool_calls", "role_findings", "steps",
+                "input_tokens", "output_tokens", "cache_creation_input_tokens",
+                "cache_read_input_tokens", "local_calls", "unpriced_calls"):
         value = rep.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
             it[key] = int(value)
     ts = rep.get("ts")
     if isinstance(ts, (int, float)) and not isinstance(ts, bool):
         it["ts"] = float(ts)
+    # Who answered the role's model calls and what they cost (batch 23), for its block.
+    from . import llm_cost
+    if isinstance(rep.get("models"), list):
+        it["models"] = [{"provider": llm_cost._name(m.get("provider")),
+                         "model": llm_cost._name(m.get("model")),
+                         "calls": int(m["calls"]) if isinstance(m.get("calls"), int)
+                         and not isinstance(m.get("calls"), bool) and m["calls"] >= 0 else 0}
+                        for m in rep["models"][:10] if isinstance(m, dict)]
+        it["estimated_cost_usd"] = llm_cost._cost(rep.get("estimated_cost_usd"))
 
 
 @app.get("/api/projects")
@@ -5506,13 +5517,13 @@ async def playbooks_for_module(module: str):
 
 
 class PlaybookSaveIn(BaseModel):
+    """A custom playbook. The fields that never had an effect (`safety_mode`, `expected_outputs`,
+    `min_validation`) and `requires_dynamic` (derived from the steps) are not part of it: a
+    client that still sends them has them ignored (`playbook.RETIRED_FIELDS`)."""
     id: str | None = None
     name: str
     description: str | None = ""
-    safety_mode: str = "safe"
-    requires_dynamic: bool = False
     steps: list = []
-    expected_outputs: list | None = None
     modules: list | None = None
     system_prompt: str | None = None
 
@@ -5550,7 +5561,9 @@ class PlaybookRunIn(BaseModel):
 
 @app.post("/api/playbooks/run")
 async def run_playbook(body: PlaybookRunIn, request: Request):
-    """Start a playbook as a guided message to the agent (honouring the safety mode)."""
+    """Start a playbook as a guided message to the agent. The install's safety mode applies; a
+    playbook whose steps need dynamic tools (`playbook.requires_dynamic`) is refused in safe
+    mode."""
     _actor, sessions = require_body_project(request, body)
     s = sessions["session_id"]
     from . import playbook as _pb
