@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "103f66d",
+  "commit": "5b92e1b",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -24,7 +24,7 @@
     "context": "lead",
     "history": "85588bad0cdd3991",
     "messages": 2,
-    "system": "d4eb0a86cabcbe52",
+    "system": "bdd6ba087dc8c538",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -171,6 +171,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -224,6 +225,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -262,7 +264,7 @@
     "context": "lead",
     "history": "38d3d3582a2d3d7b",
     "messages": 5,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -312,6 +314,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -365,6 +368,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -426,6 +430,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -474,6 +479,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -524,6 +530,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -576,6 +583,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -602,7 +610,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "458a64446e888f92",
+    "history": "6b0c5c1571f4dca7",
     "messages": 22,
     "system": "9c6a3ee330f25364",
     "tools": [
@@ -618,6 +626,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -646,7 +655,7 @@
     "context": "lead",
     "history": "babb5349fac8a629",
     "messages": 7,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -680,7 +689,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "ae7a8ce86102678d",
+    "history": "aea2b013ebb7e897",
     "messages": 1,
     "system": "9c6a3ee330f25364",
     "tools": [
@@ -696,6 +705,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -722,7 +732,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "86f0ed36c5b84a49",
+    "history": "3e72bcf0381f40b1",
     "messages": 3,
     "system": "9c6a3ee330f25364",
     "tools": [
@@ -738,6 +748,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -766,7 +777,7 @@
     "context": "lead",
     "history": "7bb955d34dac2d69",
     "messages": 9,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -790,9 +801,9 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "d9b1b45be80cc145",
+    "history": "b66db848e2c7a537",
     "messages": 11,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",

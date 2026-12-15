@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "103f66d",
+  "commit": "5b92e1b",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -24,7 +24,7 @@
     "context": "lead",
     "history": "85588bad0cdd3991",
     "messages": 2,
-    "system": "d4eb0a86cabcbe52",
+    "system": "bdd6ba087dc8c538",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -171,6 +171,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -224,6 +225,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -262,7 +264,7 @@
     "context": "lead",
     "history": "38d3d3582a2d3d7b",
     "messages": 5,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -312,6 +314,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -365,6 +368,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -426,6 +430,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -474,6 +479,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -524,6 +530,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -562,7 +569,7 @@
     "context": "lead",
     "history": "4c76da4fb747c4dc",
     "messages": 8,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -591,7 +598,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -612,6 +619,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -654,6 +662,7 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
+     "settle_callsite",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -682,7 +691,7 @@
     "context": "lead",
     "history": "d0d06e7319923084",
     "messages": 10,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -708,7 +717,7 @@
     "context": "lead",
     "history": "826995dff199c3b1",
     "messages": 12,
-    "system": "4a6fde98e2a7adb4",
+    "system": "226959f6faf77a5f",
     "tools": [
      "add_finding",
      "consult_methodology",
