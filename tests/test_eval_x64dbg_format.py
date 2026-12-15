@@ -30,7 +30,8 @@ SERVERS = ROOT / "servers"
 _N = itertools.count()
 #: The x64dbg tools the hand-written tapes answer.
 TAPED_TOOLS = {"x64dbg__x64dbg_state", "x64dbg__x64dbg_wait_for_exit", "x64dbg__DebugRun",
-               "x64dbg__BreakAtApiAndInspect", "x64dbg__BreakAndInspect", "x64dbg__GetCallStack"}
+               "x64dbg__BreakAtApiAndInspect", "x64dbg__BreakAndInspect", "x64dbg__GetCallStack",
+               "x64dbg__GetModuleList"}
 
 
 @pytest.fixture(scope="module")

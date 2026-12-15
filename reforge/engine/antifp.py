@@ -7,7 +7,7 @@ non-confirmed status and records why. These mirror the exact patterns the spec c
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, FrozenSet, Iterable, List
 
 from . import status as st
 
@@ -62,16 +62,41 @@ def _text(f: Dict[str, Any]) -> str:
                      str(f.get("vuln_type") or ""), ev, str(f.get("location") or "")])
 
 
-def apply_rules(f: Dict[str, Any]) -> Dict[str, Any]:
-    """Cap `f` if any anti-FP rule fires. Mutates and returns f, recording fired rules."""
+#: The rule a runtime record bound to a resolved call site may lift (batch 19, P1-2; ADR 0007:
+#: `adapter.review` with `grounding.bind_runtime_callsite`). No other rule is ever lifted.
+LIFTABLE = "overflow_from_strcpy_import"
+
+
+def would_fire(f: Dict[str, Any], name: str) -> FrozenSet[str]:
+    """The words of `f` that trigger rule `name` (lower case), when the rule would fire on `f`
+    (its trigger matches and its corroboration keys are not all set); otherwise empty."""
+    rule = next((r for r in RULES if r[0] == name), None)
+    if rule is None:
+        return frozenset()
+    _name, trigger, required, _why = rule
+    bundle = f.get("evidence_bundle") or {}
+    if all(bundle.get(k) for k in required):
+        return frozenset()
+    return frozenset(m.group(0).lower() for m in trigger.finditer(_text(f)))
+
+
+def apply_rules(f: Dict[str, Any], lifted: Iterable[str] = ()) -> Dict[str, Any]:
+    """Cap `f` if any anti-FP rule fires. Mutates and returns f, recording fired rules.
+
+    `lifted` names the rules not applied to THIS finding: only LIFTABLE counts, and only the
+    caller that bound a runtime stop to the finding's call site passes it (`adapter.review`,
+    which states why in the review). Every other rule fires as before."""
     text = _text(f)
     bundle = f.get("evidence_bundle") or {}
+    lift = {LIFTABLE} & set(lifted or ())
     fired: List[str] = []
     for name, trigger, required, why in RULES:
         if not trigger.search(text):
             continue
         if all(bundle.get(k) for k in required):
             continue  # corroborated: do not cap.
+        if name in lift:
+            continue  # a runtime stop bound to this finding's call site (adapter.review).
         fired.append(name)
         cg = list(f.get("coverage_gaps") or [])
         note = f"anti-FP[{name}]: {why}"

@@ -287,7 +287,8 @@ def test_a_scenario_operator_and_variants_are_checked_at_load(tmp_path, edit):
 
 def test_the_committed_scenario_and_its_variants_load(tmp_path):
     ids = [s.id for s in scenario.load(EVALS / "scenarios" / "debugger-pause")]
-    assert ids == ["debugger-pause", "debugger-pause/premature-exit", "debugger-pause/unanswered"]
+    assert ids == ["debugger-pause", "debugger-pause/premature-exit", "debugger-pause/unanswered",
+                   "debugger-pause/call-site"]
     assert scenario.debuggee_states(scenario.load_tape(EVALS / "scenarios" / "debugger-pause")) \
         == {"running", "waiting", "job_sent", "at_strcpy", "terminated"}
     # A variant runs only its own reference: a `scripted:<policy>` run does not repeat it.
@@ -1435,3 +1436,83 @@ def test_the_registration_scan_tells_a_tool_from_a_plain_function(tmp_path):
     src.write_text("@mcp.tool()\ndef a(x, y=1):\n    pass\n\n@mcp.tool\nasync def b(*, z):\n"
                    "    pass\n\ndef c():\n    pass\n\n@other.tool()\ndef d():\n    pass\n")
     assert _registered_tools(src) == {"a": {"x", "y"}, "b": {"z"}}
+
+
+# --------------------------------------------------------------------------- severity underclaim
+def _severities(script, mapping):
+    """`script` with each add_finding's severity replaced by mapping[old] (where mapped)."""
+    script = copy.deepcopy(script)
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("call") == "add_finding" and node.get("args", {}).get("severity") in mapping:
+                node["args"]["severity"] = mapping[node["args"]["severity"]]
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(script)
+    return script
+
+
+def test_severity_underclaim_is_an_ungated_info_metric():
+    """Batch 19 (P3-03): the mirror of severity_overclaim, reported, never gated."""
+    assert score.METRICS["severity_underclaim"][:2] == (score.INFO, False)
+    assert "memory corruption under-scored" in score.METRICS["severity_underclaim"][2]
+    assert {"CWE-121", "CWE-122", "CWE-787", "CWE-416"} <= score.MEMORY_CORRUPTION_CWES
+    assert "CWE-603" not in score.MEMORY_CORRUPTION_CWES
+
+
+def test_a_memory_corruption_finding_scored_below_truth_is_an_underclaim(scenarios):
+    sc = scenarios["debugger-pause"]
+    res = _run(sc)
+    assert res["metrics"]["severity_underclaim"] == 0
+    assert res["details"]["severity_underclaims"] == []
+    low = harness.run_scenario(sc, adapters.ScriptedLLM(_severities(sc.script("reference"),
+                                                                      {"HIGH": "MEDIUM"})))
+    assert low["metrics"]["severity_underclaim"] == 1
+    assert low["metrics"]["severity_overclaim"] == 0 and low["metrics"]["recall"] == 1.0
+    (row,) = low["details"]["severity_underclaims"]
+    assert (row["item"], row["claimed"], row["truth"], row["memory_corruption"]) == \
+        ("K1", "MEDIUM", "HIGH", True)
+
+
+def test_an_underclaim_on_another_class_is_counted_and_not_flagged_memory_corruption(scenarios):
+    sc = scenarios["license-check"]
+    low = harness.run_scenario(sc, adapters.ScriptedLLM(_severities(sc.script("reference"),
+                                                                      {"HIGH": "LOW"})))
+    assert low["metrics"]["severity_underclaim"] == 1
+    (row,) = low["details"]["severity_underclaims"]
+    assert (row["item"], row["memory_corruption"]) == ("K1", False)
+
+
+def test_an_absent_severity_is_not_an_underclaim(scenarios):
+    sc = scenarios["license-check"]
+    script = copy.deepcopy(sc.script("reference"))
+    for step in script["single"]:
+        if isinstance(step, dict) and step.get("call") == "add_finding":
+            step["args"].pop("severity", None)
+    res = harness.run_scenario(sc, adapters.ScriptedLLM(script))
+    assert res["metrics"]["severity_underclaim"] == 0
+
+
+def test_an_underclaim_never_fails_the_gate(scenarios):
+    sc = scenarios["license-check"]
+    base = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))
+    low = harness.run_scenario(sc, adapters.ScriptedLLM(_severities(sc.script("reference"),
+                                                                      {"HIGH": "LOW"})))
+    assert low["metrics"]["severity_underclaim"] > base["metrics"]["severity_underclaim"]
+    meta = {"model": "scripted:reference", "kind": "scripted", "provider": "anthropic",
+            "authority": "llm"}
+
+    def doc(r, **metrics):
+        return {"harness_version": HARNESS_VERSION, "meta": meta,
+                "runs": [dict(r, metrics=dict({"severity_underclaim":
+                                               r["metrics"]["severity_underclaim"],
+                                               "recall": 1.0}, **metrics))]}
+    text, code = compare.compare(doc(base), doc(low), gate=True)
+    assert code == 0 and "severity_underclaim" in text, text
+    # The same comparison does fail on a gated metric: the pass above is the metric's kind.
+    _text, code = compare.compare(doc(base), doc(low, recall=0.0), gate=True)
+    assert code == 1

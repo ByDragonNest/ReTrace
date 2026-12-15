@@ -71,6 +71,13 @@ The checks:
    CWE-426/427 a load or exec sink. A sink counts when the finding names it or the binary
    imports it; a location naming only sinks of another class contradicts the CWE.
 
+Besides the checks, `bind_runtime_callsite` (batch 19, P1-2) binds a cited host x64dbg stop on a
+copy sink to the call site a finding claims: the stop's first call-stack frame, its return
+address rebased with the cited module list, lands 2-7 bytes after the one host Ghidra call site
+of that sink in the claimed function. `adapter.review` lifts the strcpy/memcpy anti-FP rule for
+that finding only (every copy word with its own bound stop; PROBABLE at most); it is not a check
+and never fails.
+
 Advice, not a second judge (ADR 0006, 0007). `adapter.review` attaches the list as
 `deterministic_review.grounding`; under LLM authority a failed check sets `agrees: False` and
 leads the reasons, and the model's status stands. Under deterministic authority a failed
@@ -124,6 +131,15 @@ MAX_SYMBOL_ENTRIES = 1_000_000   # symbol-table entries read, named or not
 MAX_NAME = 512              # bytes scanned for one name
 MAX_STORED_NAME = 128       # characters of a name kept
 MAX_IMAGE_READ = 256 * 1024 * 1024   # bytes of the target read for the image map
+#: The demangled index (`_demangle_index`): every suffix of up to 16 parts of up to MAX_SYMBOLS
+#: names would be millions of strings (a 30 MB ELF of 200k 16-part names: 5.8 million, about
+#: 1.5 GB). Past either bound the index is cut and `ImageMap.demangled_complete` is False: a name
+#: missing from it is then unknown, never absent.
+MAX_DEMANGLED = 200_000          # entries kept
+MAX_DEMANGLED_CHARS = 8 * 1024 * 1024   # characters kept, all entries together
+#: The image cache is bounded by an estimate of what its maps hold (`_map_cost`), not only by
+#: their count: one map of a large symbol table can hold tens of MB.
+_IMAGE_CACHE_BYTES = 128 * 1024 * 1024
 MAX_LISTED = 5              # call sites listed in a detail
 MAX_CITED = 32              # host records read per finding (the rest are not read: unknown)
 #: Lines in one xref answer at which the tool's page is assumed full (the bridge's default
@@ -187,11 +203,16 @@ class ImageMap:
     imports: FrozenSet[str] = frozenset()
     #: "A::B" (and every suffix) of each Itanium/MSVC/Rust-legacy mangled name.
     demangled: FrozenSet[str] = frozenset()
+    #: False when the demangled index was cut at MAX_DEMANGLED / MAX_DEMANGLED_CHARS: a name not
+    #: in it may still be a symbol of the target (unknown, not absent).
+    demangled_complete: bool = True
     #: True only when an ELF `.symtab` was read completely: then a name absent from it is absent.
     symbols_complete: bool = False
     rust_v0: bool = False                  # `_R` names: not demangled, never ruled out
     import_dlls: FrozenSet[str] = frozenset()
     ordinal_dlls: FrozenSet[str] = frozenset()   # DLLs imported by ordinal only (names unknown)
+    #: PE AddressOfEntryPoint (an RVA); 0 when unknown or not a PE.
+    entry_rva: int = 0
 
     @property
     def has_segments(self) -> bool:
@@ -242,16 +263,25 @@ def _demangled_parts(sym: str) -> List[str]:
     return []
 
 
-def _demangle_index(names: Iterable[str]) -> FrozenSet[str]:
+def _demangle_index(names: Iterable[str]) -> Tuple[FrozenSet[str], bool]:
+    """(index, complete): "A::B" and every suffix of each mangled name, at most MAX_DEMANGLED
+    entries and MAX_DEMANGLED_CHARS characters; `complete` is False when a bound cut it."""
     out: Set[str] = set()
+    chars = 0
     for sym in names:
         parts = _demangled_parts(sym)
         if not parts:
             continue
         for seq in (parts, parts[:-1]):          # parts[:-1]: a Rust legacy hash, `17h..E`
             for k in range(len(seq)):
-                out.add("::".join(seq[k:]))
-    return frozenset(out)
+                name = "::".join(seq[k:])
+                if name in out:
+                    continue
+                if len(out) >= MAX_DEMANGLED or chars + len(name) > MAX_DEMANGLED_CHARS:
+                    return frozenset(out), False
+                out.add(name)
+                chars += len(name)
+    return frozenset(out), True
 
 
 def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
@@ -302,14 +332,16 @@ def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
         relocs = len(dirs) > 5 and int(dirs[5].Size) > 0
         clr = len(dirs) > 14 and int(dirs[14].Size) > 0
         managed = clr or bool(imports & {"_CorExeMain", "_CorDllMain"})
-        names = exports | imports
+        demangled, demangled_complete = _demangle_index(exports | imports)
         return ImageMap("PE", base, size, tuple(regions), file_size,
                         bits=64 if int(opt.Magic) == 0x20B else 32,
                         relocatable=(bool(dc & 0x0040) or relocs) and not stripped,
                         library=bool(chars & 0x2000), managed=managed,
                         exports=frozenset(exports), imports=frozenset(imports),
-                        demangled=_demangle_index(names), symbols_complete=False,
-                        import_dlls=frozenset(dlls), ordinal_dlls=frozenset(ordinal))
+                        demangled=demangled, demangled_complete=demangled_complete,
+                        symbols_complete=False,
+                        import_dlls=frozenset(dlls), ordinal_dlls=frozenset(ordinal),
+                        entry_rva=int(opt.AddressOfEntryPoint))
     finally:
         pe.close()
 
@@ -439,11 +471,12 @@ def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
         return None
     lo = min((r.start for r in segments or regions), default=0)
     hi = max((r.end for r in segments or regions), default=0)
-    names = symbols | imports
+    demangled, demangled_complete = _demangle_index(symbols | imports)
     return ImageMap("ELF", lo, hi - lo, tuple(regions), file_size, bits=64 if is64 else 32,
                     relocatable=e_type == 3, elf_dyn=e_type == 3,
                     library=e_type == 3 and not interp, symbols=frozenset(symbols),
-                    imports=frozenset(imports), demangled=_demangle_index(names),
+                    imports=frozenset(imports), demangled=demangled,
+                    demangled_complete=demangled_complete,
                     symbols_complete=symtab_whole, rust_v0=rust_v0)
 
 
@@ -465,9 +498,40 @@ def parse_image(buf: bytes, file_size: Optional[int] = None) -> Optional[ImageMa
 #: worker threads while admission and project deletion read and clear them.
 _CACHE_LOCK = threading.RLock()
 
-#: (path, size, mtime) -> (image map, projects that read it). Bounded.
+#: (path, size, mtime) -> (image map, projects that read it). Bounded by count and by the
+#: estimated bytes of the maps (`_IMAGE_COST`, `_IMAGE_CACHE_BYTES`).
 _IMAGE_CACHE: "OrderedDict[Any, Tuple[Optional[ImageMap], Set[str]]]" = OrderedDict()
 _IMAGE_CACHE_MAX = 8
+_IMAGE_COST: Dict[Any, int] = {}
+
+
+def _map_cost(img: Optional[ImageMap]) -> int:
+    """An estimate of the bytes an image map holds: its names (a str object is about 50 bytes
+    plus its characters, a set slot about 40 more) and its regions."""
+    if img is None:
+        return 256
+    names = (img.exports, img.symbols, img.imports, img.demangled, img.import_dlls)
+    return (4096 + 200 * len(img.regions)
+            + sum(90 * len(group) + sum(len(n) for n in group) for group in names))
+
+
+def _image_put(key: Any, value: Tuple[Optional[ImageMap], Set[str]]
+               ) -> Tuple[Optional[ImageMap], Set[str]]:
+    """`_cache_put` for the image cache: evict the oldest maps while there are more than
+    _IMAGE_CACHE_MAX or their estimated bytes exceed _IMAGE_CACHE_BYTES (the newest one is
+    kept even when it alone exceeds the budget: it is the one being used)."""
+    with _CACHE_LOCK:
+        if key in _IMAGE_CACHE:
+            _IMAGE_CACHE.move_to_end(key)
+            return _IMAGE_CACHE[key]
+        _IMAGE_CACHE[key] = value
+        _IMAGE_COST[key] = _map_cost(value[0])
+        while len(_IMAGE_CACHE) > 1 and (
+                len(_IMAGE_CACHE) > _IMAGE_CACHE_MAX
+                or sum(_IMAGE_COST.get(k, 0) for k in _IMAGE_CACHE) > _IMAGE_CACHE_BYTES):
+            old, _v = _IMAGE_CACHE.popitem(last=False)
+            _IMAGE_COST.pop(old, None)
+        return value
 
 
 def _cache_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
@@ -515,8 +579,7 @@ def image_map(path: Optional[str], project: str = "") -> Optional[ImageMap]:
     hit = _cache_get(_IMAGE_CACHE, key)
     if hit is None:
         # Parsed outside the lock (it can take a while); the first thread to store it wins.
-        hit = _cache_put(_IMAGE_CACHE, key, (_read_map(key[0], st.st_size), set()),
-                         _IMAGE_CACHE_MAX)
+        hit = _image_put(key, (_read_map(key[0], st.st_size), set()))
     with _CACHE_LOCK:
         hit[1].add(project)
     return hit[0]
@@ -529,15 +592,18 @@ def clear_cache(project: Optional[str] = None) -> None:
     with _CACHE_LOCK:
         if project is None:
             _IMAGE_CACHE.clear()
+            _IMAGE_COST.clear()
             _IMPORT_CACHE.clear()
             _RECORD_CACHE.clear()
             _XREF_CACHE.clear()
+            _CALLERS_CACHE.clear()
         else:
             for key, (_img, owners) in list(_IMAGE_CACHE.items()):
                 owners.discard(project)
                 if not owners:
                     del _IMAGE_CACHE[key]
-            for cache in (_IMPORT_CACHE, _RECORD_CACHE, _XREF_CACHE):
+                    _IMAGE_COST.pop(key, None)
+            for cache in (_IMPORT_CACHE, _RECORD_CACHE, _XREF_CACHE, _CALLERS_CACHE):
                 for key in [k for k in cache if k[0] == project]:
                     del cache[key]
         _record_cache_bytes = sum(size for _f, size in _RECORD_CACHE.values())
@@ -1410,7 +1476,9 @@ def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
         if rtype and _xe.is_call_ref(rtype):
             if func and _xe.bare(func) == _xe.bare(sym):
                 continue                              # the sink's own thunk
-            sites.append({"callsite": addr, "function": func})
+            # The type tells a call (a return frame comes back after it) from a jump (a tail
+            # call: none does); `bind_runtime_callsite` binds calls only.
+            sites.append({"callsite": addr, "function": func, "ref_type": rtype})
         else:
             other += 1
     why = ""
@@ -1619,6 +1687,9 @@ def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping
                    "stripped ELF), so a missing name proves nothing")
         elif img.rust_v0 and any("::" in n for n in unknown):
             why = "Rust v0 symbol names are not demangled"
+        elif not img.demangled_complete:
+            why = ("the target has more mangled names than the demangled index keeps, so a "
+                   "missing name proves nothing")
         elif any(len(n) > MAX_STORED_NAME for n in unknown):
             why = f"names longer than {MAX_STORED_NAME} characters are not stored"
         elif unread:
@@ -1965,6 +2036,392 @@ def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mappi
     more = (f"; {len(unknown) - MAX_LISTED} more like it" if len(unknown) > MAX_LISTED else "")
     return _result(RUNTIME_RELEVANT, None,
                    "unverifiable: " + head + "; ".join(unknown[:MAX_LISTED]) + more)
+
+
+# --------------------------------------------------------------------------- runtime call site
+# Batch 19, P1-2: a runtime record bound to a call site resolved in the image. The anti-FP rule
+# `overflow_from_strcpy_import` ("an imported strcpy/memcpy is not an overflow without a
+# reachable, unbounded call site") is lifted for one finding only when ReTrace's own records show
+# the debuggee stopped in that sink, called from a call site Ghidra located in the claimed
+# function. Every value compared here is one a tool wrote: the model chooses which records to
+# cite and what the location says, never the addresses in them.
+
+#: Bytes from a call instruction to its return address on x86/x64: `call reg` is 2 (FF D0),
+#: 3 with a REX prefix; `call rel32` 5; `call [rip+disp32]` (an IAT call) and `call [abs32]` 6;
+#: a REX-prefixed `call [reg+disp32]` 7. Longer forms (SIB with disp32 and REX, 8 bytes) are not
+#: bound: no lift, never a wrong one.
+CALL_LENGTH_MIN, CALL_LENGTH_MAX = 2, 7
+#: Host x64dbg tools whose answer is a stop on a named API (`api`, `api_address`).
+_API_STOP_TOOLS = frozenset({"BreakAtApiAndInspect"})
+#: `## Caller <name> (call site <addr>)` of a decompile_callers answer, optionally tagged.
+_CALLER_HEADING = re.compile(r"## Caller (.{1,400}) \(call site ((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?"
+                             r"(?:0x)?[0-9a-fA-F]{1,16})\)(?: \[t:[0-9a-f]{8}\])?")
+_FENCE_RUN = re.compile(r"(`{3,})")
+
+
+@dataclass(frozen=True)
+class CallsiteBinding:
+    """A host stop on `sink`, its call stack's first frame and the target's runtime base, bound
+    to the call site Ghidra located: `callsite` (Ghidra's address, the image's preferred base)
+    in `function`, `return_address - runtime_base + image_base - callsite` bytes before the
+    rebased return address."""
+    sink: str
+    callsite: int
+    function: str
+    return_address: int
+    runtime_base: int
+    image_base: int
+    stop_ref: str
+    stack_ref: str
+    modules_ref: str
+    xref_ref: str
+
+    def detail(self) -> str:
+        rebased = self.return_address - self.runtime_base + self.image_base
+        return (f"{self.stop_ref} stopped in {self.sink}; the first frame of {self.stack_ref} "
+                f"returns to {_hexs(self.return_address)}, {_hexs(rebased)} rebased from the "
+                f"runtime base {_hexs(self.runtime_base)} ({self.modules_ref}), "
+                f"{rebased - self.callsite} bytes after the call at {_hexs(self.callsite)} in "
+                f"{_q(self.function) or 'an unnamed function'} ({self.xref_ref})")
+
+    def reason(self) -> str:
+        """Fixed wording, the sink's canonical name (one of the rule's four words) and ids."""
+        return (f"anti-FP[overflow_from_strcpy_import] lifted for this call site: a host x64dbg "
+                f"stop on {self.sink} ({self.stop_ref}) returns right after the call at "
+                f"{_hexs(self.callsite)} located by Ghidra ({self.xref_ref}), rebased with "
+                f"{self.modules_ref} and read from {self.stack_ref}")
+
+
+def _x64dbg_doc(rec: Mapping[str, Any], ctx: Context) -> Optional[Dict[str, Any]]:
+    """The JSON object a host x64dbg record's FULL output holds, or None (not JSON, cut short
+    and not readable whole)."""
+    body = str(rec.get("raw_excerpt") or "")
+    if rec.get("truncated"):
+        full = ctx.full_text(rec)
+        if full is None or len(full) > MAX_TEXT:
+            return None
+        body = full
+    return _ev._as_json(body.strip())
+
+
+def _api_stops(cited: List[Tuple[str, Mapping[str, Any]]], ctx: Context,
+               sinks: FrozenSet[str], runtime_refs: FrozenSet[str]
+               ) -> List[Tuple[str, str, int, int, str]]:
+    """(ref, sink, stop address, stack pointer, module) of every cited host stop on one of
+    `sinks`: a BreakAtApiAndInspect that hit (the runtime flag) at the very address the debugger
+    resolved for the API, with the stack pointer it read there. `module` is the DLL the API was
+    resolved in (the `module!api` of the answer), lower case, with `.dll` when it has no
+    extension."""
+    out: List[Tuple[str, str, int, int, str]] = []
+    for ref, rec in cited:
+        if (ref not in runtime_refs or _ev.server_of(rec) != "x64dbg"
+                or _ev.tool_of(rec) not in _API_STOP_TOOLS or not _ev.is_runtime_record(rec)):
+            continue
+        doc = _x64dbg_doc(rec, ctx)
+        if not doc or doc.get("hit") is not True or doc.get("error") is not None:
+            continue
+        module, _bang, name = str(doc.get("api") or "").rpartition("!")
+        api = name.strip().lstrip("_").lower()
+        if api not in sinks:
+            continue
+        module = _basename(module.strip()).lower()
+        if module and "." not in module:
+            module += ".dll"
+        stop = _ev._hexint(doc.get("stopped_at"))
+        if stop is None or stop != _ev._hexint(doc.get("breakpoint")) \
+                or stop != _ev._hexint(doc.get("api_address")):
+            continue
+        csp = _ev._hexint(doc.get("csp"))
+        if csp is None:
+            continue
+        out.append((ref, api, stop, csp, module))
+    return out
+
+
+#: The API-set DLLs a UCRT program imports its C runtime from resolve to this module at run time.
+_UCRT = "ucrtbase.dll"
+
+
+def _imported_from(module: str, img: ImageMap) -> bool:
+    """Whether the target imports from `module` (the DLL a stop's API was resolved in): one of
+    its import DLLs, or ucrtbase.dll for a program importing the api-ms-win-crt-* API sets. A
+    stop resolved in another DLL is that DLL's function, not the one the target calls."""
+    if not module:
+        return False
+    dlls = {d.lower() for d in img.import_dlls}
+    return module in dlls or (module == _UCRT and any(d.startswith("api-ms-win-crt-")
+                                                      for d in dlls))
+
+
+def _first_frame(rec: Mapping[str, Any], ctx: Context) -> Optional[Tuple[int, int, int]]:
+    """(addr, from, to) of a GetCallStack answer's FIRST entry, the innermost frame (x64dbg's
+    meaning, `servers/x64dbg.py`: `addr` the stack slot of the return address, `from` inside the
+    callee, `to` the return address in the caller), or None."""
+    doc = _x64dbg_doc(rec, ctx)
+    entries = doc.get("entries") if doc else None
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], Mapping):
+        return None
+    first = entries[0]
+    values = tuple(_ev._hexint(first.get(k)) for k in ("addr", "from", "to"))
+    return None if any(v is None for v in values) else values   # type: ignore[return-value]
+
+
+def _target_runtime_bases(cited: List[Tuple[str, Mapping[str, Any]]], ctx: Context,
+                          img: Optional[ImageMap] = None) -> Tuple[List[Tuple[int, str]], int]:
+    """((base, ref) of the target's module in the cited host x64dbg GetModuleList answers, the
+    number of modules named like the target but laid out otherwise). x64dbg does not say which
+    image it debugs, so the name rule applies (ADR 0007, batch 18): a module whose name or
+    path's file name is one of the target's names (`_same_program`). With the image map, a
+    module whose `size` is not the image's SizeOfImage, or whose `entry - base` is not its
+    AddressOfEntryPoint, is another build of that name (when the answer gives them; an
+    unreadable value counts as a mismatch)."""
+    out: List[Tuple[int, str]] = []
+    other_layout = 0
+    for ref, rec in cited:
+        if _ev.server_of(rec) != "x64dbg" or _ev.tool_of(rec) != "GetModuleList":
+            continue
+        doc = _x64dbg_doc(rec, ctx)
+        modules = doc.get("modules") if doc else None
+        for m in modules if isinstance(modules, list) else []:
+            if not isinstance(m, Mapping):
+                continue
+            names = [str(m.get("name") or ""), _basename(m.get("path"))]
+            if not any(n and _same_program(n, ctx.target_aliases) for n in names):
+                continue
+            base = _ev._hexint(m.get("base"))
+            if base is None:
+                continue
+            if img is not None and not _same_layout(m, base, img):
+                other_layout += 1
+                continue
+            if base not in [b for b, _r in out]:
+                out.append((base, ref))
+    return out, other_layout
+
+
+def _same_layout(module: Mapping[str, Any], base: int, img: ImageMap) -> bool:
+    """A GetModuleList module's `size` and `entry` (when given) are the image's."""
+    if module.get("size") not in (None, ""):
+        if _ev._hexint(module.get("size")) != img.size:
+            return False
+    if module.get("entry") not in (None, "") and img.entry_rva:
+        entry = _ev._hexint(module.get("entry"))
+        if entry is None or entry - base != img.entry_rva:
+            return False
+    return True
+
+
+#: (project, record hash, raw ref, truncated, reader) -> the call sites of a decompile_callers
+#: answer, so one answer is parsed once however many stops and frames are bound.
+_CALLERS_CACHE: "OrderedDict[Any, List[Dict[str, str]]]" = OrderedDict()
+_CALLERS_CACHE_MAX = 1024
+
+
+def _callers_sites(rec: Mapping[str, Any], ctx: Context) -> List[Dict[str, str]]:
+    key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")),
+           ctx.read_raw is not None)
+    hit = _cache_get(_CALLERS_CACHE, key) if rec.get("hash") else None
+    if hit is not None:
+        return hit
+    out = _parse_callers(rec, ctx)
+    return _cache_put(_CALLERS_CACHE, key, out, _CALLERS_CACHE_MAX) if rec.get("hash") else out
+
+
+def _parse_callers(rec: Mapping[str, Any], ctx: Context) -> List[Dict[str, str]]:
+    """The call sites of a host `decompile_callers` answer: its `## Caller <name> (call site
+    <addr>)` headings OUTSIDE every code fence. Only the bridge writes there: each caller's code
+    sits in a fence longer than any backtick run inside it, so a heading the target's code holds
+    stays inside one. The bridge lists the first call site per function and does not say
+    whether it is a call or a jump (`ref_type` "")."""
+    from .. import xref_enrich as _xe
+
+    body = str(rec.get("raw_excerpt") or "")
+    if rec.get("truncated"):
+        full = ctx.full_text(rec)
+        if full is not None:
+            body = full[:MAX_TEXT]
+    sites: List[Dict[str, str]] = []
+    fence = ""
+    for line in body.split("\n"):
+        line = line.rstrip("\r")
+        if fence:
+            if line == fence:
+                fence = ""
+            continue
+        run = _FENCE_RUN.match(line)
+        if run:
+            fence = run.group(1)
+            continue
+        m = _CALLER_HEADING.fullmatch(line)
+        if m:
+            addr = m.group(2).rsplit(":", 1)[-1]
+            sites.append({"callsite": _xe._norm_addr(addr), "function": _xe.clean_name(m.group(1)),
+                          "ref_type": ""})
+    return sites
+
+
+def _sink_sites(known: Mapping[str, Mapping[str, Any]], ctx: Context, sink: str
+                ) -> List[Tuple[str, Dict[str, str]]]:
+    """(ref, site) of every call site of `sink` in the project's host Ghidra answers: the xref
+    tools (`get_function_xrefs`, a CALL type only: a jump is a tail call, which leaves no return
+    frame) and `decompile_callers`. The answer must be about the sink itself (its argument, the
+    record's `function`, is the sink's name), not a variant (`strcpy_s`) of it."""
+    from .. import xref_enrich as _xe
+
+    out: List[Tuple[str, Dict[str, str]]] = []
+    for ans in xref_answers(known, ctx, {_canon(sink)}):
+        if _xe.bare(ans.symbol) != sink:
+            continue
+        out.extend((ans.ref, s) for s in ans.sites if "CALL" in s.get("ref_type", ""))
+    for ref, rec in known.items():
+        if (not isinstance(rec, Mapping) or not _ev.is_host_produced(rec)
+                or _ev.server_of(rec) != "ghidra" or _ev.tool_of(rec) != "decompile_callers"):
+            continue
+        loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
+        if _xe.bare(str(loc.get("function") or "")) != sink:
+            continue
+        out.extend((str(ref), s) for s in _callers_sites(rec, ctx))
+    return out
+
+
+def bind_runtime_callsite(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                          ctx: Optional[Context], sinks: Iterable[str],
+                          runtime_refs: Iterable[str]
+                          ) -> Tuple[Optional[CallsiteBinding], str]:
+    """Bind a cited host stop on one of `sinks` to the call site the finding claims, or say why
+    it cannot be bound. Returns (binding, "") or (None, why); `why` is "" when the finding cites
+    no host stop on those sinks at all (nothing to explain).
+
+    ALL of these must hold, each read from a record ReTrace's host produced:
+
+    1. a cited x64dbg `BreakAtApiAndInspect` that hit (the runtime flag) on one of `sinks`, at
+       the address the debugger resolved for it (`stopped_at` = `breakpoint` = `api_address`),
+       with the stack pointer it read (`csp`), resolved in a DLL the target imports from
+       (`_imported_from`); `runtime_refs` are the provenance's host runtime records (another
+       program's, by a verified identity, are not among them);
+    2. a cited x64dbg `GetCallStack` whose FIRST frame is that stop: `from` the stop address,
+       `addr` its stack pointer (the slot holding the return address); its `to` is the return
+       address in the caller;
+    3. a cited x64dbg `GetModuleList` that gives the target (by name: x64dbg names no image
+       identity) exactly one runtime base, with the image's size and entry point when the answer
+       gives them (`_same_layout`), and the return address inside the target's image;
+    4. that return address rebased onto the image's preferred base (the base Ghidra uses for a
+       PE) is executable code, and exactly one host Ghidra call site of the same sink lies
+       CALL_LENGTH_MIN..CALL_LENGTH_MAX bytes before it;
+    5. that call site is the finding's: its function is the only function the location names
+       (or a `FUN_` name of an address it names), or the location names the call site itself;
+       and the location names no other call site of the sink.
+
+    Not bound, by construction: a tail call (no return frame comes back after a jump, and a
+    jump is not a CALL reference); a call through the target's own thunk that Ghidra lists under
+    another name; a stop the CRT made (its return address is outside the target); a stack read
+    at another stop; a module list naming the target twice; a non-PE target (x64dbg debugs
+    Windows images). Ambiguity is never resolved in the finding's favour."""
+    wanted = frozenset(str(s).lower() for s in sinks if s)
+    runtime = frozenset(str(r) for r in runtime_refs or ())
+    img = ctx.image if ctx is not None else None
+    if not wanted or ctx is None:
+        return None, ""
+    cited = _host_cited(finding, known)
+    stops = _api_stops(cited, ctx, wanted, runtime)
+    if not stops:
+        return None, ""
+    if img is None or img.fmt != "PE":
+        return None, ("not bound: the call site of a runtime stop is resolved only in a PE image "
+                      "the engine has parsed")
+    foreign = [s for s in stops if not _imported_from(s[4], img)]
+    stops = [s for s in stops if _imported_from(s[4], img)]
+    if not stops:
+        return None, (f"not bound: {_ids(s[0] for s in foreign)} stopped in a module the target "
+                      f"does not import {foreign[0][1]} from")
+    frames = [(ref, fr) for ref, rec in cited
+              if _ev.server_of(rec) == "x64dbg" and _ev.tool_of(rec) == "GetCallStack"
+              and _ev.is_runtime_record(rec) and ref in runtime
+              and (fr := _first_frame(rec, ctx)) is not None]
+    bound = [(stop, sref, fr) for stop in stops for sref, fr in frames
+             if fr[1] == stop[2] and fr[0] == stop[3]]
+    if not bound:
+        return None, (f"not bound: no cited host GetCallStack has, as its first frame, the stop of "
+                      f"{_ids(s[0] for s in stops)} (its address and stack pointer)")
+    bases, other_layout = _target_runtime_bases(cited, ctx, img)
+    if not bases and other_layout:
+        return None, ("not bound: the cited module list names a module like the target, but its "
+                      "size or entry point is not the target's (another build)")
+    if not bases:
+        return None, ("not bound: no cited host GetModuleList names the target's module, so its "
+                      "runtime base is unknown")
+    if len(bases) > 1:
+        return None, ("not bound: the cited module lists give the target more than one runtime "
+                      "base")
+    base, mref = bases[0]
+    claims = location_claims(finding.get("location"), ctx.target_name, img.symbols)
+    imports = {i.lower() for i in ctx.imports}
+    claimed_funcs = {n.lower() for n, _v in claims.coded} | {
+        n.lower() for n in claims.names()
+        if n.lower() not in imports and not sink_classes(n) and n.lower() not in wanted}
+    claimed_addrs = _claimed_addresses(img, claims, [(base, mref)])
+    why = ""
+    sites_of: Dict[str, List[Tuple[str, Dict[str, str]]]] = {}
+    for (stop_ref, sink, _stop, _csp, _mod), stack_ref, (_slot, _frm, ret) in bound:
+        if not base <= ret < base + img.size:
+            why = (f"not bound: the first frame of {stack_ref} returns to {_hexs(ret)}, outside "
+                   f"the target's image at the runtime base {_hexs(base)} ({mref}) (a call from "
+                   "another module)")
+            continue
+        va = ret - base + img.base
+        where = locate(img, va)
+        if where is None or where[1] is not True:
+            why = (f"not bound: the return address {_hexs(ret)} rebased to {_hexs(va)} is not in "
+                   "executable code")
+            continue
+        near: Dict[int, List[Tuple[str, str]]] = {}
+        every: Set[int] = set()
+        if sink not in sites_of:
+            sites_of[sink] = _sink_sites(known, ctx, sink)        # once per sink, not per pair
+        for xref, site in sites_of[sink]:
+            try:
+                at = int(site["callsite"], 16)
+            except (KeyError, ValueError):
+                continue
+            every.add(at)
+            if CALL_LENGTH_MIN <= va - at <= CALL_LENGTH_MAX:
+                near.setdefault(at, []).append((xref, str(site.get("function") or "")))
+        if not near:
+            why = (f"not bound: no host Ghidra call site of {sink} lies "
+                   f"{CALL_LENGTH_MIN}-{CALL_LENGTH_MAX} bytes before {_hexs(va)} (the return "
+                   f"address of {stack_ref}, rebased)")
+            continue
+        if len(near) > 1:
+            why = f"not bound: more than one call site of {sink} ends near {_hexs(va)}"
+            continue
+        at, named = next(iter(near.items()))
+        funcs = {fn for _x, fn in named}
+        if len(funcs) > 1:
+            why = f"not bound: the Ghidra answers name different functions for {_hexs(at)}"
+            continue
+        fn = funcs.pop()
+        if claimed_addrs & (every - {at}):
+            # The location names another call site of the sink: which call is claimed?
+            why = (f"not bound: the location names another call site of {sink} than the one the "
+                   f"stop returns to ({_hexs(at)})")
+            continue
+        locate_site = locate(img, at)
+        if locate_site is None or locate_site[1] is not True:
+            why = f"not bound: the call site {_hexs(at)} is not in executable code of the image"
+            continue
+        fn_addr = _FUNC_ADDR_RE.fullmatch(fn) if fn else None
+        by_name = bool(fn) and fn.lower() in claimed_funcs and claimed_funcs <= {fn.lower()}
+        by_label = (fn_addr is not None and int(fn_addr.group(2), 16) in claimed_addrs
+                    and claimed_funcs <= {fn.lower()})
+        by_site = at in claimed_addrs and claimed_funcs <= {fn.lower()}
+        if not (by_name or by_label or by_site):
+            why = (f"not bound: the call site the stop returns to ({_hexs(at)}"
+                   + (f" in {_q(fn)}" if fn else "")
+                   + ") is not the one the location names")
+            continue
+        return CallsiteBinding(sink, at, fn, ret, base, img.base, stop_ref, stack_ref, mref,
+                               named[0][0]), ""
+    return None, why
 
 
 # --------------------------------------------------------------------------- sink families

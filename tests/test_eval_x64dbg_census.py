@@ -35,7 +35,7 @@ from evals.x64dbg_format import PREFIX
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "reforge" / "manifests" / "x64dbg.json"
 TAPED_TOOLS = {"x64dbg_state", "x64dbg_wait_for_exit", "DebugRun", "BreakAtApiAndInspect",
-               "BreakAndInspect", "GetCallStack"}
+               "BreakAndInspect", "GetCallStack", "GetModuleList"}
 
 
 def _tapes():
@@ -160,6 +160,9 @@ def _mutated(edit):
     ("string-extra", lambda p: p["String/GetAt"].__setitem__("length", int)),
     ("probe-extra", lambda p: p["Is_Debugging"].__setitem__("exitCode", int)),
     ("assumed-widened", lambda p: p["Disasm/GetInstructionRange"][0].__setitem__("caller", str)),
+    # Batch 19: a module key the server's code does not read.
+    ("modules-widened", lambda p: p["GetModuleList"][0].__setitem__("sectionCount", int)),
+    ("modules-narrowed", lambda p: p["GetModuleList"][0].pop("path")),
     ("flags-widened", lambda p: p["RegisterDump"]["flags"].__setitem__("XF", bool)),
     ("text-made-json", lambda p: p.__setitem__("Debug/Run", {"status": str})),
     ("new-endpoint", lambda p: p.__setitem__("ExitCode", str)),
@@ -212,6 +215,7 @@ def _plugin(*, debugging=True, running=False, second=None, cip="0x7ff600001000",
         "RegisterDump": regs,
         "GetThreadList": _sample(xt.PLUGIN["GetThreadList"]),
         "GetCallStack": stack,
+        "GetModuleList": _sample(xt.PLUGIN["GetModuleList"]) * 2,
         "Disasm/GetInstructionRange": _sample(xt.PLUGIN["Disasm/GetInstructionRange"]) * 5,
         "Register/Get": cip,
         "Misc/RemoteGetProcAddress": "0x7ff600001000",
@@ -278,6 +282,7 @@ SITUATIONS = {
         ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(debugging=None)),
         ({"addr": "0x7ff600001000"}, dict(cip="0x7ff600002000"))],
     "GetCallStack": [({}, dict(frames=1)), ({}, dict(frames=4))],
+    "GetModuleList": [({}, dict())],
     "DebugRun": [({}, dict())],
 }
 
