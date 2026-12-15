@@ -22,7 +22,11 @@ records, never by what the finding says about itself:
   dict, or prose such as "no validation") are kept for display but never promote, so the engine
   does not reach CONFIRMED_STATIC on an untrusted author's own words (deriving source->sink from
   evidence records is not done yet: W2-9 added the grounded review of the facts, not that);
-* nothing promotes on `evidence_source`, a declared status, or a bundle the candidate supplied.
+* nothing promotes on `evidence_source`, a declared status, or a bundle the candidate supplied;
+* the strcpy/memcpy anti-FP rule is lifted only when every copy word it fired on has a cited
+  host x64dbg stop bound to the claimed call site (`grounding.bind_runtime_callsite`, batch 19);
+  a lifted finding is PROBABLE at most (`LIFT_CEILING`): the stop proves the copy was reached
+  from that call site, not that it overflowed.
 
 `provenance=None` means a trusted deterministic origin, whose inference is unchanged.
 """
@@ -225,6 +229,62 @@ def disagrees(f: Mapping[str, Any]) -> bool:
     return not is_rejection(f)
 
 
+def _antifp_lift(g: Dict[str, Any], provenance: Optional[Mapping[str, Any]],
+                 known: Optional[Mapping[str, Mapping[str, Any]]],
+                 grounding: Optional["_grounding.Context"]) -> Dict[str, Any]:
+    """Whether the strcpy/memcpy anti-FP rule is lifted for this finding (batch 19, P1-2).
+
+    Only for an untrusted author (`provenance` set) whose cited records include a host runtime
+    record, with a grounding Context, when the rule would fire: then the cited host x64dbg stop
+    on the sink the rule fired on must be bound to the claimed call site
+    (`grounding.bind_runtime_callsite`). Returns {} when there is nothing to say, else
+    {"rule", "lifted", "detail", "reason"}: `detail` says what bound it or why it was not bound
+    (fixed wording, numbers ReTrace formatted, `E-` ids, target names quoted), `reason` the
+    fixed-wording line added to the review's reasons.
+
+    EVERY word the rule fired on (strcpy, strcat, memcpy, sprintf in the finding's text) needs
+    its own bound stop: a stop on memcpy says nothing about the strcpy the same finding also
+    names (batch 19 fix round). And a binding proves the call site and that it was reached, not
+    that the copy overflowed: `review` caps a lifted finding at PROBABLE (LIFT_CEILING)."""
+    if provenance is None or grounding is None or not provenance.get("host_runtime"):
+        return {}
+    words = antifp.would_fire(g, antifp.LIFTABLE)
+    if not words:
+        return {}
+    refs = provenance.get("host_runtime_refs") or ()
+    bound: List[Any] = []
+    whys: List[str] = []
+    missing: List[str] = []
+    for word in sorted(words):
+        binding, why_not = _grounding.bind_runtime_callsite(g, known or {}, grounding, {word},
+                                                            refs)
+        if binding is not None:
+            bound.append(binding)
+        elif why_not:
+            whys.append(why_not)
+        else:
+            missing.append(word)
+    if not bound and not whys:
+        return {}                     # no cited host stop on any of the words: nothing to say
+    if whys or missing:
+        detail = whys[0] if whys else (
+            f"not bound: the finding also names {', '.join(missing)}, and no cited host stop "
+            f"on {'it' if len(missing) == 1 else 'them'} is bound to its call site (a stop on "
+            f"{', '.join(b.sink for b in bound)} binds only that copy)")
+        return {"rule": antifp.LIFTABLE, "lifted": False, "detail": detail, "reason": ""}
+    return {"rule": antifp.LIFTABLE, "lifted": True,
+            "detail": "; ".join(b.detail() for b in bound),
+            "reason": "; ".join(b.reason() for b in bound)}
+
+
+#: The highest status a lifted finding reaches on the lift alone (batch 19 fix round): a stop
+#: bound to the call site proves the call site and that it was reached with these arguments,
+#: not that the copy overflowed (a memcpy of 16 bytes into a 64-byte buffer binds just as well).
+LIFT_CEILING = st.PROBABLE
+LIFT_CAPPED = ("anti-FP lift: at most PROBABLE; the bound stop shows the copy was reached from "
+               "this call site, not that it overflowed (no bound fault in the claimed function)")
+
+
 def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
            known: Optional[Mapping[str, Mapping[str, Any]]] = None,
            grounding: Optional["_grounding.Context"] = None,
@@ -290,11 +350,21 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         if declared == st.CONFIRMED_DYNAMIC and not provenance.get("host_runtime"):
             why.append(no_runtime_reason(provenance))
         why = list(dict.fromkeys(why))
-    # No runtime record lifts the strcpy/memcpy rule yet: `runtime_relevant` (advice) ties a
-    # record to the claim only by values the model chooses (the location, the cited ids), never
-    # to a call site resolved in the image (ADR 0007, W2-9 notes), so the analyst confirms.
-    antifp.apply_rules(g)
+    # The strcpy/memcpy rule is lifted for THIS finding only when a cited host runtime stop on
+    # the sink is bound to the call site it claims, resolved in the image (batch 19, P1-2;
+    # `grounding.bind_runtime_callsite`). `runtime_relevant` (advice) is not enough: it ties a
+    # record to the claim by values the model chooses (the location, the cited ids).
+    lift = _antifp_lift(g, provenance, known, grounding)
+    antifp.apply_rules(g, lifted=[antifp.LIFTABLE] if lift.get("lifted") else ())
     st.apply(g, declared)
+    if lift.get("lifted"):
+        why.append(lift["reason"])
+        if st.rank(g.get("status_ceiling")) > st.rank(LIFT_CEILING):
+            g["status_ceiling"] = LIFT_CEILING
+        if g["status"] != st.REJECTED and st.rank(g["status"]) > st.rank(LIFT_CEILING):
+            g["status"] = LIFT_CEILING
+            g["status_capped"] = True
+            why.append(LIFT_CAPPED)
     if why:
         g["status_reasons"] = list(g.get("status_reasons") or []) + why
     llm_authority = g.get("status_authority") == "llm"
@@ -337,6 +407,9 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     }
     if checks is not None:
         g["deterministic_review"]["grounding"] = checks
+    if lift:
+        g["deterministic_review"]["antifp_lift"] = {
+            k: lift[k] for k in ("rule", "lifted", "detail")}
     # `known` ({id: record}) lets the CVSS justification check that each metric's evidence id is
     # a host tool record, not model text or a bridge post (ADR 0007 rule 7).
     schema.enrich_risk(g, known)

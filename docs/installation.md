@@ -742,6 +742,51 @@ The bridge keeps at most 400,000 characters of a posted tool output. Escaped as 
 (emoji, some CJK) escapes to 12 bytes each and can exceed it, so a client should send UTF-8
 (`ensure_ascii=False`) rather than escaped JSON.
 
+## Static analysis limits
+
+The offline static pass (hashes, mitigations, components, weak crypto, load surface, attack
+surface) reads every target before any model or analyst looks at it, so it runs in a child
+process (`reforge/_static_worker.py`, started with ReTrace's own interpreter and import path, an
+empty environment and none of ReTrace's credentials) that is killed when it passes its limits.
+The child never loads ReTrace's settings, state directory or secrets store; ReTrace masks the
+secrets it knows (provider keys, the access token) in the child's answer. The agent's baseline,
+the static-analysis job, `POST /api/analyze`, the artifact overview and the binary heuristics all
+go through it. Three settings (in `settings.json`, or the environment):
+
+| setting | environment | default | meaning |
+|---|---|---|---|
+| `static_analysis_timeout_s` | `REFORGE_STATIC_ANALYSIS_TIMEOUT_S` | `600` (10 to 7200) | wall-clock deadline of one pass, in seconds |
+| `static_analysis_max_memory_mb` | `REFORGE_STATIC_ANALYSIS_MAX_MEMORY_MB` | `4096` (`0`: none) | memory cap of the pass, in MB |
+| `static_analysis_max_parallel` | `REFORGE_STATIC_ANALYSIS_MAX_PARALLEL` | `1` (1 to 8) | passes that run at once, across every project |
+
+Each pass can use up to its memory cap, so one at a time suits a 16 GB laptop; a pass that waits
+for its turn starts its deadline when it starts. A file already analysed and unchanged since
+(same file, size and modification times) is not analysed again: the upload's overview, its
+heuristics and the agent's baseline share one pass.
+
+The pass takes about 40 s per 100 MB on an M4 MacBook Air and peaks at about four times the file
+size in memory, so the defaults cover an ordinary image up to the 1 GiB upload limit
+(`max_upload_bytes`); content built to be slow to scan can take about twice as long and is then
+stopped with a coverage gap. Raise the deadline or the memory cap for a larger image; lower them
+on a machine shared with a local model.
+
+How the cap is enforced depends on the platform. On **Linux** it is an address-space limit
+(`RLIMIT_AS`) and a watch on the resident size. On **macOS**, which enforces no address-space
+limit, it is the watch on the peak resident size alone: it is read every 50 ms, so a single very
+large allocation is seen when it returns rather than refused. On **Windows** there is no cap:
+the deadline is the only bound. The child also gets a CPU-time limit (`RLIMIT_CPU`,
+the deadline plus 30 s, on Linux and macOS) and exits by itself if ReTrace goes away mid-pass.
+An answer larger than 64 MB is refused and the child killed as soon as it passes that size; an
+answer that is not shaped like a static-analysis result is refused too.
+
+A pass that is stopped (deadline, memory cap, CPU limit, a crash, an oversize or malformed
+answer) does not fail the project: its result keeps the file's name, size and SHA-256, has no
+findings, and carries a coverage gap that says why (in the static report's "Coverage gaps" and
+in `analysis_gaps`). It never reads as a clean result: the project's risk is `UNKNOWN` rather
+than `NONE`, the client report states the stopped pass among its coverage limits (and readiness
+names it), and the artifact overview and the binary heuristics show an error instead of "0
+findings". Analyse the binary in Ghidra, or raise the limit and set the target again.
+
 ## MCP servers
 
 `mcp.servers.json` declares which servers to connect to. Resolution order:

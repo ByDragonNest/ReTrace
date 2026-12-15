@@ -26,9 +26,11 @@ def ensure_registered(store, host, registry) -> None:
             raise ValueError("no target is set for this project")
         # CPU-bound and as slow as the target is large: in a worker thread, so the event loop
         # (every other request, the SSE streams) is not held for the length of the analysis.
-        res = await asyncio.to_thread(static_analysis.analyze, s.target_path)
+        res = await asyncio.to_thread(static_analysis.analyze_bounded, s.target_path)
         return {"summary": {k: res.get(k) for k in ("file", "format", "arch", "size")},
-                "findings": len(res.get("findings", []))}
+                "findings": len(res.get("findings", [])),
+                # A stopped pass: its 0 findings are "not analysed", not a clean file.
+                "stopped": static_analysis.stopped_note(res) or None}
 
     async def _source_to_sink(job, session_id: str = "", **_) -> Dict[str, Any]:
         from . import source_to_sink as s2s

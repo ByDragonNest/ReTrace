@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "d88d473",
+  "commit": "97f91d5",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -47,7 +47,8 @@
      "search_tools",
      "vuln_checklist",
      "wait_for_reload",
-     "workflow_status"
+     "workflow_status",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {
@@ -97,7 +98,8 @@
      "search_tools",
      "vuln_checklist",
      "wait_for_reload",
-     "workflow_status"
+     "workflow_status",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {
@@ -149,7 +151,8 @@
      "search_tools",
      "vuln_checklist",
      "wait_for_reload",
-     "workflow_status"
+     "workflow_status",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {
@@ -191,7 +194,8 @@
      "search_tools",
      "vuln_checklist",
      "wait_for_reload",
-     "workflow_status"
+     "workflow_status",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {

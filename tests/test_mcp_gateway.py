@@ -1603,7 +1603,7 @@ class _SettingsRefused(SystemExit):
 def _settings_refused(monkeypatch):
     import types
 
-    def ensure_reforge():
+    def ensure_reforge(**_):                # `settings=True`: the gateway asks for them
         raise _SettingsRefused("settings.json line 3: {\"local_base_url\": \"SECRETVALUE\"")
 
     monkeypatch.setitem(sys.modules, "_reforge_locator",

@@ -2625,11 +2625,16 @@
   "review": {
     "blind_spots": 1,
     "false_alarm_rate": 0.0,
-    "findings": 58,
+    "findings": 65,
     "flagged_grounded": 0,
     "flagged_ungrounded": 16,
-    "grounded": 41,
+    "grounded": 48,
     "hallucination_recall": 0.9412,
+    "lift_cases": 2,
+    "lift_near_misses": 5,
+    "lifted": 2,
+    "lifted_confirmed": 0,
+    "near_misses_lifted": 0,
     "ungrounded": 17,
     "violations": []
   },

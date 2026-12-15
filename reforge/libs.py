@@ -25,6 +25,7 @@ import bisect
 import datetime
 import functools
 import json
+import os
 import re
 from array import array
 from pathlib import Path
@@ -218,8 +219,24 @@ def fingerprint(data: bytes) -> List[Dict[str, Any]]:
 def scan_file(path: str, limit: int = MAX_READ_BYTES) -> Dict[str, Any]:
     """`scan` on the first `limit` bytes of `path`; never reads more than limit + 1 bytes.
     Raises OSError when the file cannot be read."""
+    # The file's own size first: `read(limit)` reserves all of `limit` (200 MB) before it
+    # reads, for a 2 KB file too, which an address-space cap counts (P2-4). A file that grew
+    # since the stat is read on, still never past `limit`.
+    try:
+        size = os.stat(path).st_size
+    except (OSError, ValueError):
+        size = limit
     with open(path, "rb") as fh:
-        data = fh.read(limit)
+        data = fh.read(min(limit, max(size, 0)))
+        rest, got = [], len(data)
+        while got < limit:
+            chunk = fh.read(min(limit - got, 1024 * 1024))
+            if not chunk:
+                break
+            rest.append(chunk)
+            got += len(chunk)
+        if rest:
+            data += b"".join(rest)
         more = bool(fh.read(1))
     res = scan(data)
     if more:

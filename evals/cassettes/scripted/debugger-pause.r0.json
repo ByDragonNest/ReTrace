@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "eac472e",
+  "commit": "97f91d5",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -78,7 +78,8 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {
@@ -125,6 +126,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -143,7 +145,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -170,6 +172,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -217,6 +220,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -267,6 +271,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -294,7 +299,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "306fd5b72028d427",
+    "history": "38d3d3582a2d3d7b",
     "messages": 5,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -352,6 +357,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -402,6 +408,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -460,6 +467,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -508,6 +516,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -554,6 +563,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -602,6 +612,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -651,6 +662,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -679,7 +691,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "8645c31b56e71190",
+    "history": "f5bc7feb68460b9e",
     "messages": 8,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -737,6 +749,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -776,6 +789,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -793,7 +807,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "2d2ecc7de0da2c78",
+    "history": "728b86642e51c6ae",
     "messages": 10,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -819,7 +833,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "d3d2a89993d52633",
+    "history": "756cc933bbfd57e9",
     "messages": 12,
     "system": "7c53c1f2cffbd81f",
     "tools": [

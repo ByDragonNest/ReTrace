@@ -5,7 +5,8 @@ observed the target's process, or an address, API or frame of the claim; `ok: No
 ("unverifiable") otherwise. It never fails and never lowers a status in either authority: a
 process name other than the target's is not proof of another program (a query filtered to the
 child an injection started, a relaunch under another name, an 8.3 or renamed file). The
-strcpy/memcpy anti-FP rule is still not lifted by any runtime record.
+strcpy/memcpy anti-FP rule is not lifted by a tied runtime record alone: only a stop bound to the
+claimed call site lifts it (batch 19, tests/test_runtime_callsite_lift.py).
 """
 from __future__ import annotations
 

@@ -240,7 +240,8 @@ severity, and its CVSS vector.
   breakpoint whose address the model copies into the location, any hex word in the output). The
   follow-up that will lift it binds a runtime record to the call site: a caller or return
   address rebased into the claimed function, a `stopped_at` resolved in the image to the claimed
-  call site, or Frida event counts for that call site. Until then the analyst confirms.
+  call site, or Frida event counts for that call site. Until then the analyst confirms. (Batch
+  19 did the first of these for x64dbg: see "Implementation notes (batch 19, P1-2)".)
 - Caches: at most 32 record-facts entries and 16 MB of record text, all four caches behind one
   lock; at most 32 host records read per finding, and a finding citing more is unverifiable
   where a name or address could be in the rest; the cited records are read in a worker thread before admission
@@ -502,6 +503,77 @@ severity, and its CVSS vector.
   names only the file's base name. Binding it needs the record's arguments checked against
   `session.artifacts`, as `triage_crash` is checked against the target.
 
+## Implementation notes (batch 19, P1-2: a runtime stop bound to a resolved call site)
+The strcpy/memcpy anti-FP rule (`overflow_from_strcpy_import`) is lifted for ONE finding when
+ReTrace's own records bind a runtime stop to the call site the finding claims
+(`grounding.bind_runtime_callsite`, called by `adapter.review` only when the rule would fire, for
+an untrusted author whose provenance has a host runtime record, with a grounding Context). ALL of:
+
+1. **The stop.** A cited host x64dbg `BreakAtApiAndInspect` that hit (its runtime flag) on one
+   of the words the rule fired on (`strcpy`, `strcat`, `memcpy`, `sprintf`, compared with the
+   `api` it broke on, module and leading underscores dropped; `strcpy_s` is not `strcpy`), at
+   the address the debugger resolved for it (`stopped_at` = `breakpoint` = `api_address`), with
+   the stack pointer it read (`csp`). It must be one of the provenance's `host_runtime_refs`,
+   and the API must have been resolved in a DLL the target imports from (its import table; for
+   a UCRT program importing the `api-ms-win-crt-*` API sets, `ucrtbase.dll`). EVERY word the
+   rule fired on needs its own bound stop (fix round): a stop on memcpy says nothing about the
+   strcpy the same finding names.
+2. **The frame.** A cited host `GetCallStack` whose FIRST entry is that stop: `from` the stop
+   address and `addr` (the stack slot of the return address) its `csp`. Its `to` is the return
+   address in the caller (x64dbg's meaning; the server's docstring since c15d52c).
+3. **The base.** A cited host `GetModuleList` naming the target (x64dbg names no image identity,
+   so the batch-18 name rule applies: `_same_program` against the target's names, an upload's
+   original name included) at exactly one runtime base, and the return address inside the
+   target's image (`base + SizeOfImage`). Two bases, or none, bind nothing. When the answer
+   gives them, the module's `size` must be the image's SizeOfImage and `entry - base` its
+   AddressOfEntryPoint (fix round; the server passes the plugin's module objects through, so the
+   keys are the plugin's): a module of that name with another layout is another build.
+4. **The call site.** The return address rebased onto the image's preferred base (the base
+   Ghidra uses for a PE; other formats are not bound: x64dbg debugs Windows images) is
+   executable, and exactly one host Ghidra call site of the same sink lies 2 to 7 bytes before
+   it: a `CALL` line of a `get_function_xrefs` answer about the sink, or a `## Caller <name>
+   (call site <addr>)` heading of a `decompile_callers` answer outside every code fence. The
+   window is the x86/x64 call forms: `call reg` 2-3 bytes, `call rel32` 5, `call [rip+disp32]`
+   (an IAT call) 6, a REX-prefixed `call [reg+disp32]` 7. Ghidra records need not be cited: they
+   are the project's host records, as for `callsite_located`.
+5. **The claim.** That call site's function is the only function the location names (a `FUN_`
+   name of an address it names counts), or the location names the call site itself; and the
+   location names no other call site of the sink.
+
+Not bound, by construction: a tail call (a `JUMP` reference is not a call site, and no return
+frame comes back after a jump); a stop the CRT made (its return address is outside the target);
+a stack read at another stop or depth; a call through a thunk Ghidra lists under another name;
+an 8-byte call form; two call sites in the window; a location naming two functions; a record a
+bridge posted; a `get_xrefs_to` answer (it names an address, not the sink). When ambiguous, the
+rule stays. A `decompile_callers` site is the first one per function and does not say call or
+jump; it is used, because a jump in the window would still sit in the function the frame returns
+into (the call that pushed the return address follows it within 7 bytes), and the frame proves
+the sink was called from there.
+
+What the lift does: the rule's cap is not applied, and the finding is capped at **PROBABLE**
+instead (`adapter.LIFT_CEILING`, fix round). A binding proves the call site and that the copy
+was reached from it with the arguments the stop read; it does not prove the copy overflowed (a
+16-byte memcpy into a 64-byte buffer binds exactly as an overflow does). The first version let
+the ceiling be whatever the cited records proved, so any reached copy became CONFIRMED_DYNAMIC
+(review PoC 1). CONFIRMED_DYNAMIC on top of a lift would need overflow evidence bound to the
+same function: a host-recorded fault (0xC0000409 stack-cookie failure, 0xC0000005 access
+violation) whose faulting frame or return address lands in the claimed function. No host tool
+reports one in a shape ReTrace can pin today (`servers/x64dbg.py` has no exception-event tool;
+`x64dbg_last_event` is not exposed), so that step is not implemented: under deterministic
+authority a lifted overflow is stored PROBABLE, and under LLM authority a CONFIRMED_DYNAMIC
+claim is still a disagreement, by one rank instead of two. The lift never raises a declared
+status (a declared HYPOTHESIS stays HYPOTHESIS). The review records
+`deterministic_review.antifp_lift = {rule, lifted, detail}` (what bound it, or, when the finding
+cites a host stop on the sink, why it was not bound), and a lifted review adds one fixed-wording
+reason per bound sink (the sink's canonical word, ReTrace's numbers, `E-` ids) and the PROBABLE
+cap's fixed reason. A candidate's own review is stripped at admission as before.
+
+Uncertain until one real x64dbg recording confirms it (OWNER-14): that x64dbg's first call-stack
+entry at a breakpoint on an API's first instruction is `{addr: csp, from: cip, to: [csp]}`, and
+that `GetModuleList`'s module objects carry `name`, `base`, `size` and `entry` as the server
+reads them. If either differs, true positives are not lifted (the rule stays); nothing is
+lifted wrongly.
+
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
   migration is run on load: findings already carrying the admission stamp are left as stored
@@ -536,8 +608,8 @@ severity, and its CVSS vector.
   symlink), and a delivery may be renamed (`billing.exe.bin`). A record about another program
   may take the runtime proof away from CONFIRMED_DYNAMIC again once the tool reports the
   identity of the image it actually instrumented (Frida's SHA-256 or inode, W25-2): provenance,
-  not a guess from a name. The strcpy/memcpy anti-FP rule is still not lifted by any runtime
-  record.
+  not a guess from a name. A tied runtime record alone does not lift the strcpy/memcpy anti-FP
+  rule; only an x64dbg stop bound to the claimed call site does (batch 19, P1-2).
 - Runtime proof from another program is not CONFIRMED_DYNAMIC (batch 18, P1-1). When EVERY cited
   host runtime record carries a verified image identity and none can be the target,
   `intake.identity_bound` takes their runtime proof away: the finding is stored as

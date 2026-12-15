@@ -12,7 +12,7 @@ even answer the MCP handshake, and the client shows nothing but:
 
 which says nothing about what went wrong. The real cause ends up only in the log.
 
-This module solves two problems:
+This module solves three problems:
 
 1. **Finds `reforge` even when the servers have been moved.** It looks, in order, at the
    REFORGE_PATH environment variable, then at the parent of this file's directory (the project
@@ -32,6 +32,18 @@ This module solves two problems:
 2. **Never lets the server die.** If the package is not found the server still starts, and the
    tool returns a readable diagnosis inside the client, with the list of paths it tried. A tool
    that explains the problem beats a server that does not show up at all.
+
+3. **Keeps ReTrace's settings out of a server that does not need them.** `reforge.config`
+   reads the state directory and the secrets store, and creates an access token where there is
+   none. A bundled server is started with the MCP SDK's default environment (no
+   REFORGE_STATE_DIR), so importing it there took the package's own folder as the state
+   directory: a crypto scan of a target with a weak-crypto string (cryptosec, then the
+   redaction's known-secret lookup) wrote a secrets store, `jobs/` and `projects/` into it.
+   The first `ensure_reforge()` of a fresh process therefore makes the module unimportable;
+   the redaction does without it (ReTrace's own ingest redaction masks the known secrets in
+   every tool result). A server that does need the settings (retrace's outbound gateway, fuzz's
+   workspace roots) asks with `ensure_reforge(settings=True)`. A process that has already
+   imported `reforge` (the test suite, ReTrace itself) is left as it is.
 """
 from __future__ import annotations
 
@@ -72,12 +84,29 @@ def _is_reforge_root(root: str) -> bool:
     return os.path.isdir(pkg) and os.path.isfile(os.path.join(pkg, "__init__.py"))
 
 
-def ensure_reforge() -> Tuple[Optional[str], List[str]]:
+#: ReTrace's settings module: unimportable in a bundled server unless it asks (point 3 above).
+SETTINGS_MODULE = "reforge.config"
+
+
+def _settings_policy(settings: bool) -> None:
+    if settings:
+        # Only this module's own block is lifted (a None entry); a loaded module stays.
+        if SETTINGS_MODULE in sys.modules and sys.modules[SETTINGS_MODULE] is None:
+            del sys.modules[SETTINGS_MODULE]
+    elif "reforge" not in sys.modules and SETTINGS_MODULE not in sys.modules:
+        sys.modules[SETTINGS_MODULE] = None  # type: ignore[assignment]
+
+
+def ensure_reforge(*, settings: bool = False) -> Tuple[Optional[str], List[str]]:
     """Add the directory containing `reforge` to sys.path.
 
     Returns (root_found_or_None, list_of_paths_tried).
     Never raises: the caller decides how to degrade.
+
+    Unless `settings` is true, a fresh process cannot import `reforge.config` afterwards (see
+    the module docstring, point 3); `settings=True` lifts that.
     """
+    _settings_policy(settings)
     tried = _candidate_roots()
     for root in tried:
         try:

@@ -63,11 +63,14 @@ What each taped tool can answer (derived from servers/x64dbg.py; JSON members in
   `stopped_at`, `error`, `hint`. BreakAtApiAndInspect adds `api` (`module!api` as asked) and
   `api_address`. Nothing names the caller, the frame or the string's length.
 * `GetCallStack` -> the plugin's reply as it is: `total`, `entries` of `addr`, `from`, `to`,
-  `comment`. The tapes give them x64dbg's meaning (its call-stack walk: `addr` the stack slot
-  of the frame's return address, `from` the frame's current address inside the callee, `to` the
-  return address inside the caller, `comment` "return to <to> from <from>"). The server's
-  docstring says the opposite (`from` the caller, `to` the callee); x64dbg's own comment
-  format contradicts it. The docstring is the tool's description (a contract), not changed here.
+  `comment`, in x64dbg's meaning (its call-stack walk: `addr` the stack slot of the frame's
+  return address, `from` the frame's current address inside the callee, `to` the return
+  address inside the caller, `comment` "return to <to> from <from>"), as the server's
+  docstring has said since c15d52c. The engine binds a stop to a call site with the first
+  entry (`grounding.bind_runtime_callsite`, batch 19).
+* `GetModuleList` -> `count`, `modules` (the plugin's module objects as they are) and `summary`
+  (one `name base= size= entry=` line per module, a `path:` line under it). The module keys are
+  an assumption (`ASSUMED`): the ones the server's code reads.
 * `DebugRun` -> the plugin's status text, on one line.
 """
 from __future__ import annotations
@@ -127,6 +130,7 @@ PLUGIN: Dict[str, Any] = {
                                                 "comment": str}]},
     "String/GetAt": {"address": str, "found": bool, "string": str},
     "Disasm/GetInstructionRange": [{"address": str, "instruction": str, "size": int}],
+    "GetModuleList": [{"name": str, "base": str, "size": str, "entry": str, "path": str}],
     "Register/Get": str,
     "Memory/Read": str,
     "Misc/RemoteGetProcAddress": str,
@@ -140,6 +144,10 @@ PLUGIN: Dict[str, Any] = {
 #: that widening one is a visible change (`plugin_problems`).
 ASSUMED: Dict[str, Tuple[str, ...]] = {
     "Disasm/GetInstructionRange[]": ("address", "instruction", "size"),
+    # GetModuleList's docstring says only "modules (list of objects)"; these are the keys its
+    # code reads (`name`, `base`, `size`, `entry`, `path`), in a bare list, one of the payload
+    # shapes `_parse_module_list_payload` accepts (batch 19).
+    "GetModuleList[]": ("name", "base", "size", "entry", "path"),
     "RegisterDump.flags": ("ZF", "OF", "CF", "PF", "SF", "TF", "AF", "DF", "IF"),
     "RegisterDump.lastError": ("code", "name"),
     "RegisterDump.lastStatus": ("code", "name"),

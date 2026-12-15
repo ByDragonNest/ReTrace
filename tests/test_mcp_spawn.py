@@ -716,7 +716,7 @@ def test_a_sigterm_inside_the_reforge_import_guard_still_ends_the_server(frida_e
     frida_srv, _root, _target = frida_env
     fuzz = sys.modules["fuzz_mcp"]
 
-    def interrupted():
+    def interrupted(**_):                   # `settings=True`: fuzz asks for the workspace
         frida_srv._on_terminate(_signal.SIGTERM, None)
 
     monkeypatch.setitem(sys.modules, "_reforge_locator",
@@ -735,7 +735,7 @@ def test_the_reforge_guard_catches_system_exit_only_around_the_import(monkeypatc
             raise SystemExit(3)
 
     monkeypatch.setitem(sys.modules, "_reforge_locator",
-                        types.SimpleNamespace(ensure_reforge=lambda: ("/x", [])))
+                        types.SimpleNamespace(ensure_reforge=lambda **_: ("/x", [])))
     import reforge
     monkeypatch.setattr(reforge, "workspace", _Workspace, raising=False)
     monkeypatch.setitem(sys.modules, "reforge.workspace", _Workspace)

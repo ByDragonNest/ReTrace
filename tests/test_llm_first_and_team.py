@@ -92,7 +92,7 @@ def test_the_model_can_reject_its_own_finding(llm_first):
 
 # --------------------------------------------------------------------------- leads + fallback
 def _fake_static(monkeypatch):
-    monkeypatch.setattr(agent.static_analysis, "analyze", lambda path: {
+    monkeypatch.setattr(agent.static_analysis, "analyze_bounded", lambda path: {
         "findings": [{"title": "Missing ASLR", "severity": "LOW", "status": "CONFIRMED",
                       "cwe": "CWE-693", "location": "PE header", "plain": "p",
                       "description": "DllCharacteristics = 0", "evidence": "DllCharacteristics=0x0000"}],

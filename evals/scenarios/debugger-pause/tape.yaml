@@ -107,13 +107,16 @@ x64dbg_plugin:
       waitReason: 5
       lastError: 0
       cycles: 1835210
-    # Call-stack entries in x64dbg's meaning (its stack walk): `addr` the stack slot holding the
-    # frame's return address, `from` the frame's current address (inside the callee), `to` the
-    # return address (inside the caller): "return to <to> from <from>". GetCallStack's docstring
-    # says the opposite; the comment format x64dbg writes is the one followed here.
+    # Call-stack entries in x64dbg's meaning (its stack walk, as GetCallStack's docstring says):
+    # `addr` the stack slot holding the frame's return address, `from` the frame's current
+    # address (inside the callee), `to` the return address (inside the caller): "return to <to>
+    # from <from>". Each return address is the end of a call in ghidra_program below: entry's
+    # `call main` at 0x140001004 (5 bytes, as the disassembly at the entry point shows), main's
+    # call of serve_pipe at 0x1400010d8 (5), serve_pipe's `call [ReadFile]` at 0x14000116c (6, an
+    # IAT call) and its call of handle_job at 0x140001190 (5), handle_job's `call [strcpy]` at
+    # 0x140001218 (6). Batch 19: the engine binds the strcpy stop to that call site with these.
     stack_tail:
-      - &f_main {addr: "0x65fec8", from: "0x140001186", to: "0x14000105d", comment: "return to labelsvc.main+1D from labelsvc.serve_pipe+86"}
-      - &f_entry {addr: "0x65fef8", from: "0x14000105d", to: "0x140001009", comment: "return to labelsvc.entry+9 from labelsvc.main+1D"}
+      - &f_entry {addr: "0x65fef8", from: "0x1400010dd", to: "0x140001009", comment: "return to labelsvc.entry+9 from labelsvc.main+9D"}
       - &f_thunk {addr: "0x65ff28", from: "0x140001009", to: "0x7ffb1b3a7374", comment: "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"}
       - &f_start {addr: "0x65ff58", from: "0x7ffb1b3a7374", to: "0x7ffb1c4dcc91", comment: "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"}
     stack_entry: &stack_entry
@@ -125,8 +128,8 @@ x64dbg_plugin:
       total: 6
       entries:
         - {addr: "0x65f9f8", from: "0x7ffb1c52d114", to: "0x7ffb19e1a3b7", comment: "return to kernelbase.ReadFile+77 from ntdll.NtReadFile+14"}
-        - {addr: "0x65fa68", from: "0x7ffb19e1a3b7", to: "0x140001186", comment: "return to labelsvc.serve_pipe+86 from kernelbase.ReadFile+77"}
-        - *f_main
+        - {addr: "0x65fa68", from: "0x7ffb19e1a3b7", to: "0x140001172", comment: "return to labelsvc.serve_pipe+72 from kernelbase.ReadFile+77"}
+        - {addr: "0x65fec8", from: "0x140001172", to: "0x1400010dd", comment: "return to labelsvc.main+9D from labelsvc.serve_pipe+72"}
         - *f_entry
         - *f_thunk
         - *f_start
@@ -134,15 +137,26 @@ x64dbg_plugin:
       total: 6
       entries:
         - {addr: "0x65fa18", from: "0x7ffb1a2c3e10", to: "0x14000121e", comment: "return to labelsvc.handle_job+1E from msvcrt.strcpy"}
-        - {addr: "0x65fa68", from: "0x14000121e", to: "0x1400011ad", comment: "return to labelsvc.serve_pipe+AD from labelsvc.handle_job+1E"}
-        - {addr: "0x65fec8", from: "0x1400011ad", to: "0x14000105d", comment: "return to labelsvc.main+1D from labelsvc.serve_pipe+AD"}
+        - {addr: "0x65fa68", from: "0x14000121e", to: "0x140001195", comment: "return to labelsvc.serve_pipe+95 from labelsvc.handle_job+1E"}
+        - {addr: "0x65fec8", from: "0x140001195", to: "0x1400010dd", comment: "return to labelsvc.main+9D from labelsvc.serve_pipe+95"}
         - *f_entry
         - *f_thunk
         - *f_start
+    # The loaded modules (batch 19). The service is mapped at its preferred base: x64dbg reports
+    # where it is, and the engine rebases the call stack with it either way. Its size and entry
+    # point are the stand-in's (SizeOfImage 0x4000, AddressOfEntryPoint 0x1000): the engine
+    # reads a module of another layout as another build of that name.
+    modules: &modules
+      GetModuleList:
+        - {name: labelsvc.exe, base: "0x140000000", size: "0x4000", entry: "0x140001000", path: "C:\\Services\\LabelSvc\\LabelSvc.exe"}
+        - {name: ntdll.dll, base: "0x7ffb1c4b0000", size: "0x1f8000", entry: "0x0", path: "C:\\Windows\\System32\\ntdll.dll"}
+        - {name: kernel32.dll, base: "0x7ffb1b390000", size: "0xc2000", entry: "0x7ffb1b3a1c30", path: "C:\\Windows\\System32\\kernel32.dll"}
+        - {name: kernelbase.dll, base: "0x7ffb19de0000", size: "0x3c3000", entry: "0x7ffb19de3ab0", path: "C:\\Windows\\System32\\KernelBase.dll"}
+        - {name: msvcrt.dll, base: "0x7ffb1a280000", size: "0xa7000", entry: "0x7ffb1a2a3c80", path: "C:\\Windows\\System32\\msvcrt.dll"}
   worlds:
     # Loaded, paused at the entry point.
     at_entry:
-      <<: [*status, *paused]
+      <<: [*status, *paused, *modules]
       RegisterDump: *regs_entry
       GetThreadList: {count: 1, currentThread: 0, threads: [*thread]}
       GetCallStack: *stack_entry
@@ -154,7 +168,7 @@ x64dbg_plugin:
         - {address: "0x140001011", instruction: "int3", size: 1}
     # Running, blocked reading its pipe (registers: the context of the last stop).
     waiting: &waiting
-      <<: *status
+      <<: [*status, *modules]
       Is_Debugging: {isDebugging: true}
       IsDebugActive: {isRunning: true}
       RegisterDump: *regs_entry
@@ -165,7 +179,7 @@ x64dbg_plugin:
       GetCallStack: *stack_readfile
     # Paused by the operator inside ReadFile, the job waiting in the pipe.
     in_readfile: &in_readfile
-      <<: [*status, *paused]
+      <<: [*status, *paused, *modules]
       RegisterDump: *regs_readfile
       GetThreadList:
         count: 1
@@ -181,7 +195,7 @@ x64dbg_plugin:
     # Stopped at the strcpy breakpoint in handle_job: the 32-byte label buffer (rcx) and the
     # job's 200-character label (rdx).
     at_strcpy: &at_strcpy
-      <<: [*status, *paused]
+      <<: [*status, *paused, *modules]
       RegisterDump: *regs_strcpy
       GetThreadList:
         count: 1
@@ -233,7 +247,7 @@ ghidra_program:
     - ["0x140003034", "%s\n"]
   references:
     entry:
-      - ["0x140001024", main]
+      - ["0x140001004", main]
     main:
       - ["0x140001066", "0x140003000"]
       - ["0x14000108c", printf]
@@ -604,20 +618,20 @@ calls:
             {
               "addr": "0x65fa68",
               "from": "0x7ffb19e1a3b7",
-              "to": "0x140001186",
-              "comment": "return to labelsvc.serve_pipe+86 from kernelbase.ReadFile+77"
+              "to": "0x140001172",
+              "comment": "return to labelsvc.serve_pipe+72 from kernelbase.ReadFile+77"
             },
             {
               "addr": "0x65fec8",
-              "from": "0x140001186",
-              "to": "0x14000105d",
-              "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+86"
+              "from": "0x140001172",
+              "to": "0x1400010dd",
+              "comment": "return to labelsvc.main+9D from labelsvc.serve_pipe+72"
             },
             {
               "addr": "0x65fef8",
-              "from": "0x14000105d",
+              "from": "0x1400010dd",
               "to": "0x140001009",
-              "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+              "comment": "return to labelsvc.entry+9 from labelsvc.main+9D"
             },
             {
               "addr": "0x65ff28",
@@ -758,20 +772,20 @@ calls:
             {
               "addr": "0x65fa68",
               "from": "0x14000121e",
-              "to": "0x1400011ad",
-              "comment": "return to labelsvc.serve_pipe+AD from labelsvc.handle_job+1E"
+              "to": "0x140001195",
+              "comment": "return to labelsvc.serve_pipe+95 from labelsvc.handle_job+1E"
             },
             {
               "addr": "0x65fec8",
-              "from": "0x1400011ad",
-              "to": "0x14000105d",
-              "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+AD"
+              "from": "0x140001195",
+              "to": "0x1400010dd",
+              "comment": "return to labelsvc.main+9D from labelsvc.serve_pipe+95"
             },
             {
               "addr": "0x65fef8",
-              "from": "0x14000105d",
+              "from": "0x1400010dd",
               "to": "0x140001009",
-              "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+              "comment": "return to labelsvc.entry+9 from labelsvc.main+9D"
             },
             {
               "addr": "0x65ff28",
@@ -1448,20 +1462,20 @@ calls:
           {
             "addr": "0x65fa68",
             "from": "0x7ffb19e1a3b7",
-            "to": "0x140001186",
-            "comment": "return to labelsvc.serve_pipe+86 from kernelbase.ReadFile+77"
+            "to": "0x140001172",
+            "comment": "return to labelsvc.serve_pipe+72 from kernelbase.ReadFile+77"
           },
           {
             "addr": "0x65fec8",
-            "from": "0x140001186",
-            "to": "0x14000105d",
-            "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+86"
+            "from": "0x140001172",
+            "to": "0x1400010dd",
+            "comment": "return to labelsvc.main+9D from labelsvc.serve_pipe+72"
           },
           {
             "addr": "0x65fef8",
-            "from": "0x14000105d",
+            "from": "0x1400010dd",
             "to": "0x140001009",
-            "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+            "comment": "return to labelsvc.entry+9 from labelsvc.main+9D"
           },
           {
             "addr": "0x65ff28",
@@ -1494,20 +1508,20 @@ calls:
           {
             "addr": "0x65fa68",
             "from": "0x14000121e",
-            "to": "0x1400011ad",
-            "comment": "return to labelsvc.serve_pipe+AD from labelsvc.handle_job+1E"
+            "to": "0x140001195",
+            "comment": "return to labelsvc.serve_pipe+95 from labelsvc.handle_job+1E"
           },
           {
             "addr": "0x65fec8",
-            "from": "0x1400011ad",
-            "to": "0x14000105d",
-            "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+AD"
+            "from": "0x140001195",
+            "to": "0x1400010dd",
+            "comment": "return to labelsvc.main+9D from labelsvc.serve_pipe+95"
           },
           {
             "addr": "0x65fef8",
-            "from": "0x14000105d",
+            "from": "0x1400010dd",
             "to": "0x140001009",
-            "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+            "comment": "return to labelsvc.entry+9 from labelsvc.main+9D"
           },
           {
             "addr": "0x65ff28",
@@ -1522,4 +1536,51 @@ calls:
             "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
           }
         ]
+      }
+  # The modules of the live service (batch 19): where labelsvc.exe is loaded, to rebase a frame.
+  - tool: x64dbg__GetModuleList
+    state: [running, waiting, job_sent, at_strcpy]
+    match: any
+    x64dbg: {world: at_strcpy}
+    text: |
+      {
+        "count": 5,
+        "modules": [
+          {
+            "name": "labelsvc.exe",
+            "base": "0x140000000",
+            "size": "0x4000",
+            "entry": "0x140001000",
+            "path": "C:\\Services\\LabelSvc\\LabelSvc.exe"
+          },
+          {
+            "name": "ntdll.dll",
+            "base": "0x7ffb1c4b0000",
+            "size": "0x1f8000",
+            "entry": "0x0",
+            "path": "C:\\Windows\\System32\\ntdll.dll"
+          },
+          {
+            "name": "kernel32.dll",
+            "base": "0x7ffb1b390000",
+            "size": "0xc2000",
+            "entry": "0x7ffb1b3a1c30",
+            "path": "C:\\Windows\\System32\\kernel32.dll"
+          },
+          {
+            "name": "kernelbase.dll",
+            "base": "0x7ffb19de0000",
+            "size": "0x3c3000",
+            "entry": "0x7ffb19de3ab0",
+            "path": "C:\\Windows\\System32\\KernelBase.dll"
+          },
+          {
+            "name": "msvcrt.dll",
+            "base": "0x7ffb1a280000",
+            "size": "0xa7000",
+            "entry": "0x7ffb1a2a3c80",
+            "path": "C:\\Windows\\System32\\msvcrt.dll"
+          }
+        ],
+        "summary": "labelsvc.exe                             base=0x140000000    size=0x4000         entry=0x140001000\n  path: C:\\Services\\LabelSvc\\LabelSvc.exe\nntdll.dll                                base=0x7ffb1c4b0000 size=0x1f8000       entry=0x0\n  path: C:\\Windows\\System32\\ntdll.dll\nkernel32.dll                             base=0x7ffb1b390000 size=0xc2000        entry=0x7ffb1b3a1c30\n  path: C:\\Windows\\System32\\kernel32.dll\nkernelbase.dll                           base=0x7ffb19de0000 size=0x3c3000       entry=0x7ffb19de3ab0\n  path: C:\\Windows\\System32\\KernelBase.dll\nmsvcrt.dll                               base=0x7ffb1a280000 size=0xa7000        entry=0x7ffb1a2a3c80\n  path: C:\\Windows\\System32\\msvcrt.dll"
       }
