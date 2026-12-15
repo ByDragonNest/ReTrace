@@ -180,12 +180,14 @@ def budget_for(provider: str | None, llm: Any = None, cfg: Any = None,
     if not context:
         return None
     calib = session._ctx_calibration if session is not None else None
-    if isinstance(calib, dict) and calib.get("key") == _calib_key(provider, cfg):
+    if isinstance(calib, dict) and calib.get("key") == _calib_key(provider, cfg,
+                                                                  _client_model(llm)):
         rate = min(rate, float(calib.get("chars_per_token") or rate))
     from . import model_gateway
     name = provider or getattr(cfg, "LLM_PROVIDER", "")
     target = (model_gateway.TARGET_TOTAL_CHARS
-              if model_gateway.withholds(cfg, name, model_gateway.DataClass.DERIVED_ANALYSIS)
+              if model_gateway.withholds(cfg, name, model_gateway.DataClass.DERIVED_ANALYSIS,
+                                         llm)
               else 0)
     return Budget(context=context, source=source, reply=reply, result_ceiling=ceiling,
                   chars_per_token=rate, target_chars=target)
@@ -202,16 +204,25 @@ def _served(llm: Any) -> int:
         return 0
 
 
-def _calib_key(provider: str | None, cfg: Any) -> str:
+def _calib_key(provider: str | None, cfg: Any, model: str | None = None) -> str:
+    """The provider and model a calibration is for: the model the client sends to when the
+    caller knows it (a role's bound model, ADR 0009), else the provider's configured one."""
     provider = provider or getattr(cfg, "LLM_PROVIDER", "")
-    attr = {"local": "LOCAL_MODEL", "openrouter": "OPENROUTER_MODEL"}.get(provider,
-                                                                        "ANTHROPIC_MODEL")
-    model = getattr(cfg, attr, "")
+    if not model:
+        attr = {"local": "LOCAL_MODEL", "openrouter": "OPENROUTER_MODEL"}.get(provider,
+                                                                            "ANTHROPIC_MODEL")
+        model = getattr(cfg, attr, "")
     return f"{provider}:{model}"
 
 
+def _client_model(llm: Any) -> str:
+    model = getattr(llm, "_model", None) if llm is not None else None
+    return model if isinstance(model, str) else ""
+
+
 def calibrate(session: Any, provider: str | None, sent_chars: int,
-              usage: dict[str, Any] | None, cfg: Any = None) -> float | None:
+              usage: dict[str, Any] | None, cfg: Any = None,
+              model: str | None = None) -> float | None:
     """Record the characters-per-token rate a provider's own count shows for a request.
 
     `usage` is what the provider reported (Anthropic `input_tokens`; a local server's
@@ -230,7 +241,7 @@ def calibrate(session: Any, provider: str | None, sent_chars: int,
     rate = max(sent_chars / counted, _RATE_FLOOR)
     if rate >= default:
         return None
-    key = _calib_key(provider, cfg)
+    key = _calib_key(provider, cfg, model)
     prev = session._ctx_calibration
     if isinstance(prev, dict) and prev.get("key") == key:
         rate = min(rate, float(prev.get("chars_per_token") or rate))

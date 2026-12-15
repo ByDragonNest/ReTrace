@@ -405,6 +405,21 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
                 "Ask the operator to start one of these servers in the Servers panel, or delegate "
                 "the task to another role.")
 
+    # Where this role runs (ADR 0009): the operator's binding for it, else `*`, else the turn's
+    # model. Only settings bind: `delegate` has no model argument, and a role file cannot route
+    # itself. Built before anything on the session changes.
+    role_ctx = agent.bound_ctx(session, ctx, role_name)
+    if not getattr(role_ctx.get("llm"), "available", True):
+        # Its model cannot be called (no key, no SDK): the lead is told, as for a role with no
+        # server, and nothing on the session changes. Never a silent switch to another model.
+        problem = getattr(role_ctx.get("llm"), "problem", None)
+        log.warning("[%s] role %s refused: its model (%s) is not available",
+                    getattr(session, "id", "?"), role_name, role_ctx.get("provider_name"))
+        return (f"[{role_name} NOT RUN: the {role_ctx.get('provider_name')} model it is bound "
+                "to is not available]\n"
+                + (problem() + "\n" if callable(problem) else "")
+                + "Ask the operator to fix the model settings, or delegate the task to another "
+                  "role.")
     # The lead model's brief as ReTrace shows and stores it: redacted, then cut (W3-8). Computed
     # before anything on the session changes, so a failure here leaves nothing half set.
     task_shown = agent._cut(agent._evidence_redact(task, session), TASK_CAP)
@@ -439,6 +454,16 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
         head = (f"{RESTORED_BRIEF_NOTE}\n{LEAD_BRIEF_LABEL}\n{agent.defuse_markers(original)}"
                 if original else RESUMED_THREAD_NOTE)
         thread = [{"role": "user", "content": head}] + thread
+    # A role the profile keeps code from (a cloud model under `hybrid`) gets the lead's task
+    # with code-shaped lines elided, as a cloud lead gets a role's report: the gateway would
+    # refuse every request of the role with it (ADR 0009 item 5). Recorded in the ledger; the
+    # report keeps the task as the lead wrote it (`task_shown`).
+    from . import config as _config
+    from . import model_gateway as _mg
+    task, brief_shaped = _mg.shape_for_lead(
+        task, llm=role_ctx["llm"], provider=role_ctx["provider_name"],
+        model=role_ctx["model_name"], cfg=_config, role=role_name,
+        project_id=str(getattr(session, "id", "") or ""), kind="brief")
     # The brief is the lead MODEL's text, and the lead read role results and the project status,
     # which carry what the target planted. It is the role's instruction, so it is not framed as
     # data, but it is labelled for what it is (not the operator, no approval), and look-alike
@@ -508,6 +533,10 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     # From here to the end of the role, nothing may raise outside the try blocks below: the
     # role, its task and its tag are set together and cleared together.
     session.active_role = role
+    # The role's own context while it runs (its model, ADR 0009): what the approval cards, the
+    # tool search and the result caps read (`session._turn_ctx`). The lead's comes back after.
+    lead_ctx = getattr(session, "_turn_ctx", None)
+    session._turn_ctx = role_ctx
     # What the role was asked to do, for its approval cards and its pause (W3-5).
     session.role_task = agent._cut(task_shown, 300)
     # This task's events and tool-log entries are the role's from here (W3-8): `role` on them.
@@ -522,6 +551,7 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
          session.mode_tools, session.last_search, session.debugger_pins) = saved
         session._call_failures = saved_failures
         session.active_role = None
+        session._turn_ctx = lead_ctx
         session.role_task = None
         session._role_log_from = None
         ROLE_CONTEXT.reset(role_token)
@@ -530,9 +560,9 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     # The role's model calls are written to the run's own `llm_usage` (one budget for the lead
     # and every role); the ones made from here on are this role's, for its report.
     usage_from, t_role = len(getattr(session, "llm_usage", []) or []), time.perf_counter()
-    step_limit = role_step_limit(role, ctx)
+    step_limit = role_step_limit(role, role_ctx)
     try:
-        text = await agent._loop(session, ctx, max_steps=step_limit,
+        text = await agent._loop(session, role_ctx, max_steps=step_limit,
                                  system_prompt=lambda base: role_system_prompt(role, base))
         paused = bool(getattr(session, "awaiting_reload", False))
         if paused:
@@ -545,6 +575,7 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
          session.mode_tools, session.last_search, session.debugger_pins) = saved
         session._call_failures = saved_failures
         session.active_role = None
+        session._turn_ctx = lead_ctx
         session.role_task = None
         session._role_log_from = None
         ROLE_CONTEXT.reset(role_token)
@@ -571,17 +602,52 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
               "step_limit": step_limit,
               # Which text of the role ran (built-in or the analyst's file, and its hash).
               **role_identity(role),
+              # Which model the operator bound it to (ADR 0009), and which ones answered.
+              "model_binding": model_binding(role_ctx),
               **_role_usage(session, role_name, usage_from, t_role)}
-    session.role_reports.append(report)
-    await session.emit("role_end", **report)
     head = f"[{role_name} {'PAUSED - waiting for the operator' if paused else 'finished'}; " \
            f"{added} new finding(s)]\n" + (STATIC_PROJECT_NOTE + "\n" if static_dynamic else "")
     head += servers_line + "\n"
     # The summary was written by a model that read tool output, so it can carry what the target
     # planted. The lead plans from it: it gets it as framed data, with ReTrace's status line
-    # outside the frame.
-    return head + agent.frame_untrusted(f"role:{role_name}", full, max_chars=_SUMMARY_CAP,
-                                       session=session)
+    # outside the frame. A lead the profile keeps code from (a cloud model under `hybrid`) gets
+    # it with code-shaped lines elided (ADR 0009 item 5), recorded in the ledger; the stored
+    # report above keeps the whole text for the analyst.
+    from . import config as _config
+    from . import model_gateway as _mg
+    returned, shaped = _mg.shape_for_lead(
+        full, llm=ctx.get("llm"), provider=str(ctx.get("provider_name") or ""),
+        model=str(ctx.get("model_name") or ""), cfg=_config, role=role_name,
+        project_id=str(getattr(session, "id", "") or ""),
+        wrap=lambda text: head + agent.frame_untrusted(f"role:{role_name}", text,
+                                                      max_chars=_SUMMARY_CAP, session=session))
+    if shaped:
+        report["shaped_for_lead"] = shaped
+    if brief_shaped:
+        report["shaped_brief"] = brief_shaped
+    session.role_reports.append(report)
+    await session.emit("role_end", **report)
+    return returned
+
+
+def model_binding(ctx: dict[str, Any]) -> dict[str, Any]:
+    """What a role's report says of where it ran: provider, model, class (local, lab, cloud),
+    where the binding came from, and its fallback ({provider, model}, or None)."""
+    binding = ctx.get("binding") or {}
+    fb = ctx.get("fallback") or None
+    cls = binding.get("class") if binding.get("provider") == ctx.get("provider_name") else None
+    if cls is None:
+        try:
+            from . import role_models
+            cls = role_models.provider_class(str(ctx.get("provider_name") or ""))
+        except Exception:  # noqa: BLE001
+            cls = ""
+    return {"provider": str(ctx.get("provider_name") or ""),
+            "model": str(ctx.get("model_name") or ""), "class": cls,
+            "source": str(binding.get("source") or "install"),
+            "scope": str(binding.get("scope") or "install"),
+            "fallback": ({"provider": fb["provider_name"], "model": fb["model_name"]}
+                         if fb else None)}
 
 
 def _has_brief(thread: list[dict[str, Any]]) -> bool:
@@ -700,7 +766,10 @@ def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> dict
     rows = [r for r in (getattr(session, "llm_usage", []) or [])[usage_from:]
             if isinstance(r, dict) and r.get("role") == role_name]
     t = llm_cost.totals(rows)
-    return {"steps": t["calls"], "models": t["models"], "input_tokens": t["input_tokens"],
+    return {"steps": t["calls"], "models": t["models"],
+            # Calls a fallback answered (D4); each row names what it stood in for.
+            "fallback_calls": sum(1 for r in rows if r.get("fallback_from")),
+            "input_tokens": t["input_tokens"],
             "output_tokens": t["output_tokens"],
             "cache_creation_input_tokens": t["cache_creation_input_tokens"],
             "cache_read_input_tokens": t["cache_read_input_tokens"],
