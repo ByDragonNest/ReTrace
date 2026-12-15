@@ -395,8 +395,10 @@ class FakeFrida:
         self.on_spawn = on_spawn
         self.spawned, self.attached, self.killed, self.resumed = [], [], [], []
 
-    def enumerate_processes(self, scope=None):
-        return self.procs
+    def get_local_device(self):
+        """frida's API: the process list is the local device's; the frida module has no
+        enumerate_processes of its own."""
+        return SimpleNamespace(enumerate_processes=lambda pids=None, scope=None: self.procs)
 
     def spawn(self, argv):
         self.spawned.append(list(argv))

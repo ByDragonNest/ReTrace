@@ -136,7 +136,7 @@ def test_a_deterministic_resubmission_says_the_status_was_not_applied(monkeypatc
     monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
     s, eid = _session_with_ghidra()
     _record(s, status="HYPOTHESIS", location="0x401200", evidence_refs=[eid])
-    rt = s.add_evidence(evidence.make("x64dbg", "hit", json.dumps({"hit": True, "args": [1]}),
+    rt = s.add_evidence(evidence.make("x64dbg", "hit", json.dumps({"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x401200", "hit": True, "stopped_at": "0x401200", "args": [1]}),
                                       tool_name="x64dbg__BreakAndInspect"))
     out = _record(s, status="CONFIRMED_DYNAMIC", location="0x401200", evidence_refs=[eid, rt])
     text = out["text"]
@@ -166,7 +166,7 @@ def test_a_provenance_capped_status_is_not_said_to_stand(llm_first):
 
 
 def _runtime_record(s):
-    return s.add_evidence(evidence.make("x64dbg", "hit", json.dumps({"hit": True, "args": [1]}),
+    return s.add_evidence(evidence.make("x64dbg", "hit", json.dumps({"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x401200", "hit": True, "stopped_at": "0x401200", "args": [1]}),
                                         tool_name="x64dbg__BreakAndInspect"))
 
 
@@ -201,7 +201,7 @@ def test_a_dynamic_claim_with_a_runtime_record_still_trips_the_strcpy_rule(llm_f
     rule, and the model is not asked for the runtime record it already cites."""
     s, eid = _session_with_ghidra()
     rt = s.add_evidence(evidence.make("x64dbg", "hit", json.dumps(
-        {"hit": True, "api": "msvcrt.dll!strcpy", "args": [1]}),
+        {"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x7ffb1a2c3e10", "hit": True, "stopped_at": "0x7ffb1a2c3e10", "api": "msvcrt.dll!strcpy", "args": [1]}),
         tool_name="x64dbg__BreakAtApiAndInspect"))
     text = _record(s, status="CONFIRMED_DYNAMIC", location="0x401200",
                    evidence_refs=[eid, rt])["text"]

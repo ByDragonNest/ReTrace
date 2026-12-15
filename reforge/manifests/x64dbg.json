@@ -29,11 +29,82 @@
           "hit"
         ],
         "properties": {
+          "debuggee": {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pid": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "image": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "path": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "exists": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "sha256": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "size": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "base": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "verified": {
+                    "enum": [
+                      "local",
+                      "unverified"
+                    ]
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
           "breakpoint": {
             "type": "string"
           },
           "hit": {
-            "type": "boolean"
+            "enum": [
+              true,
+              false,
+              "unverified"
+            ]
           },
           "arch": {
             "enum": [
@@ -68,13 +139,25 @@
                 }
               }
             }
+          },
+          "stopped_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layout": {
+            "enum": [
+              "function_entry",
+              "call_site"
+            ]
           }
         }
       },
       "input_schema": {
         "properties": {
           "addr": {
-            "description": "Address of the sink's entry or the call site, in hex: e.g. '0x7ff6a1b21000'.",
+            "description": "Address to stop at, in hex: a sink's entry (e.g. '0x7ff6a1b21000') or a call instruction that calls it.",
             "pattern": "^[ \\t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \\t]*$",
             "title": "Addr",
             "type": "string"
@@ -257,7 +340,7 @@
     },
     {
       "name": "GetBreakpointList",
-      "risk_class": "sensitive_read",
+      "risk_class": "safe_read",
       "capability": "Get list of all breakpoints currently set in the debugger.",
       "tags": [
         "inventory"
@@ -285,7 +368,7 @@
     },
     {
       "name": "GetModuleList",
-      "risk_class": "sensitive_read",
+      "risk_class": "safe_read",
       "capability": "Get list of loaded modules.",
       "tags": [
         "modules",
@@ -305,7 +388,7 @@
     },
     {
       "name": "GetThreadList",
-      "risk_class": "sensitive_read",
+      "risk_class": "safe_read",
       "capability": "Get list of all threads in the debugged process with detailed information.",
       "tags": [
         "threads"
@@ -404,9 +487,77 @@
         "required": [
           "arch",
           "csp",
+          "layout",
           "arguments"
         ],
         "properties": {
+          "debuggee": {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pid": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "image": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "path": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "exists": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "sha256": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "size": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "base": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "verified": {
+                    "enum": [
+                      "local",
+                      "unverified"
+                    ]
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
           "arch": {
             "enum": [
               "x64",
@@ -443,6 +594,15 @@
                 }
               }
             }
+          },
+          "layout": {
+            "enum": [
+              "function_entry",
+              "call_site"
+            ]
+          },
+          "layout_basis": {
+            "type": "string"
           }
         }
       },
@@ -461,6 +621,19 @@
             "description": "Also read each non-null argument as a string (UTF-16 or ASCII) when it points to one.",
             "title": "As Strings",
             "type": "boolean"
+          },
+          "at": {
+            "default": "auto",
+            "description": "Where the debuggee is stopped: 'function_entry' (a breakpoint on the function), 'call_site' (stopped ON the call instruction), or 'auto' (read the instruction at cip: a call is a call site).",
+            "enum": [
+              "auto",
+              "function_entry",
+              "call_site"
+            ],
+            "maxLength": 14,
+            "pattern": "^(auto|function_entry|call_site)$",
+            "title": "At",
+            "type": "string"
           }
         },
         "title": "ReadCallArgumentsArguments",
@@ -538,7 +711,7 @@
     },
     {
       "name": "x64dbg_state",
-      "risk_class": "sensitive_read",
+      "risk_class": "safe_read",
       "capability": "Reads whether the debuggee is alive, running or paused, with its registers and threads when paused. The debuggee does not run.",
       "tags": [
         "process-state",
@@ -549,13 +722,17 @@
         "type": "object",
         "required": [
           "state",
-          "is_alive"
+          "is_alive",
+          "pid",
+          "image"
         ],
         "properties": {
           "state": {
-            "type": [
-              "string",
-              "null"
+            "enum": [
+              "paused",
+              "running",
+              "no_debuggee",
+              "unknown"
             ]
           },
           "is_alive": {
@@ -563,6 +740,59 @@
               "boolean",
               "null"
             ]
+          },
+          "pid": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "image": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "exists": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "size": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "base": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "verified": {
+                "enum": [
+                  "local",
+                  "unverified"
+                ]
+              },
+              "note": {
+                "type": "string"
+              }
+            }
           },
           "confidence": {
             "type": [
@@ -581,7 +811,16 @@
           },
           "threads": {},
           "modules": {},
-          "registers": {}
+          "registers": {},
+          "next": {
+            "type": "string"
+          },
+          "cip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "input_schema": {
@@ -605,7 +844,7 @@
     },
     {
       "name": "x64dbg_wait_for_exit",
-      "risk_class": "sensitive_read",
+      "risk_class": "safe_read",
       "capability": "Poll for confirmed process exit. Timeout returns state=timeout, not terminated.",
       "tags": [
         "process-state",

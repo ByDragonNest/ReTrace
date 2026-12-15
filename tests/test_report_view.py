@@ -33,7 +33,7 @@ def llm_first(monkeypatch):
     monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
 
 
-X64DBG_HIT = ('{\n  "breakpoint": "0x00401400",\n  "hit": true,\n  "stopped_at": "0x00401400",\n'
+X64DBG_HIT = ('{\n  "debuggee": {"state": "paused", "pid": 4242, "image": null},\n  "breakpoint": "0x00401400",\n  "hit": true,\n  "stopped_at": "0x00401400",\n'
               '  "arguments": [\n    {"index": 1, "value": "0x19ff40"}\n  ]\n}')
 FULL_VECTOR = "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 METRICS = {"AV": "L", "AC": "L", "PR": "N", "UI": "N", "S": "U", "C": "H", "I": "H", "A": "H"}

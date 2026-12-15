@@ -551,8 +551,11 @@ class _Frida:
         self.paths = paths
         self.procs = []
 
-    def enumerate_processes(self, scope=None):
-        return list(self.procs)
+    def get_local_device(self):
+        """frida's API: the process list is the local device's; the frida module has no
+        enumerate_processes of its own."""
+        return types.SimpleNamespace(
+            enumerate_processes=lambda pids=None, scope=None: list(self.procs))
 
     def spawn(self, argv):
         self.procs.append(types.SimpleNamespace(pid=4242, name="t",

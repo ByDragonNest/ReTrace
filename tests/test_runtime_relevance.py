@@ -69,7 +69,14 @@ def _frida(eid, target, frame=""):
                 + (f"      called from: {frame}" if frame else ""))
 
 
+#: Batch 21: the server's runtime replies open with the debuggee it verified; a stop is runtime
+#: proof only with it paused (`evidence.RUNTIME_SUCCESS`).
+_PAUSED = {"debuggee": {"state": "paused", "pid": 4242, "image": None}}
+
+
 def _x64(eid, tool, doc):
+    if tool in ("BreakAndInspect", "BreakAtApiAndInspect", "ReadCallArguments"):
+        doc = {**_PAUSED, **doc}
     return _rec(eid, "x64dbg", f"x64dbg__{tool}", json.dumps(doc, indent=2))
 
 

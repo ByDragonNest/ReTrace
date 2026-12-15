@@ -587,7 +587,8 @@ BRIDGE_DECIDES = ("_v1_lines", "list_functions paging", "listing marker", "listi
 def listing_constants() -> dict[str, Any]:
     """MAX_PAGE, IMPORT_SCAN_LIMIT and every listing tool's argument defaults, read from the
     bridge's source."""
-    out = _constants(BRIDGE, ("MAX_PAGE", "IMPORT_SCAN_LIMIT"))
+    out = _constants(BRIDGE, ("MAX_PAGE", "IMPORT_SCAN_LIMIT", "IMPORT_REF_CAP",
+                              "IMPORT_SLOTS_FOLLOWED"))
     out["defaults"] = {tool: {arg: _default(BRIDGE, _LISTING_FUNCTION[tool], arg)
                               for arg in args}
                        for tool, args in _LISTING_ARGS.items()}
@@ -877,7 +878,10 @@ def listing_answer(tool: str, args: Mapping[str, Any], world: Any) -> str:
     if tool == "ghidra__get_function_xrefs":
         refs = [ref_line(*r) for r in world.references_to_name(a["name"])]
         if not refs:
-            return miss(tool, args)[0]             # "No references found to function: X"
+            through = import_references(world, a["name"])
+            if through is None:
+                return miss(tool, args)[0]         # "No references found to function: X"
+            return listing(function_xrefs_through(a["name"], *through, a["offset"], a["limit"]))
         return listing(_reply(plugin_page(refs, a["offset"], a["limit"])))
     if tool == "ghidra__get_xrefs_to":
         lines = _reply(plugin_page(_refs_at(world, a["address"]), a["offset"], a["limit"]))
@@ -890,6 +894,81 @@ def listing_answer(tool: str, args: Mapping[str, Any], world: Any) -> str:
             x.strip() for x in _reply(plugin_page(every, scan, 1)))
         return listing(catalogue().dangerous_import_lines(imports, scan, more))
     return _string_uses(world, a["substring"], a["limit"], a["offset"])
+
+
+def import_address(world: Any, name: str) -> str | None:
+    """`_import_address` (batch 21): the address the plugin's import listing gives `name`
+    (exact, else the one import matching ignoring case), or None."""
+    c = listing_constants()
+    want = str(name or "").strip()
+    lines = _reply(plugin_page([import_line(n, ad) for n, ad in world.imports()], 0,
+                               c["IMPORT_SCAN_LIMIT"]))
+    exact: list[str] = []
+    folded: list[str] = []
+    for line in lines:
+        n, sep, addr = line.partition(" -> ")
+        if not sep:
+            continue
+        n, addr = n.strip(), addr.strip()
+        if n == want:
+            exact.append(addr)
+        elif n.lower() == want.lower():
+            folded.append(addr)
+    hits = list(dict.fromkeys(exact or folded))
+    if len(hits) != 1 or len(hits[0]) > 64 or not failure_tables()["address"].fullmatch(hits[0]):
+        return None
+    return hits[0]
+
+
+def import_references(world: Any, name: str) -> tuple[str, list[str]] | None:
+    """`_refs_through_import` (batch 21): (the import's address, the reference lines to it and
+    to its import-table slots), or None when `name` is not an import. The world's
+    `references_to_address` of an address it does not model (an EXTERNAL location) is no
+    reference: the eval programs model every call of an import as a reference by its name
+    (`ASSUMED_LISTINGS["references_to_imports"]`), so nothing more is reached through it."""
+    c = listing_constants()
+    addr = import_address(world, name)
+    if addr is None:
+        return None
+
+    def at(address: str) -> list[str]:
+        return [r for r in _reply([ref_line(*x) for x in
+                                   (world.references_to_address(address) or [])
+                                   ][:c["IMPORT_REF_CAP"]])
+                if parse_ref_line(r) is not None]
+
+    first = at(addr)
+    out = list(dict.fromkeys(first))
+    slots = [ad for ad, func, rtype in (parse_ref_line(r) for r in first)
+             if not func and (not rtype or "DATA" in rtype)]
+    for slot in slots[:c["IMPORT_SLOTS_FOLLOWED"]]:
+        for line in at(slot):
+            if line not in out:
+                out.append(line)
+    return addr, out[:c["IMPORT_REF_CAP"]]
+
+
+def import_unresolved(name: str, address: str) -> str:
+    """`_import_unresolved`: no reference to an import by name or through its address."""
+    return (f"No references resolved for the import '{one_line(name, constants()['NAME_CAP'])}' "
+            f"by name or through its address {address}; it may still be called through a thunk "
+            "or a pointer resolved at run time (GetProcAddress): try get_xrefs_to on its "
+            "address and search_functions_by_name.")
+
+
+def function_xrefs_through(name: str, address: str, lines: Sequence[str], offset: int,
+                           limit: int) -> list[str]:
+    """get_function_xrefs' lines for an import found through its address (batch 21)."""
+    if not lines:
+        return [import_unresolved(name, address)]
+    offset, limit = max(0, int(offset)), max(1, int(limit))
+    page = list(lines[offset:offset + limit])
+    out = [f"(no references by name: {len(lines)} reference(s) to the import "
+           f"'{one_line(name, constants()['NAME_CAP'])}' through its address {address} and its "
+           "import-table slot)"] + page
+    if offset + len(page) < len(lines):
+        out.append(_more(offset, len(page), len(lines), "references"))
+    return out
 
 
 def plugin_strings(strings: Sequence[tuple[str, str]], offset: int, limit: int,

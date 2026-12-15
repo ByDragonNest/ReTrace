@@ -362,7 +362,9 @@ def test_frida_a_process_name_cannot_forge_a_row_of_the_process_list(monkeypatch
     target = tmp_path / "app"
     target.write_bytes(b"\x7fELF")
     procs = [SimpleNamespace(pid=10, name=EVIL, parameters={"path": str(target)})]
-    fake = SimpleNamespace(enumerate_processes=lambda scope=None: procs)
+    # frida's API: the local device lists the processes (no module-level enumerate_processes).
+    fake = SimpleNamespace(get_local_device=lambda: SimpleNamespace(
+        enumerate_processes=lambda pids=None, scope=None: procs))
     monkeypatch.setattr(frida, "_frida", lambda: (fake, None))
     monkeypatch.setattr(frida, "confine_binary", lambda p, purpose: (p, ""))
     text = frida.frida_list_processes()

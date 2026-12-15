@@ -16,7 +16,7 @@ import functools
 import hashlib
 import itertools
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Union
 
 EXCERPT_CAP = 1500
@@ -87,6 +87,12 @@ def is_failed_reply(server: str, text: str) -> bool:
 #: What ReTrace's host reads of a call that returned no content at all (`MCPHost._flatten`).
 NO_OUTPUT = "(no output)"
 _CALLERS_HINT = ". Check the name with search_functions_by_name or list_imports."
+#: The bridge's answer (since batch 21) for an import with no reference by name nor through its
+#: address and import-table slot (servers/bridge_mcp_ghidra.py `_import_unresolved`).
+_IMPORT_UNRESOLVED = ("No references resolved for the import '{function}' by name or through its "
+                      "address {echo}; it may still be called through a thunk or a pointer "
+                      "resolved at run time (GetProcAddress): try get_xrefs_to on its address "
+                      "and search_functions_by_name.")
 #: The Ghidra bridge's answers that say Ghidra has nothing for the arguments (batch 16), as the
 #: bundled bridge returns them (servers/bridge_mcp_ghidra.py: decompile_callers, string_uses),
 #: as it passes the GhidraMCP 1.x plugin's empty results through (function_xrefs,
@@ -101,10 +107,10 @@ _EMPTY_ANSWERS: dict[str, tuple[str, ...]] = {
                                       "No function found at address {address}"),
     "disassemble_function": ("No function found at or containing address {address}",
                              "No function found at address {address}"),
-    "get_function_xrefs": ("No references found to function: {function}",),
+    "get_function_xrefs": ("No references found to function: {function}", _IMPORT_UNRESOLVED),
     "decompile_callers": ("No call sites found for '{function}'" + _CALLERS_HINT,
                           "No call sites found for '{function}' ({skipped} non-call references "
-                          "skipped)" + _CALLERS_HINT),
+                          "skipped)" + _CALLERS_HINT, _IMPORT_UNRESOLVED),
     "search_functions_by_name": ("No functions matching '{echo}'",),
     "string_uses": ("No strings containing '{echo}'.",),
 }
@@ -242,26 +248,69 @@ def _triage_ok(text: str, target: str | None) -> bool:
     return rc < 0 or (rc & 0xFFFFFFFF) >= 0xC0000000
 
 
+#: The `region` values of an x64dbg read (servers/x64dbg.py `_region_of`) whose content the run
+#: can have produced: a module's writable data (a .data global) and memory outside any module
+#: (heap, stack). `image_readonly` (a .rdata constant), `image` and `unknown` are not.
+X64DBG_RUNTIME_REGIONS = frozenset({"image_writable", "not_image"})
+
+
+def _x64dbg_paused(doc: Mapping[str, Any]) -> bool:
+    """Whether an x64dbg reply's own `debuggee` header says the server verified the debuggee
+    paused when it answered (servers/x64dbg.py `_debuggee`: a pause needs readable registers)."""
+    head = doc.get("debuggee")
+    return isinstance(head, Mapping) and head.get("state") == "paused"
+
+
+def _x64dbg_stop_ok(text: str) -> bool:
+    """A BreakAndInspect / BreakAtApiAndInspect reply that is a real stop: `hit` literally true,
+    `stopped_at` the breakpoint (both as the server writes them, `0x` hex), no error, and the
+    debuggee verified paused in the same reply. A stop with an unreadable cip (`hit`
+    "unverified"), a stop elsewhere, or a reply of a server before batch 21 (no `debuggee`
+    header) is not runtime proof."""
+    if is_transport_failure(text):
+        return False
+    doc = _as_json(text)
+    if doc is None or doc.get("hit") is not True or doc.get("error") is not None:
+        return False
+    stop = _hexint(doc.get("stopped_at"))
+    return stop is not None and stop == _hexint(doc.get("breakpoint")) and _x64dbg_paused(doc)
+
+
+def _x64dbg_read_ok(text: str, content: Callable[[Mapping[str, Any]], bool]) -> bool:
+    """An x64dbg read (ReadCallArguments, ReadStringSmart, MemoryRead) made while the server
+    verified the debuggee paused, in the same reply, with `content` true of it."""
+    if is_transport_failure(text):
+        return False
+    doc = _as_json(text)
+    return (doc is not None and doc.get("error") is None and _x64dbg_paused(doc)
+            and bool(content(doc)))
+
+
 #: (server, tool) -> predicate over the output text. ONLY tools listed here can be runtime proof.
 #: Deliberately absent: x64dbg DebugRun/state/EnumHandles/EnumTcpConnections (state of a process,
 #: not behaviour of the target), procmon_summary/load/va_summary, fuzz setup and corpus tools, frida listings and presets.
 RUNTIME_SUCCESS = {
-    # x64dbg: the breakpoint was really hit and the arguments read at it.
-    ("x64dbg", "BreakAndInspect"):
-        lambda t: _field(t, "hit") is True and _no_error(t),
-    ("x64dbg", "BreakAtApiAndInspect"):
-        lambda t: _field(t, "hit") is True and _no_error(t),
+    # x64dbg (batch 21): the breakpoint was really hit (the server saw the debuggee paused with
+    # cip at the breakpoint) and the arguments read at it; a read counts only when the same
+    # reply says the server verified the debuggee paused, and a string or bytes of a module's
+    # read-only data (a .rdata constant) are the program's static content, not a runtime
+    # observation. See `_x64dbg_stop_ok` / `_x64dbg_read_ok`.
+    ("x64dbg", "BreakAndInspect"): lambda t: _x64dbg_stop_ok(t),
+    ("x64dbg", "BreakAtApiAndInspect"): lambda t: _x64dbg_stop_ok(t),
     ("x64dbg", "ReadCallArguments"):
-        lambda t: _no_error(t) and _nonempty(_field(t, "arguments")),
+        lambda t: _x64dbg_read_ok(t, lambda doc: _nonempty(doc.get("arguments"))),
     ("x64dbg", "WaitForBreak"):
         lambda t: _field(t, "paused") is True,
     ("x64dbg", "GetCallStack"):
         lambda t: _no_error(t) and (_positive(_field(t, "total"))
                                     or _nonempty(_field(t, "entries"))),
     ("x64dbg", "ReadStringSmart"):
-        lambda t: _no_error(t) and _nonempty(_field(t, "string")),
+        lambda t: _x64dbg_read_ok(t, lambda doc: _nonempty(doc.get("string"))
+                                  and doc.get("region") in X64DBG_RUNTIME_REGIONS),
     ("x64dbg", "MemoryRead"):
-        lambda t: not is_transport_failure(t) and bool(_HEX_DUMP.match(_first_line(t))),
+        lambda t: _x64dbg_read_ok(t, lambda doc: isinstance(doc.get("hex"), str)
+                                  and bool(_HEX_DUMP.match(doc["hex"]))
+                                  and doc.get("region") in X64DBG_RUNTIME_REGIONS),
     # Frida: at least one call intercepted inside the running process.
     ("frida", "trace_sinks"):
         lambda t: frida_title_line(t).startswith("# Trace")
@@ -740,6 +789,14 @@ def is_host_produced(rec: Mapping[str, Any]) -> bool:
 #   `target: \`<path>\`` (one line), then `sha256: <hex>`: the digest the server read through the
 #   descriptor it checked and compared with the SHA-256 the host's per-call record approved
 #   (`run_identity_refusal`). The target's own output is printed at the end, framed.
+# * x64dbg runtime reads and stops (batch 21: BreakAndInspect, BreakAtApiAndInspect,
+#   ReadCallArguments, ReadStringSmart, MemoryRead): the reply is one JSON object the server
+#   writes, and its top-level `debuggee` header (servers/x64dbg.py `_debuggee`) holds `image`:
+#   the main module's path as the plugin reported it and, when the bridge read that very file on
+#   its own machine (`verified` "local", `exists` true), its SHA-256. Values from the target are
+#   JSON strings inside it, so they cannot add or move a top-level key; a reply cut short does
+#   not parse and identifies nothing. An `unverified` image (a remote plugin, a path of another
+#   machine) carries no identity.
 #
 # Lines are split on "\n" only (a U+2028 inside a value does not end a line here). A record the
 # host did not produce never carries an identity (a bridge post is the external agent's text).
@@ -762,7 +819,10 @@ _IDENTITY_LINE_MAX = 2048
 #: Where each identity is read from, by (server, tool).
 _IDENTITY_TOOLS = {("frida", "trace_sinks"): "frida_instrumented",
                    ("frida", "trace_custom_apis"): "frida_instrumented",
-                   ("fuzz", "triage_crash"): "triage_header"}
+                   ("fuzz", "triage_crash"): "triage_header",
+                   **{("x64dbg", t): "x64dbg_debuggee"
+                      for t in ("BreakAndInspect", "BreakAtApiAndInspect", "ReadCallArguments",
+                                "ReadStringSmart", "MemoryRead")}}
 
 
 def _sha(value: Any) -> str:
@@ -814,6 +874,17 @@ def _triage_identity(lines: list[str]) -> dict[str, Any] | None:
     return {"sha256": m.group(1), "via": "triage_header"} if m else None
 
 
+def _x64dbg_identity(text: str) -> dict[str, Any] | None:
+    doc = _as_json(text.strip())
+    head = doc.get("debuggee") if doc is not None else None
+    image = head.get("image") if isinstance(head, Mapping) else None
+    if not isinstance(image, Mapping) or image.get("verified") != "local" \
+            or image.get("exists") is not True:
+        return None
+    digest = _sha(image.get("sha256"))
+    return {"sha256": digest, "via": "x64dbg_debuggee"} if digest else None
+
+
 def runtime_identity(rec: Mapping[str, Any], raw: str | None = None
                      ) -> dict[str, Any] | None:
     """The identity of the image a runtime tool ran, read from the server's own header lines of
@@ -827,6 +898,8 @@ def runtime_identity(rec: Mapping[str, Any], raw: str | None = None
         return None
     lines = [ln.rstrip("\r") for ln in text.split("\n", 5)[:5]]
     try:
+        if via == "x64dbg_debuggee":
+            return _x64dbg_identity(text)
         return _frida_identity(lines) if via == "frida_instrumented" else _triage_identity(lines)
     except Exception:  # noqa: BLE001 - a header this cannot read identifies nothing
         return None

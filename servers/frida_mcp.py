@@ -340,11 +340,18 @@ def spawn_argv(target: str, args: str = "") -> tuple[list[str] | None, str, Any]
 
 def _enumerate(frida) -> list[Any]:
     """The process list with each process's executable path and start time. "metadata" has
-    both; "full" also renders icons, which is slow while a spawned target sits suspended."""
+    both; "full" also renders icons, which is slow while a spawned target sits suspended.
+
+    The list is the local DEVICE's (`frida.get_local_device().enumerate_processes`): the frida
+    module has no `enumerate_processes` of its own (it has spawn, attach, resume, kill and the
+    device getters), and calling one failed every trace of the real run. A frida before 15
+    takes no `scope`: it lists without one (and without the metadata, which the callers then
+    refuse to guess)."""
+    device = frida.get_local_device()
     try:
-        return list(frida.enumerate_processes(scope="metadata"))
+        return list(device.enumerate_processes(scope="metadata"))
     except TypeError:                        # older frida: no scope parameter
-        return list(frida.enumerate_processes())
+        return list(device.enumerate_processes())
 
 
 def _image_of(frida, pid: int) -> tuple[str, str]:
@@ -587,12 +594,38 @@ def install_signal_handlers() -> None:
             signal.signal(sig, _on_terminate)
 
 
+def _bare_name_refusal(target: str) -> str:
+    """Why a spawn `target` given as a bare file name is refused, or "".
+
+    The model may know the project's target only by its file name ("app.exe"), and a bare name
+    resolves against this server's working directory, outside every target root. When the
+    host's per-call record names the project's target and the name is that file's, the refusal
+    gives the absolute path, so the next call can pass it (and the approval card hashes that
+    file). The server never runs the record's target in place of the argument: the file that
+    runs is the one the call names and the operator approved (M3)."""
+    name = str(target or "").strip()
+    if not name or "/" in name or "\\" in name:
+        return ""
+    record = host_record() or {}
+    full = record.get("target")
+    if not isinstance(full, str) or not full:
+        return ""
+    if os.path.basename(full.replace("\\", "/")).casefold() != name.casefold():
+        return ""
+    return (f"refused: {one_line(name, 200)} is a file name, not a path, so it cannot be "
+            f"checked or run; nothing was run. The project's target is {one_line(full, 600)}: "
+            "call again with `target` set to that absolute path.")
+
+
 def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
                 duration: int) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
     """Spawn (or attach to) a confined target, re-check it, run the script for `duration`,
     detach: (result, identity of what was instrumented, ""), or (None, {}, why). A spawned
     process is killed whatever happens."""
     if spawn:
+        refused = _bare_name_refusal(target)
+        if refused:
+            return None, {}, refused
         argv, refused, key = spawn_argv(target, args)
         if refused:
             return None, {}, refused

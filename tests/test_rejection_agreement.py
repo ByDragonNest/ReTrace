@@ -57,7 +57,8 @@ XREF = _rec("E-0001", "ghidra", "ghidra__get_function_xrefs",
             "From 1400010a0 in FUN_140001080 [UNCONDITIONAL_CALL]",
             location={"function": "memcpy"},
             summary="ghidra__get_function_xrefs: 2 call site(s) of memcpy")
-BREAK_RAW = json.dumps({"hit": True, "stopped_at": "0x7ff6a0001040",
+BREAK_RAW = json.dumps({"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": "0x7ff6a0001040", "hit": True,
+                        "stopped_at": "0x7ff6a0001040",
                         "arguments": [{"index": 3, "value": "0x100"}]}, indent=2)
 BREAK = _rec("E-0005", "x64dbg", "x64dbg__BreakAndInspect", BREAK_RAW)
 KNOWN = dict([XREF, BREAK])

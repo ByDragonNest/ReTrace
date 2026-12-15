@@ -34,7 +34,7 @@ def llm_first(monkeypatch):
     monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
 
 
-X64DBG_HIT = ('{\n  "breakpoint": "0x00401400",\n  "hit": true,\n  "stopped_at": "0x00401400",\n'
+X64DBG_HIT = ('{\n  "debuggee": {"state": "paused", "pid": 4242, "image": null},\n  "breakpoint": "0x00401400",\n  "hit": true,\n  "stopped_at": "0x00401400",\n'
               '  "arguments": [\n    {"index": 1, "value": "0x19ff40"}\n  ]\n}')
 DECOMPILE = ("void FUN_140012a40(char *param_1)\n{\n  char local_108[256];\n"
              "  strcpy(local_108,param_1);\n}")

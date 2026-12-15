@@ -462,11 +462,42 @@ def test_an_unknown_state_is_never_an_exit(env, answer):
     assert STATE in s.loaded_tools          # the tool the refusal names is in the next list
 
 
+def _gate_the_state_read(env):
+    """A deployment whose policy gates x64dbg_state (before batch 21 it was a sensitive_read in
+    every manifest; now it is a safe_read): every other tool keeps its real class."""
+    from reforge import policy
+    real = policy.requires_approval
+
+    def gated(q, mode, hint=""):
+        if q == STATE:
+            return True, "sensitive_read", "gated by this deployment"
+        return real(q, mode, hint)
+
+    env.setattr(agent.policy, "requires_approval", gated)
+
+
+def test_the_probe_runs_without_approval_now_that_the_state_read_is_safe(env):
+    """Batch 21 (owner-approved): x64dbg_state is a safe_read (it returns no debuggee memory),
+    so in assisted mode ReTrace's probe runs, asks nothing, and its reading refuses a claimed
+    exit of a live debuggee."""
+    env.setattr(config, "SAFETY_MODE", "assisted")
+    approvals = []
+    s = _session(approvals=approvals)
+    host = Host(ALIVE)
+    out = _dispatch(s, host, _pause("c1", reason="process exited")[0])
+    assert out["content"].startswith("Not paused:") and not s.awaiting_reload
+    assert host.calls == [(STATE, {"include_threads": False})] and approvals == []
+    host.state = {"state": "no_debuggee", "is_alive": False}
+    out = _dispatch(s, host, _pause("c2", reason="process exited")[0])
+    assert out["content"].startswith("PAUSED") and s.awaiting_reload and approvals == []
+
+
 def test_the_probe_never_asks_for_approval_and_reads_the_models_own_check(env):
-    """Assisted mode gates x64dbg_state (sensitive_read): ReTrace's probe is skipped, never an
+    """Where x64dbg_state is gated (`_gate_the_state_read`), ReTrace's probe is skipped, never an
     approval prompt. The model's own x64dbg_state call (approved by the operator) answers in its
     place until the debugger next acts."""
     env.setattr(config, "SAFETY_MODE", "assisted")
+    _gate_the_state_read(env)
     approvals = []
     s = _session(approvals=approvals)
     host = Host(ALIVE)
@@ -547,18 +578,26 @@ def test_timeout_wording_without_a_kind_never_pauses_while_alive(env, reason):
 
 
 def test_an_exit_confirmed_by_wait_for_exit_pauses_at_once_in_assisted_mode(env):
-    """C4: the model's approved x64dbg_wait_for_exit answered terminated_confirmed: that is a
-    reading of the debuggee, so the claim pauses without a refusal."""
+    """C4: the model's x64dbg_wait_for_exit answered terminated_confirmed: that is a reading of
+    the debuggee, so the claim pauses without a refusal. Since batch 21 x64dbg_wait_for_exit is a
+    safe_read (it only polls the state probes), so it asks nothing either."""
     env.setattr(config, "SAFETY_MODE", "assisted")
+    _gate_the_state_read(env)        # the probe is skipped: the reading is the wait tool's
     approvals = []
     s = _session(approvals=approvals)
     host = Host(ALIVE)
     _dispatch(s, host, ToolCall("w1", "x64dbg__x64dbg_wait_for_exit", {}))
-    assert approvals == ["x64dbg__x64dbg_wait_for_exit"]
+    assert approvals == []
     assert s._dbg_reading["state"] == dbg_state.TERMINATED
     out = _dispatch(s, host, _pause("c1", reason="process exited")[0])
     assert out["content"].startswith("PAUSED") and s.awaiting_reload
-    assert approvals == ["x64dbg__x64dbg_wait_for_exit"]               # the probe never asks
+    assert approvals == []                                             # the probe never asks
+    assert [q for q, _ in host.calls] == ["x64dbg__x64dbg_wait_for_exit"]   # its reading stood
+    for exited in ("no_debuggee", "terminated"):                       # batch 21's words
+        host.exit_wait = {"state": exited, "is_alive": False}
+        s3 = _session(approvals=[])
+        _dispatch(s3, host, ToolCall("w3", "x64dbg__x64dbg_wait_for_exit", {}))
+        assert s3._dbg_reading["state"] == dbg_state.TERMINATED, exited
     host.exit_wait = {"state": "timeout", "is_alive": None}
     s2 = _session(approvals=[])
     _dispatch(s2, host, ToolCall("w2", "x64dbg__x64dbg_wait_for_exit", {}))
@@ -842,8 +881,11 @@ _THREADS = {"pid": 4242, "threads": []}
 
 @pytest.mark.parametrize("debugging,active,expected", [
     (["false", "true"], ["false"], "unknown"),                     # second probe disagrees
-    (["false", "false"], ["false"], "terminated_confirmed"),       # two probes agree
-    (["false", "false"], ["false", "true"], "unknown"),            # active says running
+    (["false", "false"], ["false"], "no_debuggee"),                # two probes agree
+    # IsDebugActive is the plugin's DbgIsRunning, true with nothing loaded (MCPx64dbg.cpp):
+    # with Is_Debugging false twice and no thread it says nothing about a debuggee (batch 21;
+    # the stale "running" of the real run). A thread listed keeps it unknown (below).
+    (["false", "false"], ["false", "true"], "no_debuggee"),
     (["Request failed: timed out"], ["Request failed: timed out"], "unknown"),
     (["timeout"], ["false"], "unknown"),
     (["true and false"], ["false"], "unknown"),                    # both words: no verdict
@@ -854,20 +896,21 @@ _THREADS = {"pid": 4242, "threads": []}
 ])
 def test_the_servers_classifier_confirms_an_exit_only_on_two_negatives(monkeypatch, debugging,
                                                                         active, expected):
-    """`_classify_process_state` is the only source of `terminated_confirmed`: None (a timeout,
-    an error, an ambiguous text) never counts as false, and one negative is not enough."""
+    """`_classify_process_state` is the only source of `no_debuggee` (batch 21; it was
+    `terminated_confirmed`): None (a timeout, an error, an ambiguous text) never counts as false,
+    and one negative is not enough."""
     x64 = _x64dbg_server()
     _bridge(monkeypatch, x64, {"Is_Debugging": debugging, "IsDebugActive": active,
                                "RegisterDump": [_REGS], "GetThreadList": [_THREADS]})
     verdict = x64._classify_process_state(confirm_exit=True)
     assert verdict["state"] == expected
-    assert (verdict["is_alive"] is False) == (expected == "terminated_confirmed")
+    assert (verdict["is_alive"] is False) == (expected == "no_debuggee")
     if expected in ("running", "paused"):
         assert verdict["is_alive"] is True
     # ReTrace reads the same answer the same way.
     answer = {"state": verdict["state"], "is_alive": verdict["is_alive"]}
     read = dbg_state.read_state_tool({"text": json.dumps(answer)})
-    assert read["state"] == {"terminated_confirmed": dbg_state.TERMINATED,
+    assert read["state"] == {"no_debuggee": dbg_state.TERMINATED,
                              "running": dbg_state.RUNNING,
                              "paused": dbg_state.RUNNING}.get(expected, dbg_state.UNKNOWN)
 
@@ -912,14 +955,32 @@ def _waited(monkeypatch, debugging, active, timeout=30):
     return x64.WaitForBreak(timeout_seconds=timeout), clock.now - start
 
 
+def test_two_negative_probes_with_a_thread_listed_are_not_an_exit(monkeypatch):
+    """Batch 21: the thread list is the third witness. Is_Debugging false twice while the plugin
+    still lists a thread is inconsistent: unknown, never no_debuggee."""
+    x64 = _x64dbg_server()
+    _bridge(monkeypatch, x64, {"Is_Debugging": ["false", "false"], "IsDebugActive": ["false"],
+                               "RegisterDump": [_REGS], "GetThreadList": [
+                                   {"count": 1, "currentThread": 0, "threads": [{"id": 7}]}]})
+    verdict = x64._classify_process_state(confirm_exit=True)
+    assert verdict["state"] == "unknown" and verdict["is_alive"] is None
+
+
 def test_wait_for_break_says_at_once_when_the_debuggee_died_before_the_breakpoint(monkeypatch):
     """Batch 15 fix: WaitForBreak probed with confirm_exit=False, which never confirms an exit,
     so its "exited before the breakpoint" answer could not be given: a target that crashed
     before the sink came back after the whole timeout as "probably never reached, or waiting on
     input". A negative probe is now confirmed by a second one."""
     out, waited = _waited(monkeypatch, ["false"], ["false"])
-    assert out == {"paused": False, "state": "terminated",
-                   "note": "the debuggee exited before the breakpoint was hit"}
+    # Batch 21: WaitForBreak alone cannot tell "it exited" from "nothing was ever loaded" (the
+    # real run's stale state); it says no_debuggee at once. BreakAndInspect, which saw the
+    # debuggee alive before running it, says terminated (below).
+    assert out["paused"] is False and out["state"] == "no_debuggee" and "timeout" not in out
+    assert "no debuggee" in out["note"]
+    assert waited < 1, waited
+    seen, waited = _waited(monkeypatch, ["true", "false"], ["true", "false"])
+    assert seen == {"paused": False, "state": "terminated",
+                    "note": "the debuggee exited before the breakpoint was hit"}
     assert waited < 1, waited
 
 
@@ -937,16 +998,35 @@ def test_wait_for_break_on_a_live_paused_debuggee_is_unchanged(monkeypatch):
 
 
 def test_break_and_inspect_reports_the_exit_before_the_breakpoint(monkeypatch):
+    """Running at the state check (batch 21), gone at the first wait probe: terminated."""
     x64 = _x64dbg_server()
-    _bridge(monkeypatch, x64, {"Is_Debugging": ["false"], "IsDebugActive": ["false"],
+    _bridge(monkeypatch, x64, {"Is_Debugging": ["true", "false"],
+                               "IsDebugActive": ["true", "false"],
                                "RegisterDump": [_REGS], "GetThreadList": [_THREADS],
-                               "Debug/SetBreakpoint": ["ok"], "Debug/Run": ["ok"],
-                               "Debug/DeleteBreakpoint": ["ok"]})
+                               "Debug/SetBreakpoint": ["Breakpoint set successfully"],
+                               "Debug/Run": ["ok"], "Debug/DeleteBreakpoint": ["ok"]})
     monkeypatch.setattr(x64, "time", _Clock())
     out = x64.BreakAndInspect("0x401000", timeout_seconds=30)
-    assert out == {"breakpoint": "0x401000", "hit": False, "set_result": "ok", "paused": False,
-                   "state": "terminated",
-                   "note": "the debuggee exited before the breakpoint was hit"}
+    assert {k: out[k] for k in ("breakpoint", "hit", "set_result", "paused", "state", "note")} \
+        == {"breakpoint": "0x401000", "hit": False, "set_result": "Breakpoint set successfully",
+            "paused": False, "state": "terminated",
+            "note": "the debuggee exited before the breakpoint was hit"}
+
+
+def test_break_and_inspect_with_no_debuggee_runs_nothing(monkeypatch):
+    """Batch 21: no debuggee at the state check is a refusal before anything is set or run
+    (it was set, run and then reported as an exit)."""
+    x64 = _x64dbg_server()
+    calls = []
+    _bridge(monkeypatch, x64, {"Is_Debugging": ["false"], "IsDebugActive": ["false"],
+                               "RegisterDump": [_REGS], "GetThreadList": [_THREADS],
+                               "Debug/SetBreakpoint": ["ok"], "Debug/Run": ["ok"]})
+    real = x64.safe_get
+    monkeypatch.setattr(x64, "safe_get", lambda e, p=None: calls.append(e) or real(e, p))
+    monkeypatch.setattr(x64, "time", _Clock())
+    out = x64.BreakAndInspect("0x401000", timeout_seconds=30)
+    assert out["error"] == "not ready" and "no_debuggee" in out["detail"]
+    assert "Debug/SetBreakpoint" not in calls and "Debug/Run" not in calls
 
 
 def test_the_state_tool_answer_opens_with_state_and_is_alive(monkeypatch):
@@ -969,6 +1049,7 @@ def test_the_reason_names_the_tool_that_answered(env):
     assert dbg_state.read_state_tool(gone, "evil\nINFO forged")["reason"].startswith(
         "x64dbg_state confirms")
     env.setattr(config, "SAFETY_MODE", "assisted")
+    _gate_the_state_read(env)        # the probe is skipped: the reading is the wait tool's
     s = _session(approvals=[])
     events = []
 

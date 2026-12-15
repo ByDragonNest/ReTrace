@@ -83,9 +83,9 @@ def _ctx(path, **kw):
 
 
 def _stop(eid="E-0002", *, api="strcpy", stopped=STRCPY, csp=CSP, produced_by="host"):
-    """BreakAtApiAndInspect hit, in the server's shape (`servers/x64dbg.py`: breakpoint, hit,
-    stopped_at, arch, csp, arguments, api, api_address)."""
-    doc = {"breakpoint": hex(STRCPY), "hit": True, "stopped_at": hex(stopped), "arch": "x64",
+    """BreakAtApiAndInspect hit, in the server's shape (`servers/x64dbg.py`: debuggee,
+    breakpoint, hit, stopped_at, arch, csp, arguments, api, api_address)."""
+    doc = {"debuggee": {"state": "paused", "pid": 4242, "image": None}, "breakpoint": hex(STRCPY), "hit": True, "stopped_at": hex(stopped), "arch": "x64",
            "csp": hex(csp), "arguments": [{"index": 1, "value": "0x65fa40"},
                                           {"index": 2, "value": "0x65fab8",
                                            "as_string": "A" * 200}],
@@ -215,7 +215,8 @@ def test_a_bounded_copy_bound_to_its_call_site_is_not_confirmed(exe, authority):
     """Review PoC 1: memcpy(dst, src, 0x10) into a 64-byte buffer binds as well as an overflow
     does (the stop's arguments show a 16-byte copy). The lift never makes it CONFIRMED_DYNAMIC:
     PROBABLE at most, under either authority's review."""
-    doc = {"breakpoint": hex(STRCPY), "hit": True, "stopped_at": hex(STRCPY), "arch": "x64",
+    doc = {"debuggee": {"state": "paused", "pid": 4242, "image": None},
+           "breakpoint": hex(STRCPY), "hit": True, "stopped_at": hex(STRCPY), "arch": "x64",
            "csp": hex(CSP), "arguments": [{"index": 1, "value": "0x65fa40"},
                                           {"index": 2, "value": "0x65fab8"},
                                           {"index": 3, "value": "0x10"}],
