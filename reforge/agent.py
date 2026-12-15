@@ -1782,6 +1782,9 @@ _FIELD_HINTS = {
 
 
 def _rejection_text(exc: Exception) -> str:
+    if isinstance(exc, _intake.NotAFinding):
+        # Its message is fixed wording that says where a note about the tooling goes (batch 21).
+        return str(exc)
     field = str(getattr(exc, "field", "") or "")
     if field in _FIELD_HINTS:
         return (f"Finding rejected: the field '{field}' is invalid; it must be "
@@ -3795,6 +3798,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                                 session=session)
         content = (DUPLICATE_OUTPUT.format(eid=seen)
                    + llm_context.stub(frame, lead=False)[0])
+        # The operator's note with an approval still reaches the model on a repeat (batch 21).
+        content += operator_note_line(op_note)
         return {"executed": True, "is_error": False, "text": out_text, "evidence_id": seen,
                 "raw": res, "content": content, "cut": True, "duplicate": True}
     if not is_err and out_text.strip():

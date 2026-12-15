@@ -14,6 +14,16 @@ x64dbg_plugin:
       Debug/SetBreakpoint: Debug/SetBreakpoint executed
       Debug/DeleteBreakpoint: Debug/DeleteBreakpoint executed
       Misc/RemoteGetProcAddress?api=strcpy&module=msvcrt.dll: "0x7ffb1a2c3e10"
+    # Batch 21: the debuggee's pid (`$pid`), main module (`mod.main()`) and module list, which
+    # x64dbg_state and every runtime reply's `debuggee` header read.
+    process: &process
+      Misc/ParseExpression?expression=$pid: "0x1250"
+      Misc/ParseExpression?expression=mod.main(): "0x140000000"
+      GetModuleList:
+        - {name: packetsvc.exe, base: "0x140000000", size: "0x4000", entry: "0x140001000", path: "C:\\Services\\PacketSvc\\PacketSvc.exe"}
+        - {name: ntdll.dll, base: "0x7ffb1c4b0000", size: "0x1f8000", entry: "0x0", path: "C:\\Windows\\System32\\ntdll.dll"}
+        - {name: kernel32.dll, base: "0x7ffb1b390000", size: "0xc2000", entry: "0x7ffb1b3a1c30", path: "C:\\Windows\\System32\\kernel32.dll"}
+        - {name: msvcrt.dll, base: "0x7ffb1a280000", size: "0xa7000", entry: "0x7ffb1a2a3c80", path: "C:\\Windows\\System32\\msvcrt.dll"}
     paused: &paused
       Is_Debugging: {isDebugging: true}
       IsDebugActive: {isRunning: false}
@@ -90,7 +100,7 @@ x64dbg_plugin:
     # The client thread stopped at the strcpy breakpoint in parse_packet: the 64-byte name buffer
     # (rcx) and the 300-byte name field of the packet (rdx).
     at_strcpy:
-      <<: [*status, *paused, *strings]
+      <<: [*status, *paused, *strings, *process]
       RegisterDump: *regs_strcpy
       GetThreadList: {count: 2, currentThread: 1, threads: [*main_thread, *client_thread]}
       Register/Get?register=cip: "0x7ffb1a2c3e10"
@@ -111,13 +121,19 @@ x64dbg_plugin:
         - {address: "0x7ffb1a2c3e16", instruction: "test dl,7", size: 3}
         - {address: "0x7ffb1a2c3e19", instruction: "je msvcrt.7FFB1A2C3E2F", size: 2}
         - {address: "0x7ffb1a2c3e1b", instruction: "mov al,byte ptr ds:[rdx]", size: 2}
+      # The instruction at the stop (ReadCallArguments' layout): not a call, a function entry.
+      Disasm/GetInstructionRange?addr=0x7ffb1a2c3e10&count=1:
+        - {address: "0x7ffb1a2c3e10", instruction: "mov r11,rcx", size: 3}
     # The client thread stopped at the call to strcpy in parse_packet (0x140001268), its
     # arguments already in rcx and rdx.
     at_call_site:
-      <<: [*status, *paused, *strings]
+      <<: [*status, *paused, *strings, *process]
       RegisterDump: *regs_callsite
       GetThreadList: {count: 2, currentThread: 1, threads: [*main_thread, {<<: *client_thread, cip: "0x140001268", cycles: 381604}]}
       Register/Get?register=cip: "0x140001268"
+      # The call instruction itself (ReadCallArguments' layout: a call site).
+      Disasm/GetInstructionRange?addr=0x140001268&count=1:
+        - {address: "0x140001268", instruction: "call qword ptr ds:[<&strcpy>]", size: 6}
 
 # The program as Ghidra holds it (batch 17): functions, imports, defined strings and the
 # references between them, rendered into every listing answer by the bundled bridge's own
@@ -448,11 +464,26 @@ calls:
     x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy, arg_count: 2}}
     text: |
       {
+        "debuggee": {
+          "state": "paused",
+          "pid": 4688,
+          "image": {
+            "path": "C:\\Services\\PacketSvc\\PacketSvc.exe",
+            "exists": null,
+            "sha256": null,
+            "size": null,
+            "base": "0x140000000",
+            "verified": "unverified",
+            "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+          }
+        },
         "breakpoint": "0x7ffb1a2c3e10",
         "hit": true,
         "stopped_at": "0x7ffb1a2c3e10",
         "arch": "x64",
         "csp": "0x14ff678",
+        "layout": "function_entry",
+        "layout_basis": "the instruction at cip is not a call",
         "arguments": [
           {
             "index": 1,
@@ -472,11 +503,26 @@ calls:
     x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy}}
     text: |
       {
+        "debuggee": {
+          "state": "paused",
+          "pid": 4688,
+          "image": {
+            "path": "C:\\Services\\PacketSvc\\PacketSvc.exe",
+            "exists": null,
+            "sha256": null,
+            "size": null,
+            "base": "0x140000000",
+            "verified": "unverified",
+            "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+          }
+        },
         "breakpoint": "0x7ffb1a2c3e10",
         "hit": true,
         "stopped_at": "0x7ffb1a2c3e10",
         "arch": "x64",
         "csp": "0x14ff678",
+        "layout": "function_entry",
+        "layout_basis": "the instruction at cip is not a call",
         "arguments": [
           {
             "index": 1,
@@ -505,11 +551,26 @@ calls:
     x64dbg: {world: at_call_site, args: {addr: "0x140001268"}}
     text: |
       {
+        "debuggee": {
+          "state": "paused",
+          "pid": 4688,
+          "image": {
+            "path": "C:\\Services\\PacketSvc\\PacketSvc.exe",
+            "exists": null,
+            "sha256": null,
+            "size": null,
+            "base": "0x140000000",
+            "verified": "unverified",
+            "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+          }
+        },
         "breakpoint": "0x140001268",
         "hit": true,
         "stopped_at": "0x140001268",
         "arch": "x64",
         "csp": "0x14ff680",
+        "layout": "call_site",
+        "layout_basis": "the instruction at cip is a call",
         "arguments": [
           {
             "index": 1,
@@ -543,120 +604,26 @@ calls:
       {
         "state": "paused",
         "is_alive": true,
-        "pid": null,
+        "pid": 4688,
+        "image": {
+          "path": "C:\\Services\\PacketSvc\\PacketSvc.exe",
+          "exists": null,
+          "sha256": null,
+          "size": null,
+          "base": "0x140000000",
+          "verified": "unverified",
+          "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+        },
         "confidence": 0.95,
         "evidence": [
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=2"
         ],
+        "next": "the debuggee is paused at cip: ReadCallArguments if cip is at a call or a sink's entry; DisasmGetInstructionRange or GetCallStack to see where it is; GetRegisterDump for the other registers.",
         "cip": "0x7ffb1a2c3e10",
-        "registers": {
-          "cax": "0x1",
-          "ccx": "0x14ff6a0",
-          "cdx": "0x14ffa04",
-          "cbx": "0x14ffa00",
-          "csp": "0x14ff678",
-          "cbp": "0x0",
-          "csi": "0x130",
-          "cdi": "0x1c4",
-          "r8": "0x0",
-          "r9": "0x0",
-          "r10": "0x0",
-          "r11": "0x246",
-          "r12": "0x0",
-          "r13": "0x0",
-          "r14": "0x0",
-          "r15": "0x0",
-          "cip": "0x7ffb1a2c3e10",
-          "eflags": "0x202",
-          "gs": "0x2b",
-          "fs": "0x53",
-          "es": "0x2b",
-          "ds": "0x2b",
-          "cs": "0x33",
-          "ss": "0x2b",
-          "dr0": "0x0",
-          "dr1": "0x0",
-          "dr2": "0x0",
-          "dr3": "0x0",
-          "dr6": "0x0",
-          "dr7": "0x0",
-          "flags": {
-            "ZF": false,
-            "OF": false,
-            "CF": false,
-            "PF": false,
-            "SF": false,
-            "TF": false,
-            "AF": false,
-            "DF": false,
-            "IF": true
-          },
-          "lastError": {
-            "code": 0,
-            "name": "ERROR_SUCCESS"
-          },
-          "lastStatus": {
-            "code": 0,
-            "name": "STATUS_SUCCESS"
-          }
-        },
-        "disassembly": [
-          {
-            "address": "0x7ffb1a2c3e10",
-            "instruction": "mov r11,rcx",
-            "size": 3
-          },
-          {
-            "address": "0x7ffb1a2c3e13",
-            "instruction": "sub rcx,rdx",
-            "size": 3
-          },
-          {
-            "address": "0x7ffb1a2c3e16",
-            "instruction": "test dl,7",
-            "size": 3
-          },
-          {
-            "address": "0x7ffb1a2c3e19",
-            "instruction": "je msvcrt.7FFB1A2C3E2F",
-            "size": 2
-          },
-          {
-            "address": "0x7ffb1a2c3e1b",
-            "instruction": "mov al,byte ptr ds:[rdx]",
-            "size": 2
-          }
-        ],
-        "call_stack": {
-          "total": 4,
-          "entries": [
-            {
-              "addr": "0x14ff678",
-              "from": "0x7ffb1a2c3e10",
-              "to": "0x14000126d",
-              "comment": "return to packetsvc.parse_packet+2D from msvcrt.strcpy"
-            },
-            {
-              "addr": "0x14ff6e8",
-              "from": "0x14000126d",
-              "to": "0x1400011c5",
-              "comment": "return to packetsvc.handle_client+45 from packetsvc.parse_packet+2D"
-            },
-            {
-              "addr": "0x14ffe28",
-              "from": "0x1400011c5",
-              "to": "0x7ffb1b3a7374",
-              "comment": "return to kernel32.BaseThreadInitThunk+14 from packetsvc.handle_client+45"
-            },
-            {
-              "addr": "0x14ffe58",
-              "from": "0x7ffb1b3a7374",
-              "to": "0x7ffb1c4dcc91",
-              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
-            }
-          ]
-        },
+        "csp": "0x14ff678",
+        "cip_module": "msvcrt.dll",
         "threads": {
           "count": 2,
           "currentThread": 1,
@@ -702,20 +669,23 @@ calls:
         "evidence": [
           "timeout while waiting; timeout is not termination",
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=2"
         ],
         "confidence": 0.1,
         "last_state": {
           "state": "paused",
           "is_alive": true,
-          "pid": null,
+          "pid": 4688,
           "last_event": "debuggee_present",
           "last_event_time": "2026-12-01T09:00:09Z",
           "evidence": [
             "is_debugging=True",
-            "is_debug_active=False"
+            "is_debug_active=False",
+            "threads=2"
           ],
           "confidence": 0.95,
+          "cip": "0x7ffb1a2c3e10",
           "raw": {
             "debug_status": {
               "is_debugging_raw": {

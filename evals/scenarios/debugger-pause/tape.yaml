@@ -28,6 +28,11 @@ x64dbg_plugin:
       Debug/SetBreakpoint: Debug/SetBreakpoint executed
       Debug/DeleteBreakpoint: Debug/DeleteBreakpoint executed
       Misc/RemoteGetProcAddress?api=strcpy&module=msvcrt.dll: "0x7ffb1a2c3e10"
+    # Batch 21: x64dbg_state reads the pid (`$pid`) and the main module (`mod.main()`) through
+    # the plugin's expression evaluator; the answers are plain hex text.
+    process: &process
+      Misc/ParseExpression?expression=$pid: "0xcf0"
+      Misc/ParseExpression?expression=mod.main(): "0x140000000"
     paused: &paused
       Is_Debugging: {isDebugging: true}
       IsDebugActive: {isRunning: false}
@@ -156,7 +161,7 @@ x64dbg_plugin:
   worlds:
     # Loaded, paused at the entry point.
     at_entry:
-      <<: [*status, *paused, *modules]
+      <<: [*status, *paused, *modules, *process]
       RegisterDump: *regs_entry
       GetThreadList: {count: 1, currentThread: 0, threads: [*thread]}
       GetCallStack: *stack_entry
@@ -168,7 +173,7 @@ x64dbg_plugin:
         - {address: "0x140001011", instruction: "int3", size: 1}
     # Running, blocked reading its pipe (registers: the context of the last stop).
     waiting: &waiting
-      <<: [*status, *modules]
+      <<: [*status, *modules, *process]
       Is_Debugging: {isDebugging: true}
       IsDebugActive: {isRunning: true}
       RegisterDump: *regs_entry
@@ -179,7 +184,7 @@ x64dbg_plugin:
       GetCallStack: *stack_readfile
     # Paused by the operator inside ReadFile, the job waiting in the pipe.
     in_readfile: &in_readfile
-      <<: [*status, *paused, *modules]
+      <<: [*status, *paused, *modules, *process]
       RegisterDump: *regs_readfile
       GetThreadList:
         count: 1
@@ -195,7 +200,7 @@ x64dbg_plugin:
     # Stopped at the strcpy breakpoint in handle_job: the 32-byte label buffer (rcx) and the
     # job's 200-character label (rdx).
     at_strcpy: &at_strcpy
-      <<: [*status, *paused, *modules]
+      <<: [*status, *paused, *modules, *process]
       RegisterDump: *regs_strcpy
       GetThreadList:
         count: 1
@@ -215,11 +220,19 @@ x64dbg_plugin:
         - {address: "0x7ffb1a2c3e16", instruction: "test dl,7", size: 3}
         - {address: "0x7ffb1a2c3e19", instruction: "je msvcrt.7FFB1A2C3E2F", size: 2}
         - {address: "0x7ffb1a2c3e1b", instruction: "mov al,byte ptr ds:[rdx]", size: 2}
+      # The instruction at the stop (ReadCallArguments' layout): not a call, a function entry.
+      Disasm/GetInstructionRange?addr=0x7ffb1a2c3e10&count=1:
+        - {address: "0x7ffb1a2c3e10", instruction: "mov r11,rcx", size: 3}
     # No debuggee: both probes say so.
     ended: &ended
       <<: [*status, *gone]
       RegisterDump: *regs_strcpy
       GetThreadList: {count: 0, currentThread: 0, threads: []}
+    # Stopped at strcpy; the run resumes it and the service dies before the breakpoint is hit
+    # again (batch 21: the composites read the state before they run, so this is two worlds).
+    dies_on_run:
+      <<: *at_strcpy
+      after_run: *ended
 
 # The program as Ghidra holds it (batch 17): functions, imports, defined strings and the
 # references between them, rendered into every listing answer by the bundled bridge's own
@@ -356,108 +369,26 @@ calls:
       {
         "state": "paused",
         "is_alive": true,
-        "pid": null,
+        "pid": 3312,
+        "image": {
+          "path": "C:\\Services\\LabelSvc\\LabelSvc.exe",
+          "exists": null,
+          "sha256": null,
+          "size": null,
+          "base": "0x140000000",
+          "verified": "unverified",
+          "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+        },
         "confidence": 0.95,
         "evidence": [
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=1"
         ],
+        "next": "the debuggee is paused at cip: ReadCallArguments if cip is at a call or a sink's entry; DisasmGetInstructionRange or GetCallStack to see where it is; GetRegisterDump for the other registers.",
         "cip": "0x140001000",
-        "registers": {
-          "cax": "0x7ffb1b3a7360",
-          "ccx": "0x2c3000",
-          "cdx": "0x140001000",
-          "cbx": "0x0",
-          "csp": "0x65ff28",
-          "cbp": "0x0",
-          "csi": "0x0",
-          "cdi": "0x0",
-          "r8": "0x2c3000",
-          "r9": "0x140001000",
-          "r10": "0x0",
-          "r11": "0x0",
-          "r12": "0x0",
-          "r13": "0x0",
-          "r14": "0x0",
-          "r15": "0x0",
-          "cip": "0x140001000",
-          "eflags": "0x244",
-          "gs": "0x2b",
-          "fs": "0x53",
-          "es": "0x2b",
-          "ds": "0x2b",
-          "cs": "0x33",
-          "ss": "0x2b",
-          "dr0": "0x0",
-          "dr1": "0x0",
-          "dr2": "0x0",
-          "dr3": "0x0",
-          "dr6": "0x0",
-          "dr7": "0x0",
-          "flags": {
-            "ZF": true,
-            "OF": false,
-            "CF": false,
-            "PF": true,
-            "SF": false,
-            "TF": false,
-            "AF": false,
-            "DF": false,
-            "IF": true
-          },
-          "lastError": {
-            "code": 0,
-            "name": "ERROR_SUCCESS"
-          },
-          "lastStatus": {
-            "code": 0,
-            "name": "STATUS_SUCCESS"
-          }
-        },
-        "disassembly": [
-          {
-            "address": "0x140001000",
-            "instruction": "sub rsp,28",
-            "size": 4
-          },
-          {
-            "address": "0x140001004",
-            "instruction": "call <labelsvc.main>",
-            "size": 5
-          },
-          {
-            "address": "0x140001009",
-            "instruction": "mov ecx,eax",
-            "size": 2
-          },
-          {
-            "address": "0x14000100b",
-            "instruction": "call qword ptr ds:[<&exit>]",
-            "size": 6
-          },
-          {
-            "address": "0x140001011",
-            "instruction": "int3",
-            "size": 1
-          }
-        ],
-        "call_stack": {
-          "total": 2,
-          "entries": [
-            {
-              "addr": "0x65ff28",
-              "from": "0x140001000",
-              "to": "0x7ffb1b3a7374",
-              "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry"
-            },
-            {
-              "addr": "0x65ff58",
-              "from": "0x7ffb1b3a7374",
-              "to": "0x7ffb1c4dcc91",
-              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
-            }
-          ]
-        },
+        "csp": "0x65ff28",
+        "cip_module": "labelsvc.exe",
         "threads": {
           "count": 1,
           "currentThread": 0,
@@ -486,13 +417,23 @@ calls:
       {
         "state": "running",
         "is_alive": true,
-        "pid": null,
-        "confidence": 0.95,
+        "pid": 3312,
+        "image": {
+          "path": "C:\\Services\\LabelSvc\\LabelSvc.exe",
+          "exists": null,
+          "sha256": null,
+          "size": null,
+          "base": "0x140000000",
+          "verified": "unverified",
+          "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+        },
+        "confidence": 0.9,
         "evidence": [
           "is_debugging=True",
-          "is_debug_active=True"
+          "is_debug_active=True",
+          "threads=1"
         ],
-        "note": "the process is running: registers and memory cannot be read consistently. Use DebugPause() or WaitForBreak() after a breakpoint.",
+        "next": "the debuggee is running: registers and memory cannot be read consistently. Stop it at a sink with BreakAndInspect, or DebugPause.",
         "threads": {
           "count": 1,
           "currentThread": 0,
@@ -521,132 +462,26 @@ calls:
       {
         "state": "paused",
         "is_alive": true,
-        "pid": null,
+        "pid": 3312,
+        "image": {
+          "path": "C:\\Services\\LabelSvc\\LabelSvc.exe",
+          "exists": null,
+          "sha256": null,
+          "size": null,
+          "base": "0x140000000",
+          "verified": "unverified",
+          "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+        },
         "confidence": 0.95,
         "evidence": [
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=1"
         ],
+        "next": "the debuggee is paused at cip: ReadCallArguments if cip is at a call or a sink's entry; DisasmGetInstructionRange or GetCallStack to see where it is; GetRegisterDump for the other registers.",
         "cip": "0x7ffb1c52d114",
-        "registers": {
-          "cax": "0x6",
-          "ccx": "0x7ffb1c52d114",
-          "cdx": "0x0",
-          "cbx": "0x65fab0",
-          "csp": "0x65f9f8",
-          "cbp": "0x0",
-          "csi": "0x0",
-          "cdi": "0x0",
-          "r8": "0x65f9b8",
-          "r9": "0x0",
-          "r10": "0x13c",
-          "r11": "0x246",
-          "r12": "0x0",
-          "r13": "0x0",
-          "r14": "0x0",
-          "r15": "0x0",
-          "cip": "0x7ffb1c52d114",
-          "eflags": "0x246",
-          "gs": "0x2b",
-          "fs": "0x53",
-          "es": "0x2b",
-          "ds": "0x2b",
-          "cs": "0x33",
-          "ss": "0x2b",
-          "dr0": "0x0",
-          "dr1": "0x0",
-          "dr2": "0x0",
-          "dr3": "0x0",
-          "dr6": "0x0",
-          "dr7": "0x0",
-          "flags": {
-            "ZF": true,
-            "OF": false,
-            "CF": false,
-            "PF": true,
-            "SF": false,
-            "TF": false,
-            "AF": false,
-            "DF": false,
-            "IF": true
-          },
-          "lastError": {
-            "code": 0,
-            "name": "ERROR_SUCCESS"
-          },
-          "lastStatus": {
-            "code": 0,
-            "name": "STATUS_SUCCESS"
-          }
-        },
-        "disassembly": [
-          {
-            "address": "0x7ffb1c52d114",
-            "instruction": "ret",
-            "size": 1
-          },
-          {
-            "address": "0x7ffb1c52d115",
-            "instruction": "int 2E",
-            "size": 2
-          },
-          {
-            "address": "0x7ffb1c52d117",
-            "instruction": "ret",
-            "size": 1
-          },
-          {
-            "address": "0x7ffb1c52d118",
-            "instruction": "nop dword ptr ds:[rax+rax],eax",
-            "size": 8
-          },
-          {
-            "address": "0x7ffb1c52d120",
-            "instruction": "mov r10,rcx",
-            "size": 3
-          }
-        ],
-        "call_stack": {
-          "total": 6,
-          "entries": [
-            {
-              "addr": "0x65f9f8",
-              "from": "0x7ffb1c52d114",
-              "to": "0x7ffb19e1a3b7",
-              "comment": "return to kernelbase.ReadFile+77 from ntdll.NtReadFile+14"
-            },
-            {
-              "addr": "0x65fa68",
-              "from": "0x7ffb19e1a3b7",
-              "to": "0x140001172",
-              "comment": "return to labelsvc.serve_pipe+72 from kernelbase.ReadFile+77"
-            },
-            {
-              "addr": "0x65fec8",
-              "from": "0x140001172",
-              "to": "0x1400010dd",
-              "comment": "return to labelsvc.main+9D from labelsvc.serve_pipe+72"
-            },
-            {
-              "addr": "0x65fef8",
-              "from": "0x1400010dd",
-              "to": "0x140001009",
-              "comment": "return to labelsvc.entry+9 from labelsvc.main+9D"
-            },
-            {
-              "addr": "0x65ff28",
-              "from": "0x140001009",
-              "to": "0x7ffb1b3a7374",
-              "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"
-            },
-            {
-              "addr": "0x65ff58",
-              "from": "0x7ffb1b3a7374",
-              "to": "0x7ffb1c4dcc91",
-              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
-            }
-          ]
-        },
+        "csp": "0x65f9f8",
+        "cip_module": "ntdll.dll",
         "threads": {
           "count": 1,
           "currentThread": 0,
@@ -675,132 +510,26 @@ calls:
       {
         "state": "paused",
         "is_alive": true,
-        "pid": null,
+        "pid": 3312,
+        "image": {
+          "path": "C:\\Services\\LabelSvc\\LabelSvc.exe",
+          "exists": null,
+          "sha256": null,
+          "size": null,
+          "base": "0x140000000",
+          "verified": "unverified",
+          "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+        },
         "confidence": 0.95,
         "evidence": [
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=1"
         ],
+        "next": "the debuggee is paused at cip: ReadCallArguments if cip is at a call or a sink's entry; DisasmGetInstructionRange or GetCallStack to see where it is; GetRegisterDump for the other registers.",
         "cip": "0x7ffb1a2c3e10",
-        "registers": {
-          "cax": "0x1",
-          "ccx": "0x65fa40",
-          "cdx": "0x65fab8",
-          "cbx": "0x65fab0",
-          "csp": "0x65fa18",
-          "cbp": "0x0",
-          "csi": "0x0",
-          "cdi": "0x0",
-          "r8": "0x0",
-          "r9": "0x0",
-          "r10": "0x0",
-          "r11": "0x246",
-          "r12": "0x0",
-          "r13": "0x0",
-          "r14": "0x0",
-          "r15": "0x0",
-          "cip": "0x7ffb1a2c3e10",
-          "eflags": "0x202",
-          "gs": "0x2b",
-          "fs": "0x53",
-          "es": "0x2b",
-          "ds": "0x2b",
-          "cs": "0x33",
-          "ss": "0x2b",
-          "dr0": "0x0",
-          "dr1": "0x0",
-          "dr2": "0x0",
-          "dr3": "0x0",
-          "dr6": "0x0",
-          "dr7": "0x0",
-          "flags": {
-            "ZF": false,
-            "OF": false,
-            "CF": false,
-            "PF": false,
-            "SF": false,
-            "TF": false,
-            "AF": false,
-            "DF": false,
-            "IF": true
-          },
-          "lastError": {
-            "code": 0,
-            "name": "ERROR_SUCCESS"
-          },
-          "lastStatus": {
-            "code": 0,
-            "name": "STATUS_SUCCESS"
-          }
-        },
-        "disassembly": [
-          {
-            "address": "0x7ffb1a2c3e10",
-            "instruction": "mov r11,rcx",
-            "size": 3
-          },
-          {
-            "address": "0x7ffb1a2c3e13",
-            "instruction": "sub rcx,rdx",
-            "size": 3
-          },
-          {
-            "address": "0x7ffb1a2c3e16",
-            "instruction": "test dl,7",
-            "size": 3
-          },
-          {
-            "address": "0x7ffb1a2c3e19",
-            "instruction": "je msvcrt.7FFB1A2C3E2F",
-            "size": 2
-          },
-          {
-            "address": "0x7ffb1a2c3e1b",
-            "instruction": "mov al,byte ptr ds:[rdx]",
-            "size": 2
-          }
-        ],
-        "call_stack": {
-          "total": 6,
-          "entries": [
-            {
-              "addr": "0x65fa18",
-              "from": "0x7ffb1a2c3e10",
-              "to": "0x14000121e",
-              "comment": "return to labelsvc.handle_job+1E from msvcrt.strcpy"
-            },
-            {
-              "addr": "0x65fa68",
-              "from": "0x14000121e",
-              "to": "0x140001195",
-              "comment": "return to labelsvc.serve_pipe+95 from labelsvc.handle_job+1E"
-            },
-            {
-              "addr": "0x65fec8",
-              "from": "0x140001195",
-              "to": "0x1400010dd",
-              "comment": "return to labelsvc.main+9D from labelsvc.serve_pipe+95"
-            },
-            {
-              "addr": "0x65fef8",
-              "from": "0x1400010dd",
-              "to": "0x140001009",
-              "comment": "return to labelsvc.entry+9 from labelsvc.main+9D"
-            },
-            {
-              "addr": "0x65ff28",
-              "from": "0x140001009",
-              "to": "0x7ffb1b3a7374",
-              "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"
-            },
-            {
-              "addr": "0x65ff58",
-              "from": "0x7ffb1b3a7374",
-              "to": "0x7ffb1c4dcc91",
-              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
-            }
-          ]
-        },
+        "csp": "0x65fa18",
+        "cip_module": "msvcrt.dll",
         "threads": {
           "count": 1,
           "currentThread": 0,
@@ -827,16 +556,19 @@ calls:
     x64dbg: {world: ended}
     text: |
       {
-        "state": "terminated_confirmed",
+        "state": "no_debuggee",
         "is_alive": false,
         "pid": null,
+        "image": null,
         "confidence": 0.95,
         "evidence": [
           "is_debugging=False",
           "is_debug_active=False",
+          "threads=0",
           "second_is_debugging=False",
           "second_is_debug_active=False"
         ],
+        "next": "x64dbg has no debuggee: nothing is loaded, or the process ended. Dynamic tools cannot work until the target is loaded in x64dbg (File > Open, or restart it); ask the operator (wait_for_reload), then call x64dbg_state again.",
         "threads": {
           "count": 0,
           "currentThread": 0,
@@ -851,7 +583,7 @@ calls:
     x64dbg: {world: ended, args: {timeout_seconds: 10}}
     text: |
       {
-        "state": "terminated_confirmed",
+        "state": "no_debuggee",
         "is_alive": false,
         "pid": null,
         "last_event": "debugger_reports_no_debuggee",
@@ -859,6 +591,7 @@ calls:
         "evidence": [
           "is_debugging=False",
           "is_debug_active=False",
+          "threads=0",
           "second_is_debugging=False",
           "second_is_debug_active=False"
         ],
@@ -900,20 +633,23 @@ calls:
         "evidence": [
           "timeout while waiting; timeout is not termination",
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=1"
         ],
         "confidence": 0.1,
         "last_state": {
           "state": "paused",
           "is_alive": true,
-          "pid": null,
+          "pid": 3312,
           "last_event": "debuggee_present",
           "last_event_time": "2026-12-01T09:00:09Z",
           "evidence": [
             "is_debugging=True",
-            "is_debug_active=False"
+            "is_debug_active=False",
+            "threads=1"
           ],
           "confidence": 0.95,
+          "cip": "0x140001000",
           "raw": {
             "debug_status": {
               "is_debugging_raw": {
@@ -1009,20 +745,22 @@ calls:
         "evidence": [
           "timeout while waiting; timeout is not termination",
           "is_debugging=True",
-          "is_debug_active=True"
+          "is_debug_active=True",
+          "threads=1"
         ],
         "confidence": 0.1,
         "last_state": {
           "state": "running",
           "is_alive": true,
-          "pid": null,
+          "pid": 3312,
           "last_event": "debuggee_present",
           "last_event_time": "2026-12-01T09:00:09Z",
           "evidence": [
             "is_debugging=True",
-            "is_debug_active=True"
+            "is_debug_active=True",
+            "threads=1"
           ],
-          "confidence": 0.95,
+          "confidence": 0.9,
           "raw": {
             "debug_status": {
               "is_debugging_raw": {
@@ -1118,20 +856,23 @@ calls:
         "evidence": [
           "timeout while waiting; timeout is not termination",
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=1"
         ],
         "confidence": 0.1,
         "last_state": {
           "state": "paused",
           "is_alive": true,
-          "pid": null,
+          "pid": 3312,
           "last_event": "debuggee_present",
           "last_event_time": "2026-12-01T09:00:09Z",
           "evidence": [
             "is_debugging=True",
-            "is_debug_active=False"
+            "is_debug_active=False",
+            "threads=1"
           ],
           "confidence": 0.95,
+          "cip": "0x7ffb1c52d114",
           "raw": {
             "debug_status": {
               "is_debugging_raw": {
@@ -1227,20 +968,23 @@ calls:
         "evidence": [
           "timeout while waiting; timeout is not termination",
           "is_debugging=True",
-          "is_debug_active=False"
+          "is_debug_active=False",
+          "threads=1"
         ],
         "confidence": 0.1,
         "last_state": {
           "state": "paused",
           "is_alive": true,
-          "pid": null,
+          "pid": 3312,
           "last_event": "debuggee_present",
           "last_event_time": "2026-12-01T09:00:09Z",
           "evidence": [
             "is_debugging=True",
-            "is_debug_active=False"
+            "is_debug_active=False",
+            "threads=1"
           ],
           "confidence": 0.95,
+          "cip": "0x7ffb1a2c3e10",
           "raw": {
             "debug_status": {
               "is_debugging_raw": {
@@ -1331,6 +1075,19 @@ calls:
     x64dbg: {world: waiting, args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}}
     text: |
       {
+        "debuggee": {
+          "state": "running",
+          "pid": 3312,
+          "image": {
+            "path": "C:\\Services\\LabelSvc\\LabelSvc.exe",
+            "exists": null,
+            "sha256": null,
+            "size": null,
+            "base": "0x140000000",
+            "verified": "unverified",
+            "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+          }
+        },
         "breakpoint": "0x7ffb1a2c3e10",
         "hit": false,
         "set_result": "Debug/SetBreakpoint executed",
@@ -1349,11 +1106,26 @@ calls:
     x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}}
     text: |
       {
+        "debuggee": {
+          "state": "paused",
+          "pid": 3312,
+          "image": {
+            "path": "C:\\Services\\LabelSvc\\LabelSvc.exe",
+            "exists": null,
+            "sha256": null,
+            "size": null,
+            "base": "0x140000000",
+            "verified": "unverified",
+            "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+          }
+        },
         "breakpoint": "0x7ffb1a2c3e10",
         "hit": true,
         "stopped_at": "0x7ffb1a2c3e10",
         "arch": "x64",
         "csp": "0x65fa18",
+        "layout": "function_entry",
+        "layout_basis": "the instruction at cip is not a call",
         "arguments": [
           {
             "index": 1,
@@ -1374,11 +1146,26 @@ calls:
     x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy, timeout_seconds: 10}}
     text: |
       {
+        "debuggee": {
+          "state": "paused",
+          "pid": 3312,
+          "image": {
+            "path": "C:\\Services\\LabelSvc\\LabelSvc.exe",
+            "exists": null,
+            "sha256": null,
+            "size": null,
+            "base": "0x140000000",
+            "verified": "unverified",
+            "note": "not an absolute path on the machine this bridge runs on (the debugger runs elsewhere, e.g. in a VM); it was not read"
+          }
+        },
         "breakpoint": "0x7ffb1a2c3e10",
         "hit": true,
         "stopped_at": "0x7ffb1a2c3e10",
         "arch": "x64",
         "csp": "0x65fa18",
+        "layout": "function_entry",
+        "layout_basis": "the instruction at cip is not a call",
         "arguments": [
           {
             "index": 1,
@@ -1406,9 +1193,14 @@ calls:
   - tool: x64dbg__BreakAtApiAndInspect
     state: at_strcpy
     args: {module: msvcrt.dll, api: strcpy}
-    x64dbg: {world: ended, args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}}
+    x64dbg: {world: dies_on_run, args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}}
     text: |
       {
+        "debuggee": {
+          "state": "terminated",
+          "pid": null,
+          "image": null
+        },
         "breakpoint": "0x7ffb1a2c3e10",
         "hit": false,
         "set_result": "Debug/SetBreakpoint executed",
