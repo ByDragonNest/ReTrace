@@ -735,7 +735,11 @@ class Context:
     target_path: str = ""
     target_sha256: str = ""
     target_version: tuple[int, ...] | None = None
+    #: The project's investigation log (batch 22 fix round): the arguments the model gave its
+    #: tool calls, which a runtime quote must not merely echo (`call_arg_texts`).
+    tool_log: Any = None
     _raw: dict[Any, str | None] = field(default_factory=dict, repr=False)
+    _arg_texts: tuple[str, ...] | None = field(default=None, repr=False)
     _subjects: dict[Any, dict[str, Any]] = field(default_factory=dict, repr=False)
     _digest: str | None = field(default=None, repr=False)
 
@@ -794,6 +798,55 @@ class Context:
             self._raw[key] = full if isinstance(full, str) else None
         return self._raw[key]
 
+    def call_arg_texts(self) -> tuple[str, ...]:
+        """The string arguments of the project's logged tool calls (at most MAX_LOGGED_CALLS,
+        the most recent, MAX_ARG_TEXTS strings), whitespace-normalised and lower case. Numbers,
+        hexadecimal addresses, booleans and strings under MIN_ARG_TEXT characters are left out:
+        a server parses them, and they carry no prose of the model's. Memoised per Context."""
+        if self._arg_texts is None:
+            self._arg_texts = call_arg_texts(self.tool_log)
+        return self._arg_texts
+
+
+#: Bounds of `call_arg_texts`.
+MAX_LOGGED_CALLS = 2000
+MAX_ARG_TEXTS = 4000
+MAX_ARG_TEXT = 2000
+MIN_ARG_TEXT = 4
+_NUMERIC_ARG = re.compile(r"(?:0x)?[0-9a-f]+|[-+]?\d+(?:\.\d+)?|true|false|none|null")
+
+
+def call_arg_texts(log: Any) -> tuple[str, ...]:
+    """The string leaves of the `args` of an investigation log's entries (see
+    `Context.call_arg_texts`)."""
+    out: dict[str, None] = {}
+
+    def walk(value: Any, depth: int) -> None:
+        if len(out) >= MAX_ARG_TEXTS or depth > 6:
+            return
+        if isinstance(value, str):
+            text = " ".join(value[:MAX_ARG_TEXT].split()).lower()
+            if len(text) >= MIN_ARG_TEXT and not _NUMERIC_ARG.fullmatch(text):
+                out[text] = None
+        elif isinstance(value, Mapping):
+            for v in list(value.values())[:200]:
+                walk(v, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for v in list(value)[:200]:
+                walk(v, depth + 1)
+
+    entries = [e for e in (log if isinstance(log, list) else [])[-MAX_LOGGED_CALLS:]
+               if isinstance(e, Mapping)]
+    for entry in entries:
+        args = entry.get("args")
+        walk(args, 0)
+        # A comma-separated list argument (Frida's `apis`) is echoed item by item.
+        if isinstance(args, Mapping):
+            for v in list(args.values())[:200]:
+                if isinstance(v, str) and "," in v:
+                    walk([part for part in v[:MAX_ARG_TEXT].split(",")], 0)
+    return tuple(out)
+
 
 def _basename(path: Any) -> str:
     """The last component of a Windows or POSIX path, lower case, printable, bounded."""
@@ -806,7 +859,8 @@ def build_context(*, target_path: str | None = None, image: ImageMap | None = No
                   read_raw: Callable[[Mapping[str, Any]], str | None] | None = None,
                   project: str = "", target_aliases: Iterable[str] = (),
                   target_sha256: str = "",
-                  target_version: tuple[int, ...] | None = None) -> Context:
+                  target_version: tuple[int, ...] | None = None,
+                  tool_log: Any = None) -> Context:
     """A Context from a target path (parsed and cached) and what the session already knows.
     `target_aliases`: other names the target ran under (an upload's original name);
     `target_sha256`: the target's SHA-256 the static baseline recorded, with `target_version`,
@@ -826,7 +880,7 @@ def build_context(*, target_path: str | None = None, image: ImageMap | None = No
                    target_name=os.path.basename(target_path or ""), read_raw=read_raw,
                    project=project, target_aliases=frozenset(a for a in aliases if a),
                    target_path=str(target_path or ""), target_sha256=str(target_sha256 or ""),
-                   target_version=target_version)
+                   target_version=target_version, tool_log=tool_log)
 
 
 def context_for_session(session: Any) -> Context:
@@ -860,7 +914,8 @@ def context_for_session(session: Any) -> Context:
                          attack_surface=getattr(session, "attack_surface", None) or {},
                          read_raw=reader, project=str(sid or ""), target_aliases=aliases,
                          target_sha256=sha if isinstance(sha, str) else "",
-                         target_version=version)
+                         target_version=version,
+                         tool_log=getattr(session, "investigation_log", None))
 
 
 def prewarm(session: Any, refs: Iterable[Any]) -> None:

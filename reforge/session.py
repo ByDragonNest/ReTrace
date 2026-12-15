@@ -254,6 +254,11 @@ class Session:
         #: Deterministic analyzer output held for the model to review (finding_authority=llm). They
         #: become findings only when the model records them, or through the deterministic fallback.
         self.leads: list[dict[str, Any]] = []
+        #: The call-site ledger's recorded outcomes (batch 22, `engine.ledger.record`): entry id
+        #: -> {outcome, reason, evidence_refs, decided_by, updated_at, history}. The entries
+        #: themselves are derived from the project's data on every read; only what the model or
+        #: an analyst decided is stored.
+        self.ledger_outcomes: dict[str, dict[str, Any]] = {}
         self.agent_mode: str | None = None               # None = settings default (single|team)
         self.role_reports: list[dict[str, Any]] = []        # what each delegated role handed back
         #: One record per single-agent turn: when it started and the state of every catalogued
@@ -1057,7 +1062,8 @@ class Session:
             "string_overrides": self.string_overrides,
             "messages": self.messages, "investigation_log": self.investigation_log,
             "findings": self.findings, "evidence": self.evidence, "ev_seq": self._ev_seq,
-            "leads": self.leads, "agent_mode": self.agent_mode,
+            "leads": self.leads, "ledger_outcomes": dict(self.ledger_outcomes or {}),
+            "agent_mode": self.agent_mode,
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
             "agent_runs": self.agent_runs[-AGENT_RUNS_KEPT:],
             "llm_usage": self.llm_usage,
@@ -1168,6 +1174,10 @@ class Session:
         s.loaded_order = list(dict.fromkeys(q for q in (d.get("loaded_order") or [])
                                             if isinstance(q, str) and q in s.loaded_tools))
         s.leads = list(d.get("leads", []) or [])
+        # Only what `ledger.record` writes is kept (ids of the ledger's form, known outcomes and
+        # deciders, bounded text): the stored row is not trusted to be in shape.
+        from .engine import ledger as _ledger
+        s.ledger_outcomes = _ledger.load_outcomes(d.get("ledger_outcomes"))
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])
         s.agent_runs = [r for r in (d.get("agent_runs") or []) if isinstance(r, dict)

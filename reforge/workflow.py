@@ -7,6 +7,11 @@ analyst pins one manually (session.phase). This guides the agent and is shown in
 """
 from typing import Any
 
+#: Servers whose records are ReTrace running the target (batch 21): a debugger stop, a Frida
+#: hook, a fuzz crash triage. An uploaded capture (procmon, tshark) is analysed, not run: it
+#: settles no lead at runtime on its own. The ledger owns the list since batch 22.
+from .engine.ledger import RUNTIME_SERVERS  # noqa: F401 - re-exported
+
 _SINK_TYPES = {"mem_copy", "format", "unbounded", "exec", "load", "alloc_int", "file"}
 
 
@@ -22,57 +27,22 @@ def s_components(ev_sources, tool_names) -> bool:
     return bool(ev_sources & {"floss"}) or any(t in tool_names for t in _INVENTORY_TOOLS)
 
 
-#: Servers whose records are ReTrace running the target (batch 21): a debugger stop, a Frida
-#: hook, a fuzz crash triage. An uploaded capture (procmon, tshark) is analysed, not run: it
-#: settles no lead at runtime on its own.
-RUNTIME_SERVERS = ("x64dbg", "frida", "fuzz")
-#: The bands whose open leads the exploitability phase must settle at runtime.
-_SETTLE_BANDS = ("CRITICAL", "HIGH")
+#: Queued items the exploitability step names (the rest are counted).
+_NAMED_ITEMS = 5
 
 
-def _runtime_tool(name: Any) -> bool:
-    """Whether a logged tool name (`x64dbg__DebugRun`, `mcp__frida__trace_sinks`) is a runtime
-    server's."""
-    parts = [p for p in str(name or "").lower().split("__") if p]
-    if parts and parts[0] == "mcp":
-        parts = parts[1:]
-    return bool(parts) and parts[0] in RUNTIME_SERVERS
-
-
-def _runtime_block(session, static: bool) -> str:
-    """Why no lead of this project can be settled at runtime, in fixed wording, or "": a static
-    project, no runtime tool connected in the latest single-agent run, or the operator's denial
-    of the latest runtime call (nothing ran after it)."""
-    if static:
-        return "static project: ReTrace runs nothing"
-    runs = [r for r in getattr(session, "agent_runs", None) or [] if isinstance(r, dict)]
-    if runs:
-        rows = [r for r in runs[-1].get("servers") or [] if isinstance(r, dict)]
-        dyn = [r for r in rows if str(r.get("server") or "").lower() in RUNTIME_SERVERS]
-        if rows and not any(r.get("state") == "connected" for r in dyn):
-            return "no runtime tool (x64dbg, Frida, fuzz) connected in the latest run"
-    calls = [e for e in getattr(session, "investigation_log", None) or []
-             if isinstance(e, dict) and not e.get("refused") and _runtime_tool(e.get("tool"))]
-    if calls and calls[-1].get("approved") is False:
-        return "the operator denied the latest runtime call"
-    return ""
-
-
-def _runtime_outcome(f: dict[str, Any], records: dict[str, dict[str, Any]],
-                     blocked: str) -> str:
-    """How one open lead was settled at runtime, or "" when it was not: confirmed at runtime,
-    a cited runtime record ReTrace produced by running the target, or the project's block."""
-    from . import evidence as _evidence
-    from .engine import status as _st
-    if _st.normalize(f.get("status")) == _st.CONFIRMED_DYNAMIC:
-        return "confirmed at runtime"
-    for ref in f.get("evidence_refs") or []:
-        rec = records.get(str(ref))
-        if (rec is not None and not rec.get("pasted") and _evidence.is_host_produced(rec)
-                and _evidence.is_runtime_record(rec)
-                and _evidence.server_of(rec) in RUNTIME_SERVERS):
-            return f"runtime record {ref} cited"
-    return f"blocked: {blocked}" if blocked else ""
+def _runtime_state(session) -> dict[str, Any]:
+    """The runtime queue as the exploitability phase judges it (batch 22, `engine.ledger`):
+    the ledger's queue (entries that need a runtime check: `needs_runtime`, or `open` and linked
+    to a HIGH/CRITICAL finding that is neither confirmed at runtime nor citing a runtime record
+    ReTrace produced) and the project's block, when one stops every runtime check (a static
+    project, no runtime tool connected in the latest run, the operator's denial of the latest
+    runtime call, the target-state gate's refusal of it). Replaces batch 21's per-finding
+    `_runtime_outcome`, with the same rules for a finding: confirmed at runtime, a cited runtime
+    record ReTrace produced, or the project's block settle it; a debugger record it does not
+    cite, an uploaded capture or a static confirmation do not."""
+    from .engine import ledger as _ledger
+    return _ledger.queue_state(session)
 
 
 #: Finding types that are context, not vulnerability candidates, for `n_vuln`.
@@ -132,19 +102,16 @@ def snapshot(session, rv: dict[str, Any] | None = None,
     # Findings authored by the LLM/investigation (not the automatic static baseline).
     investigated_findings = [f for f in F if (f.get("evidence_source") or "").lower() not in ("static_analysis", "")
                              or f.get("status") in ("CONFIRMED", "confirmed_dynamic", "confirmed_static", "REJECTED")]
-    # The exploitability phase (batch 21): every open HIGH/CRITICAL lead of the report (a
-    # confirmed vulnerability or an unconfirmed lead, static confirmations included) needs a
-    # runtime outcome. Any debugger record, an uploaded capture or a static confirmation used
-    # to complete it.
-    candidates = list(rv.get("confirmed") or []) + list(rv.get("unconfirmed") or [])
-    records = {str(e.get("id")): e for e in E if isinstance(e, dict) and e.get("id")}
-    blocked = _runtime_block(session, static)
-    outcomes: list[dict[str, Any]] = []
-    for f in candidates:
-        if str(f.get("severity") or "").strip().upper() not in _SETTLE_BANDS:
-            continue
-        outcomes.append({"id": f.get("id"),
-                         "outcome": _runtime_outcome(f, records, blocked)})
+    # The exploitability phase (batch 21, the ledger's queue since batch 22): every queued
+    # runtime check needs an outcome, or the project's recorded block. Any debugger record, an
+    # uploaded capture or a static confirmation used to complete it.
+    runtime = _runtime_state(session)
+    blocked = runtime["blocked"]
+    outcomes = [{"id": it.get("finding_id") or it["id"], "entry_id": it["id"],
+                 "outcome": f"blocked: {blocked}" if blocked else ""}
+                for it in runtime["items"]]
+    # The listed items (at most the ledger's bound; the queue's full length is `total`).
+    pending = [] if blocked else [it["id"] for it in runtime["items"]]
     return {
         "target_loaded": bool(getattr(session, "target_path", None)),
         "static_done": bool(getattr(session, "static_done", False)),
@@ -162,11 +129,15 @@ def snapshot(session, rv: dict[str, Any] | None = None,
         # the exploitability phase on its own (`runtime_pending`).
         "dynamic_evidence": bool(dyn_sources & {"x64dbg", "dynamic_analysis", "procmon"})
                             or any(s in dyn_tool_names for s in ("x64dbg", "procmon")),
-        # Open HIGH/CRITICAL leads and how each was settled at runtime ("" when it was not), the
-        # ids of those still to settle, and the project-wide block when there is one.
+        # The ledger's runtime queue (batch 22): each queued item ("" when nothing settles it,
+        # "blocked: <why>" under the project's block), the entry ids still to settle, the
+        # project-wide block when there is one, and the queue itself.
         "runtime_outcomes": outcomes,
-        "runtime_pending": [o["id"] for o in outcomes if not o["outcome"]],
+        "runtime_pending": pending,
         "runtime_blocked": blocked,
+        "runtime_queue": runtime["items"],
+        "runtime_queue_total": runtime["total"],
+        "runtime_queue_leads": runtime["leads"],
         # Leads no analyst has decided (readiness `unjudged`).
         "tentative": [f for f in rv.get("unconfirmed") or [] if not _intake.decided(f)],
         # Report entries that block delivery (`readiness.compute`): the validation phase is done
@@ -220,9 +191,11 @@ PHASES: list[dict[str, Any]] = [
      "next_steps": ["Assess the exploitability of the candidates",
                     "Settle every open HIGH/CRITICAL lead at runtime in x64dbg: confirm it, cite "
                     "the runtime record, or record why it cannot run."],
-     # Done when every open HIGH/CRITICAL lead has a runtime outcome (batch 21): confirmed at
-     # runtime, a cited runtime record ReTrace produced by running the target, or a recorded
-     # block (a static project, no runtime tool connected, the operator's denial).
+     # Done when the ledger's runtime queue is empty (batch 22; batch 21 judged each open
+     # HIGH/CRITICAL lead the same way): every queued item confirmed at runtime, citing a
+     # runtime record ReTrace produced, settled with an outcome, or the project's recorded
+     # block (a static project, no runtime tool connected, the operator's denial, the
+     # target-state gate's refusal).
      "done": lambda s: bool(s["vuln_candidates"]) and not s["runtime_pending"]},
     {"key": "validation", "title": "Validation",
      "objective": "Validate the remaining hypotheses (confirm or reject) and resolve the warnings.",
@@ -269,6 +242,27 @@ def set_phase(session, key: str) -> bool:
     return False
 
 
+def _queue_step(s: dict[str, Any]) -> str:
+    """The exploitability step that names the runtime queue: counts, and each queued item in
+    ReTrace's own words only (`ledger.describe`: the entry id, the canonical sink, the address
+    ReTrace formatted, the finding id), since this reaches the prompt unframed."""
+    from .engine import ledger as _ledger
+    items = list(s.get("runtime_queue") or [])
+    total = max(int(s.get("runtime_queue_total") or 0), len(items))
+    n = int(s.get("runtime_queue_leads") or 0)
+    other = max(0, total - n)
+    parts = []
+    if n:
+        parts.append(f"{n} open HIGH/CRITICAL lead{'s' if n != 1 else ''} without a runtime "
+                     "outcome")
+    if other:
+        parts.append(f"{other} other runtime check{'s' if other != 1 else ''} queued")
+    named = [_ledger.describe(it) for it in items[:_NAMED_ITEMS]]
+    more = total - len(named)
+    queue = "; ".join(named) + (f"; {more} more" if more > 0 else "")
+    return ", ".join(parts) + (f" (runtime queue: {queue})" if queue else "")
+
+
 def guidance(session, rv: dict[str, Any] | None = None,
              blocking: int | None = None) -> dict[str, Any]:
     """The current phase and every phase's state. `rv` and `blocking`: the project's report
@@ -282,10 +276,7 @@ def guidance(session, rv: dict[str, Any] | None = None,
     p = PHASES[cur_i]
     steps = list(p["next_steps"])
     if cur == "exploitability" and s["runtime_pending"]:
-        # A count and ReTrace's own words only: this reaches the prompt unframed.
-        n = len(s["runtime_pending"])
-        steps.insert(0, f"{n} open HIGH/CRITICAL lead{'s' if n != 1 else ''} without a runtime "
-                        "outcome")
+        steps.insert(0, _queue_step(s))
     return {
         "phase": cur, "title": p["title"], "objective": p["objective"],
         "recommended_tools": p["tools"], "required_evidence": p["evidence"],
