@@ -53,6 +53,24 @@ BLOCKING = frozenset({"no_debuggee", "terminated", "missing_file", "other_file"}
 
 OK, WARN, REFUSE = "ok", "warn", "refuse"
 
+#: The polling guard (batch 22, from the ARTEX study): wait answers in a row that say the debuggee
+#: is still running (WaitForBreak's timeout, x64dbg_wait_for_exit's `timeout`) before the next
+#: wait is refused. Waiting again changes nothing: a break that did not come needs a breakpoint
+#: where the input is used, or the operator to give the program its input.
+POLL_LIMIT = 3
+POLL_INSTEAD = ("Stop polling. Instead, set a breakpoint where the input is used and run again, "
+                "or call wait_for_reload with kind=\"operator_action\" and numbered steps if "
+                "the operator must give the program input or act in its window.")
+#: The next wait, refused.
+POLL_REFUSAL = ("Not run: your last {n} waits on the debugger all timed out with the debuggee "
+                "still running, and nothing has changed since. " + POLL_INSTEAD)
+#: After the answer of the wait that reaches the limit.
+POLL_NOTE = ("\n[ReTrace: {n} waits in a row timed out with no change; another wait will be "
+             "refused. " + POLL_INSTEAD + "]")
+#: Added when settle_callsite is offered: the call site may be settled instead.
+POLL_SETTLE = (" If the runtime check cannot be done now, settle its ledger item with "
+               "settle_callsite (outcome blocked, with the reason).")
+
 #: Why a call was refused, by the key `decide` returns. Fixed text only.
 WHY = {
     "no_debuggee": "x64dbg has no debuggee loaded",
@@ -62,6 +80,10 @@ WHY = {
     "other_file": ("x64dbg is debugging a different file from this project's target (its SHA-256 "
                    "differs)"),
 }
+#: `other_file` decided by the file's name (batch 22): x64dbg in a VM reports no SHA-256 for the
+#: file it debugs, and its path is the guest's, so only the name can tie it to the project.
+WHY_OTHER_NAME = ("x64dbg is debugging a different file from this project's target (its file "
+                  "name differs, and the debugger did not report the file's SHA-256)")
 #: The first refusal: what happened and the one thing to do.
 REFUSAL = ("Not run: {why}. ReTrace runs no debugger call on a process it cannot confirm is this "
            "project's target, so the debugger's dynamic tools are paused until x64dbg_state "
@@ -166,11 +188,44 @@ def state_from_refusal(text: Any) -> dict[str, Any] | None:
     return {"state": state, "alive": state in ALIVE, "pid": None, "image": None}
 
 
+def basename(path: Any) -> str:
+    """The last component of a path as the debugger reports it: split on both separators, since
+    x64dbg runs on Windows (often in a VM) whatever the host ReTrace runs on."""
+    return re.split(r"[\\/]", str(path or "").strip())[-1].strip()
+
+
+def _unhashed(image: Any) -> bool:
+    return isinstance(image, dict) and (not image.get("sha256") or image["sha256"] == UNVERIFIED)
+
+
+def name_differs(image: Any, names: tuple[str, ...] | list[str] = ()) -> bool:
+    """The debugger reported a path but no SHA-256, and the path's file name is none of the
+    project's file names (`names`: the original upload name, the run copy's). Case-insensitive,
+    as Windows file names are. Unknown either way (no path, no names) is not a difference."""
+    if not _unhashed(image) or not isinstance(image.get("path"), str):
+        return False
+    shown = basename(image["path"]).casefold()
+    known = {basename(n).casefold() for n in names or () if basename(n)}
+    return bool(shown and known) and shown not in known
+
+
+def why(key: str, reading: dict[str, Any] | None = None) -> str:
+    """The fixed reason for a REFUSE key; for `other_file` decided by name, WHY_OTHER_NAME."""
+    if key == "other_file" and _unhashed((reading or {}).get("image")):
+        return WHY_OTHER_NAME
+    return WHY.get(key, WHY["unknown"])
+
+
 def decide(reading: dict[str, Any], project_sha256: str = "",
-           library: bool = False) -> tuple[str, str]:
+           library: bool = False, names: tuple[str, ...] | list[str] = ()) -> tuple[str, str]:
     """(OK | WARN | REFUSE, key). REFUSE keys are in WHY, WARN keys in WARNINGS. For a library
     target (`library`), the debugger's main image is the host process that loads it: a hash that
-    differs is a warning to check the module, not a refusal."""
+    differs is a warning to check the module, not a refusal.
+
+    `names`: the project target's file names (its original upload name and the run copy's).
+    When the debugger reports the file's path but not its SHA-256 (x64dbg in a VM), a path whose
+    file name is none of them is another file (`other_file`); a matching name keeps the
+    `unverified` warning: a name is not a hash."""
     state = reading.get("state")
     if state not in ALIVE:
         return REFUSE, state if state in WHY else "unknown"
@@ -182,6 +237,8 @@ def decide(reading: dict[str, Any], project_sha256: str = "",
     sha = image.get("sha256")
     project = str(project_sha256 or "").strip().lower()
     if not sha or sha == UNVERIFIED:
+        if name_differs(image, names):
+            return (WARN, "host_process") if library else (REFUSE, "other_file")
         return WARN, "unverified"
     if not _SHA256.fullmatch(project):
         return WARN, "no_project_hash"
@@ -203,3 +260,18 @@ def changes_state(bare: str, risk_class: str) -> bool:
 def gone(reading: dict[str, Any] | None) -> bool:
     """The reading says there is no debuggee to talk to."""
     return bool(reading) and reading.get("state") in ("no_debuggee", "terminated")
+
+
+def idle_wait(bare: str, result: Any) -> bool:
+    """A wait tool's answer that says nothing changed: WaitForBreak timed out without a break, or
+    x64dbg_wait_for_exit timed out (never an exit). Read from the tool's own top-level fields."""
+    if bare not in WAIT_READERS:
+        return False
+    if isinstance(result, dict) and result.get("is_error"):
+        return False
+    obj = _as_obj(result)
+    if obj is None:
+        return False
+    if bare == "x64dbg_wait_for_exit":
+        return str(obj.get("state") or "").strip().lower() == "timeout"
+    return obj.get("timeout") is True and obj.get("paused") is not True

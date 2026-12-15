@@ -72,6 +72,78 @@ _UNFILED_CHECK = (" Your findings name the addresses below, but no finding is lo
                   "in one line.\n")
 
 
+#: Added to the completion check while the call-site ledger's runtime queue holds items (batch
+#: 22): the exploitability phase is not done until they are settled. Fixed text: the counts, ids
+#: and items are in the frame after it (`queue_check`).
+_QUEUE_CHECK = (" Ledger items still need a runtime outcome and x64dbg is connected; the block "
+                "below lists them with their ids. For each, break at its call site, read the "
+                "arguments and record what you saw (add_finding by finding_id), or settle it "
+                "with settle_callsite: refuted or not_applicable citing evidence ids, blocked "
+                "with the reason.\n")
+#: The same for a team lead, which delegates: to dynamic with a debugger, else to the validator.
+QUEUE_LEAD_DYNAMIC = (" Ledger items still need a runtime outcome (listed in the block below) and "
+                      "x64dbg is connected: delegate them to the dynamic role, naming their "
+                      "ids.\n")
+QUEUE_LEAD_BLOCKED = (" Ledger items still need a runtime outcome (listed in the block below) and "
+                      "x64dbg is not connected: delegate them to the validator to settle each as "
+                      "blocked, reason \"no debugger\".\n")
+QUEUE_LEAD_STATIC = (" Ledger items still need a runtime outcome (listed in the block below) and "
+                     "this is a static project: delegate them to the validator to settle each "
+                     "as blocked, reason \"static project\".\n")
+
+
+def debugger_connected(session: Session, ctx: dict[str, Any] | None = None) -> bool:
+    """A debugger server is connected and lists its tools (`team.server_report`); never in a
+    static project, which never runs the target. Asks the host (bounded): call it off the loop."""
+    if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
+        return False
+    from . import team as _team
+    ctx = ctx if ctx is not None else (getattr(session, "_turn_ctx", None) or {})
+    try:
+        rows = _team.server_report(ctx, {"servers": list(_DEBUGGER_SERVERS)})
+    except Exception:  # noqa: BLE001 - unknown is not connected
+        return False
+    return any(r.get("state") == "connected" and r.get("tools") for r in rows)
+
+
+def lead_route(session: Session, ctx: dict[str, Any] | None = None) -> str:
+    """Where a team lead sends the runtime queue: "dynamic" with a connected debugger, "static"
+    in a static project, else "blocked" (the validator settles them as blocked)."""
+    if debugger_connected(session, ctx):
+        return "dynamic"
+    static = execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE
+    return "static" if static else "blocked"
+
+
+def lead_queue_note(session: Session, ctx: dict[str, Any] | None = None) -> str:
+    """ReTrace's routing of the runtime queue for a team lead (fixed text: the items are in
+    project_status's frame), "" when the queue is empty."""
+    if not llm_context.runtime_queue(session):
+        return ""
+    route = lead_route(session, ctx)
+    return (QUEUE_LEAD_DYNAMIC if route == "dynamic" else QUEUE_LEAD_STATIC if route == "static"
+            else QUEUE_LEAD_BLOCKED)
+
+
+def queue_check(session: Session, ctx: dict[str, Any] | None = None) -> tuple[str, list[str]]:
+    """What the completion check adds for the runtime queue (batch 22): (kind, data lines), ("",
+    []) for nothing. A lead is told where to delegate it ("dynamic", "blocked", "static"); an
+    agent that can drive a connected debugger is told to work it or settle it ("work"). The
+    lines go in a frame: an item's API, function and reason are the target's or a model's words.
+    Asks the host: call it off the loop."""
+    rows = llm_context.runtime_queue_lines(session)
+    if not rows:
+        return "", []
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        return lead_route(session, ctx), rows
+    role = getattr(session, "active_role", None)
+    if role and not set(role.get("servers") or ()) & set(_DEBUGGER_SERVERS):
+        return "", []
+    if not debugger_connected(session, ctx):
+        return "", []
+    return "work", rows
+
+
 def unfiled_note(session: Session) -> list[str]:
     """The addresses for `_UNFILED_CHECK` (llm_context.unfiled_addresses), [] on any failure."""
     try:
@@ -255,10 +327,11 @@ def _fill_default_path(args: dict[str, Any], schema: dict[str, Any],
 
 SEARCH_TOOL = {
     "name": "search_tools",
-    "description": ("Search and load MCP tools (Ghidra/x64dbg/Procmon/sbom/tshark/…) by keywords. "
-                    "The search is phase-aware: it boosts tools relevant to the current workflow phase. "
-                    "Use 'risk_class' to restrict to safe reads only when in doubt. Call this before "
-                    "using any tool not yet loaded. Phase-recommended tools appear higher in results."),
+    # Batch 22: shortened (the phase boost was said twice, risk_class has its own description)
+    # to make room for add_finding's runtime_quotes in a local model's step.
+    "description": ("Search and load MCP tools (Ghidra/x64dbg/Procmon/sbom/tshark/…) by keywords; "
+                    "the tools the current workflow phase recommends rank first. Call this before "
+                    "using any tool not yet loaded."),
     "input_schema": {"type": "object", "properties": {
         "query": {"type": "string"},
         # The enum is filled per request from the connected servers (`search_tool_spec`).
@@ -275,6 +348,10 @@ SEARCH_TOOL = {
 
 #: The longest dispute reason the schema asks for (`engine/intake._model_dispute` keeps 1000).
 DISPUTE_REASON_MAX = 500
+#: runtime_quotes (batch 22 contract, section 2): at most this many, of at most this many
+#: characters each.
+RUNTIME_QUOTES_MAX = 5
+RUNTIME_QUOTE_CHARS = 300
 
 ADD_FINDING = {
     "name": "add_finding",
@@ -291,13 +368,12 @@ ADD_FINDING = {
         "severity": {"type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]},
         "status": {"type": "string", "enum": ["CONFIRMED", "HYPOTHESIS", "REJECTED"]},
         "cwe": {"type": "string", "description": "One or more CWE ids, e.g. CWE-787"}, "vuln_type": {"type": "string"}, "location": {"type": "string"},
-        "plain": {"type": "string", "description": "High-level, jargon-free explanation for non-experts."},
+        "plain": {"type": "string", "description": "Plain-language summary for non-experts."},
         "description": {"type": "string", "description": "Technical explanation and source→sink reasoning."},
         "evidence": {"type": "string", "description": "Precise evidence: function+offset and code/runtime snippet."},
         "evidence_refs": {"type": "array", "items": {"type": "string"},
-                          "description": "Evidence ids supporting it (e.g. ['E-0007']), from "
-                                         "the [UNTRUSTED DATA … — evidence E-…] markers around "
-                                         "tool output."},
+                          "description": "Evidence ids (E-...) from the frame markers of the "
+                                         "tool output that supports it."},
         "evidence_source": {"type": "string"}, "evidence_type": {"type": "string"},
         "impact": {"type": "string"}, "recommendation": {"type": "string"},
         "references": {"type": "string", "description": "Knowledge citation(s) used, e.g. 'doc p.N'."},
@@ -309,6 +385,14 @@ ADD_FINDING = {
                                      "description": "Checks still needed to confirm a "
                                                     "HYPOTHESIS (a runtime check or a static "
                                                     "trace not yet done)."},
+        # Batch 22 (contract section 2): admission keeps a quote only when its text is in the
+        # cited host runtime record's stored output, verbatim; none is needed for any status.
+        "runtime_quotes": {"type": "array", "maxItems": RUNTIME_QUOTES_MAX,
+                           "description": "Verbatim text from a cited runtime record.",
+                           "items": {"type": "object", "properties": {
+                               "evidence_id": {"type": "string"},
+                               "text": {"type": "string", "maxLength": RUNTIME_QUOTE_CHARS}},
+                               "required": ["evidence_id", "text"]}},
         "cvss_rationale": {"type": "object", "additionalProperties": False,
                            "description": "Why each base metric has its value: one short "
                                           "sentence per metric citing the evidence id, e.g. "
@@ -350,6 +434,22 @@ FINDINGS_REVIEW = {
 }
 #: Meta tools a role may add to its list with `meta_tools:` in its front matter (team._parse).
 ROLE_META_TOOLS = {"findings_review": FINDINGS_REVIEW}
+
+#: The longest reason settle_callsite takes.
+SETTLE_REASON_MAX = 500
+SETTLE_CALLSITE = {
+    "name": "settle_callsite",
+    "description": ("Record the outcome of a call-site ledger item (C-…) from the runtime queue: "
+                    "refuted or not_applicable citing the evidence ids that show it; blocked "
+                    "with why (no debugger, operator denied); needs_runtime if only a runtime "
+                    "check can settle it. confirmed needs a CONFIRMED finding there."),
+    "input_schema": {"type": "object", "properties": {
+        "entry_id": {"type": "string", "description": "Ledger id, e.g. C-1a2b3c4d."},
+        "outcome": {"type": "string", "enum": list(llm_context.SETTLE_OUTCOMES)},
+        "reason": {"type": "string", "maxLength": SETTLE_REASON_MAX},
+        "evidence_refs": {"type": "array", "items": {"type": "string"}}},
+        "required": ["entry_id", "outcome", "reason"]},
+}
 
 #: read_evidence's grep: at most this many characters, split on "|" into at most this many
 #: plain-text terms (no regex: nothing the model writes can make the search slow).
@@ -439,8 +539,7 @@ WAIT_FOR_RELOAD = {
                     "exited and must be reloaded; ReTrace asks x64dbg_state and does not pause "
                     "while it is alive (a timeout or missed breakpoint is not an exit). "
                     "kind=operator_action: the operator must do something you cannot (load the "
-                    "target, relaunch with new input, a GUI step); arm breakpoints first. No "
-                    "kind: process_ended."),
+                    "target, relaunch with new input, a GUI step); arm breakpoints first."),
     "input_schema": {"type": "object", "properties": {
         "kind": {"type": "string", "enum": ["process_ended", "operator_action"]},
         "reason": {"type": "string", "description": "The x64dbg_state output showing the exit, or numbered steps for the operator."},
@@ -498,8 +597,7 @@ RECORD_DATAFLOW = {
     "description": ("Record a source→sink dataflow you traced with real evidence (an xref to the "
                     "call site and the decompiled caller, or a runtime observation): the chain, "
                     "with its exact call site, function and argument, goes into the Evidence "
-                    "Graph so the finding can be verified. The mere presence of a sink is not a "
-                    "dataflow."),
+                    "Graph. The mere presence of a sink is not a dataflow."),
     "input_schema": {"type": "object", "properties": {
         "source": {"type": "string", "description": "Untrusted origin, e.g. 'argv[1]', 'recv', 'getenv'."},
         "sink": {"type": "string", "description": "Dangerous API/operation, e.g. 'CreateProcessA'."},
@@ -509,15 +607,15 @@ RECORD_DATAFLOW = {
         "validation_seen": {"type": "boolean", "description": "True if a bounds/sanitization check was observed on the path."},
         "confirmed_dynamic": {"type": "boolean", "description": "True if confirmed at runtime with the debugger."},
         "evidence_refs": {"type": "array", "items": {"type": "string"},
-                          "description": "Evidence IDs supporting the chain (e.g. ['E-0007'])."},
+                          "description": "Evidence ids (E-...) supporting the chain."},
     }, "required": ["source", "sink"]},
 }
 
 EXPLOITABILITY = {
     "name": "exploitability",
     "description": ("Severity verdict for a candidate vulnerability, once you traced "
-                    "reachability. Memory classes weigh the binary's MISSING mitigations (from its "
-                    "headers: DEP/NX, ASLR, stack canary/GS, CFG, SafeSEH), reachability and an "
+                    "reachability. Memory classes weigh the binary's MISSING mitigations (DEP/NX, "
+                    "ASLR, GS, CFG, SafeSEH, from its headers), reachability and an "
                     "attacker-controllable argument; logic, thick-client and deployment classes "
                     "have their own severity. Returns severity, rationale, CWE and per-metric CVSS "
                     "guidance once reachable. vuln_class: a vuln_checklist key or a CWE id."),
@@ -605,9 +703,15 @@ def _progressed(session: Session, findings_before: int, evidence_before: int,
     step limit, a not-seen-before call counts too (the limit ends a run that only varies its
     arguments). Without one, it does not: a model paging through the same output with a new
     offset each time would otherwise never stall, and the stall guard is what ends such a run."""
-    if len(session.findings) > findings_before or len(session.evidence or []) > evidence_before:
+    if len(session.findings) > findings_before or evidence_count(session) > evidence_before:
         return True
     return bool(max_steps and max_steps > 0) and fresh_calls(session) > calls_before
+
+
+def evidence_count(session: Session) -> int:
+    """Evidence records stored, less those of debugger waits that changed nothing (batch 22's
+    polling guard, `_note_poll`): an idle wait is no progress."""
+    return len(session.evidence or []) - int(getattr(session, "_idle_records", 0) or 0)
 
 
 def fresh_calls(session: Session) -> int:
@@ -1038,7 +1142,20 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> list
         meta.append(REVIEW_LEADS)
     if evidence_hidden(session):
         meta.append(READ_EVIDENCE)
+    if settle_offered(session):
+        meta.append(SETTLE_CALLSITE)
     return meta
+
+
+def settle_offered(session: Session, *, compact: bool = False) -> bool:
+    """settle_callsite is offered when the call-site ledger has items (batch 22): to a cloud
+    model with any entry, to a compact-profile model only while the runtime queue holds some
+    (its every tool costs context on every step). Never to a team lead, which delegates."""
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        return False
+    if compact:
+        return bool(llm_context.runtime_queue(session))
+    return llm_context.ledger_total(session) > 0
 
 
 def evidence_hidden(session: Session) -> bool:
@@ -1080,6 +1197,8 @@ def local_meta_names(session: Session, debugger: bool = False) -> set:
     names.update((getattr(session, "_meta_loaded", None) or {}).get(_meta_key(session), ()))
     if evidence_hidden(session):
         names.add("read_evidence")
+    if settle_offered(session, compact=True):
+        names.add("settle_callsite")
     return names
 
 
@@ -1087,7 +1206,7 @@ def local_meta_names(session: Session, debugger: bool = False) -> set:
 _META_NAMES = {"search_tools", "add_finding", "consult_methodology", "attack_surface",
                "vuln_checklist", "exploitability", "record_dataflow", "workflow_status",
                "wait_for_reload", "list_artifacts", "read_artifact", "parse_artifact",
-               "review_leads", "read_evidence"}
+               "review_leads", "read_evidence", "settle_callsite"}
 
 
 def _phase_meta(session: Session) -> set:
@@ -1911,7 +2030,24 @@ async def _handle_finding(session, args) -> dict[str, Any]:
                                        not_applied=not_applied)
         if feedback:
             text += ("\n" if _compact(_search_provider(session)) else " ") + feedback
+        # Runtime quotes admission dropped (batch 22, contract section 2), in its fixed wording:
+        # in-process the model never sees `blocked_enrichment`.
+        quotes = _quote_feedback(stored)
+        if quotes:
+            text += " " + quotes
     return {"is_error": False, "text": text}
+
+
+def _quote_feedback(stored: dict[str, Any]) -> str:
+    """`intake.quote_feedback`: what admission did with this write's runtime quotes, "" when it
+    dropped none (or this install's admission does not check them)."""
+    feedback = getattr(_intake, "quote_feedback", None)
+    if not callable(feedback):
+        return ""
+    try:
+        return str(feedback(stored) or "")
+    except Exception:  # noqa: BLE001 - the reply stands without it
+        return ""
 
 
 _FINDING_ID = re.compile(r"F-[0-9a-f]{12}")
@@ -1934,6 +2070,26 @@ _REVIEW_MAX = 40
 #: with room for redaction masks and the closing count.
 _REVIEW_CHARS = 11000
 _REVIEW_FRAME = 12000
+
+
+#: How a rejection the engine holds open is shown (batch 22), by the hold's kind: the engine's
+#: own fixed name for it (`engine/rejection.name_of`), with the same words where the engine
+#: predates it. Not "the engine suggests HYPOTHESIS", which read as advice to change the status.
+HELD_TEXT = {"call_evidence": "rejection held by the engine: stored call sites contradict it",
+             "open_steps": ("rejection held by the engine: its own missing validation steps are "
+                            "still open")}
+
+
+def held_rejection_text(f: dict[str, Any]) -> str:
+    """The fixed name of a held rejection (`deterministic_review.rejection_held`), else ""."""
+    dr = f.get("deterministic_review") if isinstance(f, dict) else None
+    held = dr.get("rejection_held") if isinstance(dr, dict) else None
+    if not isinstance(held, dict):
+        return ""
+    from .engine import rejection as _rejection
+    name_of = getattr(_rejection, "name_of", None)
+    name = name_of(held) if callable(name_of) else ""
+    return name or HELD_TEXT.get(str(held.get("kind") or ""), HELD_TEXT["call_evidence"])
 
 
 def findings_review(session) -> str:
@@ -1975,12 +2131,13 @@ def findings_review(session) -> str:
         entry.append("   " + ev)
         dr = f.get("deterministic_review") or {}
         if dr:
+            held = held_rejection_text(f)
             if _adapter.is_rejection(f):
                 entry.append(f"   engine: {_st.normalize(dr.get('status'))}, no objection")
-            elif _adapter.disagrees(f):
+            elif held or _adapter.disagrees(f):
                 why = _reason_text(_engine_reasons(f),
                                    _st.normalize(f.get("declared_status") or f.get("status")))
-                entry.append(f"   engine: {_st.normalize(dr.get('status'))}, disagrees"
+                entry.append(f"   engine: {held or _st.normalize(dr.get('status')) + ', disagrees'}"
                              + (f" ({why})" if why else ""))
             else:
                 entry.append(f"   engine: {_st.normalize(dr.get('status'))}, agrees")
@@ -1995,6 +2152,59 @@ def findings_review(session) -> str:
     if len(findings) > shown:
         lines.append(f"... {len(findings) - shown} more not shown")
     return "\n".join(lines)
+
+
+# ---- The call-site ledger: settle_callsite (batch 22) -----------------------------------------
+_LEDGER_ID = re.compile(r"C-[0-9a-f]{8}")
+_EVIDENCE_REF = re.compile(r"E-[0-9]{1,8}")
+SETTLE_BAD_ID = ("Not recorded: entry_id must be a ledger id (C- and 8 hex digits) as the "
+                 "runtime queue lists it.")
+SETTLE_BAD_OUTCOME = ("Not recorded: outcome must be one of " + ", ".join(
+    llm_context.SETTLE_OUTCOMES) + ".")
+SETTLE_UNKNOWN = ("Not recorded: no ledger item has that id. The runtime queue in your working "
+                  "memory (or project_status) lists the ids.")
+SETTLE_NO_LEDGER = "Not recorded: this install has no call-site ledger."
+SETTLE_REFUSED = "Not recorded: the ledger refused this outcome."
+
+
+async def _handle_settle(session: Session, args: dict[str, Any]) -> tuple[str, bool]:
+    """settle_callsite: the model's outcome for a ledger item, through `ledger.record(...,
+    origin="llm")`. The ledger decides (a refutation is checked against the stored call sites, an
+    analyst's outcome is never overwritten); its OutcomeRejected message, fixed wording, is the
+    tool error. Returns (text, is_error)."""
+    led = llm_context.ledger_module()
+    if led is None:
+        return SETTLE_NO_LEDGER, True
+    entry_id = str(args.get("entry_id") or "").strip()
+    if not _LEDGER_ID.fullmatch(entry_id):
+        return SETTLE_BAD_ID, True
+    outcome = str(args.get("outcome") or "").strip().lower()
+    if outcome not in llm_context.SETTLE_OUTCOMES:
+        return SETTLE_BAD_OUTCOME, True
+    reason = _cut(_evidence_redact(_as_text(args.get("reason")).strip(), session),
+                  SETTLE_REASON_MAX)
+    refs = [r.strip() for r in _cited_refs(args) if _EVIDENCE_REF.fullmatch(r.strip())][:20]
+    # The refutation check reads the cited records: off the event loop first (as add_finding).
+    from .engine import grounding as _grounding
+    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    rejected = getattr(led, "OutcomeRejected", None)
+    try:
+        entry = led.record(session, entry_id, outcome, reason=reason, evidence_refs=refs,
+                           origin="llm")
+    except Exception as exc:  # noqa: BLE001 - every refusal is a tool error the model can act on
+        if isinstance(rejected, type) and isinstance(exc, rejected):
+            log.info("[%s] ✗ ledger outcome refused (%s)", session.id, outcome)
+            return str(exc), True
+        if isinstance(exc, KeyError):
+            return SETTLE_UNKNOWN, True
+        log.warning("[%s] ledger record failed (%s)", session.id, type(exc).__name__)
+        return SETTLE_REFUSED, True
+    llm_context.forget_ledger(session)
+    shown = str((entry or {}).get("outcome") or outcome) if isinstance(entry, dict) else outcome
+    shown = shown if shown in llm_context.SETTLE_OUTCOMES + ("open",) else outcome
+    left = llm_context.queue_length(session)
+    log.info("[%s] ⚑ ledger %s -> %s (%d in the runtime queue)", session.id, entry_id, shown, left)
+    return (f"Recorded: {entry_id} is {shown}. Runtime queue: {left} item(s) left."), False
 
 
 class DataflowIncomplete(ValueError):
@@ -4026,6 +4236,7 @@ def reset_target_gate(session: Session) -> None:
     session._dbg_epoch = {}
     session._target_reading = {}
     session._dyn_block = {}
+    session._poll_streak = {}
 
 
 def project_sha256(session: Session) -> str:
@@ -4058,7 +4269,8 @@ def _note_state_reading(session: Session, state_tool: str, raw: Any,
     server's state changed); a reading that would be refused pauses them."""
     server = state_tool.partition("__")[0]
     reading = reading if reading is not None else _gate.read_target(raw)
-    verdict, key = _gate.decide(reading, project_sha256(session), project_is_library(session))
+    verdict, key = _gate.decide(reading, project_sha256(session), project_is_library(session),
+                                names=project_file_names(session))
     epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
     _gate_store(session, "_target_reading")[server] = {
         "reading": reading, "verdict": verdict, "key": key, "epoch": epoch, "warned": False}
@@ -4071,6 +4283,24 @@ def _note_state_reading(session: Session, state_tool: str, raw: Any,
         del blocks[server]
         _repeat.forget_server(session, server)
     return reading
+
+
+def project_file_names(session: Session) -> tuple[str, ...]:
+    """The project target's file names a debugger may report (batch 22, x64dbg in a VM): its
+    original upload name, its run copy's name (`artifacts.run_name`, and the made copy's own),
+    and, for a target set by path, that file's own name. A stored upload name (`A-<id>.bin`) is
+    ReTrace's, never a name the program runs under: it is not one. Deduplicated, case kept."""
+    from . import artifacts as _artifacts
+    original = str(getattr(session, "target_name", "") or "")
+    names = [original, _artifacts.run_name(original) if original else "",
+             _gate.basename(getattr(session, "run_target", "") or "")]
+    if not original:
+        names.append(_gate.basename(getattr(session, "target_path", "") or ""))
+    return tuple(dict.fromkeys(n for n in names if n and not _STORED_NAME.fullmatch(n)))
+
+
+#: The name ReTrace stores an upload under (`artifacts._finalize`).
+_STORED_NAME = re.compile(r"A-[0-9a-f]{10}\.[a-z0-9]{1,8}", re.I)
 
 
 def project_is_library(session: Session) -> bool:
@@ -4134,7 +4364,8 @@ async def _target_gate(session: Session, host, registry,
     server = state_tool.partition("__")[0]
     blocked = _gate_store(session, "_dyn_block").get(server)
     if blocked:
-        return (_gate.BLOCKED.format(why=_gate.WHY.get(blocked, _gate.WHY["unknown"]))
+        last = (_gate_store(session, "_target_reading").get(server) or {}).get("reading")
+        return (_gate.BLOCKED.format(why=_gate.why(blocked, last))
                 + _target_block(session)), "", True
     epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
     rec = _gate_store(session, "_target_reading").get(server)
@@ -4158,7 +4389,7 @@ async def _target_gate(session: Session, host, registry,
     verdict, key = rec.get("verdict"), rec.get("key", "")
     if verdict == _gate.REFUSE:
         log.info("[%s] ✋ %s refused at the target-state gate (%s)", session.id, qualified, key)
-        why = _gate.WHY.get(key, _gate.WHY["unknown"])
+        why = _gate.why(key, rec.get("reading"))
         if key not in _gate.BLOCKING:
             _gate_store(session, "_target_reading").pop(server, None)   # ask again next time
             return _gate.UNKNOWN_REFUSAL.format(why=why), "", False
@@ -4469,8 +4700,13 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         # Finding titles and role summaries are model-written after reading the target. In a
         # worker thread: it asks the plugins behind the Ghidra and x64dbg bridges (bounded).
         status = await asyncio.to_thread(_team.project_status, session)
-        return {"id": tc.id, "content": frame_untrusted("project_status", status,
-                                                        session=session),
+        # The runtime queue's routing is ReTrace's, outside the frame (batch 22).
+        try:
+            route = (await asyncio.to_thread(lead_queue_note, session)).strip()
+        except Exception:  # noqa: BLE001 - the status stands without it
+            route = ""
+        return {"id": tc.id, "content": (route + "\n" if route else "") + frame_untrusted(
+                    "project_status", status, session=session),
                 "is_error": False}
 
     if tc.name == "findings_review":
@@ -4529,6 +4765,14 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if tc.name == "add_finding":
         res = await _handle_finding(session, args)
         return {"id": tc.id, "content": res["text"], "is_error": bool(res["is_error"])}
+
+    if tc.name == "settle_callsite":
+        await session.emit("tool_call", tool="settle_callsite",
+                           args=redacted_args(args, session), gated=False, meta=True)
+        text, failed = await _handle_settle(session, args)
+        await session.emit("tool_result", tool="settle_callsite", text=text, is_error=failed,
+                           meta=True)
+        return {"id": tc.id, "content": text, "is_error": failed}
 
     if tc.name == "consult_methodology":
         await session.emit("status", text="Consulting the methodology\u2026", busy=True)
@@ -4746,7 +4990,17 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if qualified.partition("__")[0] in _RUN_COPY_SERVERS:
         await ensure_run_target(session)          # the first debugger or Frida call makes it
     args, placed = await fill_placeholders(session, qualified, args, schema)
+    polled = _poll_refusal(session, qualified)
+    if polled:
+        # The polling guard (batch 22): no progress, and not a new call either.
+        log.info("[%s] ✋ %s refused: polling a debuggee that does not stop", session.id,
+                 qualified)
+        _idle(session, sig)
+        session.log_tool(qualified, args, polled, True, None, refused="polling")
+        await session.emit("tool_result", tool=qualified, is_error=True, text=polled)
+        return {"id": tc.id, "content": polled, "is_error": True}
     refusal, warning, blocking = await _target_gate(session, host, registry, qualified)
+    ev_before = len(getattr(session, "evidence", None) or [])
     if refusal:
         out = _refused(refusal, target_gate=blocking)
         session.log_tool(qualified, args, refusal, True, None, refused="target_state")
@@ -4758,7 +5012,8 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     _note_outcome(session, registry, sig, qualified, out)
     if out.get("duplicate"):
         _note_duplicate(session, sig, base)
-    content = out["content"]
+    poll_note = _note_poll(session, host, registry, qualified, out, sig, ev_before)
+    content = out["content"] + poll_note
     if warning and out.get("executed", True):
         content = warning + content
     if defaulted and out.get("executed", True):
@@ -4767,6 +5022,57 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         content = PLACEHOLDER_NOTE + content
     return {"id": tc.id, "content": content, "is_error": out["is_error"],
             "cut": out.get("cut", False)}
+
+
+# ---- The polling guard on debugger waits (batch 22, from ARTEX) -------------------------------
+def _poll_refusal(session: Session, qualified: str) -> str:
+    """The refusal of a wait on a debugger whose last POLL_LIMIT waits in a row timed out with no
+    change since (`_note_poll`), else ""."""
+    server, _sep, bare = qualified.partition("__")
+    if bare not in _gate.WAIT_READERS:
+        return ""
+    n = int(_gate_store(session, "_poll_streak").get(server, 0))
+    if n < _gate.POLL_LIMIT:
+        return ""
+    text = _gate.POLL_REFUSAL.format(n=n)
+    if "settle_callsite" in (getattr(session, "_sent_tools", None) or ()):
+        text += _gate.POLL_SETTLE
+    return text
+
+
+def _idle(session: Session, sig: str) -> None:
+    """The call `sig` changed nothing: it is no new call (`fresh_calls`)."""
+    dups = getattr(session, "_dup_sigs", None)
+    if not isinstance(dups, set):
+        dups = session._dup_sigs = set()
+    dups.add(sig)
+
+
+def _note_poll(session: Session, host, registry, qualified: str, out: dict[str, Any], sig: str,
+               ev_before: int) -> str:
+    """Count the debugger's waits that time out with the debuggee still running, in a row; what
+    to add after this answer ("" or the polling note at the limit). An idle wait is no progress:
+    no new call, and the record it stored does not count as new evidence (`_progressed`). The
+    row ends with a wait that answers anything else (a break, an exit, no debuggee) and with any
+    executed call that changes the debuggee (a run, a breakpoint set, a stop)."""
+    if not out.get("executed"):
+        return ""
+    server, _sep, bare = qualified.partition("__")
+    streak = _gate_store(session, "_poll_streak")
+    if bare in _gate.WAIT_READERS:
+        if not _gate.idle_wait(bare, out.get("raw")):
+            streak.pop(server, None)
+            return ""
+        streak[server] = int(streak.get(server, 0)) + 1
+        _idle(session, sig)
+        added = max(0, len(getattr(session, "evidence", None) or []) - ev_before)
+        session._idle_records = int(getattr(session, "_idle_records", 0) or 0) + added
+        return _gate.POLL_NOTE.format(n=streak[server]) if streak[server] == _gate.POLL_LIMIT \
+            else ""
+    if server in streak and (_gate.changes_state(bare, _tool_risk(host, registry, qualified))
+                             or _tool_risk(host, registry, qualified) not in _READ_CLASSES):
+        streak.pop(server, None)
+    return ""
 
 
 def _note_change(session: Session, host, registry, qualified: str, out: dict[str, Any]) -> None:
@@ -5317,8 +5623,9 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             nudges = 0
             completion_checked = False
             f_before = len(session.findings)
-            e_before = len(session.evidence or [])
+            e_before = evidence_count(session)
             c_before = fresh_calls(session)
+            m_before = int(getattr(session, "_ledger_marks", 0) or 0)
             # The settlement step offers its tools and nothing else (a local role's loaded tools
             # are otherwise callable beyond the capped list).
             offered = (frozenset(_llm_mod.offered_names(tools)) if settle
@@ -5340,7 +5647,9 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
                 log.info("[%s] ⏸ turn paused: waiting for the operator to reload the binary", session.id)
                 await session.emit("assistant_end")
                 break
-            progressed = _progressed(session, f_before, e_before, c_before, max_steps)
+            # A ledger outcome recorded (settle_callsite) is progress too (batch 22).
+            progressed = (_progressed(session, f_before, e_before, c_before, max_steps)
+                          or int(getattr(session, "_ledger_marks", 0) or 0) > m_before)
             stagnation = 0 if progressed else stagnation + 1
             # Break on stagnation for small (compact-profile) models, and for every model when
             # the turn has no step limit. Otherwise a frontier model's turn runs to its natural
@@ -5373,6 +5682,16 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
                      + frame_untrusted("finding_text_addresses", ", ".join(unfiled),
                                        session=session)
                      if unfiled else _COMPLETION_CHECK)
+            try:
+                kind, rows = await asyncio.to_thread(queue_check, session, ctx)
+            except Exception as exc:  # noqa: BLE001 - the check stands without the queue
+                log.warning("[%s] runtime queue not read (%s)", session.id, type(exc).__name__)
+                kind, rows = "", []
+            if kind:
+                check += ((_QUEUE_CHECK if kind == "work" else QUEUE_LEAD_DYNAMIC
+                           if kind == "dynamic" else QUEUE_LEAD_STATIC if kind == "static"
+                           else QUEUE_LEAD_BLOCKED)
+                          + frame_untrusted("runtime_queue", "\n".join(rows), session=session))
             session.messages.append({"role": "user", "content": check})
             continue
         break

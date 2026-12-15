@@ -589,7 +589,11 @@ def test_a_dataflow_and_a_call_site_with_no_open_finding_are_listed(env):
     _graph(s)
     wm = _memory(s)
     assert llm_context.UNTRACKED_FLOW_HEAD in wm
-    assert "argv[1] -> lstrcpya in FUN_00402000" in wm and "0x401500" in wm
+    assert "argv[1] -> lstrcpya in FUN_00402000" in wm
+    # The call-site hint's own line (batch 22: the ledger's runtime queue may name the address
+    # of a HIGH finding located there, which is not a hint).
+    hint = "called in FUN_004014f0 at 0x401500"
+    assert hint in wm
     # A rejected finding located there does not track it; an open one does.
     s.add_finding(_f(location="FUN_00402000 @ 0x402010", status="REJECTED"),
                   origin=intake.ORIGIN_LLM)
@@ -598,7 +602,7 @@ def test_a_dataflow_and_a_call_site_with_no_open_finding_are_listed(env):
     s.add_finding(_f(title="wsprintf overflow", location="FUN_004014f0 @ 0x401500"),
                   origin=intake.ORIGIN_LLM)
     wm = _memory(s)
-    assert "argv[1] -> lstrcpya" not in wm and "at 0x401500" not in wm
+    assert "argv[1] -> lstrcpya" not in wm and hint not in wm
     assert llm_context.UNTRACKED_FLOW_HEAD not in wm
 
 

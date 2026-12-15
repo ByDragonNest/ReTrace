@@ -87,6 +87,12 @@
       "cost": "fast"
     },
     {
+      "name": "settle_callsite",
+      "risk_class": "write_or_patch",
+      "capability": "Records an outcome for a call-site ledger item of the project. Changes stored state.",
+      "cost": "fast"
+    },
+    {
       "name": "vuln_checklist",
       "risk_class": "safe_read",
       "capability": "Returns the investigation checklist for a vulnerability class.",

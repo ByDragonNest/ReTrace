@@ -179,7 +179,7 @@ def _cli_calls(text: str, valid: set | None) -> list[dict[str, Any]]:
 # A model that genuinely wants one of these has to emit a real tool call. If it cannot, that is a
 # model that should not be recording findings unattended.
 _NEVER_SALVAGED = {
-    "add_finding", "approve", "deny", "set_workflow", "delete_project",
+    "add_finding", "settle_callsite", "approve", "deny", "set_workflow", "delete_project",
     "export_query_results", "parse_artifact",
     # Pauses the whole turn for the operator: a JSON example quoted in the target must not.
     "wait_for_reload",
