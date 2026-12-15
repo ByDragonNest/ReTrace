@@ -116,8 +116,9 @@ class JobManager:
             self.persist_dir.mkdir(parents=True, exist_ok=True)
 
     def set_persist_dir(self, path: str) -> None:
-        self.persist_dir = Path(path)
-        self.persist_dir.mkdir(parents=True, exist_ok=True)
+        from . import state_perms
+
+        self.persist_dir = state_perms.private_dir(Path(path))            # 0700
 
     def _save(self, job: Job) -> None:
         if not self.persist_dir:
@@ -128,8 +129,11 @@ class JobManager:
             return
         try:
             p = self.persist_dir / f"{job.id}.json"
+            from . import state_perms
+
             tmp = p.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(job.to_dict(), indent=2, default=str), encoding="utf-8")
+            state_perms.write_private_text(                                # 0600
+                tmp, json.dumps(job.to_dict(), indent=2, default=str))
             import os
             os.replace(tmp, p)
         except Exception:

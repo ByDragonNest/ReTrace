@@ -46,7 +46,7 @@ Profile = Literal["workstation", "team"]
 NEVER_MIGRATED = frozenset({
     "safety_mode", "allow_outside_workspace", "auth_required", "auth_trust_localhost",
     "operating_profile", "unmanifested_risk_floor", "cors_allow_origins", "external_roots",
-    "approval_timeout_minutes",
+    "approval_timeout_minutes", "allowed_hosts",
 })
 
 # The value a SECURITY setting takes when its configured value cannot be read (W25-3, R2-18). The
@@ -71,6 +71,7 @@ FAIL_CLOSED_VALUES: Dict[str, Any] = {
     # open for hours can be approved long after anyone remembers why the model asked.
     "approval_timeout_minutes": 5,
     "cors_allow_origins": [],
+    "allowed_hosts": [],
     "external_roots": [],
     # A mistyped provider must not become `auto`, which picks the cloud provider when a key is
     # set: no model at all until it is corrected (deterministic analysis still runs).
@@ -334,6 +335,19 @@ class Settings(BaseModel):
         description="Extra origins allowed to call the API from a browser. Empty - the default - "
                     "means same-origin only, which is what a bundled SPA needs. Only set this when "
                     "the UI is genuinely served from another origin.")
+    allowed_hosts: List[str] = Field(
+        default_factory=list,
+        description="Extra names the browser may use to reach ReTrace (the HTTP Host header), "
+                    "for a reverse proxy or a tunnel: `retrace.example.com`, or `name:port` to "
+                    "allow one port only. Every other Host is refused (421), which is what stops "
+                    "a DNS-rebinding page from reading the API through the browser. Always "
+                    "allowed without listing them: 127.0.0.1, [::1] and localhost (with the "
+                    "served port, or none), the configured `host` unless it is 0.0.0.0 or ::, "
+                    "the address a connection was accepted on, and the hosts of "
+                    "`cors_allow_origins`. List a loopback name on another port here too (an SSH "
+                    "or Docker forward: `localhost:9000`). Loopback trust "
+                    "(`auth_trust_localhost`) applies only to a loopback Host (127.0.0.1, [::1], "
+                    "localhost), never to any other name listed here.")
     rate_limit_per_minute: int = Field(
         600, ge=0,
         description="Per-client API requests per minute; 0 disables it. The SPA is chatty (polling "
@@ -1174,7 +1188,7 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
         return bool(value) and not bool(default)
     if field == "auth_required":
         return not bool(value) and bool(default)
-    if field in ("cors_allow_origins", "external_roots"):
+    if field in ("cors_allow_origins", "external_roots", "allowed_hosts"):
         # An origin allowed to call the API, or a directory opened to analysis, that the default
         # does not already allow.
         if not isinstance(value, (list, tuple)):

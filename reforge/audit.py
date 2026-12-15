@@ -36,8 +36,9 @@ _lock = threading.Lock()
 def _log_path() -> Path:
     from . import config
 
-    directory = Path(config.STATE_ROOT) / "audit"
-    directory.mkdir(parents=True, exist_ok=True)
+    from . import state_perms
+
+    directory = state_perms.private_dir(Path(config.STATE_ROOT) / "audit")
     return directory / "audit.jsonl"
 
 
@@ -88,7 +89,9 @@ def record(action: str, *, principal: Optional[Any] = None, project_id: str = ""
         with _lock:
             entry["prev"] = _last_hash(path)
             entry["hash"] = _entry_hash(entry)
-            with open(path, "a", encoding="utf-8") as fh:
+            from . import state_perms
+
+            with state_perms.open_private_append(path) as fh:     # 0600
                 fh.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())

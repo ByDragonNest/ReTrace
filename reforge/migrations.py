@@ -182,6 +182,10 @@ def backup(db_path: Path) -> Optional[Path]:
         return None
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     target = source.with_name(f"{source.name}.backup-{stamp}")
+    # A full copy of the engagement data: owner-only (0600) before SQLite writes into it.
+    from . import state_perms
+
+    state_perms.ensure_private_file(target)
     # sqlite3's own backup API rather than a file copy: a copy taken while a write is in flight
     # can be torn, and this is the one moment that must not produce a corrupt rescue copy.
     with sqlite3.connect(str(source)) as src, sqlite3.connect(str(target)) as dst:
