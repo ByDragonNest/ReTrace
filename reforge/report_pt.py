@@ -1904,8 +1904,54 @@ def reproducibility(session: Session) -> dict[str, Any]:
         "prompts": prompt_versions,
         "analysis_config": _analysis_config_fingerprint(),
         "step_limits": _step_limits(session),
+        "roles": _roles_used(session),
+        "model_use": _model_use(session),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     }
+
+
+#: How a role's origin reads when its delegation report predates the record (batch 23).
+ROLE_ORIGIN_UNRECORDED = "not recorded"
+_HEX64 = _re.compile(r"[0-9a-f]{64}")
+
+
+def _roles_used(session: Session) -> list[dict[str, Any]]:
+    """The team roles this project's delegations ran, as their reports recorded them: the role,
+    where its text came from (`team.ORIGIN_*`: built-in, analyst override, analyst-defined) and
+    the SHA-256 of the role file used, with how many delegations ran it. A role whose file
+    changed between delegations is listed once per text. Reports written before this was
+    recorded read `not recorded`."""
+    seen: dict[tuple[str, str, str], int] = {}
+    for rep in getattr(session, "role_reports", None) or []:
+        if not isinstance(rep, dict):
+            continue
+        origin = str(rep.get("role_origin") or "")
+        sha = str(rep.get("role_sha256") or "").lower()
+        key = (_ident(rep.get("role"), 40) or "?",
+               origin if origin in _ROLE_ORIGINS else ROLE_ORIGIN_UNRECORDED,
+               sha if _HEX64.fullmatch(sha) else "")
+        seen[key] = seen.get(key, 0) + 1
+    return [{"role": r, "origin": o, "sha256": h, "delegations": n}
+            for (r, o, h), n in seen.items()]
+
+
+_ROLE_ORIGINS = ("built-in", "analyst override", "analyst-defined")
+
+
+def _model_use(session: Session) -> list[dict[str, Any]]:
+    """Who made the project's model calls (`llm_cost.summarize`, by role: the lead, each team
+    role, a single agent, or a call made outside the agent loop), with the provider and model
+    each used, calls, tokens and the estimated cost; calls with no price are counted apart."""
+    from . import llm_cost
+    rows = [u for u in getattr(session, "llm_usage", None) or [] if isinstance(u, dict)]
+    if not rows:
+        return []
+    keys = ("calls", "input_tokens", "output_tokens", "cache_creation_input_tokens",
+            "cache_read_input_tokens", "estimated_cost_usd", "local_calls", "unpriced_calls",
+            "provisional_calls", "models")
+    by_role = llm_cost.summarize(rows)["by_role"]
+    return [{"role": name, **{k: t.get(k) for k in keys}}
+            for name, t in sorted(by_role.items(), key=lambda kv: (kv[0] != "lead", kv[0]))]
 
 
 def _step_limits(session: Session) -> list[str]:
@@ -1992,6 +2038,8 @@ def _reproducibility_section(session: Session) -> list[str]:
           _row("Step limit per run", "; ".join(data.get("step_limits") or [])
                or "not recorded"),
           f"| Generated | {data['generated_at']} |", ""]
+    L += _model_use_table(data.get("model_use") or [])
+    L += _roles_table(data.get("roles") or [])
     if data["tools"]:
         # Tool names reach this table from finding records (a bridge writer names its own).
         L += ["**Analyzer versions**", "", "| tool | version |", "|---|---|"]
@@ -2005,6 +2053,44 @@ def _reproducibility_section(session: Session) -> list[str]:
               for name, ver in sorted(data["prompts"].items())]
         L.append("")
     return L
+
+
+def _who_text(name: Any) -> str:
+    """Who made a model call, as usage rows name it: a role, `lead`, `single`, or the purpose of
+    a call outside the agent loop ("report enrichment"). Letters, digits, spaces, `_`, `-`."""
+    return " ".join(_re.sub(r"[^A-Za-z0-9 _-]", "", str(name or "")).split())[:40] or "?"
+
+
+def _model_use_table(rows: list[dict[str, Any]]) -> list[str]:
+    """Which model each role used, with its calls, tokens and estimated cost. A call with no
+    price is counted and said (`llm_cost.cost_text`), never shown as a cost of 0."""
+    from . import llm_cost
+    if not rows:
+        return []
+    L = ["**Model use by role** (the provider and model each call was sent to, as recorded "
+         "when it was made; costs are estimates)", "",
+         "| role | provider · model | model calls | input tokens | output tokens "
+         "| cache tokens (written / read) | estimated cost |", "|---|---|---|---|---|---|---|"]
+    for r in rows:
+        L.append(_row(_who_text(r["role"]), llm_cost.models_text(r.get("models")),
+                      r.get("calls") or 0, r.get("input_tokens") or 0,
+                      r.get("output_tokens") or 0,
+                      f"{r.get('cache_creation_input_tokens') or 0} / "
+                      f"{r.get('cache_read_input_tokens') or 0}",
+                      llm_cost.cost_text(r)))
+    return L + [""]
+
+
+def _roles_table(rows: list[dict[str, Any]]) -> list[str]:
+    """The team roles the delegations ran, with the origin and SHA-256 of the role text used."""
+    if not rows:
+        return []
+    L = ["**Team roles used** (origin of each role's text and the SHA-256 of the role file as "
+         "it ran; an analyst override replaces the built-in role of the same name)", "",
+         "| role | origin | role text SHA-256 | delegations |", "|---|---|---|---|"]
+    L += [_row(r["role"], r["origin"], f"`{r['sha256']}`" if r["sha256"] else "not recorded",
+               r["delegations"]) for r in rows]
+    return L + [""]
 
 
 def _methodology(rv: dict[str, Any]) -> list[str]:

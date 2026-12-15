@@ -431,7 +431,7 @@ input[type=search]::-webkit-search-cancel-button{appearance:none;width:12px;heig
       var(--faint) calc(50% + 1px),transparent calc(50% + 1px))}
 
 input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;height:15px;cursor:pointer}
-.check,.tm-toggle,.pb-check,.pb-mod-check{display:inline-flex;align-items:center;gap:var(--sp-2);
+.check,.tm-toggle,.pb-mod-check{display:inline-flex;align-items:center;gap:var(--sp-2);
   font-size:var(--fs-label);color:var(--muted);cursor:pointer}
 .check:hover,.tm-toggle:hover{color:var(--text)}
 
@@ -489,7 +489,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
    colour alone — the label always carries the meaning on its own.          */
 .badge,.sev,.sev-pill,.f-class,.f-status,.job-st,.act-tag,.info-tag,
 .sink-pot,.cf-sev,.cf-cwe,.cf-cvss,.cf-pot,.pal-badge,.pin-badge,
-.tool-badge,.art-type-badge,.pb-safe,.pb-dyn,.pb-custom,.ap-class,.ap-risk,
+.tool-badge,.art-type-badge,.pb-dyn,.pb-custom,.ap-class,.ap-risk,
 .s2s-state,.cf-verdict-status,.tm-d-type-badge,.tm-node-badge,.imp-cls,
 .str-ai-badge,.ev-src,.ev-trunc,.tl-ok,.tl-err,.safety-badge,.cost-badge,
 .mitig-tag,.nav-badge{
@@ -530,12 +530,9 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 .f-class-hardening{background:var(--gate-soft);color:var(--gate)}
 .f-class-informational{background:var(--info-soft);color:var(--sev-info)}
 .f-class-rejected{background:var(--surface-3);color:var(--faint)}
-.safe-safe{background:var(--ok-soft);color:var(--ok)}
-.safe-assisted{background:var(--gate-soft);color:var(--gate)}
-.safe-autonomous,.safe-dangerous{background:var(--deny-soft);color:var(--deny)}
 
 /* a chip is a badge you can click or that holds a value */
-.chip,.g-chip,.api-chip,.pb-step,.pb-out,.pb-mod,.tm-chip,
+.chip,.g-chip,.api-chip,.pb-step,.pb-mod,.tm-chip,
 .art-ov-chip,.tm-rel-pill,.copy-chip,.tm-chip-mini,.str-band-count,.str-section-h span{
   display:inline-flex;align-items:center;gap:6px;
   font-family:var(--mono);font-size:var(--fs-mono-sm);
@@ -796,6 +793,21 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
   font-size:var(--fs-label);font-weight:500;letter-spacing:0;
   background:var(--surface-2);color:var(--muted);border:1px solid var(--line)}
 .safety-badge b,.cost-badge b{color:var(--text);font-weight:600}
+.cost-badge{cursor:pointer;max-width:34vw}
+.cost-badge .cost-who{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.cost-badge:hover{border-color:var(--line-strong)}
+/* Model use by role (the cost badge opens it): the lead and each role, who answered, cost. */
+.usage-panel{position:fixed;top:var(--topbar-h);right:clamp(16px,2.4vw,26px);z-index:var(--z-modal);
+  max-width:min(920px,calc(100vw - 32px));max-height:70vh;overflow:auto;
+  padding:var(--sp-3) var(--sp-4);background:var(--surface);color:var(--text);
+  border:1px solid var(--line);border-radius:var(--r-md);box-shadow:var(--shadow)}
+.usage-head{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3)}
+.usage-head .sub-h{margin:0}
+.usage-table{width:100%;border-collapse:collapse;margin:var(--sp-2) 0;font-size:var(--fs-sm)}
+.usage-table th,.usage-table td{padding:var(--sp-1) var(--sp-2);border-bottom:1px solid var(--line-soft);
+  text-align:left;vertical-align:top}
+.usage-table thead th{font-size:var(--fs-label);font-weight:600;color:var(--muted)}
+.usage-table tbody th{font-family:var(--mono);font-size:var(--fs-mono);font-weight:600}
 .safety-badge.ok{color:var(--muted)}
 .safety-badge.warn{color:var(--muted)}
 .safety-badge.danger{background:var(--deny-soft);color:var(--deny);border-color:var(--deny-line)}
@@ -1532,6 +1544,9 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .run-body > *{max-width:none}
 .run-note{margin:0;font-size:var(--fs-sm);color:var(--muted)}
 .run-note .run-toollog{margin-left:var(--sp-1)}
+/* Who answered the role's model calls, with tokens and cost: visible while the block is folded. */
+.run-usage{margin:0;padding:var(--sp-1) var(--sp-4) var(--sp-2);font-family:var(--mono);
+  font-size:var(--fs-label);color:var(--muted);overflow-wrap:anywhere}
 .run-live{margin:0;padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--line-soft);
   font-size:var(--fs-sm);color:var(--accent)}
 .run-summary{font-size:var(--fs-sm);color:var(--text);overflow-wrap:anywhere}
@@ -1840,7 +1855,7 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .pb-desc{font-size:var(--fs-sm);color:var(--muted);line-height:var(--lh-relaxed)}
 .pb-steps{display:flex;flex-wrap:wrap;gap:var(--sp-1);align-items:center}
 .pb-steps .pb-sep{color:var(--faint);display:flex}
-.pb-mods,.pb-outs{display:flex;flex-wrap:wrap;gap:var(--sp-1);align-items:center;
+.pb-mods{display:flex;flex-wrap:wrap;gap:var(--sp-1);align-items:center;
   font-size:var(--fs-label);color:var(--muted)}
 .pb-meta-k{margin:0 var(--sp-1) 0 0;font-size:var(--fs-micro);text-transform:uppercase;
   letter-spacing:.1em;color:var(--faint);font-weight:600}
@@ -1853,7 +1868,6 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .pb-editor-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:var(--sp-3)}
 .pb-editor label{display:flex;flex-direction:column;gap:var(--sp-2);
   font-size:var(--fs-label);color:var(--muted);font-weight:500}
-.pb-check{flex-direction:row!important;align-items:center;align-self:end;height:34px}
 .pb-mod-checks{display:flex;flex-wrap:wrap;gap:var(--sp-3);margin-top:var(--sp-1)}
 .pb-mod-check{flex-direction:row!important;font-family:var(--mono);font-size:var(--fs-mono-sm)}
 .pb-editor-actions{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap}

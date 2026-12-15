@@ -1,9 +1,17 @@
 """Playbook loader.
 
 Loads the analysis playbooks from `reforge/playbooks/*.yaml` (or `.json`). A playbook describes
-a repeatable procedure: the tools/steps to run, the recommended order, the safety mode it needs,
-the expected outputs, the minimum validation criteria, the system prompt and whether it requires
-dynamic actions.
+a repeatable procedure: the steps to run in the recommended order, the UI modules it is offered
+in and the system prompt. The safety mode is the install's (settings), not the playbook's.
+
+Whether a playbook needs dynamic tools (`requires_dynamic`, which a safe-mode install refuses to
+run) is derived from its steps, and it fails safe: a stored `requires_dynamic: true` (a playbook
+saved before the flag was derived, whose free-text steps the derivation may not recognise) is
+honoured and kept when the playbook is saved again; a `false` never clears it.
+
+Fields that playbooks used to carry and that never had an effect (`safety_mode`,
+`expected_outputs`, `min_validation`) are read and ignored: a playbook stored with them still
+loads (`RETIRED_FIELDS`).
 
 PyYAML is a core dependency (pyproject.toml); `.json` playbooks load through it, or as JSON when
 YAML cannot read them.
@@ -21,8 +29,15 @@ log = logging.getLogger("reforge.playbook")
 
 CUSTOM_DIR = PLAYBOOK_DIR / "custom"          # user-authored playbooks (writable, never bundled)
 
-REQUIRED_FIELDS = ("id", "name", "steps", "safety_mode")
-VALID_SAFETY = {"safe", "assisted", "autonomous", "dangerous"}
+REQUIRED_FIELDS = ("id", "name", "steps")
+#: Read and dropped on load (and never saved): they had no effect.
+RETIRED_FIELDS = ("safety_mode", "expected_outputs", "min_validation")
+#: Steps that drive the target at runtime, and words that mark one anywhere in a step's text
+#: (case-insensitive): a playbook with one of them requires dynamic tools (`requires_dynamic`).
+#: Broad on purpose: a false positive only refuses the playbook in safe mode.
+DYNAMIC_STEPS = frozenset({"set_breakpoints", "dynamic_trace", "debugger_attach_or_launch",
+                           "breakpoint_plan", "argument_capture", "runtime_evidence_capture"})
+DYNAMIC_STEP_WORDS = ("debugger", "breakpoint", "x64dbg", "frida", "fuzz", "trace")
 
 # Canonical UI module keys a playbook can be attached to (drives the per-module "Run" launchers).
 VALID_MODULES = {
@@ -49,9 +64,6 @@ def _validate(pb: dict[str, Any], source: str) -> list[str]:
     for f in REQUIRED_FIELDS:
         if not pb.get(f):
             errs.append(f"{source}: required field '{f}' is missing")
-    sm = pb.get("safety_mode")
-    if sm and sm not in VALID_SAFETY:
-        errs.append(f"{source}: invalid safety_mode '{sm}' (expected {sorted(VALID_SAFETY)})")
     if pb.get("steps") and not isinstance(pb["steps"], list):
         errs.append(f"{source}: 'steps' must be a list")
     mods = pb.get("modules")
@@ -97,6 +109,7 @@ def load_all(directory: Path | None = None) -> dict[str, dict[str, Any]]:
                             "ignored; rename or delete it", p.name, data["id"])
                 errors.append(f"{p.name}: id {data['id']!r} is a bundled playbook's; ignored")
                 continue
+            data = _current(data)
             data["_source"] = p.name
             data["_custom"] = is_custom
             out[data["id"]] = data
@@ -105,6 +118,37 @@ def load_all(directory: Path | None = None) -> dict[str, dict[str, Any]]:
     if errors:
         out["_errors"] = errors  # type: ignore
     return out
+
+
+def requires_dynamic(steps: Any) -> bool:
+    """Whether a playbook's steps need dynamic tools: one of them drives the debugger
+    (`DYNAMIC_STEPS`) or has a dynamic word anywhere in its text (`DYNAMIC_STEP_WORDS`)."""
+    if not isinstance(steps, list):
+        return False
+    for step in steps:
+        name = str(step or "").strip().lower()
+        if name in DYNAMIC_STEPS or any(w in name for w in DYNAMIC_STEP_WORDS):
+            return True
+    return False
+
+
+def _current(pb: dict[str, Any]) -> dict[str, Any]:
+    """A loaded playbook without the retired fields. `requires_dynamic` fails safe: a stored
+    `true` stands, otherwise the steps decide (`requires_dynamic`)."""
+    out = {k: v for k, v in pb.items() if k not in RETIRED_FIELDS}
+    out["requires_dynamic"] = (pb.get("requires_dynamic") is True
+                               or requires_dynamic(out.get("steps")))
+    return out
+
+
+def _stored_dynamic(dest: Path) -> bool:
+    """Whether the custom playbook about to be overwritten says `requires_dynamic: true`. One that
+    cannot be read counts as not saying it (its steps still decide)."""
+    try:
+        return dest.is_file() and _load_yaml(dest.read_text(encoding="utf-8")).get(
+            "requires_dynamic") is True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def bundled_ids() -> set:
@@ -129,10 +173,8 @@ def list_summaries() -> list[dict[str, Any]]:
         out.append({
             "id": pb["id"], "name": pb.get("name", pid),
             "description": pb.get("description", ""),
-            "safety_mode": pb.get("safety_mode"),
             "requires_dynamic": bool(pb.get("requires_dynamic")),
             "steps": pb.get("steps", []),
-            "expected_outputs": pb.get("expected_outputs", []),
             "modules": pb.get("modules", []),
             "custom": bool(pb.get("_custom")),
         })
@@ -177,7 +219,6 @@ def save_custom(pb: dict[str, Any]) -> dict[str, Any]:
     pb = dict(pb)
     if not pb.get("id"):
         pb["id"] = _slugify(pb.get("name", "playbook"))
-    pb.setdefault("safety_mode", "safe")
     errs = validate_payload(pb)
     if errs:
         raise ValueError("; ".join(errs))
@@ -185,13 +226,17 @@ def save_custom(pb: dict[str, Any]) -> dict[str, Any]:
         raise PlaybookIdTaken(
             f"the id {pb['id']!r} belongs to a playbook shipped with ReTrace; bundled playbooks "
             "cannot be replaced. Save yours under another id.")
-    # Whitelist the persisted fields (drop runtime/internal keys).
-    allowed = ("id", "name", "description", "safety_mode", "requires_dynamic", "steps",
-               "expected_outputs", "modules", "system_prompt", "min_validation")
+    # Whitelist the persisted fields (drop runtime/internal keys and the retired fields).
+    allowed = ("id", "name", "description", "steps", "modules", "system_prompt")
     clean = {k: pb[k] for k in allowed if k in pb}
     CUSTOM_DIR.mkdir(parents=True, exist_ok=True)
     dest = CUSTOM_DIR / f"{_slugify(clean['id'])}.yaml"
+    # One way only: a stored `requires_dynamic: true` is written again, and a caller's `true`
+    # is kept; nothing a caller sends clears it (the safe-mode refusal must not be saved away).
+    if pb.get("requires_dynamic") is True or _stored_dynamic(dest):
+        clean["requires_dynamic"] = True
     dest.write_text(_dump_yaml(clean), encoding="utf-8")
+    clean = _current(clean)
     clean["_source"] = dest.name
     clean["_custom"] = True
     return clean

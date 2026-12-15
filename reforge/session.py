@@ -259,6 +259,9 @@ class Session:
         #: themselves are derived from the project's data on every read; only what the model or
         #: an analyst decided is stored.
         self.ledger_outcomes: dict[str, dict[str, Any]] = {}
+        #: Checklists the model asked vuln_checklist for that ReTrace does not have (batch 23,
+        #: `knowledge.note_miss`): the keys only, bounded; the raw export lists them.
+        self.checklist_misses: dict[str, Any] = {"keys": {}, "malformed": 0, "dropped": 0}
         self.agent_mode: str | None = None               # None = settings default (single|team)
         self.role_reports: list[dict[str, Any]] = []        # what each delegated role handed back
         #: One record per single-agent turn: when it started and the state of every catalogued
@@ -1063,6 +1066,7 @@ class Session:
             "messages": self.messages, "investigation_log": self.investigation_log,
             "findings": self.findings, "evidence": self.evidence, "ev_seq": self._ev_seq,
             "leads": self.leads, "ledger_outcomes": dict(self.ledger_outcomes or {}),
+            "checklist_misses": self.checklist_misses,
             "agent_mode": self.agent_mode,
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
             "agent_runs": self.agent_runs[-AGENT_RUNS_KEPT:],
@@ -1178,6 +1182,8 @@ class Session:
         # deciders, bounded text): the stored row is not trusted to be in shape.
         from .engine import ledger as _ledger
         s.ledger_outcomes = _ledger.load_outcomes(d.get("ledger_outcomes"))
+        from . import knowledge as _knowledge
+        s.checklist_misses = _knowledge.load_misses(d.get("checklist_misses"))
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])
         s.agent_runs = [r for r in (d.get("agent_runs") or []) if isinstance(r, dict)

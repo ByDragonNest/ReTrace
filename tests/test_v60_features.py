@@ -111,8 +111,10 @@ def test_validate_payload_rejects_bad():
     assert any("steps" in e for e in errs)
     errs2 = PB.validate_payload({"id": "BAD ID!", "name": "x", "steps": ["a"], "safety_mode": "safe"})
     assert any("id" in e for e in errs2)
+    # Batch 23: safety_mode is no longer a playbook field; a payload that sends one is not
+    # refused for it, and the field is never stored (test_retired_playbook_fields_*).
     errs3 = PB.validate_payload({"name": "x", "steps": ["a"], "safety_mode": "nope"})
-    assert any("safety_mode" in e for e in errs3)
+    assert not any("safety_mode" in e for e in errs3)
     errs4 = PB.validate_payload({"name": "x", "steps": ["a"], "safety_mode": "safe", "modules": ["bogus"]})
     assert any("modules" in e for e in errs4)
 
