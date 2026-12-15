@@ -98,6 +98,35 @@ _EXT_FOR_TYPE = {
     TYPE_ARCHIVE: ".archive", TYPE_BINARY: ".bin",
 }
 
+#: The declared extensions that match a detected executable or library type, for the
+#: `type_mismatch` flag only (the stored extension stays `_EXT_FOR_TYPE`'s). An executable is
+#: uploaded as `.exe`, `.dll` or `.so`, never as `.bin`: comparing the declared name with the
+#: stored extension flagged every executable upload. A name with no extension is no mismatch.
+_DECLARED_EXTS = {
+    TYPE_PE: frozenset({".exe", ".dll", ".sys", ".ocx", ".cpl", ".scr", ".drv", ".efi", ".ax",
+                        ".mui", ".pyd", ".node", ".com", ".winmd", ".acm", ".bin"}),
+    TYPE_ELF: frozenset({".so", ".elf", ".o", ".ko", ".out", ".axf", ".prx", ".node", ".bin"}),
+    TYPE_MACHO: frozenset({".dylib", ".bundle", ".so", ".o", ".node", ".bin"}),
+}
+#: A versioned shared object (`libssl.so.3`, `libc.so.6.1`): its last suffix is a number.
+_VERSIONED_SO = re.compile(r"\.so(?:\.\d+)+$")
+
+
+def type_mismatch(atype: str, original_name: str) -> bool:
+    """Whether the declared name's extension does not fit the detected type: a fact surfaced to
+    the analyst (a PE uploaded as `notes.txt`), never a reason to refuse the file."""
+    name = Path(str(original_name or "")).name.lower()
+    declared = Path(name).suffix
+    if not declared:
+        return False
+    allowed = _DECLARED_EXTS.get(atype)
+    if allowed is None:
+        return declared != _EXT_FOR_TYPE.get(atype, ".bin")
+    if atype in (TYPE_ELF, TYPE_MACHO) and _VERSIONED_SO.search(name):
+        return False
+    return declared not in allowed
+
+
 _PROCMON_HINT = re.compile(rb"<\s*procmon\b|<\s*eventlist\b|Process_Name|Time_of_Day", re.I)
 
 
@@ -301,7 +330,6 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
         dest.unlink(missing_ok=True)
         raise _gone(project_id)
     declared_ext = Path(str(original_name or "")).suffix.lower()
-    expected_ext = _EXT_FOR_TYPE.get(atype, ".bin")
     rec: Dict[str, Any] = {
         "id": artifact_id,
         "name": stored_name,
@@ -313,7 +341,7 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
         "declared_ext": declared_ext,
         # Surfaced to the analyst rather than acted on: a PE uploaded as "notes.txt" is a fact
         # worth seeing, not by itself a reason to refuse the file.
-        "type_mismatch": bool(declared_ext) and declared_ext != expected_ext,
+        "type_mismatch": type_mismatch(atype, original_name or ""),
         "expandable": False,          # ReTrace never expands archives; see _ARCHIVE_MAGIC
         "routing": routing_for(atype),
         "uploaded_at": time.time(),

@@ -21,6 +21,8 @@ const RISK_COPY = {
   INFO:     { label: "Info",     tone: "info" },
   NONE:     { label: "None confirmed", tone: "ok" },
   UNKNOWN:  { label: "Not assessed", tone: "unknown" },
+  /* The report's band when no code of the target was examined (report_pt.NOT_ASSESSED). */
+  "NOT ASSESSED": { label: "Not assessed", tone: "unknown" },
 };
 
 /* Severity is never communicated by colour alone: every band is spelled out.
@@ -212,7 +214,7 @@ function readinessTileHtml(rd) {
    were confirmed is a second, labelled value beside it, never the headline. */
 function potentialFoot(r) {
   const pot = r.potential_band;
-  if (!pot || pot === "NONE" || pot === "UNKNOWN" || pot === r.band) {
+  if (!pot || pot === "NONE" || pot === "UNKNOWN" || pot === "NOT ASSESSED" || pot === r.band) {
     return r.confirmed ? "Evidence-backed" : "Nothing confirmed yet";
   }
   const label = (RISK_COPY[pot] || RISK_COPY.UNKNOWN).label;
@@ -471,7 +473,11 @@ function findingsBreakdownHtml(snap) {
     </div>`;
   }).join("");
 
+  /* Analyzer results waiting for review (`session.leads`): under LLM-first the static pass
+     writes leads, not findings, so an empty findings list is not "nothing found". */
+  const leads = c.leads || 0;
   const kinds = [
+    ...(leads ? [["Leads awaiting review", leads, "Static-analysis results waiting to be reviewed. A lead is where to look, not a finding.", "findings"]] : []),
     ["Vulnerabilities", c.vulnerabilities || 0, "Actual or strongly supported weaknesses.", "findings"],
     ["Hardening weaknesses", c.hardening || 0, "Missing exploit mitigations. Not defects on their own — they make a defect worse.", "posture"],
     ["Informational", c.informational || 0, "Attack-surface signals and observations. Context, not findings.", "posture"],
@@ -482,12 +488,27 @@ function findingsBreakdownHtml(snap) {
       <span class="kind-l">${esc(label)}</span>
     </button>`).join("");
 
+  if (!total && !(c.hardening || c.informational) && leads) {
+    return `<section class="assess-card">
+      <h2 class="assess-h">Findings</h2>
+      ${emptyState("flag", `${leads} lead${leads === 1 ? "" : "s"} awaiting review`,
+        `No finding is recorded yet, but static analysis left ${leads} lead${leads === 1 ? "" : "s"} `
+        + "to review. A lead is where to look, not a finding: open the Findings view to review "
+        + `${leads === 1 ? "it" : "them"}, or ask the agent to.`,
+        [{ label: "Open findings", primary: true, view: "findings" },
+         { label: "Review attack surface", view: "posture" }])}
+    </section>`;
+  }
+
   if (!total && !(c.hardening || c.informational)) {
+    const done = (snap.coverage || {}).static_done;
     return `<section class="assess-card">
       <h2 class="assess-h">Findings</h2>
       ${emptyState("flag", "No findings yet",
-        "Static triage recorded nothing to report for this target. Run a vulnerability audit or "
-        + "trace the attack surface to start hunting.",
+        (done ? "Static triage recorded nothing to report for this target, and no lead waits for "
+               + "review. Run a vulnerability audit or trace the attack surface to start hunting."
+              : "The offline static pass has not completed for this target yet. Run a "
+               + "vulnerability audit or trace the attack surface to start hunting."),
         [{ label: "Open playbooks", primary: true, view: "playbooks" },
          { label: "Review attack surface", view: "posture" }])}
     </section>`;
@@ -815,6 +836,7 @@ document.addEventListener("click", (e) => {
    ================================================================ */
 
 const READY_KIND = {
+  not_examined: "Not examined",
   contested: "Contested", dispute: "Model proposal", unjudged: "Not judged",
   no_evidence: "No evidence", no_location: "No location",
   decided_over_engine: "Decided over the engine", unreviewed: "Not reviewed",
@@ -823,7 +845,7 @@ const READY_KIND = {
   hardening: "Hardening",
 };
 /* Blocking reasons in the order the headline names them. */
-const READY_BLOCK_ORDER = ["contested", "dispute", "unjudged", "no_evidence", "no_location"];
+const READY_BLOCK_ORDER = ["not_examined", "contested", "dispute", "unjudged", "no_evidence", "no_location"];
 
 function readinessKinds(byKind) {
   const k = byKind || {};
@@ -831,13 +853,20 @@ function readinessKinds(byKind) {
     .map(x => `${k[x]} ${(READY_KIND[x] || x).toLowerCase()}`).join(" · ");
 }
 
-function readinessHeadline(rd) {
+/* What blocks delivery, in words: the blocked findings, and the assessment itself when a
+   project-level blocker stands (readiness `not_examined`: no code of the target was examined).
+   `still` reads "still block" (the export confirmation). */
+function readinessHeadline(rd, still) {
   if (!rd) return "";
   const b = rd.counts.blocking, a = rd.counts.advisory;
   if (rd.state === "empty") return "No findings recorded.";
-  const adv = a ? ` · ${a} advisory` : "";
+  const adv = a && !still ? ` · ${a} advisory` : "";
   if (!b) return `Nothing blocks delivery.${a ? ` ${a} advisory item${a === 1 ? "" : "s"}.` : ""}`;
-  return `${b} finding${b === 1 ? "" : "s"} block${b === 1 ? "s" : ""} delivery${adv}`;
+  const p = Math.min(rd.counts.project_blocking || 0, b), f = b - p, s = still ? "still " : "";
+  const fs = `${f} finding${f === 1 ? "" : "s"}`;
+  if (p && f) return `The assessment itself and ${fs} ${s}block delivery${adv}`;
+  if (p) return `The assessment itself ${s}blocks delivery: no code of the target was examined${adv}`;
+  return `${fs} ${s}block${f === 1 ? "s" : ""} delivery${adv}`;
 }
 
 /* The last readiness seen per project (Reports view, report preview, export), and, per project,
@@ -862,9 +891,8 @@ function confirmExportWithBlockers(pid, rd) {
   const now = readinessBlockers(r);
   const agreed = _readyConfirmed.get(pid);
   if (now && agreed && now.every(x => agreed.has(x))) return true;
-  const b = r.counts.blocking;
   const kinds = readinessKinds(r.counts.by_kind);
-  const ok = window.confirm(`${b} finding${b === 1 ? " still blocks" : "s still block"} delivery`
+  const ok = window.confirm(readinessHeadline(r, true)
     + (kinds ? ` (${kinds})` : "") + ". The report prints them as they stand now, with their "
     + "current status. Export anyway?");
   if (ok && now) _readyConfirmed.set(pid, new Set([...(agreed || []), ...now]));

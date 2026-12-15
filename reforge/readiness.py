@@ -41,6 +41,12 @@ Blocking:
 
   Refuted hypotheses and observations block only through a pending model proposal.
 
+  Project level, one blocker: ``not_examined``: a target is set and nothing examined its code
+  (`report_pt.not_assessed`: no code-level tool ran, no model investigated, no analyst's,
+  external agent's or runtime analyzer's finding). Only the offline static pass read the file,
+  so the report's risk reads NOT ASSESSED; delivering it as an assessment would present a
+  header scan as one. It blocks with or without findings.
+
   Not blocking, on purpose: a confirmed finding the engine agrees with and no analyst reviewed
   (in practice, an analyzer's confirmation or one backed by a runtime record ReTrace observed).
   The model owns judgement and ReTrace owns provenance (ADR 0007); requiring a person on every
@@ -95,11 +101,13 @@ from typing import Any, Dict, List, Optional, Tuple
 _FOCUS = {"unjudged": "review", "contested": "verdict", "dispute": "review",
           "no_evidence": "evidence", "no_location": "location"}
 #: Blocking reasons, in the order a row lists them.
-BLOCKING_KINDS = ("contested", "dispute", "unjudged", "no_evidence", "no_location")
+BLOCKING_KINDS = ("not_examined", "contested", "dispute", "unjudged", "no_evidence",
+                  "no_location")
 ADVISORY_KINDS = ("decided_over_engine", "unreviewed", "capped", "no_confirmed",
                   "coverage_limit", "scope_limit", "truncated", "hardening")
 #: Each reason's name as every surface prints it (the SPA's rows, the warnings' `msg`).
-LABEL = {"contested": "Contested", "dispute": "Model proposal", "unjudged": "Not judged",
+LABEL = {"not_examined": "Not examined",
+         "contested": "Contested", "dispute": "Model proposal", "unjudged": "Not judged",
          "no_evidence": "No evidence", "no_location": "No location",
          "decided_over_engine": "Decided over the engine", "unreviewed": "Not reviewed",
          "capped": "Status lowered", "no_confirmed": "Nothing confirmed",
@@ -273,11 +281,25 @@ def _item(session, rv: Dict[str, Any], f: Dict[str, Any], bucket: str,
     }
 
 
-def _project_item(kind: str, message: str) -> Dict[str, Any]:
+def _project_item(kind: str, message: str, blocking: bool = False) -> Dict[str, Any]:
+    reason = [{"kind": kind, "label": LABEL[kind], "message": message}]
     return {"finding_id": None, "title": "", "severity": "", "status": "", "bucket": "",
-            "section": "", "reasons": [],
-            "advice": [{"kind": kind, "label": LABEL[kind], "message": message}],
-            "focus": "", "open": None}
+            "section": "", "reasons": reason if blocking else [],
+            "advice": [] if blocking else reason, "focus": "", "open": None}
+
+
+def not_examined_message(session) -> str:
+    """The ``not_examined`` blocker, in ReTrace's fixed words and a count (no sink name: the
+    names are the target's, and the report and the Overview list them)."""
+    from . import report_pt as rp
+    n = len(rp._sink_names(session))
+    sinks = (f" {_plural(n, 'dangerous sink', 'dangerous sinks')} from the import table "
+             f"{'was' if n == 1 else 'were'} not traced." if n else "")
+    return ("No code of this target was examined: no code-level tool (decompiler, "
+            "cross-references, debugger, reachability, data flow) ran and no AI model "
+            "investigated it, so the report's risk reads NOT ASSESSED." + sinks
+            + " Examine the code before delivery: decompile and trace the sinks in Ghidra, run "
+            "the agent with a model, or attach a debugger.")
 
 
 def _finding_part(session, rv: Dict[str, Any]) -> Dict[str, Any]:
@@ -427,7 +449,7 @@ def view_key(session) -> tuple:
     Not in the key, on purpose: the analysis coverage (investigation log, run records, role
     reports). The view does not read it; `compute` reads it on every call (`scope_message`), so
     the scope advice is never served from the memo."""
-    from .report_pt import _authority
+    from .report_pt import _authority, not_assessed
     prof = getattr(session, "target_profile", None) or {}
     evidence = getattr(session, "evidence", None) or []
     last = evidence[-1] if evidence and isinstance(evidence[-1], dict) else {}
@@ -444,7 +466,10 @@ def view_key(session) -> tuple:
             getattr(session, "static_stopped", None),
             len(getattr(session, "static_imports", None) or ()), surface_n,
             len(getattr(session, "artifacts", None) or ()),
-            len(evidence), last.get("id"), findings)
+            len(evidence), last.get("id"), findings,
+            # Flips once, when the first code-level call runs (`report_pt.not_assessed`): the
+            # view's risk reads NOT ASSESSED until then.
+            not_assessed(session))
 
 
 def _memo(session) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -510,11 +535,14 @@ def compute(session, rv: Optional[Dict[str, Any]] = None,
     on every call, so a denied check, a server that went offline or a check that ran since
     changes the list at once, with the report view still read from the memo. Returns:
 
-      state       "empty" (no finding recorded), "blocked" or "ready"
-      counts      {"blocking": findings with at least one blocking reason,
+      state       "blocked" (a blocking item), "empty" (no finding recorded) or "ready"
+      counts      {"blocking": blocking items: findings with at least one blocking reason,
+                   and the project-level blocker (`not_examined`), counted apart in
+                   "project_blocking",
                    "advisory": advisory items, "by_kind": {kind: n}, "findings": confirmed
                    vulnerabilities and unconfirmed leads considered, "hardening": n}
-      blocking    one item per blocked finding, in report order (confirmed first)
+      blocking    the project-level blocker first (no finding id), then one item per
+                  blocked finding, in report order (confirmed first)
       advisory    one item per finding with advice only, then the project-level items
       authority   the finding authority the view was computed under
     """
@@ -528,6 +556,10 @@ def compute(session, rv: Optional[Dict[str, Any]] = None,
     by_kind = dict(part["by_kind"])
     counts = rv.get("counts") or {}
     project: List[Dict[str, Any]] = []
+    if rv.get("not_assessed"):
+        item = _project_item("not_examined", not_examined_message(session), blocking=True)
+        blocking.insert(0, item)
+        by_kind["not_examined"] = by_kind.get("not_examined", 0) + 1
     if not rv.get("confirmed") and rv.get("unconfirmed"):
         project.append(_project_item("no_confirmed", "No confirmed vulnerability: the report "
                                      "will contain unconfirmed leads and observations only."))
@@ -553,10 +585,13 @@ def compute(session, rv: Optional[Dict[str, Any]] = None,
         by_kind[kind] = by_kind.get(kind, 0) + 1
     advisory += project
     total = len(rv.get("findings") or [])
-    state = "empty" if not total else ("blocked" if blocking else "ready")
+    # A project-level blocker blocks an empty project too: "no findings" is not "empty" when
+    # nothing examined the code.
+    state = "blocked" if blocking else ("empty" if not total else "ready")
     return {
         "state": state,
         "counts": {"blocking": len(blocking), "advisory": len(advisory), "by_kind": by_kind,
+                   "project_blocking": sum(1 for i in blocking if not i["finding_id"]),
                    "findings": len((rv.get("confirmed") or []) + (rv.get("unconfirmed") or [])),
                    "hardening": hardening},
         "blocking": blocking,
