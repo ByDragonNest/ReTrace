@@ -789,6 +789,121 @@ the capped tool menu the local provider uses).
 No attribution headers are sent: OpenRouter's `HTTP-Referer` would publish an app page with
 ReTrace's usage in its public rankings.
 
+## Model per role
+
+By default the lead and every team role run on the install's one model (`llm_provider` and its
+model setting). Two settings bind a role to another model (ADR 0009):
+
+- `role_models`: `{key: reference}`, the model each role runs on;
+- `role_fallbacks`: `{key: reference}`, the model a role retries on once when its own fails.
+
+A key is `lead`, `*` (every role not named) or a role name (a lowercase letter, then up to 31
+lowercase letters, digits, `_` or `-`); at most 32 keys per setting. A reference is one of:
+
+- `inherit`: the `*` binding, or else the install's one model;
+- `local:<model>`: the local endpoint (`local_base_url`), e.g. `local:qwen3:8b`;
+- `anthropic:<model>`, e.g. `anthropic:claude-sonnet-4-5`;
+- `openrouter:<model>`, e.g. `openrouter:anthropic/claude-sonnet-4.5`.
+
+The model part is letters, digits and `. _ : / @ + -`, at most 120 characters, and never a URL:
+a scheme (`://`) or a `user:password@` part is refused, and a stored one is masked wherever a
+reference is shown. Both settings default to `{}`: every role inherits. A role file named `lead`
+or `*` is ignored (those are keys), and a role whose name is outside the key grammar runs on the
+`*` binding: the Team & models screen disables its fields and says so. In the settings file:
+
+```json
+{
+  "operating_profile": "hybrid",
+  "role_models": {"lead": "anthropic:claude-sonnet-4-5", "*": "local:qwen3:8b"},
+  "role_fallbacks": {"lead": "openrouter:anthropic/claude-sonnet-4.5"}
+}
+```
+
+In the environment, a JSON object: `REFORGE_ROLE_MODELS='{"lead": "local:qwen3:8b"}'`. Through
+the API, `POST /api/settings` with `role_models` / `role_fallbacks` (`settings:write`, add
+`"persist": true` to save them). A binding that breaks a rule below is refused with 422 and one
+message per problem in `{"detail": [...]}`; the running settings are kept.
+
+Only these settings bind a role. A role file cannot (a `model:` line in its front matter is
+ignored), and the lead model cannot choose where a role runs: `delegate` has no model argument.
+
+### The rules
+
+The class of a reference is decided by its endpoint, never by its name: `anthropic:` and
+`openrouter:` are **cloud**; `local:` is **local** when `local_base_url` is a loopback address and
+**lab** when it is a declared `local_model_hosts` entry.
+
+- **Under `local_only` and `offline_deterministic`** every reference must be local or lab. A cloud
+  reference is refused, and so is a `local:` reference whose endpoint is neither loopback nor
+  declared.
+- **D1, no mixing.** Outside `hybrid`, one binding (the lead, the roles and the fallbacks) is all
+  local (local and lab count as one family) or all cloud. In cloud, each role may use a different
+  model; in local, prefer one model (see the memory warning below).
+- **D2, a cloud model on a code-reading role.** Under `hybrid` mixing is allowed. A cloud model on
+  a role that reads code (`static`, `dynamic`, `reconstruct`, `validator`, or any role with a
+  decompiler or debugger server) is allowed with a warning: the role will not see decompiler or
+  disassembly output, because `hybrid` never sends it to a cloud provider.
+- **D3, scope.** The install's binding is the default; a project can override its operating
+  profile and its bindings (below). The egress profile follows the project.
+- **D4, fallback.** A role falls back only to the model you name in `role_fallbacks`, and only
+  within the same family as its primary: local or lab to local or lab, cloud to cloud. It retries
+  once, on a failure before any answer (connection error, timeout, 429, 5xx). The report states
+  which model answered.
+
+Two different `local:` models on a loopback endpoint are allowed with a warning: each switch
+reloads a model on this machine, which on a 16 GB laptop is slow.
+
+`GET /api/settings` shows the binding with `role_models_errors` and `role_models_warnings`. A
+change through the API of the provider, a model, `local_base_url` or `local_model_hosts` under a
+binding is checked like the binding itself, and refused with 422 if the binding would no longer
+hold. A binding in the settings file that no longer holds (the file was edited, the profile
+changed) is reported there, not dropped. At call time: the model gateway refuses every request
+the profile does not permit; a turn whose binding mixes local and cloud outside `hybrid` (D1) is
+refused before anything is sent, with a message naming the keys and their classes; a fallback of
+the other family is never used. A binding wins over the model picked for one message, and the
+run says so.
+
+### A project's own settings
+
+`GET /api/projects/{pid}/model_settings` (`project:read`) answers the install's settings, the
+project's override (`null` when there is none), the effective view with the source of each value
+(`install` or `project`), and the warnings and errors of the effective binding.
+
+`PUT /api/projects/{pid}/model_settings` (`settings:write`) sets the override:
+
+```json
+{"operating_profile": "local_only", "role_models": {"lead": "local:qwen3:8b"}}
+```
+
+The body replaces the override; a field it does not send is not overridden. `{"clear": true}`
+removes it. The override is checked under the profile it would run on: a project that narrows to
+`local_only` while the install binds the lead to a cloud model is refused until it overrides
+`role_models` too. A team install never lets a project reach `frontier`.
+
+### Egress guarantees
+
+- The binding never widens egress. The model gateway decides every request by its endpoint under
+  the project's profile, and refuses whatever a binding asks that the profile does not permit: the
+  settings check gives a clear message, the gateway is the control. The project's profile governs
+  every model call made for it, outside a turn too (report enrichment, local assist, the strings
+  reclassify), and every answer the external harness reads of it; a harness route that names no
+  project is decided under the narrowest of the install's profile and every project's override.
+  A request that reaches the gateway with no project bound, above metadata and off this machine,
+  is refused.
+- A cloud lead under `hybrid` never receives code from a role: a role's report and ReTrace's
+  listings (`project_status`, `findings_review`) are shaped for it, and a role that read
+  decompiler, disassembly or bytes output hands such a lead only the evidence ids it cites.
+- A project profile wider than the install's (install `local_only`, project `frontier`) is a
+  relaxation: only `settings:write` can set it, and the audit records it as one
+  (`relaxation`, `authorised_by: settings:write`). So is a binding that newly sends a role to a
+  cloud provider, and clearing a narrower override.
+- Every write is audited by its keys and the SHA-256 of each binding, never by the references.
+- A binding is never migrated from a legacy configuration, and a settings file that is partly
+  unreadable does not apply one that adds a cloud reference. An unreadable binding is `{}`, and
+  an unreadable project profile is `local_only`.
+- The report's reproducibility section and the raw export name the profile in force and its
+  source, each role's reference and fallback, and every fallback that fired.
+
 ## Run limits
 
 - `max_agent_steps` (default 40) caps the steps of a single-agent run; `0` removes the cap.

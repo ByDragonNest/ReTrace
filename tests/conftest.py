@@ -74,3 +74,15 @@ def _testclient_host_allowed():
 
     _server._TESTCLIENT_HOSTS = frozenset({"testserver"})
     yield
+
+
+@_pytest.fixture(autouse=True)
+def _no_egress_binding_between_tests():
+    """No test starts with another test's project bound for the model gateway
+    (`model_gateway.bind_session`): a test that opens a `MeteredCall` by hand and never ends it
+    would otherwise decide every later test's requests under its project."""
+    from reforge import model_gateway as _mg
+
+    token = _mg._SESSION.set(None)
+    yield
+    _mg.unbind_session(token)

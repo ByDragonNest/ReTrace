@@ -251,6 +251,12 @@ def app_state(state, monkeypatch):
     monkeypatch.setattr(agent_bridge, "_decl_times", {})
     monkeypatch.setattr(server, "_USED_LOGIN_CODES", {})
     monkeypatch.setattr(server, "_sign_in_failures", server._RateLimiter())
+    # An answer that names no project is decided under the narrowest profile of every stored
+    # project (batch 24 fix round): only this test's projects count, not those other tests left
+    # in the shared database.
+    earlier = frozenset(str(r.get("id")) for r in server.store.list_projects())
+    real = server.store.override_profiles
+    monkeypatch.setattr(server.store, "override_profiles", lambda: real(skip=earlier))
     return server
 
 

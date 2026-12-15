@@ -170,7 +170,8 @@ def _same_dir(a: Path, b: Path) -> bool:
 def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: str = "llm",
                  provider_path: str | None = "anthropic", max_steps: int | None = None,
                  mode: str | None = None, model_name: str = "",
-                 budget: adapters.Budget | None = None) -> dict[str, Any]:
+                 budget: adapters.Budget | None = None,
+                 role_models: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run one scenario once against its taped host. Returns
     `{"scenario", "repeat", "metrics", "details", ...}`.
 
@@ -179,6 +180,10 @@ def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: 
     and the stagnation stop); None keeps the configured provider (live runs). `budget`, for a
     live model, gives this run what is left of `--max-usd` as its project ceiling, which W2-13's
     `MeteredCall` enforces on every request; what the run spent is added to it afterwards.
+    `role_models` (`{"role_models": {...}, "role_fallbacks": {...}}`, ADR 0009) is the binding
+    the run's project carries (`session.model_settings`, the project override): the same model
+    answers every agent, each on the product path its binding gives it, so one benchmark can be
+    run under two bindings (`--role-models`).
 
     Refused when ReTrace's state root is the source tree (REFORGE_STATE_DIR not set to a
     temporary directory): the session would be persisted into the real reforge.db.
@@ -213,12 +218,15 @@ def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: 
                         model_name=model_name or str(config.active_model()), budget=budget,
                         agent=agent, Session=Session, ToolRegistry=ToolRegistry,
                         provider=str(config.LLM_PROVIDER),
-                        authority=str(config.FINDING_AUTHORITY))
+                        authority=str(config.FINDING_AUTHORITY), role_models=role_models)
 
 
 def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
-         Session, ToolRegistry, provider, authority) -> dict[str, Any]:
+         Session, ToolRegistry, provider, authority, role_models=None) -> dict[str, Any]:
     session = Session(name=f"eval {scenario.id}")
+    if role_models:
+        session.model_settings = {k: dict(role_models.get(k) or {})
+                                  for k in ("role_models", "role_fallbacks")}
     session.mode = scenario.analysis_mode
     session.target_path = str(target) if target else None
     approvals: list[dict[str, Any]] = []
@@ -422,7 +430,9 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     crash = ""
     host = None
     t0 = time.perf_counter()
-    with patched(agent, "get_llm", lambda route=None: recorder), \
+    # One model answers every agent: under a binding, a role is given it whatever (provider,
+    # model) its binding names, on that provider's product path.
+    with patched(agent, "get_llm", lambda route=None, model=None: recorder), \
             patched(agent, "_dispatch", observed):
         try:
             host = asyncio.run(main())
@@ -449,7 +459,17 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     metrics, details = score.score_run(scenario, observation)
     metrics["wall_s"] = round(wall, 3)
     details["usage_notes"] = sorted({str(r.get("cost_note")) for r in session.llm_usage or []})
+    if role_models:
+        # Which product path each agent ran on under the binding, from its usage rows.
+        by_role: dict[str, set] = {}
+        for r in session.llm_usage or []:
+            by_role.setdefault(str(r.get("role") or "?"), set()).add(str(r.get("provider")))
+        details["role_providers"] = {k: sorted(v) for k, v in sorted(by_role.items())}
+    out_binding = ({"role_models": dict(role_models.get("role_models") or {}),
+                    "role_fallbacks": dict(role_models.get("role_fallbacks") or {})}
+                   if role_models else None)
     return {"scenario": scenario.id, "repeat": repeat, "mode": mode, "provider": provider,
+            **({"role_models": out_binding} if out_binding else {}),
             "authority": authority, "model": model_name,
             "target_sha256": sha256_of(target) if target else "",
             "metrics": metrics, "details": details, "recorder": recorder}

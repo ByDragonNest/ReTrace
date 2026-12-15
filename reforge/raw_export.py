@@ -894,11 +894,15 @@ def build_markdown(session) -> str:
     # ---- Token usage ------------------------------------------------------
     usage = [u for u in getattr(session, "llm_usage", None) or [] if isinstance(u, dict)]
     roles = rp._roles_used(session)
-    if usage or roles:
+    binding = rp.model_binding(session)
+    shown = binding["bound"] or binding["profile_source"] == "project" \
+        or binding["fallbacks_fired"]
+    if usage or roles or shown:
         parts.append(_h(2, "10. LLM usage"))
         if usage:
             parts += _usage_md(usage)
         parts += _roles_md(roles)
+        parts += _binding_md(binding)
         parts.append("\n")
 
     # ---- Checklists the model asked for and ReTrace does not have -----------
@@ -1182,6 +1186,46 @@ def _roles_md(roles: list[dict[str, Any]]) -> list[str]:
                     for r in roles])]
 
 
+def _binding_md(mb: dict[str, Any]) -> list[str]:
+    """The model settings in force when the export was made (`report_pt.model_binding`): the
+    operating profile and its source, each role's reference, fallback and what it resolves to,
+    and every fallback that fired. Always the profile; the rest when bound or fired."""
+    out = ["\n_Model settings in force when this export was made (a project's override, else the "
+           "install's settings; which model each call went to is recorded per call above)_\n\n",
+           _kv("Operating profile in force",
+               f"{rp._ident(mb.get('profile'), 40)} (source: "
+               f"{rp.SOURCE_TEXT.get(mb.get('profile_source'), 'install setting')})")]
+    if mb.get("bound"):
+        out.append(_kv("Model per role bound by",
+                       f"{rp.SOURCE_TEXT.get(mb.get('role_models_source'))} (fallbacks: "
+                       f"{rp.SOURCE_TEXT.get(mb.get('role_fallbacks_source'))})"))
+        rows = []
+        for r in mb.get("roles") or []:
+            resolved = "" if r.get("role") == "*" else rp._resolved_text(r.get("resolves_to"))
+            fb = r.get("resolves_to") or {}
+            if r.get("fallback") and isinstance(fb, dict) and fb.get("fallback"):
+                resolved += f"; fallback {rp._resolved_text(fb['fallback'])}"
+            rows.append([rp._key_text(r.get("role")), rp._ref_text(r.get("reference"))
+                         or "unreadable", rp._ref_text(r.get("fallback")) or "none",
+                         resolved or "—"])
+        out.append("\n")
+        out.append(_table(["role", "reference", "fallback", "resolves to"], rows))
+    else:
+        out.append(_kv("Model per role", "none bound: every role, and the lead, inherits the "
+                                         "install's model"))
+    fired = mb.get("fallbacks_fired") or []
+    if fired:
+        out.append("\n_Fallbacks that fired (a call that failed on its model before any answer, "
+                   "answered by the role's fallback of the same class; the answer is the "
+                   "fallback model's)_\n\n")
+        out.append(_table(["role", "model that failed", "model that answered", "calls"],
+                          [[rp._who_text(f.get("role")), f.get("failed"), f.get("answered_by"),
+                            f.get("calls")] for f in fired]))
+    elif any(r.get("fallback") for r in mb.get("roles") or []):
+        out.append(_kv("Fallbacks that fired", "none"))
+    return out
+
+
 def misses_json(record: Any, key: Any = None) -> dict[str, Any]:
     """The checklists the model asked for and ReTrace does not have (`knowledge.load_misses`):
     keys, most asked first, with how often, secret-looking values masked with the project's key
@@ -1438,6 +1482,16 @@ def build_bundle(session) -> dict[str, Any]:
                   "team roles the delegations ran, with origin (built-in, analyst override, "
                   "analyst-defined; 'not recorded' before ReTrace kept it) and the SHA-256 of "
                   "the role file used. "
+                  "reproducibility.model_binding is the model settings in force when the bundle "
+                  "was made: profile and profile_source (project: the project's override of the "
+                  "install setting decides its egress; install), the source of role_models and "
+                  "role_fallbacks, and per role (lead, * for every role not named, each bound "
+                  "role and each role a delegation ran) its reference (inherit, local:<model>, "
+                  "anthropic:<model>, openrouter:<model>), its fallback and what it resolves_to "
+                  "(provider, model, class: local, lab or cloud); fallbacks_fired lists, by "
+                  "role, the model that failed and the model that answered in its place, with "
+                  "the calls (from the usage rows that carry fallback_from). The binding is the "
+                  "one in force now; the model each call went to is in llm_usage. "
                   "checklists_requested_not_available lists the checklist keys the AI model "
                   "asked vuln_checklist for that ReTrace does not have, with the number of "
                   "requests; a request not in a key's shape is only counted "

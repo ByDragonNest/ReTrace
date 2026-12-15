@@ -468,7 +468,10 @@ def test_outbound_counts_only_the_masks_it_added():
 
     target = "[REDACTED] [REDACTED] [REDACTED] token sk-a" "nt-api03-ABCDEFGHIJKLMNOP1234"
     assert outbound(target).count(redact._MASK) == 1
-    _sent, decision = mg.guard(target, provider="anthropic", model="m", purpose="t", cfg=_Cfg())
+    # Bound to the install's profile, as a call site binds its project (batch 24 fix round).
+    with mg.session_scope(mg.INSTALL_SCOPE):
+        _sent, decision = mg.guard(target, provider="anthropic", model="m", purpose="t",
+                                   cfg=_Cfg())
     assert decision.extra.get("redactions") == 1
 
 

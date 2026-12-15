@@ -565,7 +565,10 @@ def test_an_off_host_ollama_gets_the_redacted_payload_on_the_native_path(env, mo
                                  event_hooks={"request": [mg.attempt_hook]})
 
     monkeypatch.setattr(llm_ollama, "_client", client)
-    asyncio.run(provider.run("s", _history(), _tools("ghidra__decompile_function"), _noop))
+    # Off this machine and above metadata: decided under a bound project's profile (here the
+    # install's), as in a turn; unbound, the gateway refuses it (fix round 24).
+    with mg.session_scope(mg.INSTALL_SCOPE):
+        asyncio.run(provider.run("s", _history(), _tools("ghidra__decompile_function"), _noop))
     chat = [b for m, p, b in seen if p == "/api/chat"][0]
     assert "OLLAMASECRET" not in chat and "[REDACTED]" in chat
     sent = json.loads(chat)

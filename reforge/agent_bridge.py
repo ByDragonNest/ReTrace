@@ -375,9 +375,14 @@ async def harness_egress(body: HarnessEgressIn, request: Request):
                        status=429)
     declared = model_gateway.DataClass(body.data_class)
     endpoint = model_gateway.Endpoint("external_harness", remote=True)
-    decision = model_gateway.evaluate("", provider="external_harness", model="",
-                                      purpose=f"harness:{body.tool}", cfg=config,
-                                      declared=declared, endpoint=endpoint)
+    # Decided under the named project's profile (its override, ADR 0009 D3); with no project,
+    # under the narrowest of the install's and every project's (`server._harness_scope`).
+    from .server import _harness_scope
+    scope = _sessions.get("project_id") or _harness_scope("", ("POST", "/api/egress/harness"))
+    with model_gateway.session_scope(scope):
+        decision = model_gateway.evaluate("", provider="external_harness", model="",
+                                          purpose=f"harness:{body.tool}", cfg=config,
+                                          declared=declared, endpoint=endpoint)
     decision.payload_chars = body.payload_chars
     decision.extra.update(redactions=body.redactions,
                           sent_chars=body.sent_chars if decision.allowed else 0,
@@ -493,8 +498,8 @@ async def list_roles(request: Request):
     from . import team
     from .server import require
     require(request, Permission.PROJECT_READ)
-    return {"roles": [{k: r[k] for k in ("name", "description", "servers", "max_steps")}
-                      for r in team.load_roles().values()]}
+    from .server import role_entry
+    return {"roles": [role_entry(r) for r in team.load_roles().values()]}
 
 
 def register(app) -> None:

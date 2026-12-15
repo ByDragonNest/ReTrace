@@ -714,7 +714,7 @@ _CHECKLISTS = {k: list(c.lines) for k, c in _kb.vuln_classes().items()}
 
 
 def offered_tool_names(session: Session, registry: ToolRegistry, tools: list[dict[str, Any]],
-                       provider: str | None = None) -> frozenset:
+                       provider: str | None = None, llm: Any = None) -> frozenset:
     """The names the model may call in this step.
 
     The tools sent, and for a local model also every loaded tool its role may use: `build_tools`
@@ -735,6 +735,9 @@ def offered_tool_names(session: Session, registry: ToolRegistry, tools: list[dic
             registry.spec(qualified)
         except (KeyError, AttributeError):
             continue
+        if (provider or llm is not None) and model_gateway.withheld_tool(
+                config, provider or "", qualified, llm):
+            continue                     # never callable by a client the profile keeps it from
         names.add(qualified)
     return frozenset(names)
 
@@ -1305,15 +1308,18 @@ def search_tool_spec(session: Session, registry: ToolRegistry) -> dict[str, Any]
     return spec
 
 
-def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> list[dict[str, Any]]:
+def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None,
+                llm: Any = None) -> list[dict[str, Any]]:
     """The tools this agent is sent this step (`_menu`), less any whose output the operating
-    profile would never let reach this provider (`model_gateway.withheld_tool`: decompilers,
-    disassemblers, strings dumps and artifact reads under `hybrid` with a cloud model). Offered,
-    one such result would sit in the history and refuse every later request of the turn."""
+    profile would never let reach this agent's client (`model_gateway.withheld_tool`:
+    decompilers, disassemblers, strings dumps and artifact reads under `hybrid` with a cloud
+    model, or with a `local` model on a host nobody declared). Decided by the client's endpoint
+    (`llm`, ADR 0009 item 4), and by `provider`'s name when no client is given. Offered, one such
+    result would sit in the history and refuse every later request of the turn."""
     tools = _menu(session, registry, provider)
-    if provider and model_gateway.is_remote(provider):
-        tools = [t for t in tools
-                 if not model_gateway.withheld_tool(config, provider, str(t.get("name") or ""))]
+    if provider or llm is not None:
+        tools = [t for t in tools if not model_gateway.withheld_tool(
+            config, provider or "", str(t.get("name") or ""), llm)]
     return tools
 
 
@@ -2474,8 +2480,43 @@ def _int_arg(value: Any, default: int) -> int:
         return default
 
 
+def _shaped_listing(session: Session, name: str, text: str, wrap) -> str:
+    """One of ReTrace's listings (`project_status`, `findings_review`) as the model reading it
+    may receive it: titles and role summaries are a model's words after reading the target, so
+    for a model the profile keeps code from (a cloud model under `hybrid`) code-shaped lines are
+    elided and recorded (`model_gateway.shape_for_lead`, kind "listing"); for any other, as it
+    is. The reader is the agent running now (`session._turn_ctx`: a role's while it runs)."""
+    ctx = getattr(session, "_turn_ctx", None) or {}
+    body, _info = model_gateway.shape_for_lead(
+        text, llm=ctx.get("llm"), provider=str(ctx.get("provider_name") or ""),
+        model=str(ctx.get("model_name") or ""), cfg=config, role=name,
+        project_id=str(getattr(session, "id", "") or ""), wrap=wrap, kind="listing")
+    return body
+
+
 READ_EVIDENCE_LEAD_REFUSAL = ("read_evidence is not a team lead's tool: delegate to the role that "
                               "should read the record, naming its evidence id.")
+
+
+def _evidence_withheld(session, rec: dict[str, Any]) -> str:
+    """Why the model reading now may not have this record, "" when it may: the record came from
+    a tool whose output it is never offered (`model_gateway.withheld_tool`, the same rule as the
+    tool menu), or its stored text is a class the profile keeps from it. Refused up front: a page
+    of it in the history would refuse every later request of the turn."""
+    ctx = getattr(session, "_turn_ctx", None) or {}
+    provider, llm = str(ctx.get("provider_name") or ""), ctx.get("llm")
+    if not provider and llm is None:
+        return ""
+    tool = str(rec.get("tool_name") or rec.get("source") or "")
+    cls = model_gateway.tool_output_class(tool)
+    if cls is None:
+        text, _complete = _stored_output(session, rec)
+        cls = model_gateway.classify_target(str(text or ""), by_size=False)
+    if not model_gateway.withholds(config, provider, cls, llm):
+        return ""
+    return (f"{rec.get('id')} holds {cls.value.replace('_', ' ')}, which the operating profile "
+            "does not let this model receive, so it is not shown. Cite the id; a role on a "
+            "local model can read it.")
 
 
 def read_evidence(session, args: dict[str, Any]) -> tuple:
@@ -2505,6 +2546,9 @@ def read_evidence(session, args: dict[str, Any]) -> tuple:
     why = _team.evidence_allowed(session, rec)
     if why:
         return why, True
+    withheld = _evidence_withheld(session, rec)
+    if withheld:
+        return withheld, True
     grep = args.get("grep")
     grep = "" if grep is None else str(grep)
     if len(grep) > READ_GREP_MAX_CHARS:
@@ -3020,6 +3064,11 @@ class _LiveText:
     async def feed(self, text: str) -> None:
         if text:
             self._parts.append(str(text))
+
+    @property
+    def fed(self) -> bool:
+        """Whether the model has written anything this step (a failover must not follow it)."""
+        return bool(self._parts)
 
     def drop(self) -> None:
         self._parts = []
@@ -4818,8 +4867,10 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
             route = (await asyncio.to_thread(lead_queue_note, session)).strip()
         except Exception:  # noqa: BLE001 - the status stands without it
             route = ""
-        return {"id": tc.id, "content": (route + "\n" if route else "") + frame_untrusted(
-                    "project_status", status, session=session),
+        body = _shaped_listing(session, "project_status", status,
+                               lambda text: frame_untrusted("project_status", text,
+                                                            session=session))
+        return {"id": tc.id, "content": (route + "\n" if route else "") + body,
                 "is_error": False}
 
     if tc.name == "findings_review":
@@ -4828,8 +4879,10 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         head = (f"{n} finding(s). Engine verdicts are advice; the cited ids are what you can "
                 "check with your tools.\n" if n else "")
         # Titles and locations are written by a model or an analyzer after reading the target.
-        body = frame_untrusted("findings_review", findings_review(session), max_chars=_REVIEW_FRAME,
-                               session=session)
+        body = _shaped_listing(session, "findings_review", findings_review(session),
+                               lambda text: frame_untrusted("findings_review", text,
+                                                            max_chars=_REVIEW_FRAME,
+                                                            session=session))
         await session.emit("tool_result", tool="findings_review", text=f"{n} finding(s) listed",
                            is_error=False, meta=True)
         return {"id": tc.id, "content": head + body, "is_error": False}
@@ -5277,13 +5330,27 @@ def _debuggee_gone(session: Session, server: str) -> bool:
     return server in (getattr(session, "_dyn_block", None) or {}) or _gate.gone(rec.get("reading"))
 
 
-def llm_first_active() -> bool:
-    """True when the model, not the deterministic engine, should create the findings."""
+def llm_first_active(session: Session | None = None) -> bool:
+    """True when the model, not the deterministic engine, should create the findings: under the
+    profile in force for `session` (its project's override, else the install's; the bound
+    session's when none is given), and when the model this project's agent runs on is available
+    (`role_models.resolve`: the `lead` key in team mode, `*` in single)."""
     if str(getattr(config, "FINDING_AUTHORITY", "llm")).lower() != "llm":
         return False
-    if getattr(config, "OPERATING_PROFILE", "") == "offline_deterministic":
+    if session is None:
+        session = model_gateway.bound_session()
+    profile = (model_gateway.profile_for(session, config) if session is not None
+               else model_gateway.active_profile(config))
+    if profile is model_gateway.Profile.OFFLINE_DETERMINISTIC:
         return False
     try:
+        if session is not None:
+            from . import role_models
+            from . import team as _team_mod
+            key = "lead" if _team_mod.effective_mode(session) == "team" else "*"
+            res = role_models.resolve(session, key)
+            if res.get("source") != "install":
+                return bool(get_llm(res["provider"], res["model"]).available)
         return bool(get_llm(None).available)
     except Exception:  # noqa: BLE001
         return False
@@ -5356,7 +5423,8 @@ async def _ensure_static(session: Session) -> None:
     if session.static_stopped:
         await session.emit("note", text=static_analysis.stopped_note(res))
     added = 0
-    llm_first = llm_first_active()
+    with model_gateway.session_scope(session):
+        llm_first = llm_first_active()
     for f in res.get("findings", []):
         # Attach a deterministic evidence object so even offline findings are traceable.
         ev = evidence.make(source="static_analysis", tool_name="static_analysis",
@@ -5444,7 +5512,8 @@ async def _ensure_static(session: Session) -> None:
 
 def _metered_call(session: Session, llm, provider: str, model: str, *, sys_prompt: str,
                   tools: list[dict[str, Any]], step: int, phase: str,
-                  messages: list[dict[str, Any]] | None = None):
+                  messages: list[dict[str, Any]] | None = None,
+                  fallback_from: dict[str, str] | None = None):
     """The accounting for one agent-loop model call (`llm_cost.MeteredCall`, shared with every
     other call site). Opening it checks the spend ceiling before anything is sent (raising
     `model_gateway.BudgetExceeded`) against the live session's spend: every role of a team run
@@ -5458,7 +5527,115 @@ def _metered_call(session: Session, llm, provider: str, model: str, *, sys_promp
     sent = session.messages if messages is None else messages      # the view, when shaped
     return llm_cost.MeteredCall(session, llm=llm, provider=provider, model=model,
                                 payload=[sys_prompt, sent, tools], step=step,
-                                role=_run_role_name(session), phase=phase, cfg=config)
+                                role=_run_role_name(session), phase=phase, cfg=config,
+                                fallback_from=fallback_from)
+
+
+# --------------------------------------------------------------------------- model per role
+def bound_ctx(session: Session, base: dict[str, Any], key: str) -> dict[str, Any]:
+    """The context an agent runs with under the operator's binding (`role_models`, ADR 0009):
+    `base` (the turn's, or the lead's) with the client, provider and model `key` resolves to,
+    and its fallback. `key` is `lead`, `*` (a single agent) or a role name.
+
+    A key bound to nothing (`inherit` down to the install) runs on the turn's model
+    (`base["turn_model"]`: the install's, or the one the analyst picked for this message), as
+    before batch 24. Only settings bind: no model and no role file chooses."""
+    from . import role_models
+    turn = base.get("turn_model") or {k: base.get(k) for k in ("llm", "provider_name",
+                                                                "model_name")}
+    out = dict(base)
+    out["turn_model"] = turn
+    out["fallback"] = None
+    try:
+        res = role_models.resolve(session, key)
+    except Exception as exc:  # noqa: BLE001 - an unreadable binding runs on the turn's model
+        log.warning("[%s] model binding for %s unreadable (%s); the turn's model runs it",
+                    getattr(session, "id", "?"), key, type(exc).__name__)
+        out.update(turn)
+        out["binding"] = None
+        return out
+    out["binding"] = res
+    want = (res["provider"], res["model"])
+    if res["source"] == "install" or want == (turn.get("provider_name"), turn.get("model_name")):
+        out.update(turn)
+    elif want != (base.get("provider_name"), base.get("model_name")):
+        out.update(llm=get_llm(res["provider"], res["model"]), provider_name=res["provider"],
+                   model_name=res["model"])
+    fb = res.get("fallback")
+    if fb:
+        out["fallback"] = {"provider_name": fb["provider"], "model_name": fb["model"],
+                           "class": fb["class"], "ref": fb.get("ref", "")}
+    return out
+
+
+def _note_model(exc: BaseException, provider: str, model: str) -> None:
+    """Mark a failed call with the model it went to (a role's may differ from the lead's), for
+    the turn's error message (`llm.explain_error`)."""
+    try:
+        if getattr(exc, "retrace_model", None) is None:
+            exc.retrace_model = (str(provider or ""), str(model or ""))
+    except Exception:  # noqa: BLE001 - an exception that takes no attribute keeps the lead's
+        pass
+
+
+def _failover_error(exc: BaseException) -> bool:
+    """A provider failure a fallback may answer (D4): a connection error, a timeout, a 429, a
+    5xx, or an empty reply (`llm.EmptyReply`, batch 20). Never a refusal of ReTrace's own
+    (egress, budget), a bad request or a missing model: another model would not fix those."""
+    cur, depth = exc, 0
+    while cur is not None and depth < 8:
+        if isinstance(cur, (model_gateway.EgressDenied, model_gateway.BudgetExceeded)):
+            return False
+        cur, depth = (cur.__cause__ or cur.__context__), depth + 1
+    if isinstance(exc, (_llm_mod.EmptyReply, asyncio.TimeoutError, TimeoutError,
+                        ConnectionError)):
+        return True
+    try:
+        import httpx
+        if isinstance(exc, httpx.TransportError):
+            return True
+    except ImportError:
+        pass
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if isinstance(status, int) and (status == 429 or 500 <= status <= 599):
+        return True
+    return type(exc).__name__ in ("APIConnectionError", "APITimeoutError", "RateLimitError",
+                                  "InternalServerError", "ServiceUnavailableError",
+                                  "OverloadedError", "ConnectError", "ReadTimeout",
+                                  "ConnectTimeout", "RemoteProtocolError")
+
+
+def failover_target(session: Session, ctx: dict[str, Any], exc: BaseException,
+                    live: Any = None) -> dict[str, Any] | None:
+    """The fallback to retry this step on, or None: only for a provider failure
+    (`_failover_error`), only before the model wrote anything (`live.fed`), and only within the
+    primary's family (local and lab, or cloud), checked again here on the clients' endpoints
+    (`model_gateway.client_is_remote`) whatever the binding said. Returns {llm, provider_name,
+    model_name}."""
+    from . import role_models
+    fb = ctx.get("fallback")
+    if not fb or (live is not None and getattr(live, "fed", False)):
+        return None
+    if not _failover_error(exc):
+        return None
+    binding = ctx.get("binding") or {}
+    if binding.get("class") and fb.get("class") and not role_models.same_family(
+            binding["class"], fb["class"]):
+        log.warning("[%s] fallback %s:%s refused: it crosses families", session.id,
+                    fb["provider_name"], fb["model_name"])
+        return None
+    fb_llm = get_llm(fb["provider_name"], fb["model_name"])
+    if not getattr(fb_llm, "available", True):
+        return None
+    primary_remote = model_gateway.client_is_remote(ctx["llm"], ctx["provider_name"], config)
+    fb_remote = model_gateway.client_is_remote(fb_llm, fb["provider_name"], config)
+    if primary_remote != fb_remote:
+        log.warning("[%s] fallback %s:%s refused at call time: its endpoint is %s and the "
+                    "model it stands in for is %s", session.id, fb["provider_name"],
+                    fb["model_name"], "cloud" if fb_remote else "local",
+                    "cloud" if primary_remote else "local")
+        return None
+    return {"llm": fb_llm, "provider_name": fb["provider_name"], "model_name": fb["model_name"]}
 
 
 def _run_role_name(session: Session) -> str:
@@ -5605,7 +5782,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         # The call-site ledger, read once per step off the event loop (a cold read can take
         # seconds): the menu, the working memory and the completion check use this view.
         await asyncio.to_thread(llm_context.refresh_ledger, session)
-        tools = build_tools(session, registry, provider=provider_name)
+        tools = build_tools(session, registry, provider=provider_name, llm=llm)
         # The settlement step (batch 21, from ARTEX): the last step before a limit stops the run
         # offers only the tools that write findings back, with ReTrace's instruction to do so.
         settle = "" if settled else _settlement_due(session, step, max_steps,
@@ -5691,13 +5868,57 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         # The step's text reaches the stream redacted, once the call returns or fails (_LiveText):
         # the live copy is the copy a reload shows, and a role's is the copy its report keeps.
         live = _LiveText(session, _delta)
+        call_llm, call_provider = llm, provider_name     # who answered (a fallback, D4)
         try:
-            with meter:
-                result = await llm.run(sys_prompt, view.messages, tools, live.feed)
-                usage_row = meter.settle(getattr(result, "usage", None) or {})
+            try:
+                with meter:
+                    result = await llm.run(sys_prompt, view.messages, tools, live.feed)
+                    usage_row = meter.settle(getattr(result, "usage", None) or {})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # The operator's fallback (D4), once, for a provider failure before the model
+                # wrote anything, in the same family only (`failover_target`).
+                fb = failover_target(session, ctx, exc, live)
+                if fb is None:
+                    _note_model(exc, provider_name, model_name)
+                    raise
+                origin = f"{provider_name}:{model_name}"
+                log.warning("[%s] %s failed (%s); step %s retried on the fallback %s:%s",
+                            session.id, origin, type(exc).__name__, step,
+                            fb["provider_name"], fb["model_name"])
+                try:
+                    await session.emit("note", text=(
+                        f"The model {origin} did not answer ({type(exc).__name__}); this step "
+                        f"was retried on the fallback {fb['provider_name']}:{fb['model_name']}."))
+                except Exception:  # noqa: BLE001 - a note never stops the failover
+                    pass
+                fmeter = _metered_call(session, fb["llm"], fb["provider_name"],
+                                       fb["model_name"], sys_prompt=sys_prompt, tools=tools,
+                                       step=step, phase=_phase_key(session),
+                                       messages=view.messages,
+                                       fallback_from={"provider": provider_name,
+                                                      "model": model_name})
+                try:
+                    await fmeter.prepare()
+                    fmeter.open()
+                except _mg.BudgetExceeded as budget_exc:
+                    raise budget_exc from exc
+                try:
+                    with fmeter:
+                        result = await fb["llm"].run(sys_prompt, view.messages, tools,
+                                                     live.feed)
+                        usage_row = fmeter.settle(getattr(result, "usage", None) or {})
+                except Exception as fb_exc:
+                    _note_model(fb_exc, fb["provider_name"], fb["model_name"])
+                    raise
+                call_llm, call_provider = fb["llm"], fb["provider_name"]
         except asyncio.CancelledError:
             live.drop()                     # stopped: nothing after the stream's `done`
             raise
+        except _mg.BudgetExceeded as exc:
+            await _budget_stop(session, exc)    # the fallback met the ceiling
+            break
         finally:
             try:
                 await live.release()
@@ -5705,9 +5926,10 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
                 log.warning("[%s] step text not shown (%s)", session.id, type(exc).__name__)
         # The provider's own count of this request tightens the next steps' estimate (C1): the
         # view is fitted by characters, and decompiled C is denser than the default rate.
-        llm_context.calibrate(session, provider_name,
+        llm_context.calibrate(session, call_provider,
                               llm_context.request_chars(sys_prompt, view.messages, tools),
-                              getattr(result, "usage", None) or {})
+                              getattr(result, "usage", None) or {},
+                              model=llm_context._client_model(call_llm))
         last_text = result.text or last_text
         usage_row["step_ms"] = int(round((time.perf_counter() - t_step) * 1000))
         try:
@@ -5749,7 +5971,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             # The settlement step offers its tools and nothing else (a local role's loaded tools
             # are otherwise callable beyond the capped list).
             offered = (frozenset(_llm_mod.offered_names(tools)) if settle
-                       else offered_tool_names(session, registry, tools, provider_name))
+                       else offered_tool_names(session, registry, tools, provider_name, llm))
             t_tools, rows_before = time.perf_counter(), len(session.llm_usage)
             # Every call gets a result bound to its own id, whatever the dispatcher returned.
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
@@ -5822,6 +6044,24 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
     return last_text
 
 
+def _session_bound(fn):
+    """Run a turn with its session bound for the model gateway (`model_gateway.bind_session`):
+    every model request it makes, the lead's, each role's and every task they start, is decided
+    under the profile in force for this project (a project's override, ADR 0009 D3, else the
+    install's), and the binding ends with the turn."""
+    import functools
+
+    @functools.wraps(fn)
+    async def bound(session, *args, **kwargs):
+        token = model_gateway.bind_session(session)
+        try:
+            return await fn(session, *args, **kwargs)
+        finally:
+            model_gateway.unbind_session(token)
+    return bound
+
+
+@_session_bound
 async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user_text: str,
                    llm_route: str | None = None, agent_mode: str | None = None) -> None:
     session.busy = True
@@ -5852,15 +6092,59 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     # Echoed so a second tab on the same project shows the message that started the turn.
     await session.emit("user_message", text=user_text)
     llm = get_llm(route_provider)
+    # The operator's binding (`role_models`, ADR 0009): the lead runs on the `lead` key's model,
+    # a single agent on `*`'s; unbound, on the turn's model as before (the install's, or the one
+    # picked for this message). A binding wins over a per-message pick.
+    from . import role_models as _role_models
+    from . import team as _team_mod
+    turn_mode = _team_mod.effective_mode(session, agent_mode)
+    agent_word = "lead" if turn_mode == "team" else "agent"
+    mixed = ""
+    try:
+        mixed = _role_models.mixing_problem(session)
+    except Exception as exc:  # noqa: BLE001 - a binding that cannot be checked does not run
+        mixed = f"the model settings could not be checked ({type(exc).__name__})"
+    if mixed:
+        # D1 at run time: the binding was saved under another profile, provider or endpoint.
+        # Nothing is sent; the analyst is told which keys and classes, never a reference.
+        log.warning("[%s] turn refused: the model binding mixes families", session.id)
+        await session.emit("error", text=(
+            "This project's model settings cannot run: " + mixed + ". Fix them in Team & "
+            "models (bind every key to one family, or use the hybrid profile)."))
+        session.busy = False
+        session.turn_request = None
+        await session.emit("done")
+        return
+    turn_model = {"llm": llm, "provider_name": provider_name, "model_name": model_name}
+    bound = bound_ctx(session, {**turn_model, "turn_model": dict(turn_model)},
+                      "lead" if turn_mode == "team" else "*")
+    llm, provider_name, model_name = bound["llm"], bound["provider_name"], bound["model_name"]
+    if route_provider and (bound.get("binding") or {}).get("source") in ("role", "default") \
+            and (provider_name, model_name) != (turn_model["provider_name"],
+                                                turn_model["model_name"]):
+        # The analyst picked a model for this message; the operator's binding decides.
+        await session.emit("note", text=(
+            f"The model picked for this message is not used: this project's model settings "
+            f"bind the {agent_word} to {provider_name} ({model_name})."))
     if not llm.available:
         log.warning("[%s] no LLM configured", session.id)
         if getattr(session, "leads", None):
             n = promote_leads(session, "no model configured")
             await session.emit("note", text=f"Deterministic fallback: {n} lead(s) recorded as findings.")
-        await session.emit("error",
-                           text="No LLM configured. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, "
-                                "or point local_base_url at a local model server, or use offline "
-                                "static analysis instead.")
+        bound_to = (bound.get("binding") or {}) if isinstance(bound, dict) else {}
+        if bound_to.get("source") in ("role", "default"):
+            # The operator bound this agent to a model that cannot be called: said as such,
+            # never replaced by another model.
+            problem = getattr(llm, "problem", None)
+            text = (f"The {provider_name} model this project's model settings bind the "
+                    f"{agent_word} to is not available"
+                    + (f": {problem()}" if callable(problem) else ".")
+                    + " Fix it in the model settings, or bind another model.")
+        else:
+            text = ("No LLM configured. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or point "
+                    "local_base_url at a local model server, or use offline static analysis "
+                    "instead.")
+        await session.emit("error", text=text)
         session.busy = False
         session.turn_request = None
         await session.emit("done")
@@ -5927,7 +6211,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
                            reason=det["reason"], newly_loaded=[],
                            mode_tools=list(session.mode_tools))
     session.messages.append({"role": "user", "content": user_text})
-    log.info("[%s] ▶ turn (%s/%s)", session.id, config.LLM_PROVIDER, config.active_model())
+    log.info("[%s] ▶ turn (%s/%s)", session.id, provider_name, model_name)
     content_log.info("[%s] operator message: %s", session.id,
                      _short(_log_redact(user_text or ""), 120))
 
@@ -5939,7 +6223,11 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         mode = _team.effective_mode(session, agent_mode)
         session._lead_mode = mode == "team"
         ctx = {"host": host, "registry": registry, "llm": llm, "provider_name": provider_name,
-               "model_name": model_name, "delta": _delta, "max_steps": config.MAX_AGENT_STEPS}
+               "model_name": model_name, "delta": _delta, "max_steps": config.MAX_AGENT_STEPS,
+               # The turn's own model (what an unbound role runs on), the binding that chose
+               # this agent's, and its fallback (D4).
+               "turn_model": turn_model, "binding": bound.get("binding"),
+               "fallback": bound.get("fallback")}
         session._turn_ctx = ctx
         if not session._lead_mode:
             # Which tools this single-agent run has (team runs record theirs per role): the
@@ -5972,7 +6260,9 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
             except BaseException:
                 pass
         try:
-            await session.emit("error", text=_llm_mod.explain_error(exc, provider_name))
+            failed = getattr(exc, "retrace_model", None) or (provider_name, model_name)
+            await session.emit("error", text=_llm_mod.explain_error(exc, failed[0],
+                                                                    model=failed[1]))
         except BaseException:
             pass
     finally:

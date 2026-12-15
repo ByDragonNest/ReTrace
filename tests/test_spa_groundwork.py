@@ -360,6 +360,10 @@ def test_no_stylesheet_rule_styles_markup_nothing_renders():
 
 # --------------------------------------------------------------------------- no mixed project state
 _PROJECT_HARNESS = r"""
+// The model chip (Team & models, tested in test_ui_batch24): this harness loads the project
+// functions only, so it stands in for the chip.
+const chipRefreshes = [];
+function refreshModelChip(pid){ chipRefreshes.push(pid); }
 const mk = () => ({hidden: false, value: "", textContent: "", innerHTML: "",
                    querySelector: () => null});
 const els = {};

@@ -569,8 +569,10 @@ async def _api_error_handler(_request: Request, exc: APIError):
     body = _error_body(exc.code, exc.message, exc.status, **exc.context)
     if getattr(exc, "top_detail", False):
         # The batch 22 routes' contract: a 422 also carries the message as `{"detail": msg}`,
-        # beside the uniform envelope.
-        body["detail"] = exc.message
+        # beside the uniform envelope. The model settings routes (batch 24) carry a list of
+        # messages there (`detail_list`).
+        listed = getattr(exc, "detail_list", None)
+        body["detail"] = list(listed) if listed is not None else exc.message
     return JSONResponse(body, status_code=exc.status)
 
 
@@ -1603,9 +1605,13 @@ async def _harness_gate(request: Request, call_next):
         refused_before = "HEAD requests are not served to the external harness"
     elif key in _harness.STREAMING:
         refused_before = "an event stream cannot pass the egress gate"
+    # Decided under the profile in force for this project (its override, ADR 0009 D3); a route
+    # with no project under the install's, or the narrowest of all (`_harness_scope`).
+    scope = await asyncio.to_thread(_harness_scope, project, key)
     if refused_before:
-        await asyncio.to_thread(_harness._record_refusal, config, purpose, 0, refused_before,
-                                project=project, status=403)
+        with model_gateway.session_scope(scope):
+            await asyncio.to_thread(_harness._record_refusal, config, purpose, 0,
+                                    refused_before, project=project, status=403)
         return JSONResponse(
             _error_body("egress_withheld",
                         _harness.withheld_message(refused_before, write=False), 403),
@@ -1614,10 +1620,11 @@ async def _harness_gate(request: Request, call_next):
     body = b""
     async for chunk in response.body_iterator:
         body += chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
-    allowed, payload, reason = await asyncio.to_thread(
-        _harness.release, request.method, template, response.status_code, body,
-        response.headers.get("content-type", ""), project=project, cfg=config,
-        query=dict(request.query_params))
+    with model_gateway.session_scope(scope):
+        allowed, payload, reason = await asyncio.to_thread(
+            _harness.release, request.method, template, response.status_code, body,
+            response.headers.get("content-type", ""), project=project, cfg=config,
+            query=dict(request.query_params))
     if allowed:
         return JSONResponse(payload, status_code=response.status_code)
     write = getattr(request.state, "egress_write", None)
@@ -1631,6 +1638,28 @@ async def _harness_gate(request: Request, call_next):
     if write:
         return JSONResponse({"applied": True, "withheld": message}, status_code=200)
     return JSONResponse(_error_body("egress_withheld", message, 403), status_code=403)
+
+
+def _harness_scope(project: str, key: tuple[str, str]):
+    """What the harness gate binds while it decides an answer (`model_gateway.session_scope`):
+    the project's session, so its override of the operating profile is the one enforced; for a
+    route without a project, the install's profile when the route carries no project's data
+    (`harness.NO_PROJECT_DATA`), else the narrowest of the install's profile and every
+    project's override. A project that cannot be found gets the narrowest too."""
+    if project:
+        session = store.get(project)
+        if session is not None:
+            return session
+    elif key in _harness.NO_PROJECT_DATA:
+        return model_gateway.INSTALL_SCOPE
+    return model_gateway.ScopeStandIn(
+        model_gateway.strictest_profile(config, _override_profiles()).value)
+
+
+def _override_profiles() -> list[str]:
+    """The operating profile every stored project's override sets (`SessionStore.
+    override_profiles`)."""
+    return store.override_profiles()
 
 
 # ---------------------------------------------------------------------------- identity / authz
@@ -2926,6 +2955,9 @@ class SettingsIn(BaseModel):
     safety_mode: str | None = None         # safe | assisted | autonomous
     deployment_profile: str | None = None  # workstation | team
     analyst_name: str | None = Field(None, max_length=120)  # printed next to review decisions
+    # A model per role (ADR 0009): {key: reference}; checked against the install's profile.
+    role_models: dict[str, str] | None = None
+    role_fallbacks: dict[str, str] | None = None
     persist: bool = False                  # save to STATE_ROOT/settings.json (secrets -> secrets store)
 
 
@@ -2990,7 +3022,9 @@ async def update_settings(body: SettingsIn, request: Request):
                  changed=sorted(k for k, v in body.model_dump().items()
                                 if v is not None
                                 and k not in ("anthropic_api_key", "openrouter_api_key")),
-                 safety_mode=body.safety_mode, persist=body.persist)
+                 safety_mode=body.safety_mode, persist=body.persist,
+                 **_binding_audit(body.role_models, body.role_fallbacks,
+                                  config.SETTINGS.role_models, config.SETTINGS.role_fallbacks))
     try:
         config.apply_runtime(
             provider=body.provider, anthropic_model=body.anthropic_model,
@@ -3002,10 +3036,14 @@ async def update_settings(body: SettingsIn, request: Request):
             openrouter_data_policy=body.openrouter_data_policy,
             prompt_profile=body.prompt_profile, max_agent_steps=body.max_agent_steps,
             team_role_max_steps=body.team_role_max_steps, max_run_minutes=body.max_run_minutes,
+            role_models=body.role_models, role_fallbacks=body.role_fallbacks,
             # Under local_only, a new endpoint that every call would refuse is refused here,
             # with the reason, instead of failing every turn later.
             refuse_unusable_endpoint=(body.local_base_url is not None
                                       or body.local_model_hosts is not None))
+    except config.RoleBindingRejected as exc:
+        # The model binding: one message per problem, for the settings screen (contract §2).
+        raise _model_settings_invalid(exc.messages) from None
     except Exception as exc:        # validation rejected the change; keep the running settings
         # Field and reason only, never the rejected input: a URL can carry credentials.
         from pydantic import ValidationError
@@ -3026,7 +3064,8 @@ async def update_settings(body: SettingsIn, request: Request):
             "openrouter_data_policy": body.openrouter_data_policy,
             "prompt_profile": body.prompt_profile, "max_agent_steps": body.max_agent_steps,
             "team_role_max_steps": body.team_role_max_steps,
-            "max_run_minutes": body.max_run_minutes}.items() if v is not None}
+            "max_run_minutes": body.max_run_minutes, "role_models": body.role_models,
+            "role_fallbacks": body.role_fallbacks}.items() if v is not None}
         try:
             # Off the event loop: it writes the settings file and, for a provider key, the
             # secrets store under its lock (`auth.secrets_lock`, bounded wait).
@@ -3034,6 +3073,274 @@ async def update_settings(body: SettingsIn, request: Request):
         except Exception as exc:
             return {**config.current_settings(), "persist_error": str(exc)}
     return config.current_settings()
+
+
+# ---------------------------------------------------------------- model per role (batch 24)
+def _model_settings_invalid(messages: list[str]) -> APIError:
+    """422 with `{"detail": [messages]}` beside the uniform envelope (contract §2)."""
+    listed = [str(m)[:500] for m in messages if str(m)][:50] or ["invalid model settings"]
+    exc = APIError("invalid_model_settings", "; ".join(listed)[:2000], status=422)
+    exc.top_detail = True
+    exc.detail_list = listed
+    return exc
+
+
+def _binding_audit(role_models: Any, role_fallbacks: Any, old_models: Any,
+                   old_fallbacks: Any) -> dict[str, Any]:
+    """What the audit records of a binding write: its keys (those in the key grammar, the rest
+    counted) and the SHA-256 of the binding, never a reference; and the keys it newly binds to a
+    cloud provider (`settings.binding_relaxes`), a relaxation."""
+    from . import settings as _settings
+    out: dict[str, Any] = {}
+    for name, new, old in (("role_models", role_models, old_models),
+                           ("role_fallbacks", role_fallbacks, old_fallbacks)):
+        if new is None:
+            continue
+        if not isinstance(new, dict):
+            out[f"{name}_shape"] = "not an object"
+            continue
+        keys = [k for k in new if isinstance(k, str) and _settings._binding_key_ok(k)]
+        out[f"{name}_keys"] = sorted(k.strip() for k in keys)[:_settings.ROLE_BINDING_MAX_KEYS]
+        if len(keys) != len(new):
+            out[f"{name}_keys_out_of_grammar"] = len(new) - len(keys)
+        out[f"{name}_sha256"] = _settings.binding_digest(new)
+        cloud = _settings.binding_relaxes(new, old)
+        if cloud:
+            out[f"{name}_adds_cloud"] = [k for k in cloud
+                                         if _settings._binding_key_ok(k)][:_settings.ROLE_BINDING_MAX_KEYS]
+    if any(k.endswith("_adds_cloud") for k in out):
+        # The route's own permission is what authorises it: `settings:write`.
+        out.update(relaxation=True, authorised_by=Permission.SETTINGS_WRITE.value)
+    return out
+
+
+class _WithModelSettings:
+    """A project seen with another `model_settings` (a candidate override, or none): every other
+    attribute is the project's own. What `role_models.effective` / `resolve` read for a write
+    not yet applied, so the check uses the resolver's own rules."""
+
+    def __init__(self, session: Any, model_settings: dict[str, Any] | None):
+        self._session = session
+        self.model_settings = model_settings
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _install_model_settings() -> dict[str, Any]:
+    from .session import install_model_settings
+    return install_model_settings()
+
+
+def _effective_model_settings(session: Any) -> dict[str, Any]:
+    """`role_models.effective(session)` (contract §1); see `session.effective_model_settings`."""
+    from .session import effective_model_settings
+    return effective_model_settings(session)
+
+
+def _project_model_problems(session: Any) -> tuple[list[str], list[str]]:
+    """(errors, warnings) of the project's effective model settings: the binding under the
+    effective profile (`role_models.validate` / `warnings`), and a project profile wider than a
+    team install allows."""
+    from . import settings as _settings
+    eff = _effective_model_settings(session)
+    errors, notes = _settings.role_binding_check(eff.get("role_models") or {},
+                                                 eff.get("role_fallbacks") or {},
+                                                 str(eff.get("profile") or ""))
+    own = (getattr(session, "model_settings", None) or {}).get("operating_profile")
+    if own == "frontier" and config.SETTINGS.deployment_profile != "workstation":
+        errors.append(_TEAM_FRONTIER)
+    return errors, notes
+
+
+_TEAM_FRONTIER = ("operating_profile frontier is refused on a team install: a shared install keeps "
+                  "every project at hybrid or narrower, so decompiled code never reaches a cloud "
+                  "provider")
+
+
+def _model_settings_view(session: Any) -> dict[str, Any]:
+    errors, notes = _project_model_problems(session)
+    from . import team
+    from .session import load_model_settings
+    return {"install": _install_model_settings(),
+            "project": load_model_settings(getattr(session, "model_settings", None)),
+            "effective": _effective_model_settings(session),
+            "warnings": notes, "errors": errors,
+            # Beyond the contract's keys, for the "Team & models" screen: what the lead and each
+            # role resolve to in this project (`role_models.resolve`), as `GET /api/roles`, and
+            # what the project's agent runs on as its mode stands (`runs`: the lead in team
+            # mode, `*` in single), for the model chip.
+            "lead": _resolved_binding(session, "lead"),
+            "runs": _runs_on(session),
+            "roles": [role_entry(r, session) for r in team.load_roles().values()]}
+
+
+def _runs_on(session: Any) -> dict[str, Any] | None:
+    """The binding the project's next turn runs its agent on: `lead` in team mode, `*` in single
+    (`team.effective_mode`), with `mode` and `key`."""
+    from . import team
+    mode = team.effective_mode(session)
+    key = "lead" if mode == "team" else "*"
+    res = _resolved_binding(session, key)
+    return {**res, "mode": mode, "key": key} if isinstance(res, dict) else None
+
+
+#: Stands for "no project" where the resolver takes one: the install's binding only.
+_INSTALL_SCOPE = _WithModelSettings(None, None)
+
+
+def _resolved_binding(session: Any, role: str) -> dict[str, Any] | None:
+    """`role_models.resolve(session, role)`, or None when it cannot resolve the role (logged,
+    never raised: a listing must not fail on one role)."""
+    from . import role_models
+    try:
+        return role_models.resolve(session, role)
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("reforge.server").warning(
+            "role binding of %s could not be resolved: %s", role, type(exc).__name__)
+        return None
+
+
+def role_entry(role: dict[str, Any], session: Any = None) -> dict[str, Any]:
+    """One role as `GET /api/roles` lists it (contract §2): its catalogue fields, where its text
+    came from and its file's SHA-256 (batch 23), whether it reads code (D2) and the model it
+    would run on now (`role_models.resolve`; the install's binding when no project is given)."""
+    from . import role_models
+    from . import settings as _settings
+    name = str(role.get("name") or "")
+    return {"name": name, "description": role.get("description", ""),
+            "servers": list(role.get("servers") or []), "max_steps": role.get("max_steps"),
+            "origin": str(role.get("origin") or ""), "sha256": str(role.get("sha256") or ""),
+            "code_reading": _settings.role_reads_code(role),
+            # A name outside the key grammar cannot be bound on its own: it runs on `*`.
+            "bindable": role_models.is_key(name),
+            "binding": _resolved_binding(session if session is not None else _INSTALL_SCOPE,
+                                         name)}
+
+
+@app.get("/api/projects/{pid}/model_settings")
+async def get_model_settings(pid: str, request: Request):
+    """The install's model settings, the project's override (null when none), the effective view
+    (`role_models.effective`) and what the binding rules say of it."""
+    _actor, session = require_project(request, pid, Permission.PROJECT_READ)
+    return _model_settings_view(session)
+
+
+def _parse_model_settings(data: Any) -> tuple[dict[str, Any] | None, bool, list[str]]:
+    """(override, clear, problems) from a PUT body. The override has every key of
+    `session.MODEL_SETTINGS_KEYS`, None where the body does not set it."""
+    from . import settings as _settings
+    from .session import MODEL_SETTINGS_KEYS
+    if not isinstance(data, dict):
+        return None, False, ["the body must be a JSON object"]
+    allowed = set(MODEL_SETTINGS_KEYS) | {"clear"}
+    unknown = [k for k in data if k not in allowed]
+    if unknown:
+        return None, False, [f"unknown field{'s' if len(unknown) > 1 else ''}: "
+                             f"{', '.join(sorted(str(k)[:40] for k in unknown)[:10])} (allowed: "
+                             "operating_profile, role_models, role_fallbacks, clear)"]
+    clear = data.get("clear", False)
+    if not isinstance(clear, bool):
+        return None, False, ["clear must be true or false"]
+    if clear:
+        if any(data.get(k) is not None for k in MODEL_SETTINGS_KEYS):
+            return None, True, ['{"clear": true} takes no other field']
+        return None, True, []
+    problems: list[str] = []
+    override: dict[str, Any] = {k: None for k in MODEL_SETTINGS_KEYS}
+    profile = data.get("operating_profile")
+    if profile is not None:
+        if profile in _settings.OPERATING_PROFILES:
+            override["operating_profile"] = profile
+        else:
+            problems.append("operating_profile must be one of "
+                            + ", ".join(_settings.OPERATING_PROFILES))
+    for key in ("role_models", "role_fallbacks"):
+        value = data.get(key)
+        if value is None:
+            continue
+        shape = _settings.binding_problems(value, key)
+        if shape:
+            problems += shape
+        else:
+            override[key] = _settings.normalise_binding(value)
+    if not problems and all(v is None for v in override.values()):
+        problems.append('nothing to override: send operating_profile, role_models or '
+                        'role_fallbacks, or {"clear": true} to remove the override')
+    return override, False, problems
+
+
+@app.put("/api/projects/{pid}/model_settings")
+async def put_model_settings(pid: str, request: Request):
+    """Set or clear the project's override of the install's model settings (D3).
+
+    The body replaces the override: a field it does not send is not overridden (the install's
+    value applies). Checked like the install's binding, under the profile it would run on
+    (`role_models.validate`), through the resolver's own view of the candidate. A project profile
+    wider than the install's, or a binding that adds a cloud reference, is a relaxation: it
+    needs `settings:write`, this route's permission, and the audit says so. Audited by keys and
+    the SHA-256 of each binding, never a reference."""
+    from . import settings as _settings
+    actor, session = require_project(request, pid, Permission.SETTINGS_WRITE)
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001 - not JSON at all
+        data = None
+    override, clear, problems = _parse_model_settings(data)
+    before = getattr(session, "model_settings", None)
+    candidate = None if clear else override
+    detail: dict[str, Any] = {"clear": clear,
+                              "fields": sorted(k for k, v in (candidate or {}).items()
+                                               if v is not None)}
+
+    def refused(messages: list[str], reason: str) -> APIError:
+        audit.record("project.model_settings", principal=actor, project_id=pid,
+                     outcome="refused", reason=reason, **detail)
+        return _model_settings_invalid(messages)
+
+    if problems:
+        raise refused(problems, "invalid_body")
+    if candidate and candidate.get("operating_profile") == "frontier" \
+            and config.SETTINGS.deployment_profile != "workstation":
+        raise refused([_TEAM_FRONTIER], "team_frontier")
+    old_eff = _effective_model_settings(session)
+    view = _WithModelSettings(session, candidate)
+    new_eff = _effective_model_settings(view)
+    errors, notes = _settings.role_binding_check(new_eff.get("role_models") or {},
+                                                 new_eff.get("role_fallbacks") or {},
+                                                 str(new_eff.get("profile") or ""))
+    if errors:
+        raise refused(errors, "binding_rules")
+    install = _install_model_settings()
+    # Relaxations: against the install (a project profile wider than the install's) and against
+    # what this project ran on until now (clearing a narrower override widens it too).
+    wider_than_install = _settings.profile_relaxes(new_eff.get("profile"),
+                                                   install["operating_profile"]) \
+        if (candidate or {}).get("operating_profile") else False
+    wider_than_before = _settings.profile_relaxes(new_eff.get("profile"), old_eff.get("profile"))
+    detail.update(_binding_audit(new_eff.get("role_models"), new_eff.get("role_fallbacks"),
+                                 old_eff.get("role_models"), old_eff.get("role_fallbacks")))
+    detail.update(profile=new_eff.get("profile"), previous_profile=old_eff.get("profile"),
+                  install_profile=install["operating_profile"])
+    if wider_than_install or wider_than_before:
+        detail.update(relaxation=True, authorised_by=Permission.SETTINGS_WRITE.value,
+                      profile_wider_than_install=bool(wider_than_install),
+                      profile_wider_than_before=bool(wider_than_before))
+    if detail.get("relaxation") and not actor.can(Permission.SETTINGS_WRITE):
+        # The route's own permission; checked again so a change to the table cannot open it.
+        audit.record("project.model_settings", principal=actor, project_id=pid,
+                     outcome="denied", **detail)
+        raise APIError("forbidden", "widening a project's egress needs settings:write",
+                       status=403, permission=Permission.SETTINGS_WRITE.value)
+
+    def restore() -> None:
+        session.model_settings = before
+
+    session.model_settings = candidate
+    _save_or_restore(session, restore, actor, pid, "project.model_settings", detail)
+    audit.record("project.model_settings", principal=actor, project_id=pid, outcome="ok",
+                 **detail)
+    return _model_settings_view(session)
 
 
 @app.get("/api/whoami")
@@ -3796,7 +4103,7 @@ async def list_evidence(pid: str, request: Request, contains: str = "",
     harness_caller = callable(getattr(actor, "is_harness", None)) and actor.is_harness()
     if view == "summary":
         fields = _EVIDENCE_SUMMARY_FIELDS
-        if harness_caller and model_gateway.active_profile(config) is not \
+        if harness_caller and model_gateway.profile_for(s, config) is not \
                 model_gateway.Profile.FRONTIER:
             # A summary is "<tool>: <first line of the output>", up to 300 characters of the
             # target's output. Under any profile that keeps derived analysis on the host, the

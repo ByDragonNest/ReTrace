@@ -88,6 +88,12 @@ def _safe_config() -> dict[str, Any]:
         if low == "local_base_url":
             out[key] = _host_digest(value)
             continue
+        if low in ("role_models", "role_fallbacks") and isinstance(value, dict):
+            # The provider each key is bound to, never the model part (the reference grammar
+            # admits `user:pass@host`-shaped text).
+            from .settings import ref_provider
+            out[key] = {str(k): ref_provider(v) or "inherit" for k, v in value.items()}
+            continue
         if isinstance(value, str):
             # A URL can carry credentials (`https://user:pass@host`).
             from .redact import redact
