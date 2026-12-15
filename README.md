@@ -137,12 +137,35 @@ partial relaxation. `reforge/settings.py` is the full, documented list.
 
 **Secrets are never configuration.** Provider keys and the access token live in the secrets store
 under `REFORGE_STATE_DIR`, or come from the environment (`ANTHROPIC_API_KEY`,
-`REFORGE_TOKEN`, `REFORGE_NEO4J_PASSWORD`). They are never written to `settings.json`, to the
+`OPENROUTER_API_KEY`, `REFORGE_TOKEN`, `REFORGE_NEO4J_PASSWORD`). They are never written to `settings.json`, to the
 source tree, to a report or to a log.
 
 - **LLM**: leave `llm_provider = "auto"`. Set `ANTHROPIC_API_KEY` for the cloud model, or point
   `local_base_url` / `local_model` at a local Ollama / LM Studio endpoint. No key and no local URL
   = offline static analysis only — ReTrace still works, it just won't have an agent to chat with.
+  `auto` picks Anthropic when its key is set, then OpenRouter when its key is in ReTrace's
+  secrets store (set in Settings), then the local endpoint. An `OPENROUTER_API_KEY` in the
+  environment is used only with `llm_provider = "openrouter"`. The startup log says what `auto`
+  resolved to.
+- **OpenRouter** (many models behind one API): `llm_provider = "openrouter"`, the key in
+  Settings or `OPENROUTER_API_KEY`, and `openrouter_model` as OpenRouter names it
+  (`anthropic/claude-sonnet-4.5`, `qwen/qwen3-30b-a3b`). It is a cloud provider: every request
+  is classified, redacted and recorded in the egress ledger, and refused under `local_only`.
+  `openrouter_data_policy` defaults to `zdr`: only zero-data-retention endpoints of providers that
+  do not collect data (`deny_data_collection` and `account_default` relax it). Each call's exact
+  cost, as OpenRouter reports it, is what the project's spend records; with a spend ceiling set,
+  ReTrace fetches the model's highest published price before the first call and refuses a model
+  it cannot price. The context window is OpenRouter's own figure for the model once that listing
+  has been read, otherwise `openrouter_context_tokens` (default 32,000, deliberately small).
+- **Prompt profile**: `prompt_profile = "auto"` gives the compact prompt and capped tool menu to
+  the `local` provider and the full ones to cloud providers. A small model reached through
+  OpenRouter wants `compact`; a large model on a lab GPU box wants `full`.
+- **Step limits**: `max_agent_steps` (default 40) bounds one turn and the team lead;
+  `team_role_max_steps`, when set, bounds every team role (otherwise each role's own `max_steps`).
+  `0` removes the limit: the run then continues until the model stops, you stop it, the loop
+  guards end it, the spend ceiling is reached or `max_run_minutes` (default 240) passes.
+  `max_run_minutes = 0` (no time limit) needs a spend ceiling (`project_budget_usd`), or on a
+  workstation `allow_unbounded_runs = true` in the settings file.
 - **Reference books** for the `consult_methodology` tool: drop PDFs into `knowledge/` (or set
   `knowledge_dir`). ReTrace ships its own built-in methodology inside the package
   (`reforge/knowledge/`: the methodology, reconstruction recipes and one checklist per
@@ -267,11 +290,18 @@ profile decides what may leave at all:
 |---|---|
 | `offline_deterministic` | no model is called. Deterministic analysis, the Evidence Graph and reports still work |
 | `local_only` | a model is called, but only one running on this host. Nothing leaves |
-| `hybrid` | metadata and findings may reach a frontier provider; **raw bytes and decompiled code stay local** |
+| `hybrid` | metadata and findings may reach a frontier provider; **raw bytes, decompiled code, disassembly and strings dumps stay local** |
 | `frontier` | cloud permitted — still classified, still redacted, still recorded |
 
 `hybrid` is forced on the `team` profile and cannot be relaxed: a shared install must not let a
 client's decompiled code reach an external provider on one person's decision.
+
+Under `hybrid` a cloud model sees metadata (imports, exports, function names, cross-references,
+call paths) and findings, **not code**: it cannot read a decompilation or a disassembly. The
+decompiler, disassembler, strings and artifact-read tools are not offered to it, a tool result is
+judged by the tool that produced it as well as by its content, and one request carries at most
+24,000 characters of target-derived text in all. Code-level confirmation is left to a local model
+or the analyst. Use `local_only` with a local model, or `frontier`, for code-level work.
 
 `GET /api/egress` answers the question a customer under NDA actually asks — *did any of our binary
 reach a third party* — with every request's data class, provider, model and purpose. The ledger

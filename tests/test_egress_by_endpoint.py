@@ -65,11 +65,13 @@ def _local(monkeypatch, url, hosts=(), profile="frontier"):
 
 
 def _history(user=f"Check this config: {SECRET}"):
-    """A secret in the operator turn, in the model's own call arguments and in a tool result."""
+    """A secret in the operator turn, in the model's own call arguments and in a tool result.
+    The tool is a metadata one: a decompiler's result is code by provenance (batch 20) and
+    would be refused under `hybrid` whatever it says."""
     return [
         {"role": "user", "content": user},
         {"role": "assistant", "text": "", "tool_calls": [
-            {"id": "c1", "name": "ghidra__decompile_function", "input": {"name": SECRET}}]},
+            {"id": "c1", "name": "ghidra__list_data_items", "input": {"name": SECRET}}]},
         {"role": "tool", "results": [{"id": "c1", "content": f"token = {SECRET}"}]},
     ]
 
@@ -281,11 +283,15 @@ def test_the_local_provider_guards_every_method_that_reaches_the_network():
     """A method that calls the endpoint without `_guarded` would bypass the whole gate."""
     import inspect
 
-    source = inspect.getsource(llm.LocalLLM)
-    for method in ("async def run", "async def complete(", "async def complete_json"):
-        start = source.index(method)
-        create = source.index("chat.completions.create", start)
-        assert "_guarded(" in source[start:create], method
+    # The shared OpenAI-compatible base (`_run_sent`, `_json_sent`) follows each provider's own
+    # methods, so the first SDK call after a method is the one its path reaches.
+    base = inspect.getsource(llm._OpenAICompatLLM)
+    for cls in (llm.LocalLLM, llm.OpenRouterLLM):
+        source = inspect.getsource(cls) + base
+        for method in ("async def run", "async def complete(", "async def complete_json"):
+            start = source.index(method)
+            create = source.index("chat.completions.create", start)
+            assert "_guarded(" in source[start:create], (cls.__name__, method)
 
 
 def test_the_cloud_provider_records_its_real_destination(ledger):

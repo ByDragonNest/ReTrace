@@ -227,7 +227,9 @@ def test_every_remote_provider_declares_itself():
         if not (inspect.isclass(obj) and issubclass(obj, llm.BaseLLM) and obj is not llm.BaseLLM):
             continue
         assert isinstance(obj.is_remote, bool), name
-        if obj.provider_name in ("anthropic", "openai"):
+        # Every provider the gateway names as a cloud service (anthropic, openai, openrouter).
+        if obj.provider_name in ("anthropic", "openai", "openrouter") or mg.is_remote(
+                obj.provider_name):
             assert obj.is_remote is True, f"{name} is a cloud provider but is_remote is False"
         else:
             assert obj.is_remote is False, f"{name} claims to be remote without naming a provider"

@@ -417,12 +417,12 @@ def _block_text(block: Any) -> str:
 
 
 def _payload_text(system: str, messages: List[Dict]) -> str:
-    """Everything that would be sent, as one string, for classification.
+    """Everything that would be sent, as one string: what the ledger measures (`payload_chars`,
+    `sent_chars`) and what redaction is counted on.
 
-    A request is only as safe as its most sensitive part, so the whole payload is classified
-    together rather than per message. That includes what the model itself wrote into a call's
-    arguments (Anthropic `tool_use.input`, OpenAI `tool_calls[].function.arguments`): a model that
-    read a credential can echo it there.
+    It includes what the model itself wrote into a call's arguments (Anthropic `tool_use.input`,
+    OpenAI `tool_calls[].function.arguments`): a model that read a credential can echo it there.
+    The CLASS of a request is decided part by part (`_payload_parts`), never on this string.
     """
     parts = [str(system or "")]
     for message in messages or []:
@@ -436,6 +436,127 @@ def _payload_text(system: str, messages: List[Dict]) -> str:
             if isinstance(fn.get("arguments"), str):
                 parts.append(fn["arguments"])
     return "\n".join(parts)
+
+
+#: ReTrace's own meta-tools whose result is, by construction, a list of findings or project
+#: metadata: classified by content only, not by length (`model_gateway.PART_LISTING`).
+_LISTING_TOOLS = frozenset({"findings_review", "project_status"})
+
+
+def _calls_of(message: Dict) -> List[tuple]:
+    """(id, name, arguments) of every call in one assistant message, in either provider's shape.
+    The arguments are the decoded value (a dict), or the raw string when it is not JSON."""
+    out: List[tuple] = []
+    content = message.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                out.append((str(block.get("id") or ""), str(block.get("name") or ""),
+                            block.get("input")))
+    for call in message.get("tool_calls") or []:
+        fn = (call or {}).get("function") or {}
+        raw = fn.get("arguments")
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            args = raw
+        out.append((str((call or {}).get("id") or ""), str(fn.get("name") or ""), args))
+    return out
+
+
+def _string_values(value: Any, out: Optional[List[str]] = None) -> List[str]:
+    """Every string in a JSON-like value, decoded (keys included): what the model WROTE into
+    its call arguments, without the envelope (`{"a": "x; y"}` is not a C block, and a listing
+    written into an argument is judged with its real newlines)."""
+    out = [] if out is None else out
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _string_values(k, out)
+            _string_values(v, out)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _string_values(v, out)
+    elif value is not None:
+        out.append(str(value))
+    return out
+
+
+def _payload_parts(system: str, messages: List[Dict], *, target_tail: bool = False):
+    """The request as parts for the egress gate (`model_gateway.classify_parts`), in either
+    provider's message shape (Anthropic blocks, OpenAI messages).
+
+    Tool results are target content (`PART_TARGET`), each one on its own and carrying the name
+    of the tool that produced it (its provenance); ReTrace's findings and status listings are
+    `PART_LISTING`. A result is bound to the call with its id in the assistant message just
+    before it; an id two calls share there names no tool (judged strictly, never a listing).
+    The system prompt, the analyst's messages and the model's replies are authored text
+    (`PART_AUTHORED`), with every untrusted-data frame inside them split out as target content;
+    a call's arguments are authored text as their decoded string values, one per line.
+    `target_tail`: the last message is a caller's payload (`complete`, `complete_json`:
+    strings, a local-assist context, findings for the report), classified as target content
+    whole, as it always was."""
+    from .model_gateway import PART_LISTING, PART_TARGET, Part, authored_parts
+
+    names: Dict[str, str] = {}
+
+    def result_part(call_id: Any, text: str) -> "Part":
+        tool = names.get(str(call_id or ""), "")
+        kind = PART_LISTING if tool in _LISTING_TOOLS else PART_TARGET
+        return Part(kind, text, "tool_result", tool)
+
+    parts = authored_parts(str(system or ""), "system")
+    msgs = list(messages or [])
+    tail = msgs.pop() if (target_tail and msgs) else None
+    for message in msgs:
+        role = str(message.get("role") or "")
+        content = message.get("content")
+        calls = _calls_of(message) if role == "assistant" else []
+        if calls:
+            names = {}
+            seen: Dict[str, int] = {}
+            for cid, name, _args in calls:
+                seen[cid] = seen.get(cid, 0) + 1
+                names[cid] = name if seen[cid] == 1 else ""
+        if role == "tool":
+            parts.append(result_part(message.get("tool_call_id"),
+                                     content if isinstance(content, str) else _block_text(content)))
+        elif isinstance(content, str):
+            parts.extend(authored_parts(content, role or "message"))
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    parts.extend(authored_parts(str(block), role or "message"))
+                elif block.get("type") == "tool_result":
+                    parts.append(result_part(block.get("tool_use_id"), _block_text(block)))
+                elif block.get("type") != "tool_use":
+                    parts.extend(authored_parts(_block_text(block), role or "message"))
+        for _cid, _name, args in calls:
+            parts.extend(authored_parts("\n".join(_string_values(args)), "tool_call"))
+    if tail is not None:
+        content = tail.get("content")
+        parts.append(Part(PART_TARGET, content if isinstance(content, str)
+                          else _block_text({"content": content}), "request"))
+    return parts
+
+
+def unique_call_ids(calls: List["ToolCall"], taken: Any = ()) -> List["ToolCall"]:
+    """`calls` with every id unique, among themselves and against `taken` (the ids already in the
+    history): a repeated id gets a suffix. A local model may number its calls "call_0" every
+    step, or give two calls one id; a result must bind to exactly one call (its tool decides how
+    the egress gate judges it, and the context view stubs by it). Mutates and returns `calls`."""
+    used = {str(t) for t in taken or ()}
+    for call in calls or []:
+        cid = str(call.id or "") or ("call_" + uuid.uuid4().hex[:8])
+        if cid in used:
+            n = 2
+            while f"{cid}_{n}" in used:
+                n += 1
+            cid = f"{cid}_{n}"
+        call.id = cid
+        used.add(cid)
+    return calls
 
 
 def _redact_value(value: Any, redact) -> Any:
@@ -531,7 +652,8 @@ class AnthropicLLM(BaseLLM):
                                                                        trust_env=True))
         self._model = config.DEFAULT_MODEL
 
-    def _guard(self, payload: str, purpose: str, sent: Optional[str] = None) -> str:
+    def _guard(self, payload: str, purpose: str, sent: Optional[str] = None,
+               parts=None) -> str:
         """Classify, redact and record before anything leaves the host.
 
         Here rather than at the call sites: a check at the caller is a check the next caller
@@ -543,7 +665,7 @@ class AnthropicLLM(BaseLLM):
         base = str(getattr(getattr(self, "_c", None), "base_url", "") or "https://api.anthropic.com")
         outbound, _decision = model_gateway.guard(
             payload, provider=self.provider_name, model=self._model,
-            purpose=purpose, cfg=config, sent=sent,
+            purpose=purpose, cfg=config, sent=sent, parts=parts,
             endpoint=model_gateway.classify_endpoint(base, provider=self.provider_name))
         return outbound
 
@@ -584,14 +706,16 @@ class AnthropicLLM(BaseLLM):
 
     async def run(self, system, history, tools, on_delta):
         messages = self._to_messages(history)
-        # The whole conversation is classified as one payload: a request is only as safe as its
-        # most sensitive part, and classifying message-by-message would let a decompilation ride
-        # along beside a benign question.
+        # Classified part by part (`_payload_parts`): a request is as sensitive as its most
+        # sensitive part, so a decompilation cannot ride along beside a benign question, and the
+        # system prompt and many small tool results do not add up to a "bulk extract".
         # Redacted part by part, then guarded: the decision is made on the payload as it came,
         # and the ledger counts the redactions on exactly what is sent.
         original = _payload_text(system, messages)
+        parts = _payload_parts(system, messages)
         system, messages = _apply_redaction(system, messages)
-        self._guard(original, purpose="agent_turn", sent=_payload_text(system, messages))
+        self._guard(original, purpose="agent_turn", sent=_payload_text(system, messages),
+                    parts=parts)
         from .model_gateway import end_send
         try:
             async with self._c.messages.stream(
@@ -609,8 +733,9 @@ class AnthropicLLM(BaseLLM):
     async def complete(self, system, history, extra_user):
         msgs = self._to_messages(history) + [{"role": "user", "content": (extra_user or "").strip() or "(continue)"}]
         original = _payload_text(system, msgs)
+        parts = _payload_parts(system, msgs, target_tail=True)
         system, msgs = _apply_redaction(system, msgs)
-        self._guard(original, purpose="completion", sent=_payload_text(system, msgs))
+        self._guard(original, purpose="completion", sent=_payload_text(system, msgs), parts=parts)
         from .model_gateway import end_send
         try:
             resp = await self._c.messages.create(
@@ -622,12 +747,189 @@ class AnthropicLLM(BaseLLM):
 
 
 # --------------------------------------------------------------------------
-class LocalLLM(BaseLLM):
+class EmptyReply(RuntimeError):
+    """An OpenAI-compatible reply with no choice in it (OpenRouter returns one when the upstream
+    provider failed mid-request). Raised, not read as "the model said nothing": an empty answer
+    would end the turn as if the model had finished."""
+
+
+def _first_choice(resp):
+    choices = getattr(resp, "choices", None) or []
+    if not choices or choices[0] is None or getattr(choices[0], "message", None) is None:
+        err = getattr(resp, "error", None)
+        code = err.get("code") if isinstance(err, dict) else None
+        raise EmptyReply("the provider's reply carried no answer"
+                         + (f" (error code {code})" if isinstance(code, int) else ""))
+    return choices[0]
+
+
+class _OpenAICompatLLM(BaseLLM):
+    """What every provider speaking the OpenAI chat-completions API shares: the message and tool
+    shapes, the egress gate, and the one SDK call a gate decision covers (`_run_sent`,
+    `_json_sent`). `LocalLLM` (Ollama, LM Studio, llama.cpp) and `OpenRouterLLM` (a cloud router)
+    differ in where they send, what they add to the request (`_opts`) and how they read usage
+    (`_usage`), not in how a turn is built or read back.
+
+    Subclasses set `_c` (an `AsyncOpenAI` built on `model_gateway.http_client`), `_model`,
+    `_endpoint()`; every method that reaches the network calls `_guarded` first."""
+    is_remote = False
+    provider_name = "none"
+
+    def _endpoint(self):
+        raise NotImplementedError
+
+    def _opts(self) -> Dict[str, Any]:
+        return {}
+
+    def _note_response(self, resp) -> None:
+        """A provider's look at a successful response (LocalLLM: which server answered)."""
+
+    def _usage(self, resp) -> Dict[str, Any]:
+        return _model_obj_to_dict(getattr(resp, "usage", None))
+
+    def _guarded(self, msgs: List[Dict], purpose: str, *, target_tail: bool = False) -> List[Dict]:
+        """The messages to send, after the model gateway: classified part by part, redacted when
+        the request leaves this machine, recorded with its real destination. Raises EgressDenied.
+
+        The same gate as the cloud provider, for the same reason: a check at the call site is the
+        check the next call site forgets. Every method below that reaches the network calls this
+        first. `target_tail`: the last message is a caller's payload (`_payload_parts`).
+        """
+        from . import model_gateway
+
+        endpoint = self._endpoint()
+        original = _payload_text("", msgs)
+        parts = _payload_parts("", msgs, target_tail=target_tail)
+        out = msgs
+        if endpoint.off_host:
+            _system, out = _apply_redaction("", msgs)
+        model_gateway.guard(original, provider=self.provider_name, model=self._model,
+                            purpose=purpose, cfg=config, sent=_payload_text("", out),
+                            endpoint=endpoint, parts=parts)
+        return out
+
+    @staticmethod
+    def _to_messages(system: str, history: List[Dict]) -> List[Dict]:
+        out = [{"role": "system", "content": system}]
+        for m in history:
+            if m["role"] == "user":
+                out.append({"role": "user", "content": m["content"]})
+            elif m["role"] == "assistant":
+                msg = {"role": "assistant", "content": m.get("text") or ""}
+                if m.get("tool_calls"):
+                    msg["tool_calls"] = [
+                        {"id": tc["id"], "type": "function",
+                         "function": {"name": tc["name"], "arguments": json.dumps(tc["input"])}}
+                        for tc in m["tool_calls"]]
+                out.append(msg)
+            elif m["role"] == "tool":
+                for r in m["results"]:
+                    out.append({"role": "tool", "tool_call_id": r.get("id", ""),
+                                "content": r.get("content") or r.get("text") or "(no output)"})
+        return out
+
+    @staticmethod
+    def _to_tools(tools: List[Dict]) -> List[Dict]:
+        return [{"type": "function",
+                 "function": {"name": t["name"], "description": t["description"],
+                              "parameters": t["input_schema"]}} for t in tools]
+
+    async def _run_sent(self, msgs, local_tools, tools, use_stream, kw, on_delta):
+        """`run` after the gateway: the one SDK call (and its stream) the decision covers."""
+
+        if not use_stream:
+            resp = await self._c.chat.completions.create(
+                model=self._model, messages=msgs,
+                tools=local_tools or None,
+                tool_choice="auto" if local_tools else None,
+                **kw)
+            choice = _first_choice(resp)
+            msg = choice.message
+            text = msg.content or ""
+            # Emit the text as a single delta so the UI still streams it visually.
+            if text:
+                await on_delta(text)
+
+            calls = []
+            # Native tool_calls channel (works on capable models).
+            for tc in (msg.tool_calls or []):
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                calls.append(ToolCall(tc.id or ("call_" + uuid.uuid4().hex[:8]),
+                                      tc.function.name, args))
+
+            # Fallback: model wrote the call as text (common with qwen / smaller models).
+            dropped: List[ToolCall] = []
+            if not calls and text:
+                calls, dropped = _salvaged(text, tools)
+
+            stop = "tool_use" if calls else "end"
+            self._note_response(resp)
+            return TurnResult(text, calls, stop, self._usage(resp), dropped_calls=dropped)
+
+        # Streaming path (opt-in via LOCAL_STREAM=True).
+        stream = await self._c.chat.completions.create(
+            model=self._model, messages=msgs,
+            tools=local_tools or None,
+            tool_choice="auto" if local_tools else None,
+            stream=True, **kw)
+        parts: List[str] = []
+        acc: Dict[int, Dict[str, str]] = {}
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if getattr(delta, "content", None):
+                parts.append(delta.content)
+                await on_delta(delta.content)
+            for tc in (getattr(delta, "tool_calls", None) or []):
+                slot = acc.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function:
+                    if tc.function.name:
+                        slot["name"] += tc.function.name
+                    if tc.function.arguments:
+                        slot["args"] += tc.function.arguments
+        text = "".join(parts)
+        calls = []
+        for idx in sorted(acc):
+            s = acc[idx]
+            try:
+                args = json.loads(s["args"] or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            calls.append(ToolCall(s["id"] or ("call_" + uuid.uuid4().hex[:8]), s["name"], args))
+        dropped = []
+        if not calls and text:
+            calls, dropped = _salvaged(text, tools)
+        stop = "tool_use" if calls else "end"
+        return TurnResult(text, calls, stop, dropped_calls=dropped)
+
+    async def _json_sent(self, msgs, opts):
+        try:
+            resp = await self._c.chat.completions.create(
+                model=self._model, messages=msgs,
+                response_format={"type": "json_object"}, **opts)
+            self.last_usage = self._usage(resp)
+            return _first_json_object(_first_choice(resp).message.content or "")
+        except Exception:
+            try:
+                resp = await self._c.chat.completions.create(model=self._model, messages=msgs, **opts)
+                self.last_usage = self._usage(resp)
+                return _first_json_object(_first_choice(resp).message.content or "")
+            except Exception:
+                return {}
+
+
+class LocalLLM(_OpenAICompatLLM):
     """OpenAI-compatible (Ollama, LM Studio, llama.cpp). Non-streamed by default.
 
     Ollama is detected by its API (`llm_ollama.server_kind`) and spoken to through its native
     `/api/chat`, because its `/v1` endpoint ignores `num_ctx` (W2-15); every other server keeps
-    the OpenAI-compatible path below.
+    the OpenAI-compatible path (`_OpenAICompatLLM`).
 
     `is_remote` is False because the provider is not a third-party service by name. Whether a
     request to it is egress is decided per request by its ENDPOINT (`model_gateway.
@@ -672,25 +974,9 @@ class LocalLLM(BaseLLM):
             getattr(self, "_base_url", None) or config.LOCAL_BASE_URL,
             getattr(config, "LOCAL_MODEL_HOSTS", None) or [])
 
-    def _guarded(self, msgs: List[Dict], purpose: str) -> List[Dict]:
-        """The messages to send, after the model gateway: classified, redacted when the request
-        leaves this machine, recorded with its real destination. Raises EgressDenied.
-
-        The same gate as the cloud provider, for the same reason: a check at the call site is the
-        check the next call site forgets. Every method below that reaches the network calls this
-        first.
-        """
-        from . import model_gateway
-
-        endpoint = self._endpoint()
-        original = _payload_text("", msgs)
-        out = msgs
-        if endpoint.off_host:
-            _system, out = _apply_redaction("", msgs)
-        model_gateway.guard(original, provider=self.provider_name, model=self._model,
-                            purpose=purpose, cfg=config, sent=_payload_text("", out),
-                            endpoint=endpoint)
-        return out
+    def _note_response(self, resp) -> None:
+        from . import llm_ollama
+        llm_ollama.note_openai_endpoint(self, resp)
 
     def _opts(self) -> Dict[str, Any]:
         kw: Dict[str, Any] = {}
@@ -707,32 +993,6 @@ class LocalLLM(BaseLLM):
         if eb:
             kw["extra_body"] = eb
         return kw
-
-    @staticmethod
-    def _to_messages(system: str, history: List[Dict]) -> List[Dict]:
-        out = [{"role": "system", "content": system}]
-        for m in history:
-            if m["role"] == "user":
-                out.append({"role": "user", "content": m["content"]})
-            elif m["role"] == "assistant":
-                msg = {"role": "assistant", "content": m.get("text") or ""}
-                if m.get("tool_calls"):
-                    msg["tool_calls"] = [
-                        {"id": tc["id"], "type": "function",
-                         "function": {"name": tc["name"], "arguments": json.dumps(tc["input"])}}
-                        for tc in m["tool_calls"]]
-                out.append(msg)
-            elif m["role"] == "tool":
-                for r in m["results"]:
-                    out.append({"role": "tool", "tool_call_id": r.get("id", ""),
-                                "content": r.get("content") or r.get("text") or "(no output)"})
-        return out
-
-    @staticmethod
-    def _to_tools(tools: List[Dict]) -> List[Dict]:
-        return [{"type": "function",
-                 "function": {"name": t["name"], "description": t["description"],
-                              "parameters": t["input_schema"]}} for t in tools]
 
     async def run(self, system, history, tools, on_delta):
         # Ollama + small models: streaming with tools is unreliable (tool_calls may arrive only
@@ -769,87 +1029,12 @@ class LocalLLM(BaseLLM):
         return TurnResult(text, calls, "tool_use" if calls else "end", usage,
                           dropped_calls=dropped)
 
-    async def _run_sent(self, msgs, local_tools, tools, use_stream, kw, on_delta):
-        """`run` after the gateway: the one SDK call (and its stream) the decision covers."""
-
-        if not use_stream:
-            resp = await self._c.chat.completions.create(
-                model=self._model, messages=msgs,
-                tools=local_tools or None,
-                tool_choice="auto" if local_tools else None,
-                **kw)
-            choice = resp.choices[0]
-            msg = choice.message
-            text = msg.content or ""
-            # Emit the text as a single delta so the UI still streams it visually.
-            if text:
-                await on_delta(text)
-
-            calls = []
-            # Native tool_calls channel (works on capable models).
-            for tc in (msg.tool_calls or []):
-                try:
-                    args = json.loads(tc.function.arguments or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                calls.append(ToolCall(tc.id or ("call_" + uuid.uuid4().hex[:8]),
-                                      tc.function.name, args))
-
-            # Fallback: model wrote the call as text (common with qwen / smaller models).
-            dropped: List[ToolCall] = []
-            if not calls and text:
-                calls, dropped = _salvaged(text, tools)
-
-            stop = "tool_use" if calls else "end"
-            from . import llm_ollama
-            llm_ollama.note_openai_endpoint(self, resp)
-            return TurnResult(text, calls, stop, _model_obj_to_dict(getattr(resp, "usage", None)),
-                              dropped_calls=dropped)
-
-        # Streaming path (opt-in via LOCAL_STREAM=True).
-        stream = await self._c.chat.completions.create(
-            model=self._model, messages=msgs,
-            tools=local_tools or None,
-            tool_choice="auto" if local_tools else None,
-            stream=True, **kw)
-        parts: List[str] = []
-        acc: Dict[int, Dict[str, str]] = {}
-        async for chunk in stream:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            if getattr(delta, "content", None):
-                parts.append(delta.content)
-                await on_delta(delta.content)
-            for tc in (getattr(delta, "tool_calls", None) or []):
-                slot = acc.setdefault(tc.index, {"id": "", "name": "", "args": ""})
-                if tc.id:
-                    slot["id"] = tc.id
-                if tc.function:
-                    if tc.function.name:
-                        slot["name"] += tc.function.name
-                    if tc.function.arguments:
-                        slot["args"] += tc.function.arguments
-        text = "".join(parts)
-        calls = []
-        for idx in sorted(acc):
-            s = acc[idx]
-            try:
-                args = json.loads(s["args"] or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            calls.append(ToolCall(s["id"] or ("call_" + uuid.uuid4().hex[:8]), s["name"], args))
-        dropped = []
-        if not calls and text:
-            calls, dropped = _salvaged(text, tools)
-        stop = "tool_use" if calls else "end"
-        return TurnResult(text, calls, stop, dropped_calls=dropped)
-
     async def complete(self, system, history, extra_user):
         from . import llm_ollama
         native = await llm_ollama.server_kind(self) == llm_ollama.OLLAMA
         msgs = self._guarded(self._to_messages(system, history)
-                             + [{"role": "user", "content": extra_user}], purpose="completion")
+                             + [{"role": "user", "content": extra_user}], purpose="completion",
+                             target_tail=True)
         from .model_gateway import end_send
         try:
             if native:
@@ -864,7 +1049,7 @@ class LocalLLM(BaseLLM):
             return text
         llm_ollama.note_openai_endpoint(self, resp)
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
-        return resp.choices[0].message.content or ""
+        return _first_choice(resp).message.content or ""
 
     async def complete_json(self, system, extra_user):
         """Force JSON output via response_format when the endpoint supports it; else fall back.
@@ -875,7 +1060,8 @@ class LocalLLM(BaseLLM):
         from . import llm_ollama
         native = await llm_ollama.server_kind(self) == llm_ollama.OLLAMA
         msgs = self._guarded([{"role": "system", "content": system},
-                              {"role": "user", "content": extra_user}], purpose="completion_json")
+                              {"role": "user", "content": extra_user}], purpose="completion_json",
+                             target_tail=True)
         opts = self._opts()
         from .model_gateway import end_send
         try:
@@ -899,20 +1085,102 @@ class LocalLLM(BaseLLM):
                 continue
         return {}
 
-    async def _json_sent(self, msgs, opts):
+
+class OpenRouterLLM(_OpenAICompatLLM):
+    """OpenRouter (https://openrouter.ai): one OpenAI-compatible API in front of many models.
+
+    A cloud provider by name (`is_remote`): every request is egress, classified, redacted,
+    recorded, and refused under `local_only` and `offline_deterministic`, wherever the base URL
+    points. The model id is free-form (`openrouter_model`, e.g. `anthropic/claude-sonnet-4.5`).
+
+    What it adds to each request (`llm_openrouter.request_extras`): `max_tokens` (the output side
+    of the pre-call cost bound), the data-handling preference (`openrouter_data_policy`: by
+    default only zero-data-retention endpoints of providers that do not collect data) and, with a
+    spend ceiling set, `max_price` at the price the bound used. No attribution header is sent:
+    OpenRouter's `HTTP-Referer` creates a public app page with usage in public rankings, which
+    says who is using ReTrace and how much; a title alone does nothing (docs/app-attribution).
+    Its usage carries the exact cost of the call (`usage.cost`, in USD credits), which the
+    meter records (`llm_cost.usage_entry`)."""
+    is_remote = True
+    provider_name = "openrouter"
+
+    def __init__(self, transport=None):
+        from openai import AsyncOpenAI
+
+        from . import llm_openrouter, model_gateway
+
+        timeout = float(getattr(config, 'LLM_TIMEOUT_S', 120))
+        self._base_url = llm_openrouter.BASE_URL
+        # Like the Anthropic client: no redirects, every request through `attempt_hook`, and the
+        # environment's proxy kept (an HTTPS proxy tunnels TLS to the destination).
+        self._http = model_gateway.http_client(timeout=timeout, trust_env=True,
+                                               transport=transport)
+        self._c = AsyncOpenAI(base_url=self._base_url,
+                              api_key=getattr(config, "OPENROUTER_API_KEY", "") or "",
+                              timeout=timeout,
+                              max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)),
+                              http_client=self._http)
+        self._model = str(getattr(config, "OPENROUTER_MODEL", "") or "")
+        self.last_usage: Dict[str, Any] = {}
+
+    def _endpoint(self):
+        from . import model_gateway
+        return model_gateway.classify_endpoint(self._base_url, provider=self.provider_name)
+
+    def _opts(self) -> Dict[str, Any]:
+        from . import llm_openrouter
+        return {"max_tokens": int(getattr(config, "MAX_TOKENS", 4096)),
+                "extra_body": llm_openrouter.request_extras(self._model, config)}
+
+    def _usage(self, resp) -> Dict[str, Any]:
+        from . import llm_openrouter
+        return llm_openrouter.normalise_usage(_model_obj_to_dict(getattr(resp, "usage", None)))
+
+    def served_context(self) -> Dict[str, int]:
+        """The context length the model's endpoint list gave (`llm_openrouter.served_context`),
+        0 when no listing was read: `llm_context.budget_for` then uses `openrouter_context_tokens`."""
+        from . import llm_openrouter
+        return {"served": llm_openrouter.served_context(self._model)}
+
+    async def ensure_price(self) -> Optional[Dict[str, float]]:
+        """The model's price row, fetched once and cached (`llm_openrouter.ensure_price`): what
+        the spend ceiling bounds a call with before it is sent."""
+        from . import llm_openrouter
+        return await llm_openrouter.ensure_price(self)
+
+    async def run(self, system, history, tools, on_delta):
+        msgs = self._guarded(self._to_messages(system, history), purpose="agent_turn")
+        api_tools = self._to_tools(tools) if tools else []
+        from .model_gateway import end_send
         try:
-            resp = await self._c.chat.completions.create(
-                model=self._model, messages=msgs,
-                response_format={"type": "json_object"}, **opts)
-            self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
-            return _first_json_object(resp.choices[0].message.content or "")
-        except Exception:
-            try:
-                resp = await self._c.chat.completions.create(model=self._model, messages=msgs, **opts)
-                self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
-                return _first_json_object(resp.choices[0].message.content or "")
-            except Exception:
-                return {}
+            # Not streamed: the complete reply carries the tool calls and the usage with its cost.
+            return await self._run_sent(msgs, api_tools, tools, False, self._opts(), on_delta)
+        finally:
+            end_send()
+
+    async def complete(self, system, history, extra_user):
+        msgs = self._guarded(self._to_messages(system, history)
+                             + [{"role": "user", "content": (extra_user or "").strip()
+                                 or "(continue)"}],
+                             purpose="completion", target_tail=True)
+        from .model_gateway import end_send
+        try:
+            resp = await self._c.chat.completions.create(model=self._model, messages=msgs,
+                                                         **self._opts())
+        finally:
+            end_send()
+        self.last_usage = self._usage(resp)
+        return _first_choice(resp).message.content or ""
+
+    async def complete_json(self, system, extra_user):
+        msgs = self._guarded([{"role": "system", "content": system},
+                              {"role": "user", "content": extra_user}], purpose="completion_json",
+                             target_tail=True)
+        from .model_gateway import end_send
+        try:
+            return await self._json_sent(msgs, self._opts())
+        finally:
+            end_send()          # after the fallback too: it re-sends the same payload
 
 
 class NoLLM(BaseLLM):
@@ -933,7 +1201,8 @@ class NoLLM(BaseLLM):
 
     def problem(self) -> str:
         if not self.reason:
-            return "No LLM configured. Set llm_provider to anthropic or local (Settings, or `retrace config set`)."
+            return ("No LLM configured. Set llm_provider to anthropic, openrouter or local "
+                    "(Settings, or `retrace config set`).")
         return provider_install_hint(self.failed_provider, self.reason)
 
     async def run(self, *a, **k):
@@ -943,7 +1212,7 @@ class NoLLM(BaseLLM):
         raise RuntimeError(self.problem())
 
 
-_SDK_EXTRA = {"openai": "local", "anthropic": "cloud"}
+_SDK_EXTRA = {"openai": "local", "anthropic": "cloud"}   # openrouter uses the openai SDK
 
 
 def provider_install_hint(provider: str, reason: str) -> str:
@@ -1127,6 +1396,12 @@ def explain_error(exc: BaseException, provider_name: str) -> str:
         return (f"The {provider_name} provider did not answer within {ceiling} s. "
                 + ("A local model may still be loading its weights: wait and retry, or raise "
                    "`local_timeout_s`." if provider_name == "local" else "Retry, or raise `llm_timeout_s`."))
+    if name == "NotFoundError" and provider_name == "openrouter":
+        return (f"OpenRouter could not serve the model '{getattr(config, 'OPENROUTER_MODEL', '')}' "
+                f"({text}). Check the model id (author/slug, as on openrouter.ai/models). If the "
+                "id is right, no provider of it meets the data policy "
+                f"(openrouter_data_policy={getattr(config, 'OPENROUTER_DATA_POLICY', '')}) or the "
+                "spend ceiling's max_price: choose another model, or relax the policy.")
     if name == "NotFoundError" and provider_name == "local":
         return (f"The local server does not know the model '{config.LOCAL_MODEL}' ({text}). "
                 f"Pull it (`ollama pull {config.LOCAL_MODEL}`) or set `local_model` to one that `ollama list` shows.")
@@ -1141,6 +1416,10 @@ def get_llm(provider: Optional[str] = None) -> BaseLLM:
                 _ROUTE_INSTANCES[provider] = _safe_construct(AnthropicLLM, "anthropic") if config.ANTHROPIC_API_KEY else NoLLM()
             elif provider == "local":
                 _ROUTE_INSTANCES[provider] = _safe_construct(LocalLLM, "local") if config.LOCAL_BASE_URL else NoLLM()
+            elif provider == "openrouter":
+                _ROUTE_INSTANCES[provider] = (_safe_construct(OpenRouterLLM, "openrouter")
+                                              if getattr(config, "OPENROUTER_API_KEY", "")
+                                              else NoLLM())
             else:
                 _ROUTE_INSTANCES[provider] = NoLLM()
         return _ROUTE_INSTANCES[provider]
@@ -1149,6 +1428,8 @@ def get_llm(provider: Optional[str] = None) -> BaseLLM:
             _INSTANCE = _safe_construct(AnthropicLLM, "anthropic")
         elif config.LLM_PROVIDER == "local":
             _INSTANCE = _safe_construct(LocalLLM, "local")
+        elif config.LLM_PROVIDER == "openrouter":
+            _INSTANCE = _safe_construct(OpenRouterLLM, "openrouter")
         else:
             _INSTANCE = NoLLM()
     return _INSTANCE
@@ -1160,5 +1441,6 @@ def reset() -> None:
     _INSTANCE = None
     _ROUTE_INSTANCES.clear()
     # What was verified about the old client's server (W2-15) is re-checked by the new one.
-    from . import llm_ollama
+    from . import llm_ollama, llm_openrouter
     llm_ollama.reset()
+    llm_openrouter.reset()

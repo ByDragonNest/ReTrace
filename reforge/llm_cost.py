@@ -1,8 +1,12 @@
-"""Lightweight Claude API token-cost estimation.
+"""Model-call cost: estimation, the pre-call bound, and the metered call.
 
 The Anthropic API returns token usage, not a final invoice line. This module converts the usage
 object into an operator-facing estimate using a small local price table. Keep the table updated when
 Anthropic changes prices or when you use a negotiated/marketplace plan.
+
+OpenRouter reports the exact cost of each call in its usage (`usage.cost`), which is recorded as
+it is (`COST_PROVIDER_REPORTED`); its pre-call bound uses the model's prices fetched from
+OpenRouter and cached (`llm_openrouter`).
 """
 from __future__ import annotations
 
@@ -108,6 +112,10 @@ def egress_at_call(provider: str) -> Dict[str, str]:
     endpoint or of the profile does not rewrite what happened (W1-10 review C1/S6, C7)."""
     from . import config, model_gateway
     profile = model_gateway.active_profile(config).value
+    if str(provider or "") == "openrouter":
+        from .llm_openrouter import BASE_URL
+        host = model_gateway.classify_endpoint(BASE_URL, provider="openrouter").destination
+        return {"egress": "cloud", "endpoint_host": host, "profile": profile}
     if model_gateway.is_remote(provider):
         return {"egress": "cloud", "endpoint_host": "", "profile": profile}
     if str(provider or "") == "local":
@@ -124,6 +132,11 @@ def egress_at_call(provider: str) -> Dict[str, str]:
 # figure as a Claude API charge; `totals` counts these calls apart (`local_calls`), so a cost total
 # is never silently partial (`unpriced_calls`).
 COST_FIRST_PARTY = "first_party_token_estimate"
+# The provider said what the call cost (OpenRouter's `usage.cost`).
+COST_PROVIDER_REPORTED = "provider_reported"
+# Estimated from the provider's own published per-token prices (OpenRouter's endpoint list), when
+# a response carried tokens but no cost.
+COST_PROVIDER_PRICES = "provider_price_estimate"
 COST_LOCAL_COMPUTE = "local_compute"
 COST_UNPRICED = "no_price_table_match"
 # A row written BEFORE the call was sent, priced at its bound (`MeteredCall`). It is replaced by the
@@ -154,11 +167,14 @@ def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | No
     usage = dict(usage or {})
     where = egress_at_call(provider)
     cost = estimate_usd(model, usage) if provider == "anthropic" else None
+    cost_note = COST_FIRST_PARTY
+    if provider == "openrouter":
+        cost, cost_note = _openrouter_cost(model, usage)
     if own_compute is None:
         own_compute = (str(provider or "") == "local"
                        and where.get("egress") in ("loopback", "declared"))
     if cost is not None:
-        note = COST_FIRST_PARTY
+        note = cost_note
     elif own_compute:
         note = COST_LOCAL_COMPUTE
     else:
@@ -180,6 +196,22 @@ def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | No
     if phase:
         row["phase"] = str(phase)
     return row
+
+
+def _openrouter_cost(model: str, usage: Dict[str, Any]) -> tuple:
+    """(cost, note) of an OpenRouter call: what it reported, else its tokens at the model's
+    cached prices, else (None, "")."""
+    from . import llm_openrouter
+    reported = llm_openrouter.reported_cost(usage)
+    if reported is not None:
+        return round(reported, 8), COST_PROVIDER_REPORTED
+    price = llm_openrouter.cached_price(model)
+    if not price or not any(usage.get(k) is not None for k in ("input_tokens", "output_tokens")):
+        return None, ""
+    total = ((_num(usage.get("input_tokens")) * price["input"]
+              + _num(usage.get("output_tokens")) * price["output"]) / MTOK
+             + float(price.get("request") or 0.0))
+    return round(total, 8), COST_PROVIDER_PRICES
 
 
 def _cost(value: Any) -> Optional[float]:
@@ -238,14 +270,23 @@ def projected_call_usd(provider: str, model: str, *, request_bytes: int, max_out
     cannot be bounded, and a set ceiling refuses it (`model_gateway.check_budget`)."""
     if own_compute:
         return 0.0
-    if provider != "anthropic":
+    per_request = 0.0
+    if provider == "anthropic":
+        price = price_for_model(model)
+    elif provider == "openrouter":
+        # Fetched before the call (`MeteredCall.prepare`): the highest price over the model's
+        # endpoints, which the request also sends as `max_price` (`llm_openrouter`).
+        from . import llm_openrouter
+        price = llm_openrouter.cached_price(model)
+        per_request = float((price or {}).get("request") or 0.0)
+    else:
         return None
-    price = price_for_model(model)
     if not price:
         return None
     input_tokens = max(0, _num(request_bytes)) + _FRAMING_TOKENS
     output_tokens = max(0, _num(max_output_tokens))
-    return round((input_tokens * price["input"] + output_tokens * price["output"]) / MTOK, 8)
+    return round((input_tokens * price["input"] + output_tokens * price["output"]) / MTOK
+                 + per_request, 8)
 
 
 def _ms(value: Any) -> int:
@@ -287,7 +328,7 @@ _JOURNAL_PHASE = re.compile(r"^[a-z_]{1,32}$")
 _JOURNAL_HOST = re.compile(r"^[A-Za-z0-9._:\[\]()-]{0,262}$")
 _JOURNAL_PROFILE = re.compile(r"^[a-z_]{0,32}$")
 _JOURNAL_EXC = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-_JOURNAL_PROVIDERS = frozenset({"anthropic", "local"})
+_JOURNAL_PROVIDERS = frozenset({"anthropic", "local", "openrouter"})
 _JOURNAL_PURPOSES = frozenset({"report enrichment", "local assist", "strings reclassify"})
 _JOURNAL_EGRESS = frozenset({"cloud", "loopback", "declared", "network", "unknown"})
 _JOURNAL_INTS = ("step", "duration_ms", "step_ms", "tool_ms", "attempts", "billed_attempts")
@@ -315,7 +356,8 @@ def journal_row(raw: Any) -> Optional[Dict[str, Any]]:
         raw.get("provider") in _JOURNAL_PROVIDERS,
         isinstance(raw.get("model"), str) and bool(_JOURNAL_MODEL.match(raw["model"])),
         raw.get("cost_note") in {COST_FIRST_PARTY, COST_LOCAL_COMPUTE, COST_UNPRICED,
-                                 COST_PROVISIONAL, COST_FALLBACK},
+                                 COST_PROVISIONAL, COST_FALLBACK, COST_PROVIDER_REPORTED,
+                                 COST_PROVIDER_PRICES},
         raw.get("estimated_cost_usd") is None
         or (isinstance(raw["estimated_cost_usd"], (int, float))
             and not isinstance(raw["estimated_cost_usd"], bool)
@@ -447,6 +489,22 @@ class MeteredCall:
         if duration_ms is not None:
             row["duration_ms"] = duration_ms
         return self._stamp(row)
+
+    async def prepare(self) -> None:
+        """What `open` needs that only the network can say, fetched before it: the model's price,
+        for a provider that publishes it (`OpenRouterLLM.ensure_price`). Only when a ceiling is
+        set (nothing else needs a bound before the call). Never raises: an unknown price is
+        refused by the ceiling in `open`."""
+        from . import llm_openrouter
+        if self._opened or not llm_openrouter._ceiling_set(self._config()):
+            return
+        fetch = getattr(self.llm, "ensure_price", None)
+        if not callable(fetch):
+            return
+        try:
+            await fetch()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("price lookup failed (%s); the call is unpriced", type(exc).__name__)
 
     def open(self) -> "MeteredCall":
         if self._opened:
@@ -599,13 +657,17 @@ class MeteredLLM:
                            cfg=self._cfg)
 
     async def complete(self, system: str, history, extra_user: str) -> str:
-        with self._meter([system, history, extra_user]) as meter:
+        meter = self._meter([system, history, extra_user])
+        await meter.prepare()
+        with meter:
             text = await self._llm.complete(system, history, extra_user)
             self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
         return text
 
     async def complete_json(self, system: str, extra_user: str) -> Dict[str, Any]:
-        with self._meter([system, extra_user]) as meter:
+        meter = self._meter([system, extra_user])
+        await meter.prepare()
+        with meter:
             out = await self._llm.complete_json(system, extra_user)
             self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
         return out

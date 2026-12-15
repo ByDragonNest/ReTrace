@@ -23,7 +23,7 @@ import json
 import sys
 from typing import Any, List, Optional
 
-_SECRET_FIELDS = {"anthropic_api_key", "local_api_key"}
+_SECRET_FIELDS = {"anthropic_api_key", "openrouter_api_key", "local_api_key"}
 
 
 def _parse_value(raw: str) -> Any:

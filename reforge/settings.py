@@ -36,7 +36,7 @@ log = logging.getLogger("reforge.settings")
 
 SETTINGS_FILENAME = "settings.json"
 
-Provider = Literal["auto", "anthropic", "local", "none"]
+Provider = Literal["auto", "anthropic", "openrouter", "local", "none"]
 SafetyMode = Literal["safe", "assisted", "autonomous"]
 Profile = Literal["workstation", "team"]
 
@@ -46,7 +46,7 @@ Profile = Literal["workstation", "team"]
 NEVER_MIGRATED = frozenset({
     "safety_mode", "allow_outside_workspace", "auth_required", "auth_trust_localhost",
     "operating_profile", "unmanifested_risk_floor", "cors_allow_origins", "external_roots",
-    "approval_timeout_minutes", "allowed_hosts",
+    "approval_timeout_minutes", "allowed_hosts", "openrouter_data_policy", "allow_unbounded_runs",
 })
 
 # The value a SECURITY setting takes when its configured value cannot be read (W25-3, R2-18). The
@@ -76,6 +76,9 @@ FAIL_CLOSED_VALUES: Dict[str, Any] = {
     # A mistyped provider must not become `auto`, which picks the cloud provider when a key is
     # set: no model at all until it is corrected (deterministic analysis still runs).
     "llm_provider": "none",
+    # An unreadable OpenRouter data policy is the strictest one: zero-data-retention endpoints of
+    # providers that do not collect data.
+    "openrouter_data_policy": "zdr",
     # Identity: an unreadable audience is empty, and an empty audience refuses every bearer token
     # outside the workstation profile (`identity_providers.validate_bearer`); an unreadable roles
     # claim reads no roles rather than the conventional `roles` claim nobody configured.
@@ -159,6 +162,41 @@ class Settings(BaseModel):
     local_max_tools: int = Field(6, ge=1)
     local_temperature: float = Field(0.2, ge=0.0, le=2.0)
     local_keep_alive: str = "30m"
+    openrouter_model: str = Field(
+        "anthropic/claude-sonnet-4.5", min_length=1, max_length=200,
+        description="The model OpenRouter is asked for, as OpenRouter names it (`author/slug`, "
+                    "e.g. `anthropic/claude-sonnet-4.5`, `qwen/qwen3-30b-a3b`). Used when "
+                    "llm_provider is `openrouter`. The API key is a secret: it lives in the "
+                    "secrets store or OPENROUTER_API_KEY, never in this file.")
+    openrouter_data_policy: Literal["zdr", "deny_data_collection", "account_default"] = Field(
+        "zdr",
+        description="Which OpenRouter providers may serve a request. `zdr` (default, the "
+                    "strictest documented option): only Zero Data Retention endpoints of "
+                    "providers that do not collect user data (`provider.zdr: true`, "
+                    "`provider.data_collection: \"deny\"`). `deny_data_collection`: providers "
+                    "that do not collect data. `account_default`: nothing is sent and the "
+                    "OpenRouter account's privacy settings decide. Fewer models are available "
+                    "under `zdr`; relax it only for models no ZDR endpoint serves. A safety "
+                    "setting: never migrated, and a partly unreadable configuration cannot relax "
+                    "it.")
+    openrouter_context_tokens: int = Field(
+        32_000, ge=4096,
+        description="Context window assumed for the OpenRouter model, in tokens, until "
+                    "OpenRouter's own endpoint list for the model has been read (it is read with "
+                    "the price, when a spend ceiling is set, and then its smallest "
+                    "context_length is used). Conservative by default: an OpenRouter id can name "
+                    "a model that serves far less than a frontier model's 200k, and a request "
+                    "past the window fails.")
+    prompt_profile: Literal["auto", "full", "compact"] = Field(
+        "auto",
+        description="Which prompt and tool menu the model gets. `full`: the complete system "
+                    "prompt and every loaded tool, for frontier models. `compact`: the short "
+                    "prompt, the capped tool menu (local_max_tools) and the small-model loop "
+                    "guards, for 20-30B models. `auto`: compact for the `local` provider, full for "
+                    "`anthropic` and `openrouter`. A small model reached through OpenRouter "
+                    "wants `compact`; a large model on a lab GPU box wants `full`. Egress and "
+                    "the Ollama-specific behaviour follow the provider and its endpoint, never "
+                    "this setting.")
 
     # ---- generation ------------------------------------------------------------------------
     max_tokens: int = Field(4096, ge=256)
@@ -175,7 +213,38 @@ class Settings(BaseModel):
                     "because a local model is slow in ways a cloud one is not: the first call "
                     "loads weights from disk, and replies are not streamed, so a 2,000-token answer "
                     "at 20 tok/s is 100 s of wall clock before anything comes back.")
-    max_agent_steps: int = Field(40, ge=1)
+    max_agent_steps: int = Field(
+        40, ge=0,
+        description="Model steps one agent turn may take (single mode, and the team lead). 0 means "
+                    "no limit: the run continues until the model stops, the analyst stops it, "
+                    "or another guard ends it: max_run_minutes, the spend ceiling "
+                    "project_budget_usd, repeat_call_limit, and loop_stall_limit (which, without "
+                    "a step limit, counts only steps that add evidence or a finding as progress). "
+                    "The context window does not end a run: older results are shortened instead. "
+                    "0 rather than null so the value stays an integer in the settings file, the "
+                    "environment (REFORGE_MAX_AGENT_STEPS=0) and the API.")
+    max_run_minutes: int = Field(
+        240, ge=0,
+        description="Wall-clock minutes one analysis turn may run, team roles included, whatever "
+                    "the step limits: the backstop that ends a run nothing else ends. 0 means no "
+                    "time limit, and is kept only with a spend ceiling (project_budget_usd) or "
+                    "allow_unbounded_runs; otherwise the default applies, with a warning. On a "
+                    "`team` install a run without a step limit keeps a time limit unless a "
+                    "spend ceiling is set.")
+    allow_unbounded_runs: bool = Field(
+        False,
+        description="Lets max_run_minutes=0 stand without a spend ceiling, on a workstation: an "
+                    "analyst who watches the run and pays for it. Ignored on `team`. A safety "
+                    "setting: never migrated.")
+    team_role_max_steps: int | None = Field(
+        None, ge=0,
+        description="Model steps EVERY team role may take for one delegated task, when set. "
+                    "Unset (null, the default): each role keeps its own limit, the max_steps in "
+                    "its roles/*.md front matter (25 when it has none), capped by "
+                    "max_agent_steps as before. Set, it overrides the front matter: every "
+                    "shipped role declares max_steps, so a setting the front matter could "
+                    "override would change nothing. 0 means no limit, with the same guards as "
+                    "max_agent_steps. Through the API, -1 puts it back to unset.")
     repeat_call_limit: int = Field(3, ge=1)
     loop_stall_limit: int = Field(3, ge=1)
     tool_result_max_chars: int = Field(
@@ -598,8 +667,10 @@ class Settings(BaseModel):
 
         Enforced in the model rather than at the call sites so there is exactly one place where
         'is this allowed in this profile' is decided, and it cannot be bypassed by setting a
-        field afterwards (validate_assignment re-runs this).
+        field afterwards (validate_assignment re-runs this). Any profile: a run without a time
+        limit needs a spend ceiling or the opt-in (`_bound_runs`).
         """
+        self._bound_runs()
         if self.deployment_profile == "workstation":
             return self
         forced: List[str] = []
@@ -618,6 +689,9 @@ class Settings(BaseModel):
         if self.allow_unisolated_execution:
             object.__setattr__(self, "allow_unisolated_execution", False)
             forced.append("allow_unisolated_execution=False")
+        if self.allow_unbounded_runs:
+            object.__setattr__(self, "allow_unbounded_runs", False)
+            forced.append("allow_unbounded_runs=False")
         broad = broad_model_hosts(self.local_model_hosts)
         if broad:
             # A /8 or a public range turns "declared lab host" into "most of the network": on a
@@ -633,6 +707,16 @@ class Settings(BaseModel):
         if forced and not _QUIET.get():
             log.warning("deployment_profile=%s overrode: %s",
                         self.deployment_profile, ", ".join(forced))
+        unbounded = [f for f in ("max_agent_steps", "team_role_max_steps") if getattr(self, f) == 0]
+        if unbounded and not _QUIET.get():
+            # Allowed on a shared install too, but said: a run with no step limit is ended only
+            # by the model, the analyst, the loop guards and the spend ceiling.
+            log.warning("deployment_profile=%s with no step limit (%s=0): runs continue until the "
+                        "model stops, the analyst stops them or a guard ends them (time limit: "
+                        "%s)%s", self.deployment_profile, ", ".join(unbounded),
+                        f"{self.max_run_minutes} minutes" if self.max_run_minutes else "none",
+                        "" if self.project_budget_usd > 0 else
+                        "; no spend ceiling is set (project_budget_usd), set one")
         return self
 
     # -------------------------------------------------------------------------- derived
@@ -644,15 +728,46 @@ class Settings(BaseModel):
     def effective_log_level(self) -> str:
         return "DEBUG" if self.verbose else self.log_level
 
-    def resolve_provider(self, has_anthropic_key: bool) -> str:
-        """'auto' resolves against what is actually configured; everything else is taken as-is."""
+    def resolve_provider(self, has_anthropic_key: bool, has_openrouter_key: bool = False) -> str:
+        """'auto' resolves against what is actually configured; everything else is taken as-is.
+
+        A provider key is something the operator set; `local_base_url` always has its default.
+        So a key decides first: Anthropic's (the precedence it has always had), then
+        OpenRouter's, never OpenRouter without its key; then the local endpoint."""
         if self.llm_provider != "auto":
             return self.llm_provider
+        # `has_openrouter_key` is the key in ReTrace's secrets store (set through Settings), not
+        # an OPENROUTER_API_KEY that happens to be in the environment: a variable exported for
+        # another tool must not send this install's requests to OpenRouter (config.py).
         if has_anthropic_key:
             return "anthropic"
+        if has_openrouter_key:
+            return "openrouter"
         if self.local_base_url:
             return "local"
         return "none"
+
+    def _bound_runs(self) -> None:
+        """No time limit (max_run_minutes=0) needs a spend ceiling or, on a workstation, the
+        analyst's opt-in (allow_unbounded_runs); without one the default time limit stands. On
+        `team` the opt-in does not count: a run there keeps a time limit or a spend ceiling."""
+        if self.max_run_minutes or self.project_budget_usd > 0:
+            return
+        team = self.deployment_profile != "workstation"
+        if self.allow_unbounded_runs and not team:
+            return
+        default = type(self).model_fields["max_run_minutes"].default
+        object.__setattr__(self, "max_run_minutes", default)
+        if not _QUIET.get():
+            log.warning("max_run_minutes=0 needs a spend ceiling (project_budget_usd)%s; the "
+                        "time limit stays at %d minutes",
+                        "" if team else " or allow_unbounded_runs", default)
+
+    def prompt_profile_for(self, provider: str) -> str:
+        """`full` or `compact` for `provider`, from `prompt_profile`."""
+        if self.prompt_profile in ("full", "compact"):
+            return self.prompt_profile
+        return "compact" if provider == "local" else "full"
 
     # -------------------------------------------------------------------------- persistence
     def save(self, state_root: Path, changes: Dict[str, Any] | None = None,
@@ -1162,6 +1277,8 @@ def budget_unreadable_message(dropped: List[str]) -> str:
 _SAFETY_RANK = {"safe": 0, "assisted": 1, "autonomous": 2}
 # What may leave the machine: higher is more permissive.
 _EGRESS_RANK = {"offline_deterministic": 0, "local_only": 1, "hybrid": 2, "frontier": 3}
+# Who may serve an OpenRouter request: higher lets more providers keep or collect the data.
+_DATA_POLICY_RANK = {"zdr": 0, "deny_data_collection": 1, "account_default": 2}
 # The floor for an unmanifested tool: LOWER is more permissive (fewer calls ask).
 _RISK_RANK = {"safe_read": 0, "sensitive_read": 1, "network": 2, "dynamic_execution": 3,
               "write_or_patch": 4}
@@ -1176,6 +1293,8 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
         # Against the shipped default (`frontier`, the most permissive) no valid value relaxes,
         # so this cannot fire today; it is here so a stricter default would be protected too.
         return _EGRESS_RANK.get(str(value), 99) > _EGRESS_RANK.get(str(default), 0)
+    if field == "openrouter_data_policy":
+        return _DATA_POLICY_RANK.get(str(value), 99) > _DATA_POLICY_RANK.get(str(default), 0)
     if field == "unmanifested_risk_floor":
         return _RISK_RANK.get(str(value), -1) < _RISK_RANK.get(str(default), 99)
     if field == "approval_timeout_minutes":
@@ -1184,7 +1303,7 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
             return float(value) > float(default)
         except (TypeError, ValueError):
             return True
-    if field in ("allow_outside_workspace", "auth_trust_localhost"):
+    if field in ("allow_outside_workspace", "auth_trust_localhost", "allow_unbounded_runs"):
         return bool(value) and not bool(default)
     if field == "auth_required":
         return not bool(value) and bool(default)

@@ -620,14 +620,18 @@ class Session:
         return eid
 
 
-    def note_agent_run(self, servers: List[Dict[str, Any]]) -> None:
+    def note_agent_run(self, servers: List[Dict[str, Any]],
+                       step_limit: Optional[int] = None) -> None:
         """Record the start of a single-agent turn and the state of each MCP server then
-        (`team.run_server_report`: server, state, tools, a fixed reason). Kept to the last
-        `AGENT_RUNS_KEPT`."""
+        (`team.run_server_report`: server, state, tools, a fixed reason), and the step limit the
+        run has when given (0: none). Kept to the last `AGENT_RUNS_KEPT`."""
         rows = [{"server": str(r.get("server") or ""), "state": str(r.get("state") or "unknown"),
                  "tools": int(r.get("tools") or 0), "reason": str(r.get("reason") or "")}
                 for r in servers or [] if isinstance(r, dict) and r.get("server")]
-        self.agent_runs.append({"ts": time.time(), "mode": "single", "servers": rows})
+        run: Dict[str, Any] = {"ts": time.time(), "mode": "single", "servers": rows}
+        if step_limit is not None:
+            run["step_limit"] = max(0, int(step_limit))
+        self.agent_runs.append(run)
         del self.agent_runs[:-AGENT_RUNS_KEPT]
 
     def note_tools(self, qualifieds) -> None:

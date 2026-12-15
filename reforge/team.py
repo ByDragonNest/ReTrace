@@ -128,6 +128,27 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
 _MAX_STEPS_DEFAULT = 25
 
 
+def role_step_limit(role: Dict[str, Any], ctx: Dict[str, Any]) -> int:
+    """The step limit a role runs under; 0 is no limit.
+
+    `team_role_max_steps`, when set, is every role's limit (0: none). Unset, the role's own
+    `max_steps` (front matter, else `_MAX_STEPS_DEFAULT`), capped by the lead's limit
+    (`max_agent_steps`) unless that one is 0 (no limit)."""
+    from . import config
+    override = getattr(config, "TEAM_ROLE_MAX_STEPS", None)
+    if override is not None:
+        try:
+            return max(0, int(override))
+        except (TypeError, ValueError):
+            pass
+    own = int(role.get("max_steps") or _MAX_STEPS_DEFAULT)
+    try:
+        lead = int(ctx.get("max_steps", 40))
+    except (TypeError, ValueError):
+        lead = 40
+    return min(own, lead) if lead > 0 else own
+
+
 def _str_list(meta: Dict[str, Any], key: str, role: str) -> List[str]:
     """A front-matter list of names. Anything but a list or tuple is logged and taken as empty."""
     value = meta.get(key)
@@ -432,9 +453,9 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # The role's model calls are written to the run's own `llm_usage` (one budget for the lead
     # and every role); the ones made from here on are this role's, for its report.
     usage_from, t_role = len(getattr(session, "llm_usage", []) or []), time.perf_counter()
+    step_limit = role_step_limit(role, ctx)
     try:
-        text = await agent._loop(session, ctx, max_steps=min(role["max_steps"],
-                                                              ctx.get("max_steps", 40)),
+        text = await agent._loop(session, ctx, max_steps=step_limit,
                                  system_prompt=lambda base: role_system_prompt(role, base))
         paused = bool(getattr(session, "awaiting_reload", False))
         if paused:
@@ -469,6 +490,8 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
               "text_rules": REPORT_TEXT_RULES,
               # What the role had to work with (W2-10), for the report's coverage limits.
               "servers": [dict(r) for r in servers],
+              # The step limit it ran under (0: none), for the report's reproducibility section.
+              "step_limit": step_limit,
               **_role_usage(session, role_name, usage_from, t_role)}
     session.role_reports.append(report)
     await session.emit("role_end", **report)
