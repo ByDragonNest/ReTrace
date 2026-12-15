@@ -255,6 +255,9 @@ def project_status(session) -> str:
     if prof:
         lines.append(f"Target: {prof.get('file') or session.target_path} "
                      f"({prof.get('format', '?')} {prof.get('arch', '?')})")
+    # Absolute paths (batch 21): a tool that runs or attaches to the target needs the file, not
+    # its name; the run copy carries the program's original name (`artifacts.run_copy`).
+    lines.extend(agent.llm_context.target_path_lines(session))
     try:
         from . import workflow as _wf
         g = _wf.guidance(session)
@@ -292,8 +295,9 @@ def project_status(session) -> str:
             else:
                 flag = (f" [engine suggests {review.get('status')}]" if _adapter.disagrees(f)
                         else "")
-            lines.append(f"- [{f.get('status')}/{f.get('severity')}] {f.get('title')} @ "
-                         f"{f.get('location') or '?'}{flag}")
+            fid = agent.shown_finding_id(f)
+            lines.append(f"- {fid + ' ' if fid else ''}[{f.get('status')}/{f.get('severity')}] "
+                         f"{f.get('title')} @ {f.get('location') or '?'}{flag}")
     else:
         lines.append("No findings recorded yet.")
     if _static_project(session):
@@ -315,7 +319,8 @@ def lead_system_prompt(base: str) -> str:
             "inputs (functions, addresses, finding titles, evidence ids) and what to return. Typical "
             "order: recon and deployment first; reconstruct if the decompilation is poor (Delphi, "
             "undefined code, sinks without xrefs); static per attack surface; dynamic for what needs "
-            "runtime proof; artifacts for uploaded captures; validator over the recorded findings.\n"
+            "runtime proof; artifacts for uploaded captures; validator over the recorded findings. A "
+            "runtime check the validator names is a task for dynamic.\n"
             "3. Read each result, decide the next delegation from it.\n"
             "4. If a role result says PAUSED, stop and tell the operator exactly what to do; on the "
             "next message delegate to the same role with resume=true.\n"
@@ -360,11 +365,17 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     # The lead model's brief as ReTrace shows and stores it: redacted, then cut (W3-8). Computed
     # before anything on the session changes, so a failure here leaves nothing half set.
     task_shown = agent._cut(agent._evidence_redact(task, session), TASK_CAP)
-    saved = (session.messages, set(session.loaded_tools), dict(getattr(session, "_call_counts", {}) or {}),
+    # The repeat counts are the run's, not the delegation's (batch 21): a role delegated again,
+    # or another role making the same call, does not get a fresh allowance. They are reset when
+    # the run starts (agent._loop).
+    saved = (session.messages, set(session.loaded_tools),
              list(getattr(session, "loaded_order", []) or []),
              list(getattr(session, "mode_tools", []) or []),
-             list(getattr(session, "last_search", []) or []))
-    # The lead's calls that failed for good (agent.llm_repeat): its own, not the role's.
+             list(getattr(session, "last_search", []) or []),
+             list(getattr(session, "debugger_pins", []) or []))
+    # The lead's calls that failed for good (agent.llm_repeat): its own, not the role's. A role's
+    # records end with it: another role may have changed the server since (reconstruct creates
+    # the function a static role's decompile missed).
     saved_failures = dict(getattr(session, "_call_failures", {}) or {})
     # A thread saved by an older version could start with a result whose call was cut away.
     thread = (agent.llm_context.paired(list(session.role_threads.get(role_name, [])))[0]
@@ -420,8 +431,12 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     session.note_tools(pins)
     session.note_tools(list(reversed(list(dict.fromkeys(brief)))))
     session.mode_tools = pins
+    # The debugger's core, inside the role's scope: kept in its capped list once it works with
+    # the debugger (agent.dynamic_intent).
+    session.debugger_pins = agent.resolve_debugger_pins(registry, session=session, allowed=allowed)
     session.last_search = []
-    session._call_counts = {}
+    if not getattr(session, "_lead_mode", False):
+        agent.begin_run(session)            # no lead's run around it: a run of its own
     session._call_failures = {}
     agent.llm_context.reset_floor(session, role_name)     # a new thread: no earlier view cut
     findings_before = len(session.findings)
@@ -441,8 +456,8 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
                            call_id=call_id)
     except BaseException:
         # Cancelled (Stop) before the role ran: nothing of it may stay set on the session.
-        (session.messages, session.loaded_tools, session._call_counts, session.loaded_order,
-         session.mode_tools, session.last_search) = saved
+        (session.messages, session.loaded_tools, session.loaded_order,
+         session.mode_tools, session.last_search, session.debugger_pins) = saved
         session._call_failures = saved_failures
         session.active_role = None
         session.role_task = None
@@ -464,8 +479,8 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
             session.role_threads.pop(role_name, None)
     finally:
         role_messages = session.messages
-        (session.messages, session.loaded_tools, session._call_counts, session.loaded_order,
-         session.mode_tools, session.last_search) = saved
+        (session.messages, session.loaded_tools, session.loaded_order,
+         session.mode_tools, session.last_search, session.debugger_pins) = saved
         session._call_failures = saved_failures
         session.active_role = None
         session.role_task = None

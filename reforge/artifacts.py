@@ -458,3 +458,115 @@ def summarize_for_llm(rec: dict[str, Any], max_chars: int = 4000) -> str:
         except OSError as e:
             lines.append(f"  (could not read the content: {e})")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- the run copy
+#: Where a project keeps its target under the program's original file name (batch 21).
+RUN_DIR = "run"
+#: Characters no file name may hold on one of the platforms the target runs on.
+_RUN_NAME_BAD = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+_WINDOWS_DEVICES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                              *(f"lpt{i}" for i in range(1, 10))})
+RUN_NAME_MAX = 120
+
+
+def run_name(original: Any) -> str:
+    """The file name a run copy gets: the program's original name as one safe file name on every
+    platform (no separator, no device name, no leading dot, no trailing dot or space); "" when
+    nothing usable is left."""
+    name = str(original or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = _RUN_NAME_BAD.sub("_", name).strip().rstrip(". ").lstrip(".")
+    if not name:
+        return ""
+    if name.split(".", 1)[0].lower() in _WINDOWS_DEVICES:
+        name = "_" + name
+    if len(name) > RUN_NAME_MAX:
+        stem, dot, ext = name.rpartition(".")
+        keep = ("." + ext) if dot and 0 < len(ext) <= 16 else ""
+        name = name[:RUN_NAME_MAX - len(keep)] + keep
+    return name
+
+
+def _file_key(path: Path) -> tuple[int, int, int] | None:
+    """(size, mtime, inode) of a regular file that is not a link, else None."""
+    import stat as _stat
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ino)
+
+
+def run_copy(session) -> str:
+    """The target's path for a tool that runs or attaches to it: a private copy under the
+    program's ORIGINAL file name, inside the project's workspace (`<workspace>/<pid>/run/`).
+
+    An upload is stored as `A-<id>.bin`, and a program that reads its own argv[0] (a usage line,
+    a helper found next to itself by name, a mode picked from the name) behaves differently under
+    that name: in the owner's real run the debugger was pointed at a hand-made copy on the Desktop
+    instead. The copy is the project's own file: mode 0600 (never made executable here; Windows,
+    where the target runs, has no such bit), confined to the project directory, replaced only by
+    an atomic rename, and checked against the target's SHA-256. Nothing is executed.
+
+    Returns the target's own path when it already has its name (a path the operator set, not an
+    upload), and "" when there is no target, no usable name, or the copy cannot be made."""
+    target = str(getattr(session, "target_path", "") or "")
+    if not target:
+        return ""
+    src = Path(target)
+    if _file_key(src) is None:
+        return ""
+    name = run_name(getattr(session, "target_name", None) or "")
+    if not name or name == src.name:
+        return target
+    pid = str(getattr(session, "id", "") or "")
+    try:
+        base = workspace.project_dir(pid)
+        run_dir = base / RUN_DIR
+        run_dir.mkdir(mode=0o700, exist_ok=True)
+        if run_dir.is_symlink() or run_dir.resolve().parent != base.resolve():
+            return ""
+        dest = run_dir / name
+        # The name is one component (`run_name`); whatever is at `dest` now, a planted link
+        # included, is replaced by the rename below, never followed.
+        if dest.parent.resolve() != run_dir.resolve() or dest.name != name:
+            return ""
+    except (OSError, ValueError) as exc:          # workspace.UnsafePathError is a ValueError
+        log.warning("run copy: no project directory (%s)", type(exc).__name__)
+        return ""
+    want = str(((getattr(session, "target_profile", None) or {}).get("sha256")) or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", want):
+        want = _sha256_file(src)
+    cached = getattr(session, "_run_copy_state", None)
+    key = (str(dest), _file_key(src), _file_key(dest), want)
+    if cached == key and dest.is_file():
+        return str(dest)
+    if _file_key(dest) is not None and _sha256_file(dest) == want:
+        session._run_copy_state = (str(dest), _file_key(src), _file_key(dest), want)
+        return str(dest)
+    fd, tmp_name = _private_temp(run_dir)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as fh:
+            shutil.copyfileobj(fh, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(tmp, 0o600)
+        if _sha256_file(tmp) != want:
+            raise OSError("the copy does not match the target's SHA-256")
+        os.replace(tmp, dest)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        log.warning("run copy not made (%s)", type(exc).__name__)
+        return ""
+    session._run_copy_state = (str(dest), _file_key(src), _file_key(dest), want)
+    logging.getLogger("reforge.content.artifacts").info("run copy of the target: %s", dest)
+    return str(dest)
+
+
+def _private_temp(directory: Path) -> tuple[int, str]:
+    """A new private file in `directory` (0600 from creation): (descriptor, path)."""
+    import tempfile
+    return tempfile.mkstemp(prefix=".run-", suffix=".part", dir=str(directory))

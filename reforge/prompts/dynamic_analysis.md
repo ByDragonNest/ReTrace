@@ -32,7 +32,7 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
 - **Break precisely.** Break exactly at the call site / API entry you want to observe — not "near".
   For an imported API: `BreakAtApiAndInspect("<module>.dll","<Api>")`; for a specific instruction:
   `BreakAndInspect(<exact_addr>)` using the address from the static finding (e.g. the `CreateProcessA`
-  call at `0x416075`, not the function start). One precise breakpoint at a time gives a clean,
+  call at `0x401234`, not the function start). One precise breakpoint at a time gives a clean,
   attributable observation.
 - **Do not single-step while the process is actively running** — unreliable. Step only from a clean
   stopped state, and prefer breakpoint-and-inspect over single-stepping.
@@ -42,9 +42,22 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
   operator approval before it executes. In `autonomous` mode approved workflows run without per-action
   prompts. Regardless of mode, **delete breakpoints** (`DebugDeleteBreakpoint`) once you have the
   observation, and keep the session tidy.
+- **Check what the debugger holds.** Before a run, or a read of the debuggee's memory, registers or
+  call arguments, ReTrace reads `x64dbg_state` and refuses the call when no debuggee is loaded, it
+  has ended, or the file x64dbg is debugging is not the project's target (its SHA-256 differs). The
+  reason is that an observation of another process, or of a copy someone made, is not evidence
+  about the target. When that happens, do not retry: call
+  `wait_for_reload(kind="operator_action", ...)` asking the operator to load the project target in
+  x64dbg, naming the file the refusal gives (its run copy under the program's original name: some
+  programs read their own name and behave differently under another).
 - **Do not infer termination.** A timeout, missed breakpoint, empty result, or stale register read
   does NOT mean the process exited. Confirm with `x64dbg_state`: `running` or `paused` means alive;
-  `unknown` or `timeout` is ambiguous — say so and check again. Only `terminated_confirmed` is an exit.
+  `unknown` is ambiguous — say so and check again. Only `terminated` or `no_debuggee` means there is
+  no process to debug.
+- **A tool failure is not a finding.** When the debugger, Frida or a bridge fails, the finding you
+  were testing is still what it was: record what is left to check in that finding's
+  `missing_validation_steps` (add_finding with its `finding_id`), or call `wait_for_reload` when the
+  operator must act. A finding about the tooling would reach the client as a vulnerability.
 - **If the process has TERMINATED** and you still have observations to make, **STOP** — do not issue
   more debugger commands against a dead process. Call
   `wait_for_reload(kind="process_ended", reason=..., next_plan=...)`, citing the `x64dbg_state`
@@ -54,9 +67,12 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
 
 ## Workflow
 1. **Pick the hypothesis to confirm** from the static findings — the specific sink + address and the
-   exact fact that would prove or kill it (e.g. "is rcx at 0x416075 attacker-controlled and unbounded?").
+   exact fact that would prove or kill it (e.g. "is the command line passed at 0x401234
+   attacker-controlled and unbounded?").
 2. **Break and inspect** at that precise point. Read the real arguments with `ReadCallArguments`
-   (x64: rcx/rdx/r8/r9 then stack; x86: [esp+4]…) and dereference pointers/paths/commands with
+   (x64: rcx/rdx/r8/r9 then the stack; x86 stopped on the call instruction itself, before it runs:
+   the first argument at `[esp]`, the next at `[esp+4]`; stopped at the API's entry, after the
+   return address was pushed: from `[esp+4]`) and dereference pointers/paths/commands with
    `ReadStringSmart`. Feed the input that should trigger the bug when the operator can provide it.
 3. **Measure the defect**, not just the call: source length vs destination size, resolved path,
    full command line, key/IV, the byte that lands past the buffer. Capture concrete values.
@@ -64,7 +80,8 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
    `exploitability(vuln_class, reachable, controllable)` (it folds in the missing mitigations).
 5. **Record** with `add_finding`: the runtime evidence (observed argument values, addresses, sizes,
    strings) as proof. Status `CONFIRMED` when the debugger demonstrates the defect; if the run refutes
-   it (bounded, validated, unreachable), UPDATE the finding to REJECTED with the observed reason.
+   it (bounded, validated, unreachable), UPDATE the finding (by its `finding_id`) to REJECTED with
+   the observed reason.
 
 ## Output
 Lead with what you observed at runtime (concrete values), then the conclusion for the specific

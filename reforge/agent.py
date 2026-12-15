@@ -16,6 +16,7 @@ from typing import Any
 
 from . import __version__ as _pkg_version
 from . import config, evidence, execution, llm_context, model_gateway, policy, sinks, static_analysis
+from . import debuggee_gate as _gate
 from . import knowledge as _kb
 from . import llm as _llm_mod
 from . import llm_repeat as _repeat
@@ -62,6 +63,23 @@ _COMPLETION_CHECK = ("Check: have you completed ALL the steps requested by the u
                      "If even one is missing, perform the next action NOW with a real "
                      "tool call (no summaries, no questions). If you have truly "
                      "completed everything, conclude with a brief final summary.")
+#: Added to the completion check when a finding's text names an address no finding is located
+#: at (batch 21: in the owner's real run a "separate, live candidate" was written three times in
+#: rejections and never filed). The addresses are ReTrace's `0x` rewriting of the model's.
+_UNFILED_CHECK = (" Your findings name the addresses below, but no finding is located at them. "
+                  "If one is a separate candidate, record it now with add_finding as a "
+                  "HYPOTHESIS located there, with missing_validation_steps; if it is not, say why "
+                  "in one line.\n")
+
+
+def unfiled_note(session: Session) -> list[str]:
+    """The addresses for `_UNFILED_CHECK` (llm_context.unfiled_addresses), [] on any failure."""
+    try:
+        return llm_context.unfiled_addresses(session)
+    except Exception:  # noqa: BLE001 - the check stands without the hint
+        return []
+
+
 # Used when analysis is launched from a button (no typed message): an empty user turn would make the
 # API reject the request ("text content blocks must be non-empty"), so we send a clear directive.
 _KICKOFF = {
@@ -204,14 +222,20 @@ SEARCH_TOOL = {
         "required": ["query"]},
 }
 
+#: The longest dispute reason the schema asks for (`engine/intake._model_dispute` keeps 1000).
+DISPUTE_REASON_MAX = 500
+
 ADD_FINDING = {
     "name": "add_finding",
-    "description": ("Record (or update) a structured security finding with its evidence. Re-call with the "
-                    "SAME title+location to update it. Mark "
-                    "CONFIRMED only with supporting tool evidence; REJECTED for a proven false "
-                    "positive; otherwise HYPOTHESIS. Always include 'plain' as well as "
-                    "'description'."),
+    "description": ("Record or update a finding, with evidence. Update one by its finding_id "
+                    "(or the same title+location). CONFIRMED only with tool evidence; REJECTED "
+                    "for a proven false positive; else HYPOTHESIS. Changing a finding you did not "
+                    "record is a dispute: give dispute_reason."),
     "input_schema": {"type": "object", "properties": {
+        "finding_id": {"type": "string",
+                       "description": "Id (F-…) of the finding to update."},
+        "dispute_reason": {"type": "string", "maxLength": DISPUTE_REASON_MAX,
+                           "description": "Why, citing evidence ids."},
         "title": {"type": "string"},
         "severity": {"type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]},
         "status": {"type": "string", "enum": ["CONFIRMED", "HYPOTHESIS", "REJECTED"]},
@@ -220,9 +244,9 @@ ADD_FINDING = {
         "description": {"type": "string", "description": "Technical explanation and source→sink reasoning."},
         "evidence": {"type": "string", "description": "Precise evidence: function+offset and code/runtime snippet."},
         "evidence_refs": {"type": "array", "items": {"type": "string"},
-                          "description": "IDs of evidence objects supporting this (e.g. ['E-0007']), "
-                                         "taken from the opening [UNTRUSTED DATA … — evidence E-…] "
-                                         "markers ReTrace put around tool output."},
+                          "description": "Evidence ids supporting it (e.g. ['E-0007']), from "
+                                         "the [UNTRUSTED DATA … — evidence E-…] markers around "
+                                         "tool output."},
         "evidence_source": {"type": "string"}, "evidence_type": {"type": "string"},
         "impact": {"type": "string"}, "recommendation": {"type": "string"},
         "references": {"type": "string", "description": "Knowledge citation(s) used, e.g. 'doc p.N'."},
@@ -363,8 +387,9 @@ WAIT_FOR_RELOAD = {
     "description": ("Pause the turn until the operator acts. kind=process_ended: the process "
                     "exited and must be reloaded; ReTrace asks x64dbg_state and does not pause "
                     "while it is alive (a timeout or missed breakpoint is not an exit). "
-                    "kind=operator_action: the operator must do something you cannot (relaunch "
-                    "with new input, a GUI step); arm breakpoints first. No kind: process_ended."),
+                    "kind=operator_action: the operator must do something you cannot (load the "
+                    "target, relaunch with new input, a GUI step); arm breakpoints first. No "
+                    "kind: process_ended."),
     "input_schema": {"type": "object", "properties": {
         "kind": {"type": "string", "enum": ["process_ended", "operator_action"]},
         "reason": {"type": "string", "description": "The x64dbg_state output showing the exit, or numbered steps for the operator."},
@@ -419,12 +444,11 @@ PARSE_ARTIFACT = {
 
 RECORD_DATAFLOW = {
     "name": "record_dataflow",
-    "description": ("Record a confirmed source→sink dataflow chain you established with REAL evidence "
-                    "(Ghidra xref to the call site + decompiled caller, or a dynamic observation). "
-                    "This persists the chain into the project's Evidence Graph as a SOURCE_FLOWS_TO_SINK "
-                    "relation with the exact callsite/function/argument, so the finding becomes "
-                    "verifiable. Call it once you have traced a sink argument back to an untrusted "
-                    "source. Do NOT call it on mere presence of a sink — that is not a dataflow."),
+    "description": ("Record a source→sink dataflow you traced with real evidence (an xref to the "
+                    "call site and the decompiled caller, or a runtime observation): the chain, "
+                    "with its exact call site, function and argument, goes into the Evidence "
+                    "Graph so the finding can be verified. The mere presence of a sink is not a "
+                    "dataflow."),
     "input_schema": {"type": "object", "properties": {
         "source": {"type": "string", "description": "Untrusted origin, e.g. 'argv[1]', 'recv', 'getenv'."},
         "sink": {"type": "string", "description": "Dangerous API/operation, e.g. 'CreateProcessA'."},
@@ -532,7 +556,15 @@ def _progressed(session: Session, findings_before: int, evidence_before: int,
     offset each time would otherwise never stall, and the stall guard is what ends such a run."""
     if len(session.findings) > findings_before or len(session.evidence or []) > evidence_before:
         return True
-    return bool(max_steps and max_steps > 0) and len(session._call_counts) > calls_before
+    return bool(max_steps and max_steps > 0) and fresh_calls(session) > calls_before
+
+
+def fresh_calls(session: Session) -> int:
+    """Distinct calls made, less those whose output was an earlier call's (batch 21: a call that
+    only pages through the same output, or repeats one, is no progress)."""
+    counts = getattr(session, "_call_counts", None) or {}
+    dups = getattr(session, "_dup_sigs", None) or set()
+    return len(counts) - len(dups & counts.keys())
 
 
 def _stall_message(provider: str | None, steps: int) -> str:
@@ -551,6 +583,56 @@ def _time_up(session: Session) -> bool:
     """The turn's `max_run_minutes` deadline has passed (set when the turn starts)."""
     deadline = getattr(session, "_run_deadline", None)
     return deadline is not None and time.monotonic() > deadline
+
+
+#: The settlement step (batch 21, from the ARTEX study): before a limit stops a run, one step
+#: offers only the tools that write results back. The time limit keeps this much of its end for
+#: it: at most SETTLE_GRACE_S seconds, at most SETTLE_GRACE_SHARE of the limit.
+SETTLE_GRACE_S = 120
+SETTLE_GRACE_SHARE = 0.1
+SETTLEMENT_TOOLS = ("add_finding", "record_dataflow")
+_SETTLE_TAIL = ("stops the run. Record now what you observed, with add_finding or record_dataflow, "
+                "citing the evidence ids. Anything you have not proven is a HYPOTHESIS: put the "
+                "checks still needed in missing_validation_steps. Update a finding by its "
+                "finding_id. No other tool is available in this step.]")
+SETTLE_STEP_TEXT = "[ReTrace: this is your last step before the step limit " + _SETTLE_TAIL
+SETTLE_TIME_TEXT = "[ReTrace: this is your last step before the time limit " + _SETTLE_TAIL
+
+
+def _settlement_due(session: Session, step: int, max_steps: int, observed: bool = True) -> str:
+    """"step" or "time" when this step is the settlement step, else "".
+
+    The time limit's comes when less than the grace is left (inside the limit, for any agent:
+    a lead stops delegating then). The step limit's is the last step of a single agent or a
+    role (never of a team lead, whose last word is its summary), with at least one step before
+    it. Without a step limit, only the time limit has one. An agent that has stored no evidence
+    since it started (`observed` false: it only searched or was refused) has nothing to write
+    back, and keeps its tools to the end."""
+    if not observed:
+        return ""
+    deadline = getattr(session, "_run_deadline", None)
+    if (deadline is not None and not getattr(session, "_time_settled", False)
+            and time.monotonic() > deadline - float(getattr(session, "_settle_grace", 0) or 0)):
+        return "time"
+    lead = getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None)
+    if max_steps and max_steps >= 2 and step == max_steps and not lead:
+        return "step"
+    return ""
+
+
+def settlement_tools(session: Session, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The settlement step's tools: add_finding and record_dataflow, those of them this agent
+    may use (a lead records findings but no dataflow)."""
+    names = {str(t.get("name") or "") for t in tools}
+    lead = getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None)
+    spec = {"add_finding": ADD_FINDING, "record_dataflow": RECORD_DATAFLOW}
+    return [spec[n] for n in SETTLEMENT_TOOLS
+            if n in names or not lead and n in spec]
+
+
+def settlement_text(kind: str) -> str:
+    """ReTrace's instruction for the settlement step (fixed text)."""
+    return SETTLE_TIME_TEXT if kind == "time" else SETTLE_STEP_TEXT
 
 
 def _steps(max_steps: int):
@@ -692,10 +774,35 @@ def _keep_companions(kept: list[str], present, cap: int, *, pins=(), searched=()
     return out
 
 
+def dynamic_intent(session: Session) -> bool:
+    """The run works with the debugger now: a dynamic mode (the project's or the role's), the
+    operator's text asked for it (`session._dynamic_intent`, set per turn), or the model loaded a
+    debugger tool other than the always-on probes. Never in a static project."""
+    from . import tool_registry as _tr
+    if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
+        return False
+    if work_mode(session) == "dynamic" or getattr(session, "_dynamic_intent", False):
+        return True
+    return any(q.partition("__")[0] in _DEBUGGER_SERVERS
+               and not _tr.ALWAYS_ON_RE.match(q.partition("__")[2])
+               for q in getattr(session, "loaded_tools", ()) or ())
+
+
+def _pins(session: Session, candidates) -> list[str]:
+    """The pinned tools present among `candidates`, in priority order: under dynamic intent the
+    debugger's core first (its state and one break tool, `intent.DEBUGGER_CORE`), then the
+    mode's tools."""
+    present = set(candidates)
+    mode = [q for q in (getattr(session, "mode_tools", None) or []) if q in present]
+    if not dynamic_intent(session):
+        return mode
+    core = [q for q in (getattr(session, "debugger_pins", None) or []) if q in present]
+    return core + [q for q in mode if q not in core]
+
+
 def _pin_reserve(session: Session, candidates, cap: int) -> int:
-    """Slots the mode's tools hold whatever else is loaded: half the list."""
-    pins = [q for q in (getattr(session, "mode_tools", None) or []) if q in candidates]
-    return min(len(pins), cap // 2)
+    """Slots the pinned tools hold whatever else is loaded: half the list."""
+    return min(len(_pins(session, candidates)), cap // 2)
 
 
 def search_share(session: Session, candidates, cap: int) -> int:
@@ -719,7 +826,7 @@ def local_tool_plan(session: Session, candidates, cap: int | None = None):
     present = set(cands)
     rank = {q: i for i, q in enumerate(getattr(session, "loaded_order", None) or [])}
     recent = sorted(present, key=lambda q: (-rank.get(q, -1), q))
-    pins = [q for q in (getattr(session, "mode_tools", None) or []) if q in present]
+    pins = _pins(session, present)
     last = [q for q in (getattr(session, "last_search", None) or []) if q in present]
     kept: list[str] = []
     for q in last[:search_share(session, present, cap)] + pins + recent:
@@ -750,9 +857,28 @@ def follow_up_tools(registry: ToolRegistry, server: str, *, session: Session | N
     return hits or registry.server_tools(server, limit)
 
 
+def resolve_debugger_pins(registry: ToolRegistry, *, session: Session | None = None,
+                          allowed=None) -> list[str]:
+    """The debugger's core pins (`intent.DEBUGGER_CORE`) resolved in the catalogue, as
+    `resolve_mode_tools` resolves a mode's; [] in a static project."""
+    if session is not None and execution.normalise_mode(
+            getattr(session, "mode", None)) == execution.STATIC_MODE:
+        return []
+    from . import intent as _intent
+    return _resolve_plan(registry, _intent.debugger_core(), session=session, allowed=allowed)
+
+
 def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Session | None = None,
                        allowed=None) -> list[str]:
-    """The catalogue tools an analysis mode needs (`intent.for_mode`), in priority order.
+    """The catalogue tools an analysis mode needs (`intent.for_mode`), in priority order
+    (`_resolve_plan`)."""
+    from . import intent as _intent
+    return _resolve_plan(registry, _intent.for_mode(mode), session=session, allowed=allowed)
+
+
+def _resolve_plan(registry: ToolRegistry, plan: dict[str, Any], *,
+                  session: Session | None = None, allowed=None) -> list[str]:
+    """The catalogue tools a plan of `intent` names, in priority order.
 
     Each entry is (exact name, keyword query, server tag). It resolves to a tool whose bare name
     is exactly the entry's; failing that, to the best keyword match among tools of servers tagged
@@ -762,9 +888,7 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
     write_or_patch). An entry with no qualifying tool pins nothing. `allowed` (a role's scope) or
     the session's role filters the candidates.
     """
-    from . import intent as _intent
     from . import team as _team
-    plan = _intent.for_mode(mode)
     risks = set(plan["risk_classes"])
     out: list[str] = []
     try:
@@ -948,6 +1072,12 @@ def _menu(session: Session, registry: ToolRegistry, provider: str | None = None)
             meta.append(ROLE_META_TOOLS[name])
     _prune_loaded(session, registry)
     load_companions(session, registry)
+    if dynamic_intent(session):
+        # The debugger's core is in the list from the moment the run turns dynamic (batch 21):
+        # loaded as the oldest tools, kept by their pin, not by recency.
+        missing = [q for q in getattr(session, "debugger_pins", None) or []
+                   if q not in session.loaded_tools]
+        session.loaded_tools.update(missing)
     cands = _mcp_candidates(session, registry)
     if not _compact(provider):
         return meta + list(cands.values())
@@ -1609,7 +1739,14 @@ async def _handle_finding(session, args) -> dict[str, Any]:
         # Read the cited records for the grounded review off the event loop (W2-9).
         from .engine import grounding as _grounding
         await asyncio.to_thread(_grounding.prewarm, session, _cited_refs(args))
-        added, record = session.admit_finding(args, origin=_intake.ORIGIN_LLM, tool=tool)
+        # The id names which finding to update (batch 21); it is not a field of the finding.
+        args = dict(args)
+        raw_fid = args.pop("finding_id", None)
+        fid = _finding_id_arg(raw_fid)
+        known = bool(fid) and session.finding_by_id(fid) is not None
+        fid = fid or ("given" if raw_fid not in (None, "") else "")
+        added, record = session.admit_finding(args, origin=_intake.ORIGIN_LLM, tool=tool,
+                                              finding_id=fid if known else None)
     except _intake.EvidenceRequired as exc:
         # ADR 0007 §2: the message names the evidence gap; nothing was stored.
         log.info("[%s] ✗ finding refused: CONFIRMED without cited tool evidence", session.id)
@@ -1633,9 +1770,15 @@ async def _handle_finding(session, args) -> dict[str, Any]:
     status_now = _st.normalize((stored or {}).get("status"))
     if stored:
         sev = str(stored.get("severity") or "").upper()
-        text = f"Finding {verb}: stored as [{sev if sev in _SEVERITIES else '?'}/{status_now}]."
+        sid = shown_finding_id(stored)
+        text = (f"Finding {verb}: stored as "
+                f"[{sev if sev in _SEVERITIES else '?'}/{status_now}]")
+        text += f" with finding_id {sid}; pass it to update this finding." if sid else "."
     else:
         text = f"Finding {verb}."
+    if fid and not known:
+        text += (" The finding_id you gave is not a recorded finding, so the title and location "
+                 "decided which finding this is; findings_review lists the ids.")
     last = ((stored or {}).get("origin_history") or [{}])[-1].get("action")
     applied = bool(((stored or {}).get("deterministic_review") or {}).get("applied"))
     if not added and last == "updated":
@@ -1666,6 +1809,8 @@ async def _handle_finding(session, args) -> dict[str, Any]:
         if last == "disputed":
             text += (f" This finding belongs to {owner}: your status/"
                      "severity change was stored as a dispute for the analyst, not applied.")
+            if not str(args.get("dispute_reason") or "").strip():
+                text += " Say why in dispute_reason: the analyst decides on it."
         elif last == "enriched":
             text += (f" This finding belongs to {owner}: only your "
                      "descriptive text was kept, beside the finding as your enrichment; its "
@@ -1675,6 +1820,21 @@ async def _handle_finding(session, args) -> dict[str, Any]:
         if feedback:
             text += ("\n" if _compact(_search_provider(session)) else " ") + feedback
     return {"is_error": False, "text": text}
+
+
+_FINDING_ID = re.compile(r"F-[0-9a-f]{12}")
+
+
+def _finding_id_arg(value: Any) -> str:
+    """A finding id as the model gave it, when it has the form ReTrace gives ids; "" otherwise."""
+    text = str(value or "").strip()
+    return text if _FINDING_ID.fullmatch(text) else ""
+
+
+def shown_finding_id(f: dict[str, Any]) -> str:
+    """A stored finding's id, when it is in ReTrace's own form (shown to the model outside any
+    frame only in that form); "" otherwise."""
+    return _finding_id_arg((f or {}).get("id"))
 
 
 _REVIEW_MAX = 40
@@ -1710,7 +1870,8 @@ def findings_review(session) -> str:
     for n, (_i, f) in enumerate(ranked[:_REVIEW_MAX], 1):
         sev = str(f.get("severity") or "").upper()
         sev = sev if sev in _SEVERITIES else "?"
-        entry = [f"{n}. [{sev}/{_st.normalize(f.get('status'))}] "
+        fid = shown_finding_id(f)
+        entry = [f"{n}. {fid + ' ' if fid else ''}[{sev}/{_st.normalize(f.get('status'))}] "
                  f"{_short(str(f.get('title') or ''), 120)} @ "
                  f"{_short(str(f.get('location') or '?'), 80)} "
                  f"(origin {f.get('origin') or '?'})"]
@@ -2969,11 +3130,16 @@ CHANGED_AFTER_APPROVAL = (
     "showed, or a path that now leads elsewhere). Nothing was run; ask again if still needed.")
 
 
-def _withheld_args(args: Any) -> dict[str, Any]:
+#: How the log shows the values of a call refused for an argument the tool does not take.
+UNDECLARED_WITHHELD = "<withheld: an argument the tool does not take was refused>"
+
+
+def _withheld_args(args: Any, label: str = "<withheld: refused at the path check>"
+                   ) -> dict[str, Any]:
     """Arguments as this project's log keeps them for a call refused at the path check: names
     only. The values may spell another project's path or id (L5)."""
     names = list(args) if isinstance(args, dict) else []
-    return {str(k)[:60]: "<withheld: refused at the path check>" for k in names[:20]}
+    return {str(k)[:60]: label for k in names[:20]}
 
 
 def _withheld_shown(args: Any) -> Any:
@@ -3018,6 +3184,8 @@ UNCHECKABLE_PATH_REFUSAL = (
 UNDECLARED_ARG_REFUSAL = (
     "Refused: '{arg}' is not an argument of this tool (it takes: {names}). Nothing was run; "
     "call it again with its own arguments only.")
+#: What tells that refusal apart (argument names are `_safe_arg`'s alphabet: no spaces).
+_UNDECLARED_MARK = " is not an argument of this tool "
 ARGS_TOO_COMPLEX_REFUSAL = (
     "Refused: the arguments are nested too deeply or hold too many values for ReTrace to check "
     "which files they name. Nothing was run; pass plain arguments.")
@@ -3258,6 +3426,18 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     refusal = await asyncio.to_thread(path_arg_refusal, session, args, schema, bases=bases)
     if not refusal:
         refusal = await asyncio.to_thread(attach_refusal, session, qualified, args)
+    if refusal and _UNDECLARED_MARK in refusal:
+        # An argument the tool does not take: not a path matter, and named as what it is.
+        log.warning("[%s] ✋ %s refused before the gate: an undeclared argument", session.id,
+                    qualified)
+        if not probe:
+            session.log_tool(qualified, _withheld_args(args, UNDECLARED_WITHHELD), refusal, True,
+                             None, refused="undeclared_argument")
+            await session.emit("tool_result", tool=qualified, is_error=True, text=refusal)
+        # `foreign_project` on the result still says the path guard refused it (the undeclared
+        # key is how a path used to slip past the walk, H1); the log and the repeat record name
+        # the reason.
+        return _refused(refusal, undeclared_argument=True, foreign_project=True)
     if refusal:
         log.warning("[%s] ✋ %s refused before the gate: %s", session.id, qualified,
                     refusal.split(":", 1)[0])
@@ -3471,6 +3651,17 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # Evidence object (Phase 1.2): successful tool output becomes a traceable, ID'd record;
     # the full raw output is stored outside the prompt and referenced.
     eid = None
+    seen = _seen_output(session, qualified, args, out_text) if not is_err else None
+    if seen:
+        # The same call (paging and timeouts aside) answered exactly this before: the model is
+        # pointed at that record instead of being shown it again, and nothing new is stored
+        # (batch 21). The repeat counts towards the limit (`_note_duplicate`), not as progress.
+        frame = frame_untrusted(qualified, raw_text, evidence_id=seen, max_chars=cap,
+                                session=session)
+        content = (DUPLICATE_OUTPUT.format(eid=seen)
+                   + llm_context.stub(frame, lead=False)[0])
+        return {"executed": True, "is_error": False, "text": out_text, "evidence_id": seen,
+                "raw": res, "content": content, "cut": True, "duplicate": True}
     if not is_err and out_text.strip():
         server = qualified.split("__", 1)[0]
         # The first line of the output, or of a server frame's content (not its label or fence).
@@ -3488,6 +3679,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         ev[llm_context.MASKS_DEFUSED] = True
         # Stored whole whenever the model is shown less, so read_evidence can read the rest.
         eid = session.add_evidence(ev, raw_full=out_text, store_over=cap or 2000)
+        _remember_output(session, qualified, args, out_text, eid)
         await session.emit("evidence", evidence={**ev, "id": eid})
     cut: dict[str, int] = {}
     content = frame_untrusted(qualified, raw_text, evidence_id=eid, max_chars=cap,
@@ -3499,6 +3691,39 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         content += llm_context.cut_line(eid, cut["at"], cut["total"])
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
             "raw": res, "content": content, "cut": bool(cut and eid)}
+
+
+#: Said before the stub of a result that repeats an earlier one exactly (batch 21).
+DUPLICATE_OUTPUT = ("Same output as {eid}, which you already have: this call added nothing new. "
+                    "Cite {eid}; read_evidence reads it again. Do not repeat the call.\n")
+
+
+def _output_key(qualified: str, args: Any, out_text: str) -> tuple[str, str, str]:
+    import hashlib
+    return (qualified, call_signature(qualified, without_paging(args)),
+            hashlib.sha256(out_text.encode("utf-8", "surrogatepass")).hexdigest())
+
+
+def _seen_output(session: Session, qualified: str, args: Any, out_text: str) -> str | None:
+    """The evidence id an identical earlier call (paging and timeout arguments aside) got for
+    exactly this output, while the record exists; else None."""
+    if not out_text.strip():
+        return None
+    eid = (getattr(session, "_seen_outputs", None) or {}).get(
+        _output_key(qualified, args, out_text))
+    if eid and any(str(e.get("id")) == eid for e in getattr(session, "evidence", None) or []):
+        return eid
+    return None
+
+
+def _remember_output(session: Session, qualified: str, args: Any, out_text: str,
+                     eid: str | None) -> None:
+    if not eid:
+        return
+    store = getattr(session, "_seen_outputs", None)
+    if not isinstance(store, dict):
+        store = session._seen_outputs = {}
+    store.setdefault(_output_key(qualified, args, out_text), eid)
 
 
 # ---- Pause for the operator: wait_for_reload (W2-12) ------------------------------------------
@@ -3567,6 +3792,11 @@ async def probe_debuggee(session: Session, host, registry) -> dict[str, Any]:
         checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
         if checked["executed"]:
             verdict = dbg_state.read_state_tool(checked["raw"])
+            # The batch-21 contract's own words: `no_debuggee` and `terminated` are an exit as
+            # much as `terminated_confirmed` was; the reading also feeds the target-state gate.
+            target = _note_state_reading(session, state_tool, checked["raw"])
+            if _gate.gone(target) and verdict.get("state") != dbg_state.TERMINATED:
+                verdict = {"state": dbg_state.TERMINATED, "reason": _GONE_REASON[target["state"]]}
     except Exception:  # noqa: BLE001 - an unreachable debugger is an unknown state, not an exit
         verdict = dbg_state.read_state_tool({"is_error": True})
     if verdict is None:
@@ -3580,6 +3810,182 @@ async def probe_debuggee(session: Session, host, registry) -> dict[str, Any]:
         verdict.get("state"), "unknown")
     return {"status": status, "source": source, "tool": state_tool,
             "reason": verdict.get("reason", "")}
+
+
+#: wait_for_reload's reason for the batch-21 exit states (fixed text).
+_GONE_REASON = {"no_debuggee": "x64dbg_state reports no debuggee loaded",
+                "terminated": "x64dbg_state reports the debuggee has terminated"}
+
+
+# ---- The target-state gate (batch 21) ---------------------------------------------------------
+def _gate_store(session: Session, name: str) -> dict[str, Any]:
+    store = getattr(session, name, None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(session, name, store)
+    return store
+
+
+def begin_run(session: Session) -> None:
+    """What a run counts from zero: the repeat counts and the calls that failed for good
+    (llm_repeat), the calls whose output was an earlier call's, the runs and writes per server
+    (`repeat_signature`), and the debugger's readings and pause (`reset_target_gate`). A turn
+    starts a run (`_loop`); a role started outside a lead's run is a run of its own
+    (`team.run_role`), while every delegation of one lead's run shares the lead's."""
+    session._call_counts = {}
+    session._call_failures = {}
+    session._dup_sigs = set()
+    session._dup_counts = {}
+    session._server_changes = {}
+    reset_target_gate(session)
+
+
+def reset_target_gate(session: Session) -> None:
+    """A new turn: the operator may have reloaded the target, so earlier readings and the pause
+    of the debugger's dynamic tools are forgotten (the first gated call reads the state again)."""
+    session._dbg_epoch = {}
+    session._target_reading = {}
+    session._dyn_block = {}
+
+
+def project_sha256(session: Session) -> str:
+    """The project target's SHA-256 (lower-case hex), from the static profile, else hashed from the
+    file once per file version; "" when neither is available."""
+    sha = str(((getattr(session, "target_profile", None) or {}).get("sha256")) or "").lower()
+    if re.fullmatch(r"[0-9a-f]{64}", sha):
+        return sha
+    path = str(getattr(session, "target_path", "") or "")
+    if not path:
+        return ""
+    try:
+        st = os.stat(path)
+        version = (path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return ""
+    cached = getattr(session, "_target_sha_cache", None)
+    if isinstance(cached, tuple) and cached[0] == version:
+        return cached[1]
+    sha = _sha256_file(path)
+    session._target_sha_cache = (version, sha)
+    return sha
+
+
+def _note_state_reading(session: Session, state_tool: str, raw: Any) -> dict[str, Any]:
+    """Keep what an `x64dbg_state` answer (the host's probe or the model's own call) says, as the
+    gate's reading for the current debugger epoch. A live debuggee that is the project's target
+    reopens the debugger's dynamic tools and forgets the calls that failed for good there (the
+    server's state changed); a reading that would be refused pauses them."""
+    server = state_tool.partition("__")[0]
+    reading = _gate.read_target(raw)
+    verdict, key = _gate.decide(reading, project_sha256(session))
+    epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
+    _gate_store(session, "_target_reading")[server] = {
+        "reading": reading, "verdict": verdict, "key": key, "epoch": epoch, "warned": False}
+    blocks = _gate_store(session, "_dyn_block")
+    if verdict == _gate.REFUSE:
+        blocks[server] = key
+    elif server in blocks:
+        del blocks[server]
+        _repeat.forget_server(session, server)
+    return reading
+
+
+def _target_gate_applies(session: Session, host, registry, qualified: str) -> str:
+    """The debugger's state tool when `qualified` is a gated call on that debugger, else ""."""
+    from . import tool_registry as _tr
+    tools = getattr(host, "tools", None) if host is not None else None
+    state_tool = _tr.state_tool_in(tools or {})
+    if not state_tool or qualified == state_tool:
+        return ""
+    server, _sep, bare = qualified.partition("__")
+    if server != state_tool.partition("__")[0]:
+        return ""
+    return state_tool if _gate.gated(bare, _tool_risk(host, registry, qualified)) else ""
+
+
+def _tool_risk(host, registry, qualified: str) -> str:
+    """The risk class the gate resolves for `qualified` (the manifest over the catalogue hint)."""
+    info = ((getattr(host, "tools", None) if host is not None else None) or {}).get(qualified)
+    rclass = str(getattr(info, "risk_class", "") or "") or _risk_of(registry, qualified)
+    try:
+        return str(policy.resolve_risk(qualified, rclass).get("risk_class") or rclass)
+    except Exception:  # noqa: BLE001 - the catalogue's class stands
+        return rclass
+
+
+async def _target_gate(session: Session, host, registry, qualified: str) -> tuple[str, str]:
+    """(refusal, warning) before a gated debugger call (`debuggee_gate`): ("", "") to run it,
+    ("", warning) to run it with ReTrace's warning before the result, (refusal, "") to refuse.
+
+    The reading must be one taken in this turn after the debugger last ran; without one, ReTrace
+    takes it (`x64dbg_state` is a read, called as a probe: no approval, no evidence). A refusal
+    pauses the debugger's gated calls until a reading shows the target alive."""
+    from . import team as _team
+    state_tool = _target_gate_applies(session, host, registry, qualified)
+    if not state_tool or not _team.tool_allowed(session, state_tool):
+        return "", ""
+    server = state_tool.partition("__")[0]
+    blocked = _gate_store(session, "_dyn_block").get(server)
+    if blocked:
+        return (_gate.BLOCKED.format(why=_gate.WHY.get(blocked, _gate.WHY["unknown"]))
+                + _target_block(session)), ""
+    epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
+    rec = _gate_store(session, "_target_reading").get(server)
+    if not rec or rec.get("epoch") != epoch:
+        schema = getattr((getattr(host, "tools", None) or {}).get(state_tool), "schema", None) or {}
+        args = {"include_threads": False} if "include_threads" in (schema.get("properties")
+                                                                   or {}) else {}
+        try:
+            checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
+        except Exception:  # noqa: BLE001 - an unreachable debugger is an unknown state
+            checked = {"executed": True, "raw": {"is_error": True}}
+        if not checked.get("executed"):
+            # ReTrace may not take the reading itself (the manifest gates the state tool): the
+            # call goes ahead, said to be unchecked, once per debugger epoch.
+            rec = {"reading": None, "verdict": _gate.WARN, "key": "unchecked", "epoch": epoch,
+                   "warned": False}
+            _gate_store(session, "_target_reading")[server] = rec
+        else:
+            _note_state_reading(session, state_tool, checked.get("raw"))
+            rec = _gate_store(session, "_target_reading").get(server) or {}
+    verdict, key = rec.get("verdict"), rec.get("key", "")
+    if verdict == _gate.REFUSE:
+        log.info("[%s] ✋ %s refused at the target-state gate (%s)", session.id, qualified, key)
+        return (_gate.REFUSAL.format(why=_gate.WHY.get(key, _gate.WHY["unknown"]))
+                + _target_block(session)), ""
+    if verdict == _gate.WARN and not rec.get("warned"):
+        rec["warned"] = True
+        return "", _gate.WARNINGS.get(key, "")
+    return "", ""
+
+
+def _target_block(session: Session) -> str:
+    """The project target's paths, framed (the run copy carries the uploader's file name), for the
+    operator's instructions; "" when there is no target."""
+    lines = llm_context.target_path_lines(session)
+    return ("\n" + frame_untrusted("project_target", "\n".join(lines), session=session)
+            if lines else "")
+
+
+def _note_debugger_call(session: Session, host, registry, qualified: str,
+                        out: dict[str, Any]) -> None:
+    """After a call on the debugger: a run makes the last reading stale (the next gated call reads
+    the state again); the model's own `x64dbg_state` answer is a reading."""
+    from . import tool_registry as _tr
+    state_tool = _tr.state_tool_in((getattr(host, "tools", None) if host is not None else None)
+                                   or {})
+    if not state_tool or not out.get("executed"):
+        return
+    if qualified == state_tool:
+        if isinstance(out.get("raw"), dict):
+            _note_state_reading(session, qualified, out["raw"])
+        return
+    server, _sep, bare = qualified.partition("__")
+    if server != state_tool.partition("__")[0]:
+        return
+    if _gate.changes_state(bare, _tool_risk(host, registry, qualified)):
+        epochs = _gate_store(session, "_dbg_epoch")
+        epochs[server] = int(epochs.get(server, 0)) + 1
 
 
 #: How much of the model's reason and plan a pause record and its event carry (W3-5).
@@ -3691,6 +4097,71 @@ def call_signature(name: str, args: Any) -> str:
                                         default=str)
 
 
+#: Arguments that page through a result or bound a wait (batch 21). Changing only these does not
+#: make a call new when its output is the same (`_dup_counts`), and an undeclared one is dropped
+#: rather than refused (`_drop_undeclared_paging`).
+PAGING_ARGS = ("limit", "offset", "timeout", "wait")
+#: Meta tools whose answer is the project's state: the same call after the state changed is not
+#: a repeat (`repeat_signature`).
+_STATE_READ_META = frozenset({"project_status", "findings_review", "workflow_status",
+                              "review_leads", "list_artifacts"})
+
+
+def without_paging(args: Any) -> dict[str, Any]:
+    """`args` less its paging and timeout arguments."""
+    return {k: v for k, v in (args if isinstance(args, dict) else {}).items()
+            if k not in PAGING_ARGS}
+
+
+def _project_state_token(session: Session) -> str:
+    findings = [f for f in getattr(session, "findings", None) or [] if isinstance(f, dict)]
+    latest = max((str(f.get("updated_at") or "") for f in findings), default="")
+    return (f"{len(findings)}.{latest}.{len(getattr(session, 'evidence', None) or [])}."
+            f"{len(getattr(session, 'leads', None) or [])}."
+            f"{len(getattr(session, 'artifacts', None) or [])}")
+
+
+def repeat_signature(session: Session, registry, name: str, args: Any) -> str:
+    """The key the repeat limit counts a call by: `call_signature`, plus what the answer depends
+    on besides the arguments. A state-reading meta tool carries the project's state; an MCP tool
+    carries the number of changes (a run, a write) its server has made this run, so the same read
+    after a DebugRun or a rename is a new call. The counts are kept for the whole run, across a
+    team's delegations (team.run_role no longer resets them)."""
+    sig = call_signature(name, args)
+    if name in _STATE_READ_META:
+        return sig + "@" + _project_state_token(session)
+    if name in _META_NAMES or name in ("delegate", "project_status", "findings_review"):
+        return sig
+    try:
+        qualified = registry.qualified_for(name) if registry is not None else name
+    except Exception:  # noqa: BLE001 - an unknown name keys on itself
+        qualified = name
+    changes = int((getattr(session, "_server_changes", None) or {}).get(
+        str(qualified).partition("__")[0], 0))
+    return sig + (f"@{changes}" if changes else "")
+
+
+def _drop_undeclared_paging(registry, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """`args` without the paging and timeout arguments the tool does not declare. A model adds
+    `limit` or `timeout` to a tool that takes none; refused, the call failed for a word the server
+    would have ignored, and every variation counted as a new call. Only for an MCP tool with a
+    declared schema that allows no other properties: any other undeclared argument is still
+    refused at the gate (`path_arg_refusal`)."""
+    if not args or name in _META_NAMES or registry is None:
+        return args
+    try:
+        schema = registry.spec(registry.qualified_for(name)).get("input_schema") or {}
+    except Exception:  # noqa: BLE001 - no schema: nothing to drop by
+        return args
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict) or schema.get("additionalProperties"):
+        return args
+    # A name `_remap_args` turns into a declared one (`offset` for `address`) is not paging.
+    remapped = _remap_args(args, schema)
+    dropped = [k for k in args if k in PAGING_ARGS and k not in props and k in remapped]
+    return {k: v for k, v in args.items() if k not in dropped} if dropped else args
+
+
 async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
                     offered=None) -> dict[str, Any]:
     """Run one tool call. `offered` is the set of tool names sent to the model for this step
@@ -3724,15 +4195,30 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     # Anti-loop: block an identical call repeated too many times in this turn. A call that
     # failed for good (`llm_repeat`: no such function, arguments that do not fit) is blocked on
     # its first repeat, with what to do instead.
-    sig = call_signature(tc.name, args)
+    # Undeclared paging and timeout arguments are dropped first: a server ignores them, and they
+    # must not make a call look new (batch 21).
+    args = _drop_undeclared_paging(registry, tc.name, args)
+    sig = repeat_signature(session, registry, tc.name, args)
+    base = repeat_signature(session, registry, tc.name, without_paging(args))
     counts = getattr(session, "_call_counts", None)
     if counts is None:
         counts = session._call_counts = {}
     counts[sig] = counts.get(sig, 0) + 1
-    if counts[sig] > _repeat.limit(session, sig, getattr(config, "REPEAT_CALL_LIMIT", 3)):
+    repeat_limit = getattr(config, "REPEAT_CALL_LIMIT", 3)
+    same_output = int((getattr(session, "_dup_counts", None) or {}).get(base, 0))
+    if counts[sig] > _repeat.limit(session, sig, repeat_limit) or same_output >= repeat_limit:
         failed = _repeat.permanent(session, sig)
         if failed is not None:
             msg = _repeat.refusal(failed)
+        elif counts[sig] <= _repeat.limit(session, sig, repeat_limit):
+            if counts[sig] == 1:                  # a refused page is no new call either
+                if not isinstance(getattr(session, "_dup_sigs", None), set):
+                    session._dup_sigs = set()
+                session._dup_sigs.add(sig)
+            msg = (f"You have already run this call {same_output} times with the same output, "
+                   "only the paging or timeout arguments changing. Do not repeat it: read the "
+                   "stored result with read_evidence, perform a DIFFERENT action or, if done, "
+                   "conclude.")
         else:
             msg = (f"You have already run this identical call {counts[sig] - 1} times with the "
                    "same result. Do not repeat it: perform a DIFFERENT action or, if done, "
@@ -4049,13 +4535,47 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
                      qualified)
     except (KeyError, AttributeError):
         pass
-    out = await _gated_mcp_call(session, host, registry, qualified, args)
+    refusal, warning = await _target_gate(session, host, registry, qualified)
+    if refusal:
+        out = _refused(refusal, target_gate=True)
+        session.log_tool(qualified, args, refusal, True, None, refused="target_state")
+        await session.emit("tool_result", tool=qualified, is_error=True, text=refusal)
+    else:
+        out = await _gated_mcp_call(session, host, registry, qualified, args)
+    _note_debugger_call(session, host, registry, qualified, out)
+    _note_change(session, host, registry, qualified, out)
     _note_outcome(session, registry, sig, qualified, out)
+    if out.get("duplicate"):
+        _note_duplicate(session, sig, base)
     content = out["content"]
+    if warning and out.get("executed", True):
+        content = warning + content
     if defaulted and out.get("executed", True):
         content = PATH_DEFAULT_NOTE + content
     return {"id": tc.id, "content": content, "is_error": out["is_error"],
             "cut": out.get("cut", False)}
+
+
+def _note_change(session: Session, host, registry, qualified: str, out: dict[str, Any]) -> None:
+    """A call that may have changed what its server answers (a run, a write) and was executed:
+    the same reads on that server are new calls from here (`repeat_signature`)."""
+    if not out.get("executed") or _tool_risk(host, registry, qualified) in _READ_CLASSES:
+        return
+    store = _gate_store(session, "_server_changes")
+    server = qualified.partition("__")[0]
+    store[server] = int(store.get(server, 0)) + 1
+
+
+def _note_duplicate(session: Session, sig: str, base: str) -> None:
+    """The call's output was the same as an earlier call's (`_gated_mcp_call`): it is no progress
+    (`_progressed`), and it counts towards the repeat limit on its arguments less paging."""
+    dups = getattr(session, "_dup_sigs", None)
+    if not isinstance(dups, set):
+        dups = session._dup_sigs = set()
+    if int((getattr(session, "_call_counts", None) or {}).get(sig, 0)) <= 1:
+        dups.add(sig)                     # a call seen before was counted (or not) already
+    counts = _gate_store(session, "_dup_counts")
+    counts[base] = int(counts.get(base, 0)) + 1
 
 
 #: Risk classes that only read: a call of any other class that succeeds may have changed what
@@ -4094,9 +4614,14 @@ def _note_outcome(session: Session, registry: ToolRegistry, sig: str, qualified:
     catalogued = qualified in known
     if raw is not None and out.get("executed", True):
         failure = _repeat.classify(raw.get("code"), str(raw.get("text") or ""), tool=bare,
-                                   bridge=_repeat.is_bridge(server), catalogued=catalogued)
+                                   bridge=_repeat.is_bridge(server), catalogued=catalogued,
+                                   debuggee_gone=_debuggee_gone(session, server))
     elif out.get("unknown_tool"):
         failure = _repeat.classify("unknown_tool", "", catalogued=catalogued)
+    elif out.get("target_gate"):
+        failure = _repeat.DEBUGGEE_GONE          # until a state reading shows the target alive
+    elif out.get("undeclared_argument"):
+        failure = _repeat.UNDECLARED_ARGUMENT
     else:
         failure = None
     _repeat.note(session, sig, qualified, failure)
@@ -4109,6 +4634,12 @@ def _note_outcome(session: Session, registry: ToolRegistry, sig: str, qualified:
               and not _refused_by_mode(session, registry, q)]
     if follow:
         session.note_tools(follow)
+
+
+def _debuggee_gone(session: Session, server: str) -> bool:
+    """ReTrace's last state reading of `server`'s debugger says it holds no debuggee."""
+    rec = (getattr(session, "_target_reading", None) or {}).get(server) or {}
+    return server in (getattr(session, "_dyn_block", None) or {}) or _gate.gone(rec.get("reading"))
 
 
 def llm_first_active() -> bool:
@@ -4391,10 +4922,14 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
     completion_checked = False
     ctx_warned = False
     stagnation = 0
-    session._call_counts = {}
-    session._call_failures = {}             # calls that failed for good (llm_repeat)
+    settled = False                         # this agent's settlement step has run
+    ev_start = len(session.evidence)        # what this agent stored, for the settlement step
     session._evidence_hidden = False        # this agent's own view decides (llm_context.shape)
     if not getattr(session, "active_role", None):
+        # The repeat counts are the run's, the lead's and every role's together (batch 21): a
+        # role delegated again must not get a fresh allowance for the same calls.
+        begin_run(session)
+        session._time_settled = False       # the time limit's settlement step has run
         session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
         session._exec_denials = 0           # denied runs of the target, lead and roles together
         session._approval_unanswered = False   # an approval that expired: not asked again (W25-4)
@@ -4406,10 +4941,14 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         # The turn's wall-clock backstop (`max_run_minutes`), the lead's and its roles' together.
         minutes = int(getattr(config, "MAX_RUN_MINUTES", 0) or 0)
         session._run_deadline = (time.monotonic() + minutes * 60) if minutes > 0 else None
+        # The end of that time is kept for the settlement step (`_settlement_due`).
+        session._settle_grace = min(SETTLE_GRACE_S, minutes * 60 * SETTLE_GRACE_SHARE)
     for step in _steps(max_steps):
         if getattr(session, "_budget_refusal", None) is not None:
             break                           # a role hit the ceiling: the analyst was told
-        if _time_up(session):
+        if _time_up(session) or getattr(session, "_time_settled", False):
+            # Past the deadline, or the time limit's settlement step has run (this agent's, or a
+            # role's whose lead this is): the run stops here.
             log.warning("[%s] ⏱ stop: the run reached max_run_minutes", session.id)
             await _delta(f"\n(Analysis stopped: the run reached its time limit of "
                          f"{int(getattr(config, 'MAX_RUN_MINUTES', 0) or 0)} minutes "
@@ -4422,6 +4961,19 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         budget = llm_context.budget_for(provider_name, llm, session=session)
         session._ctx_budget = budget
         tools = build_tools(session, registry, provider=provider_name)
+        # The settlement step (batch 21, from ARTEX): the last step before a limit stops the run
+        # offers only the tools that write findings back, with ReTrace's instruction to do so.
+        settle = "" if settled else _settlement_due(session, step, max_steps,
+                                                    observed=len(session.evidence) > ev_start)
+        if settle:
+            settled = True
+            if settle == "time":
+                session._time_settled = True
+            tools = settlement_tools(session, tools)
+            log.info("[%s] ⚑ settlement step (%s limit): %s", session.id, settle,
+                     ", ".join(t["name"] for t in tools))
+            session.messages.append({"role": "user", "content": (
+                SETTLE_TIME_TEXT if settle == "time" else SETTLE_STEP_TEXT)})
         # A search counts for the step after it and no longer: the list built above has used it,
         # so later steps go back to mode tools plus recency (a tool used meanwhile comes back).
         session.last_search = []
@@ -4547,8 +5099,11 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             completion_checked = False
             f_before = len(session.findings)
             e_before = len(session.evidence or [])
-            c_before = len(session._call_counts)
-            offered = offered_tool_names(session, registry, tools, provider_name)
+            c_before = fresh_calls(session)
+            # The settlement step offers its tools and nothing else (a local role's loaded tools
+            # are otherwise callable beyond the capped list).
+            offered = (frozenset(_llm_mod.offered_names(tools)) if settle
+                       else offered_tool_names(session, registry, tools, provider_name))
             t_tools, rows_before = time.perf_counter(), len(session.llm_usage)
             # Every call gets a result bound to its own id, whatever the dispatcher returned.
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
@@ -4594,7 +5149,12 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             completion_checked = True
             log.info("[%s] ✓? completion check (closing with a summary if finished)", session.id)
             await session.emit("status", text="Checking whether the analysis is complete…", busy=True)
-            session.messages.append({"role": "user", "content": _COMPLETION_CHECK})
+            unfiled = unfiled_note(session)
+            check = (_COMPLETION_CHECK + _UNFILED_CHECK
+                     + frame_untrusted("finding_text_addresses", ", ".join(unfiled),
+                                       session=session)
+                     if unfiled else _COMPLETION_CHECK)
+            session.messages.append({"role": "user", "content": check})
             continue
         break
     else:
@@ -4661,6 +5221,16 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     mode = getattr(session, "mode", "auto")
     plan = _intent.for_mode(mode)
     session.mode_tools = resolve_mode_tools(registry, mode, session=session)
+    session.debugger_pins = resolve_debugger_pins(registry, session=session)
+    # The target under its original name, for the debugger and Frida (batch 21); never made
+    # for a static project, which never runs the target.
+    session.run_target = ""
+    if execution.normalise_mode(mode) != execution.STATIC_MODE:
+        from . import artifacts as _artifacts
+        try:
+            session.run_target = await asyncio.to_thread(_artifacts.run_copy, session)
+        except Exception as exc:  # noqa: BLE001 - the target's own path still serves
+            log.warning("[%s] run copy not made (%s)", session.id, type(exc).__name__)
     session.last_search = []
 
     cost_aware = getattr(config, "COST_AWARE_TOOL_LOADING", True)
@@ -4668,6 +5238,8 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     det = _intent.detect(user_text if typed else "", artifact_types=artifact_types)
     if not typed and det["intent"] == _intent.GENERAL:
         det = {"intent": plan["intent"], "queries": plan["queries"], "reason": plan["reason"]}
+    # The operator asked for the debugger in this turn: its core stays in a capped list.
+    session._dynamic_intent = det["intent"] == _intent.DYNAMIC_ANALYSIS
     ordered: list[str] = []
     if not cost_aware and first_turn:
         # Legacy behaviour, opt-in: load the broad PRELOAD_QUERIES set.

@@ -814,17 +814,24 @@ class Session:
         return self.admit_finding(finding, origin=origin, tool=tool, tool_version=tool_version)[0]
 
     def admit_finding(self, finding: dict[str, Any], *, origin: str = "human",
-                      tool: str = "", tool_version: str = "") -> tuple:
+                      tool: str = "", tool_version: str = "",
+                      finding_id: str | None = None) -> tuple:
         """`add_finding`, returning `(added, record)`: the stored record itself.
 
         Intake normalises title and location (one line, control characters removed), so looking
         the record up again by the caller's raw strings can miss it; the agent reports the
         admission outcome to the model from this record.
+
+        `finding_id` (batch 21): the stored finding to update, by its `id`, so a model that
+        rewords the title or refines the location updates the finding instead of forking a
+        second one. An id no finding has falls back to (title, location), as without one.
         """
         from .engine import intake as _intake
 
         key = self._finding_key(finding)
-        prior = next((f for f in self.findings if self._finding_key(f) == key), None)
+        prior = self.finding_by_id(finding_id, key) if finding_id else None
+        if prior is None:
+            prior = next((f for f in self.findings if self._finding_key(f) == key), None)
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
         admitted, _blocked = _intake.admit(finding, origin=origin, prior=prior,
                                            binary_sha256=sha, tool=tool, tool_version=tool_version,
@@ -837,9 +844,15 @@ class Session:
             pass
 
         if prior is not None:
+            old_id = prior.get("id")
             prior.clear()
             prior.update(admitted)
             prior["validated"] = True     # touched by an explicit add (e.g. AI validation)
+            if old_id and prior.get("id") and old_id != prior.get("id"):
+                # The id follows the content: the id the model was given still finds it.
+                aliases = getattr(self, "_finding_id_aliases", None) or {}
+                self._finding_id_aliases = aliases
+                aliases[str(old_id)] = str(prior["id"])
             return False, prior
         self.findings.append(admitted)
         return True, admitted
@@ -894,6 +907,29 @@ class Session:
         # second copy.
         from .engine.intake import _one_line
         return (_one_line(f.get("title") or "").lower(), _one_line(f.get("location") or "").lower())
+
+    def finding_by_id(self, finding_id: Any, key: tuple | None = None) -> dict[str, Any] | None:
+        """The stored finding whose `id` is `finding_id`, or None. Ids are derived from a
+        finding's content, so two look-alikes can share one: the one with the (title, location)
+        `key` then, else the latest. An id a finding had before an update (its id follows its
+        content) still finds it while this session object lives."""
+        fid = str(finding_id or "")
+        if not fid:
+            return None
+        aliases = getattr(self, "_finding_id_aliases", None) or {}
+        for _ in range(16):               # an id updated again: follow it, never in a cycle
+            if fid not in aliases or any(str(f.get("id")) == fid for f in self.findings
+                                         if isinstance(f, dict)):
+                break
+            fid = aliases[fid]
+        matches = [f for f in self.findings if isinstance(f, dict) and str(f.get("id")) == fid]
+        if not matches:
+            return None
+        if key is not None:
+            same = [f for f in matches if self._finding_key(f) == key]
+            if same:
+                return same[-1]
+        return matches[-1]
 
     def find_finding(self, title: str, location: str = "") -> dict[str, Any] | None:
         """The stored finding with this (title, location), as add_finding matches it."""

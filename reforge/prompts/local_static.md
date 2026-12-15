@@ -4,4 +4,4 @@ STATIC WORKFLOW (never run the target)
 3. Input reaches the sink unchecked: record_dataflow, then add_finding (CWE, call-site address, evidence_refs). Path incomplete: HYPOTHESIS naming the missing step.
 4. Memory-corruption or exec class: exploitability(vuln_class, reachable, controllable) gives the severity.
 5. A lead or sink you disproved: add_finding with status REJECTED and the reason.
-With reach tools: call reach__build_cfg once, early, before any other reach tool.
+Reach: call reach__build_cfg once, early, before any other reach tool.
