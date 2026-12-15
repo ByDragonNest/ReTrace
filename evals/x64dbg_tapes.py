@@ -35,33 +35,39 @@ endpoint. Worlds may share data through YAML anchors and merge keys (`<<: *name`
 
 What each taped tool can answer (derived from servers/x64dbg.py; JSON members in this order):
 
-* `x64dbg_state` -> `state`, `is_alive`, `pid`, `confidence`, `evidence`; when `paused` also
-  `cip`, `registers` (the plugin's RegisterDump), `disassembly` (5 instructions at cip),
-  `call_stack` (the plugin's GetCallStack); when `running` a `note`; `threads` (the plugin's
-  GetThreadList) unless include_threads is false; `modules` when include_modules is true.
-  `state` is running | paused | terminated_confirmed | unknown; `evidence` is the probe strings
-  (`is_debugging=True`, `is_debug_active=False`, and `second_...` when an exit is confirmed).
-  `pid` is read from the thread list's `pid`/`processId`/`process_id`, which the plugin's
-  documented GetThreadList does not carry: it is null.
-* `x64dbg_wait_for_exit` -> on a confirmed exit the classifier's verdict: `state`
-  (terminated_confirmed), `is_alive` (false), `pid`, `last_event` (debugger_reports_no_debuggee),
-  `last_event_time`, `evidence` (the four probe strings), `confidence` (0.95), `raw` (the probes'
-  replies and the thread list). Otherwise `state` timeout, `is_alive`, `last_event`
+* `x64dbg_state` (batch 21) -> `state`, `is_alive`, `pid`, `image`, `confidence`, `evidence`,
+  `next`; when `paused` also `cip` and `registers` (the plugin's RegisterDump); `threads` (the
+  plugin's GetThreadList) unless include_threads is false; `modules` when include_modules is
+  true. No disassembly and no call stack: the tool reads no debuggee memory (a safe_read).
+  `state` is paused (registers readable) | running | no_debuggee (two negative probes, no
+  thread) | unknown; `evidence` is the probe strings (`is_debugging=True`,
+  `is_debug_active=False`, `threads=N`, and `second_...` when no debuggee is confirmed). `pid`
+  is x64dbg's `$pid` (`Misc/ParseExpression?expression=$pid`); `image` the main module (the one
+  at `mod.main()`, `Misc/ParseExpression?expression=mod.main()`, from GetModuleList), its file
+  read by the bridge only when the path is this machine's (a world's Windows path is
+  `unverified` off Windows).
+* `x64dbg_wait_for_exit` -> once there is no debuggee the classifier's verdict: `state`
+  (no_debuggee; terminated when it was seen alive during the wait), `is_alive` (false), `pid`,
+  `last_event`, `last_event_time`, `evidence`, `confidence` (0.95), `raw` (the probes' replies
+  and the thread list). Otherwise `state` timeout, `is_alive`, `last_event`
   (wait_for_exit_timeout), `last_event_time`, `evidence` (the timeout sentence, then the last
   probe strings), `confidence` (0.1), `last_state` (the last verdict, with its `raw` registers
   and threads). It cannot report an exit code or a debug event: it polls the plugin's
   Is_Debugging / IsDebugActive, nothing else.
-* `BreakAtApiAndInspect` / `BreakAndInspect` -> hit: `breakpoint` (the resolved or given
-  address, as given), `hit` true, `stopped_at` (the plugin's cip text), `arch`, `csp`,
-  `arguments` (`index` from 1, `value` as Python's hex(), `as_string` when the argument points
-  to text, at most 512 characters, `as_string_truncated` when cut). Not hit: `breakpoint`, `hit`
-  false, `set_result` (the plugin's reply), then WaitForBreak's `paused` false and either
-  `state` terminated with its `note` (the debuggee died before the breakpoint: a negative probe
-  confirmed by a second one, since batch 15; before, this answer could not be given and a dead
-  debuggee timed out as `unknown`), or `state` (`running`, or `unknown` when the probes are
+* `BreakAtApiAndInspect` / `BreakAndInspect` (batch 21) -> first `debuggee` (`state`, `pid`,
+  `image`, as x64dbg_state verifies them). Hit: `breakpoint` (the address as `0x` hex), `hit`
+  true, `stopped_at` (cip from the plugin's RegisterDump, `0x` hex; `Register/Get` of cip is
+  Error 400 on the real plugin), `arch`, `csp`, `layout` (function_entry or call_site, by the
+  instruction at cip), `layout_basis`, `arguments` (`index` from 1, `value` as Python's hex(),
+  `as_string` when the argument points to text, at most 512 characters, `as_string_truncated`
+  when cut). Paused with cip unreadable: `hit` "unverified", `stopped_at` null, a `note`, no
+  arguments. Not hit: `breakpoint`, `hit` false, `set_result` (the plugin's reply), then
+  WaitForBreak's `paused` false and either `state` terminated with its `note` (the debuggee
+  died before the breakpoint), or `state` (`running`, or `unknown` when the probes are
   inconclusive or disagree) with `timeout` true and its `note`. Stopped elsewhere:
-  `stopped_at`, `error`, `hint`. BreakAtApiAndInspect adds `api` (`module!api` as asked) and
-  `api_address`. Nothing names the caller, the frame or the string's length.
+  `stopped_at`, `error`, `hint`. No debuggee, or a breakpoint the plugin did not set: a tool
+  error, nothing run. BreakAtApiAndInspect adds `api` (`module!api` as asked) and
+  `api_address` (`0x` hex). Nothing names the caller, the frame or the string's length.
 * `GetCallStack` -> the plugin's reply as it is: `total`, `entries` of `addr`, `from`, `to`,
   `comment`, in x64dbg's meaning (its call-stack walk: `addr` the stack slot of the frame's
   return address, `from` the frame's current address inside the callee, `to` the return
@@ -134,6 +140,8 @@ PLUGIN: dict[str, Any] = {
     "GetModuleList": [{"name": str, "base": str, "size": str, "entry": str, "path": str}],
     "Register/Get": str,
     "Memory/Read": str,
+    "Memory/GetProtect": str,
+    "Misc/ParseExpression": str,
     "Misc/RemoteGetProcAddress": str,
     "Debug/Run": str,
     "Debug/SetBreakpoint": str,
@@ -154,7 +162,9 @@ ASSUMED: dict[str, tuple[str, ...]] = {
     "RegisterDump.lastStatus": ("code", "name"),
 }
 #: The tools whose plugin reply is plain text, by endpoint (their `-> str` is the server's).
-TEXT_ENDPOINTS = {"Register/Get": "RegisterGet", "Memory/Read": "MemoryRead",
+TEXT_ENDPOINTS = {"Register/Get": "RegisterGet", "Memory/Read": "_memory_read_hex",
+                  "Memory/GetProtect": "MemoryGetProtect",
+                  "Misc/ParseExpression": "MiscParseExpression",
                   "Misc/RemoteGetProcAddress": "MiscRemoteGetProcAddress",
                   "Debug/Run": "DebugRun", "Debug/SetBreakpoint": "DebugSetBreakpoint",
                   "Debug/DeleteBreakpoint": "DebugDeleteBreakpoint"}
@@ -298,10 +308,22 @@ def endpoint_of(key: str) -> str:
     return key.split("?", 1)[0]
 
 
+#: A world's key for the world the plugin answers from once the server has called `Debug/Run`
+#: (batch 21): the composites read the debuggee's state BEFORE they run it, so a debuggee that
+#: dies on the run (or stops) is two worlds, before and after.
+AFTER_RUN = "after_run"
+
+
 def check_world(name: str, world: dict[str, Any]) -> list[str]:
     """Every reply of `world` in the plugin's documented JSON (`PLUGIN`)."""
     problems = []
     for key, reply in world.items():
+        if key == AFTER_RUN:
+            if not isinstance(reply, dict):
+                problems.append(f"{name}: {AFTER_RUN} is not a world")
+            else:
+                problems += check_world(f"{name}.{AFTER_RUN}", reply)
+            continue
         template = PLUGIN.get(endpoint_of(key))
         if template is None:
             problems.append(f"{name}: {key} is not an endpoint these tapes model")
@@ -367,17 +389,23 @@ def generate(server, tool: str, args: dict[str, Any], world: dict[str, Any],
              clock: float) -> tuple[str, bool]:
     """(text, is_error) ReTrace's host reads of `tool` (bare name) called with `args`, the plugin
     answering from `world`, the clock at `clock`. Raises WorldError when the server asked the
-    plugin for anything the world does not declare."""
+    plugin for anything the world does not declare. A world with `after_run` answers from that
+    world once the server has called `Debug/Run`."""
     asked: list[str] = []
     missing: list[str] = []
+    after = world.get(AFTER_RUN)
+    ran = [False]
 
     def bridge(endpoint: str, params: dict[str, Any] | None = None):
         key = _key(endpoint, params)
         asked.append(key)
-        if key in world:
-            return copy.deepcopy(world[key])
-        if endpoint in world:
-            return copy.deepcopy(world[endpoint])
+        current = after if (after is not None and ran[0]) else world
+        if endpoint == "Debug/Run":
+            ran[0] = True
+        if key in current and key != AFTER_RUN:
+            return copy.deepcopy(current[key])
+        if endpoint in current:
+            return copy.deepcopy(current[endpoint])
         missing.append(key)
         return f"Error 404: {key} is not in this world"
 

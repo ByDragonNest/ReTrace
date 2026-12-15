@@ -14,14 +14,16 @@ answers in the same fields. `read_state_tool` reads either answer, and `wait_for
 state tool before pausing on a model's "the process has terminated" (W2-12). A reading is one of:
 
     RUNNING            - the debuggee exists (running or paused)
-    TERMINATED         - the debugger confirmed the exit (`terminated_confirmed`)
+    TERMINATED         - the debugger confirmed there is no debuggee (`no_debuggee`, or
+                         `terminated` from a wait that saw it end; `terminated_confirmed` from
+                         servers before batch 21)
     UNKNOWN            - anything else: a timeout, an error, an empty or unrecognised answer
 
 Key rules (mirrors prompt §x64dbg):
   * a TIMEOUT is never TERMINATED
   * an empty, failed or unrecognised read is never TERMINATED
-  * TERMINATED requires the server's own `terminated_confirmed` (two probes of the debugger
-    agreeing that no debuggee is present), not a model's words.
+  * TERMINATED requires the server's own `no_debuggee` / `terminated` (two probes of the
+    debugger agreeing that no debuggee is present), not a model's words.
 
 This module is pure and dependency-free so it is trivially unit-testable with mocked tool output.
 """
@@ -50,11 +52,12 @@ def _is_error_or_timeout(result: Any) -> bool:
 
 # --------------------------------------------------------------------------- x64dbg_state
 #: What `servers/x64dbg.py` `x64dbg_state` and `x64dbg_wait_for_exit` answer in `state` (their
-#: `_classify_process_state`). Only `terminated_confirmed` (two probes of the debugger agreeing no
-#: debuggee is present) is an exit; `unknown` and `timeout` are what a stalled bridge, a missed
+#: `_classify_process_state`). Only `no_debuggee` (two probes of the debugger agreeing no debuggee
+#: is present: never loaded, or ended), `terminated` (a wait saw it end) and the pre-batch-21
+#: `terminated_confirmed` are an exit, i.e. there is nothing to debug until it is reloaded; `unknown` and `timeout` are what a stalled bridge, a missed
 #: breakpoint or an empty read look like, and are never one.
 _ALIVE_STATES = ("running", "paused")
-_EXIT_STATES = ("terminated_confirmed",)
+_EXIT_STATES = ("no_debuggee", "terminated", "terminated_confirmed")
 _KNOWN_STATES = _ALIVE_STATES + _EXIT_STATES + ("unknown", "timeout")
 #: Shown for any other `state`: the server's string is never repeated (it reaches the model,
 #: the operator's chat and the log, and a newline in it would forge a log line).
@@ -109,6 +112,6 @@ def read_state_tool(result: Any, tool: str = "x64dbg_state") -> dict[str, Any]:
                 "reason": f"{name} reports the debuggee {shown}"}
     if shown in _EXIT_STATES and alive is not True:
         return {"state": TERMINATED, "debugger_state": shown, "alive": False,
-                "reason": f"{name} confirms the debuggee has ended (terminated_confirmed)"}
+                "reason": f"{name} confirms the debuggee has ended ({shown}: no debuggee)"}
     return {"state": UNKNOWN, "debugger_state": shown, "alive": None,
             "reason": f"{name} answered {shown or 'no state'}: inconclusive, not an exit"}

@@ -52,11 +52,16 @@ log = logging.getLogger(__name__)
 SCHEMA = "retrace.findings-bundle/1"
 
 #: Caps the Markdown export applies (stated in its header). The JSON bundle has the same caps for
-#: evidence (none beyond the store's own) and carries no strings, imports, graph or log.
+#: evidence (none beyond the store's own), carries the investigation log uncut (`timeline`), and
+#: no strings, imports or graph.
 STRINGS_PER_GROUP = 200
 GRAPH_ROWS = 300
-LOG_ROWS = 200
+#: How much of a tool call's arguments, or of a role's brief, one log row prints. The log itself
+#: is not capped: every logged call, approval, delegation and finding event is listed.
 LOG_DETAIL_CHARS = 120
+#: The JSON bundle's timeline keeps at most this many characters of a call's arguments (masked
+#: first, then cut), with an omission marker saying how many were left out.
+TIMELINE_ARGS_CHARS = 4096
 
 _BUCKET_HEAD = {
     "confirmed": "2A. Confirmed vulnerabilities",
@@ -634,9 +639,10 @@ def build_markdown(session) -> str:
         "carries it exactly as stored, labelled unverified.\n"
         f"> Caps: evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of each tool "
         f"output; string groups list {STRINGS_PER_GROUP} items each; the Evidence Graph lists "
-        f"{GRAPH_ROWS} nodes and {GRAPH_ROWS} relationships; the investigation log lists the "
-        f"last {LOG_ROWS} actions, {LOG_DETAIL_CHARS} characters each. Text written by the AI "
-        "model is labelled as the model's.\n\n")
+        f"{GRAPH_ROWS} nodes and {GRAPH_ROWS} relationships; the investigation log lists every "
+        "tool call, approval decision (with the operator's note), delegation and finding event "
+        f"on record, with {LOG_DETAIL_CHARS} characters of each call's arguments. Text written "
+        "by the AI model is labelled as the model's.\n\n")
 
     # ---- Target -----------------------------------------------------------
     parts.append(_h(2, "1. Target"))
@@ -770,45 +776,39 @@ def build_markdown(session) -> str:
                     for n in nodes[:GRAPH_ROWS]]
             parts.append(_table(["id", "type", "label", "stored severity"], rows))
         if edges:
-            parts.append("\n_Relationships_\n\n")
+            parts.append("\n_Relationships_ (a function node is named by its entry address; "
+                         "where the call happens is the \"at\" column: the call sites located "
+                         "in it, or the call site the AI model named for a dataflow chain)\n\n")
             rows = [[_masked(e.get("source", e.get("src", "")), key),
                      e.get("type", e.get("edge_type", "")),
-                     _masked(e.get("target", e.get("dst", "")), key)]
+                     _masked(e.get("target", e.get("dst", "")), key),
+                     _edge_at(e)]
                     for e in edges[:GRAPH_ROWS]]
-            parts.append(_table(["from", "relationship", "to"], rows))
+            parts.append(_table(["from", "relationship", "to", "at"], rows))
     except Exception as exc:  # noqa: BLE001
         parts.append(f"_(graph unavailable: {rp._neutral(exc)})_\n")
     parts.append("\n")
 
     # ---- Investigation log ------------------------------------------------
-    log = getattr(session, "investigation_log", []) or []
     parts.append(_h(2, "9. Investigation log (actions performed)"))
-    if log:
-        rows = []
-        for e in log[-LOG_ROWS:]:
-            text = e.get("summary", e.get("detail", e.get("text", "")))
-            kind = e.get("kind", e.get("type", ""))
-            if not text and e.get("tool"):
-                # A tool call (`Session.log_tool`): the tool and its arguments.
-                kind = kind or "tool call"
-                text = f"{e['tool']} {json.dumps(e.get('args') or {}, default=str)}"
-            # Masked BEFORE the cut, so no partial secret is left at the end of a row.
-            detail = _masked(str(text or ""), key)
-            rows.append([e.get("ts", e.get("time", "")), kind, detail[:LOG_DETAIL_CHARS]])
+    events = timeline(session, key)
+    if events:
+        parts.append(
+            "_Every tool call ReTrace logged, with the operator's approval decision and note "
+            "where the call needed one, every delegation to a team role and every change to a "
+            "finding's record, oldest first. Times are UTC, to the minute. A role's brief was "
+            "written by the lead AI model._\n\n")
+        rows = [[ev["when"] or "—", _log_kind(ev), _log_detail(ev)] for ev in events]
         parts.append(_table(["when", "type", "detail"], rows))
     else:
         parts.append("_(empty log)_\n")
     parts.append("\n")
 
     # ---- Token usage ------------------------------------------------------
-    usage = getattr(session, "llm_usage", []) or []
+    usage = [u for u in getattr(session, "llm_usage", None) or [] if isinstance(u, dict)]
     if usage:
         parts.append(_h(2, "10. LLM usage"))
-        parts.append(_kv("Recorded calls", len(usage)))
-        tot_in = sum(u.get("input_tokens", 0) or 0 for u in usage)
-        tot_out = sum(u.get("output_tokens", 0) or 0 for u in usage)
-        parts.append(_kv("Total input tokens", tot_in))
-        parts.append(_kv("Total output tokens", tot_out))
+        parts += _usage_md(usage)
         parts.append("\n")
 
     parts.append("---\n_End of export. Document generated offline by ReTrace._\n")
@@ -838,6 +838,221 @@ def _heuristic_block(findings: list[dict[str, Any]]) -> str:
     return out
 
 
+def _edge_at(edge: dict[str, Any]) -> str:
+    """Where a relationship happens, from its attributes: the call sites the xref job located
+    (`callsites`), else the call site the AI model named (`claimed_callsites` on a call edge,
+    `callsite` on a dataflow chain), labelled as the model's. "" when it records none."""
+    from . import evidence_graph as eg
+    return eg.edge_location(edge.get("attrs") if isinstance(edge, dict) else None)
+
+
+# ------------------------------------------------------------------ investigation log
+#: Why a logged call did not run although nobody denied it (`Session.log_tool`'s `refused`).
+_REFUSED_WORDS = {
+    "static_mode": "not run: the project is in static mode",
+    "denial_limit": "not run: not asked again after repeated denials",
+    "approval_timeout": "not run: the approval request got no answer in time",
+    "changed_after_approval": "not run: what was approved changed before it ran",
+    "card_redaction": "not run: its approval card could not be redacted",
+    "undeclared_argument": "not run: it named an argument the tool does not declare",
+    "target_state": ("not run: ReTrace could not confirm the project target loaded and alive "
+                     "in the debugger"),
+}
+#: Why the target-state gate refused a debugger call (`report_pt._debuggee_reason`), in words.
+_TARGET_STATE_WORDS = {
+    "no_debuggee": "x64dbg had no debuggee loaded",
+    "terminated": "the debuggee had terminated",
+    "unknown": "the debugger did not confirm a live debuggee",
+    "missing_file": "the debuggee was not the project target (its file did not exist on disk)",
+    "other_file": "the debuggee was not the project target (a different file)",
+}
+#: A finding record's history actions (`engine.intake`, `origin_history`), in words.
+_FINDING_ACTION_WORDS = {
+    "created": "recorded", "updated": "updated by its owner", "enriched":
+    "text added beside it by a writer that does not own it", "disputed":
+    "status or severity change proposed (a dispute, not applied)", "held": "kept as decided",
+    "dispute_closed": "pending dispute closed",
+}
+
+
+def _num(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) \
+        else None
+
+
+def _capped(text: str, cap: int = TIMELINE_ARGS_CHARS) -> str:
+    """`text` cut to `cap` characters, with a marker saying how many were left out."""
+    if len(text) <= cap:
+        return text
+    return f"{text[:cap]}…[{len(text) - cap} characters omitted]"
+
+
+def timeline(session, key: Any = None) -> list[dict[str, Any]]:
+    """The investigation as events, oldest first (events without a time last, in their order):
+    every logged tool call (`Session.investigation_log`, uncut) with its approval decision and
+    the operator's note, every delegation to a team role (`Session.role_reports`), and every
+    entry of a finding's history (`origin_history`). Arguments and briefs are masked like the
+    rest of the hand-off (`_masked`, the project's key), then cut (`TIMELINE_ARGS_CHARS`), and
+    labelled as stored and unverified (`as_stored_unverified`: a call's arguments as its caller
+    wrote them, a brief as the lead AI model wrote it); finding text is not repeated here, the
+    finding is named by its id."""
+    events: list[dict[str, Any]] = []
+    for i, e in enumerate(getattr(session, "investigation_log", None) or []):
+        if not isinstance(e, dict):
+            continue
+        ts = _num(e.get("ts", e.get("time")))
+        if not e.get("tool"):
+            text = e.get("summary", e.get("detail", e.get("text", "")))
+            events.append({"ts": ts, "seq": (0, i), "kind": str(e.get("kind") or e.get("type")
+                                                                or "entry"),
+                           "detail": _masked(str(text or ""), key)})
+            continue
+        approved = e.get("approved")
+        refused = str(e.get("refused") or "")
+        decision = ("approved" if approved is True else "denied" if approved is False
+                    else "")
+        writer = ("bridge" if e.get("produced_by") == "bridge"
+                  else "analyst" if e.get("pasted") else None)
+        args = _capped(_masked(json.dumps(e.get("args") or {}, default=str, sort_keys=True),
+                               key))
+        ev: dict[str, Any] = {
+            "ts": ts, "seq": (0, i), "kind": "tool_call", "tool": str(e["tool"]),
+            "as_stored_unverified": _unverified(writer, args=args),
+            "role": str(e.get("role") or "") or None,
+            "approval": decision or None,
+            "refused": refused or None,
+            "is_error": bool(e.get("is_error")),
+        }
+        if refused == "target_state":
+            ev["target_state"] = rp._debuggee_reason(e) or "unknown"
+        if e.get("operator_note"):
+            ev["operator_note"] = _masked(str(e["operator_note"]), key)
+        if e.get("produced_by"):
+            ev["produced_by"] = str(e["produced_by"])
+        if e.get("duration_ms") is not None:
+            ev["duration_ms"] = e.get("duration_ms")
+        events.append(ev)
+    for i, r in enumerate(getattr(session, "role_reports", None) or []):
+        if not isinstance(r, dict):
+            continue
+        events.append({
+            "ts": _num(r.get("ts")), "seq": (1, i), "kind": "delegation",
+            "role": str(r.get("role") or "") or None,
+            "as_stored_unverified": _unverified(
+                "llm", brief=_capped(_masked(str(r.get("task") or ""), key))),
+            "outcome": "paused, waiting for the operator" if r.get("paused") else "finished",
+            "tool_calls": r.get("tool_calls"), "findings_added": r.get("findings_added"),
+            "steps": r.get("steps"),
+        })
+    for j, f in enumerate(getattr(session, "findings", None) or []):
+        if not isinstance(f, dict):
+            continue
+        for k, h in enumerate(f.get("origin_history") or []):
+            if not isinstance(h, dict):
+                continue
+            events.append({
+                "ts": _num(h.get("ts")), "seq": (2, j, k), "kind": "finding",
+                "finding_id": str(f.get("id") or "") or None,
+                "action": str(h.get("action") or ""), "origin": str(h.get("origin") or ""),
+                "by": str(h.get("tool") or "") or None,
+            })
+    events.sort(key=lambda ev: (ev["ts"] is None, ev["ts"] or 0.0, ev["seq"]))
+    for ev in events:
+        ev.pop("seq", None)
+        ev["when"] = rp._when(ev["ts"]) if ev["ts"] is not None else ""
+    return events
+
+
+def _log_kind(ev: dict[str, Any]) -> str:
+    kind = ev.get("kind")
+    if kind == "tool_call":
+        role = f" ({ev['role']} role)" if ev.get("role") else ""
+        if ev.get("approval") == "approved":
+            return f"tool call{role}, approved by the operator"
+        if ev.get("approval") == "denied":
+            return f"approval{role}: denied by the operator, not run"
+        if ev.get("target_state"):
+            return (f"tool call{role}, not run: "
+                    + _TARGET_STATE_WORDS.get(ev["target_state"], _TARGET_STATE_WORDS["unknown"]))
+        if ev.get("refused"):
+            return f"tool call{role}, " + _REFUSED_WORDS.get(
+                ev["refused"], "not run: " + str(ev["refused"]))
+        if ev.get("produced_by") == "bridge":
+            return f"tool call{role}, posted by an external agent"
+        return f"tool call{role}"
+    if kind == "delegation":
+        return f"delegation to the {ev.get('role') or '?'} role"
+    if kind == "finding":
+        return "finding " + _FINDING_ACTION_WORDS.get(ev.get("action") or "",
+                                                       str(ev.get("action") or "changed"))
+    return str(kind or "")
+
+
+def _log_detail(ev: dict[str, Any]) -> str:
+    kind = ev.get("kind")
+    if kind == "tool_call":
+        # Masked BEFORE the cut, so no partial secret is left at the end of a row.
+        text = f"{ev['tool']} {ev['as_stored_unverified']['args']}"[:LOG_DETAIL_CHARS]
+        if ev.get("operator_note"):
+            text += f"; operator's note: {ev['operator_note']}"
+        return text
+    if kind == "delegation":
+        bits = [ev["outcome"]]
+        for k, words in (("steps", "model step"), ("tool_calls", "tool call"),
+                         ("findings_added", "new finding")):
+            if isinstance(ev.get(k), int):
+                bits.append(f"{ev[k]} {words}{'' if ev[k] == 1 else 's'}")
+        brief = ev["as_stored_unverified"].get("brief") or ""
+        return ("; ".join(bits) + (f"; brief (by the lead AI model): {brief[:LOG_DETAIL_CHARS]}"
+                                   if brief else ""))
+    if kind == "finding":
+        return (f"{ev.get('finding_id') or '?'} by {ev.get('origin') or '?'}"
+                + (f" ({ev['by']})" if ev.get("by") else ""))
+    return str(ev.get("detail") or "")[:LOG_DETAIL_CHARS]
+
+
+# ------------------------------------------------------------------ model usage
+def usage_totals(usage: list[dict[str, Any]]) -> dict[str, Any]:
+    """`llm_cost.summarize` over the project's usage rows: model calls (one per agent step),
+    tokens, estimated cost and how many calls carry no price, overall and by role."""
+    from . import llm_cost
+    return llm_cost.summarize([u for u in usage or [] if isinstance(u, dict)])
+
+
+def _cost_text(t: dict[str, Any]) -> str:
+    cost = t.get("estimated_cost_usd")
+    unpriced = []
+    if t.get("local_calls"):
+        unpriced.append(f"{t['local_calls']} on the analyst's own compute")
+    if t.get("unpriced_calls"):
+        unpriced.append(f"{t['unpriced_calls']} with no recorded price")
+    tail = f" ({'; '.join(unpriced)} not priced)" if unpriced else ""
+    if cost is None:
+        return "not priced" + tail
+    return f"USD {cost:.4f} (estimated){tail}"
+
+
+def _usage_md(usage: list[dict[str, Any]]) -> list[str]:
+    t = usage_totals(usage)
+    out = [_kv("Model calls recorded (one per agent step)", t["calls"]),
+           _kv("Total input tokens", t["input_tokens"]),
+           _kv("Total output tokens", t["output_tokens"])]
+    if t["cache_creation_input_tokens"] or t["cache_read_input_tokens"]:
+        out.append(_kv("Cache tokens (written / read)",
+                       f"{t['cache_creation_input_tokens']} / {t['cache_read_input_tokens']}"))
+    out.append(_kv("Estimated cost", _cost_text(t)))
+    if t["provisional_calls"]:
+        out.append(_kv("Calls still provisional (cut short, tokens estimated)",
+                       t["provisional_calls"]))
+    roles = t.get("by_role") or {}
+    if len(roles) > 1 or (roles and next(iter(roles)) not in ("other", "single")):
+        out.append("\n_By role_\n\n")
+        out.append(_table(["role", "model calls", "input tokens", "output tokens", "cost"],
+                          [[name, r["calls"], r["input_tokens"], r["output_tokens"],
+                            _cost_text(r)] for name, r in sorted(roles.items())]))
+    return out
+
+
 # ------------------------------------------------------------------ JSON bundle
 def _agrees(dr: dict[str, Any]) -> str:
     return {True: "yes", False: "no"}.get(dr.get("agrees"), "not recorded")
@@ -859,6 +1074,8 @@ def _dispute_json(f: dict[str, Any]) -> dict[str, Any] | None:
     shown = (rp._model_text(raw, known) if raw and raw != intake.NO_REASON else "")
     return {**{k: v for k, v in d.items() if k != "reason"},
             "reason_in_report": shown or None,
+            # No separate reason: the model's text with its changes is its note (`enrichment`).
+            "reason_in_model_note": bool(not shown and rp._model_note(f)),
             "as_stored_unverified": _unverified("llm", reason=raw)}
 
 
@@ -1034,6 +1251,20 @@ def build_bundle(session) -> dict[str, Any]:
                   "tools that ran, the model's investigation calls, and the dangerous sinks of "
                   "the attack surface traced and not traced; while not_assessed is true no code "
                   "of the target was examined and risk carries NOT_ASSESSED in place of NONE. "
+                  "timeline is the investigation log, uncut and oldest first: every tool call "
+                  "ReTrace logged (as_stored_unverified.args: its arguments as the caller wrote "
+                  "them, usually the AI model, masked and cut at "
+                  f"{TIMELINE_ARGS_CHARS} characters with an omission marker; approval: "
+                  "approved or denied by the operator, with operator_note, the note the "
+                  "operator typed with the decision; refused: why a call did not run without "
+                  "a denial, and target_state, for a debugger call the host refused, why it "
+                  "could not confirm the project target loaded and alive), every delegation to "
+                  "a team role (as_stored_unverified.brief: written by the lead AI model) and "
+                  "every entry of a finding's history; when is UTC to the minute, ts the exact "
+                  "time. "
+                  "llm_usage is the model use on record: calls (one per agent step), tokens, "
+                  "estimated_cost_usd (null when no call carries a price; local_calls and "
+                  "unpriced_calls are not priced), overall and by_role. "
                   f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
                   "output, given exactly."),
         "target": {"path": getattr(session, "target_path", None),
@@ -1048,6 +1279,9 @@ def build_bundle(session) -> dict[str, Any]:
         "buckets": {b: [_finding_json(f, b, rv) for f in rv[b]] for b in rp.BUCKETS},
         "evidence": [_evidence_json(e, cited, ctx)
                      for e in getattr(session, "evidence", None) or [] if isinstance(e, dict)],
+        "timeline": timeline(session, rp.project_fp_key(session)),
+        "llm_usage": {k: v for k, v in usage_totals(
+            getattr(session, "llm_usage", None) or []).items() if k != "by_phase"},
     }
 
 

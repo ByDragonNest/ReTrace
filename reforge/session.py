@@ -126,6 +126,8 @@ def clean_name(value: Any) -> str:
 
 #: How much of a role's brief or the operator's message an approval card or a pause carries (W3-5).
 REQUEST_TEXT_MAX = 300
+#: The longest note an operator may give with an approval decision (`resolve_approval`).
+APPROVAL_NOTE_MAX = 500
 #: Single-agent run records a project keeps (`Session.agent_runs`), as many as role reports.
 AGENT_RUNS_KEPT = 200
 
@@ -192,6 +194,24 @@ def _card_args(args: Any, session: Any, target_identity: dict[str, Any] | None,
         return approval_card_args(args, session, target_identity, payload_keys=payload_keys)
     except Exception:  # noqa: BLE001 - a card never shows what could not be redacted
         return _withheld(args)
+
+
+def _evidence_dedup_key(rec: dict[str, Any]) -> tuple:
+    """What makes two evidence records the same record: the output's hash, who produced it, the
+    tool and its source, and the call's location (the function and address the call asked
+    about, as the host recorded them). Without the location, two calls with different addresses
+    and identical output shared one id (batch 21)."""
+    loc = rec.get("location")
+    if isinstance(loc, dict) and loc:
+        where = json.dumps({str(k): str(v) for k, v in loc.items()}, sort_keys=True)
+    else:
+        where = ""
+    return (rec.get("hash"), rec.get("produced_by"), rec.get("tool_name"), rec.get("source"),
+            where)
+
+
+#: How many earlier ids a finding keeps (`Session.admit_finding`).
+PREVIOUS_IDS_MAX = 16
 
 
 class Session:
@@ -371,7 +391,8 @@ class Session:
                                target_identity: dict[str, Any] | None = None,
                                timeout: float | None = None,
                                card_args: Any = None,
-                               payload_keys: list[str] | None = None) -> bool | None:
+                               payload_keys: list[str] | None = None,
+                               decision: dict[str, Any] | None = None) -> bool | None:
         """Pause the turn until the operator decides: True approved, False denied, None when
         nobody answered within `timeout` seconds (W25-4). `card_args`: the arguments as the card
         shows them, when the caller made that copy (`agent.approval_card_args`); otherwise it is
@@ -390,6 +411,12 @@ class Session:
         `timeout` (seconds; None or 0: no limit) bounds the wait for an unattended run. When it
         passes, the card is withdrawn (`approval_expired`), a late click finds nothing to answer
         (`resolve_approval` returns False) and the caller does not run the call.
+
+        `decision`: a dict the caller passes to learn the operator's note (ARTEX "deny with a
+        note"). When the operator answered, its `note` is set to what they typed with the
+        decision (`resolve_approval`, cleaned and bounded), "" when they typed nothing. The
+        note comes only from the operator's answer to this card, never from the call's
+        arguments or from anything the target or a model wrote.
         """
         if payload_keys is None:
             try:
@@ -427,12 +454,17 @@ class Session:
         try:
             await self.emit("awaiting_approval", **card)
             if limit is None:
-                return bool(await fut)
-            try:
-                return bool(await asyncio.wait_for(fut, limit))
-            except asyncio.TimeoutError:
-                await self.emit("approval_expired", approval_id=approval_id, tool=tool)
-                return None
+                answer = bool(await fut)
+            else:
+                try:
+                    answer = bool(await asyncio.wait_for(fut, limit))
+                except asyncio.TimeoutError:
+                    await self.emit("approval_expired", approval_id=approval_id, tool=tool)
+                    return None
+            if decision is not None:
+                decision["note"] = str((self.pending_meta.get(approval_id) or {}).get("note")
+                                       or "")
+            return answer
         finally:
             self.pending.pop(approval_id, None)
             self.pending_meta.pop(approval_id, None)
@@ -492,9 +524,20 @@ class Session:
                 denied.append(approval_id)
         return denied
 
-    def resolve_approval(self, approval_id: str, approved: bool) -> bool:
+    def resolve_approval(self, approval_id: str, approved: bool, note: str = "") -> bool:
+        """Answer an open approval. `note`: the operator's optional plain-text note with the
+        decision ("wrong address, use 0x...", "launch the target first"), which the waiting
+        call hands to the model as the operator's words (`request_approval`'s `decision`).
+        Control and invisible format characters are dropped, whitespace is collapsed to single
+        spaces, and it is cut to `APPROVAL_NOTE_MAX` characters."""
         fut = self.pending.get(approval_id)
         if fut and not fut.done():
+            import unicodedata
+            text = "".join(ch if unicodedata.category(ch)[0] != "C" else " "
+                           for ch in str(note or ""))
+            text = " ".join(text.split())[:APPROVAL_NOTE_MAX].strip()
+            if text and approval_id in self.pending_meta:
+                self.pending_meta[approval_id]["note"] = text
             fut.set_result(approved)
             # Off the list now, not when the waiting turn next runs: a tab that reads the project
             # right after deciding must not be shown the card again (W3-5).
@@ -593,9 +636,13 @@ class Session:
             # tool's name; the host's later call then got that record's id back, and with it a
             # runtime label it never earned (ADR 0007 §1, §3). A host call always gets a host
             # record of its own tool; a bridge record stays a bridge record.
-            same = (h, ev.get("produced_by"), ev.get("tool_name"), ev.get("source"))
+            # And only for the same call (batch 21): two debugger reads at different addresses
+            # can print the same bytes, and keyed on the output alone the second got the first's
+            # id, so a citation named the wrong address. The call's arguments the host records
+            # (`location`: the function and address asked about) are part of the key.
+            same = _evidence_dedup_key(ev)
             for e in self.evidence:
-                if (e.get("hash"), e.get("produced_by"), e.get("tool_name"), e.get("source")) == same:
+                if _evidence_dedup_key(e) == same:
                     return e["id"]
         self._ev_seq += 1
         eid = f"E-{self._ev_seq:04d}"
@@ -814,22 +861,47 @@ class Session:
         return self.admit_finding(finding, origin=origin, tool=tool, tool_version=tool_version)[0]
 
     def admit_finding(self, finding: dict[str, Any], *, origin: str = "human",
-                      tool: str = "", tool_version: str = "") -> tuple:
+                      tool: str = "", tool_version: str = "",
+                      finding_id: str | None = None) -> tuple:
         """`add_finding`, returning `(added, record)`: the stored record itself.
 
         Intake normalises title and location (one line, control characters removed), so looking
         the record up again by the caller's raw strings can miss it; the agent reports the
         admission outcome to the model from this record.
+
+        `finding_id` (batch 21): the stored finding to update, by its `id` (or an id it had
+        before an update, `previous_ids`), so a model that rewords the title or refines the
+        location updates the finding instead of forking a second one. An id no finding has falls
+        back to (title, location), as without one.
+
+        An update never makes a second record with another stored finding's (title, location)
+        or id: such a write goes to that finding instead (admission decides what it may change
+        there: a model's write on an analyst's finding is a dispute), and is refused if it would
+        still collide.
         """
         from .engine import intake as _intake
 
+        # Admission-owned: a candidate never says which ids a finding had.
+        finding = {k: v for k, v in finding.items() if k != "previous_ids"}
         key = self._finding_key(finding)
-        prior = next((f for f in self.findings if self._finding_key(f) == key), None)
+        prior = self.finding_by_id(finding_id, key) if finding_id else None
+        if prior is None:
+            prior = next((f for f in self.findings if self._finding_key(f) == key), None)
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
-        admitted, _blocked = _intake.admit(finding, origin=origin, prior=prior,
-                                           binary_sha256=sha, tool=tool, tool_version=tool_version,
-                                           known_evidence=self.evidence,
-                                           grounding=self.grounding_context())
+
+        def admit(onto):
+            return _intake.admit(finding, origin=origin, prior=onto, binary_sha256=sha, tool=tool,
+                                 tool_version=tool_version, known_evidence=self.evidence,
+                                 grounding=self.grounding_context())[0]
+        admitted = admit(prior)
+        if prior is not None:
+            twin = self._twin(prior, admitted)
+            if twin is not None:
+                prior, admitted = twin, admit(twin)
+                if self._twin(prior, admitted) is not None:
+                    raise _intake.FindingRejected(
+                        "this update would give the finding the title and location, or the id, "
+                        "of another recorded finding", "finding_id")
         try:
             from . import findings as _fx
             _fx.enrich(admitted)          # legacy read-side fields the report still consumes
@@ -837,12 +909,29 @@ class Session:
             pass
 
         if prior is not None:
+            old_id = str(prior.get("id") or "")
+            previous = [str(x) for x in prior.get("previous_ids") or [] if isinstance(x, str)]
             prior.clear()
             prior.update(admitted)
             prior["validated"] = True     # touched by an explicit add (e.g. AI validation)
+            if old_id and old_id != prior.get("id") and old_id not in previous:
+                # The id follows the content: the id the model was given still finds it, after
+                # a restart too (the record carries it).
+                previous.append(old_id)
+            if previous:
+                prior["previous_ids"] = previous[-PREVIOUS_IDS_MAX:]
             return False, prior
         self.findings.append(admitted)
         return True, admitted
+
+    def _twin(self, prior: dict[str, Any], admitted: dict[str, Any]) -> dict[str, Any] | None:
+        """Another stored finding (not `prior`) that `admitted` would duplicate: the same
+        (title, location), or the same id."""
+        key, fid = self._finding_key(admitted), str(admitted.get("id") or "")
+        return next((f for f in self.findings
+                     if isinstance(f, dict) and f is not prior
+                     and (self._finding_key(f) == key or (fid and str(f.get("id")) == fid))),
+                    None)
 
     def review_finding(self, record: dict[str, Any], *, decision: str, reason: str,
                        reviewer: str = "", reviewer_name: str = "",
@@ -894,6 +983,26 @@ class Session:
         # second copy.
         from .engine.intake import _one_line
         return (_one_line(f.get("title") or "").lower(), _one_line(f.get("location") or "").lower())
+
+    def finding_by_id(self, finding_id: Any, key: tuple | None = None) -> dict[str, Any] | None:
+        """The stored finding whose `id` is `finding_id`, or None. Ids are derived from a
+        finding's content, so two look-alikes can share one: the one with the (title, location)
+        `key` then, else the latest. An id a finding had before an update (`previous_ids`, kept
+        on the record by admission) finds it when no finding has that id now."""
+        fid = str(finding_id or "")
+        if not fid:
+            return None
+        found = [f for f in self.findings if isinstance(f, dict)]
+        matches = [f for f in found if str(f.get("id")) == fid]
+        if not matches:
+            matches = [f for f in found if fid in (f.get("previous_ids") or [])]
+        if not matches:
+            return None
+        if key is not None:
+            same = [f for f in matches if self._finding_key(f) == key]
+            if same:
+                return same[-1]
+        return matches[-1]
 
     def find_finding(self, title: str, location: str = "") -> dict[str, Any] | None:
         """The stored finding with this (title, location), as add_finding matches it."""

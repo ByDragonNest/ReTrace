@@ -3,7 +3,7 @@
 A finding_id is derived deterministically from:
 
     binary SHA-256 + normalized root cause + normalized component
-                   + normalized location + normalized CWE
+                   + normalized location + normalized CWE family (`cwe_family`)
 
 Findings that hash to the same id are the SAME finding: they are merged, keeping the union of
 their evidence_refs and the strongest status/severity. Child items of an aggregated finding do
@@ -97,15 +97,65 @@ def _location(f: dict[str, Any]) -> str:
     return _norm_text(loc) or "unknown"
 
 
-def _cwe(f: dict[str, Any]) -> str:
-    cwe = f.get("cwe")
+#: CWE families a writer moves between for ONE defect (batch 21): a model that calls the same
+#: copy CWE-121 in one version and CWE-787 in the next. Each family is keyed by one member: the
+#: out-of-bounds write and its buffer overflow children (119, 120, 121, 122, 124, 787, 788, 805,
+#: 806) by 787; path traversal and its relative and absolute children (22 to 40) by 22; OS command
+#: and argument injection (77, 78, 88) by 78; untrusted search path and uncontrolled search path
+#: element (426, 427) by 427; hard-coded credentials and password (259, 798) by 798. Reads (125)
+#: and other classes stay apart.
+#:
+#: The family is NOT the identity (fix round): a finding's id is computed from its own CWE as
+#: before batch 21, so every stored id keeps resolving, and a stack and a heap overflow in one
+#: function, or a CWE-22 and a CWE-36, stay two findings. The family is used twice: an update of a
+#: finding by its owner that moves its CWE within the family keeps the id (`CWE_IDENTITY`,
+#: written by admission), and two findings of one owner whose CWEs differ within a family are
+#: merged in the report view only when one restates the other, that is when they do not both
+#: cite evidence of their own (`deduplicate`).
+_CWE_FAMILY: dict[int, int] = {
+    **{n: 787 for n in (119, 120, 121, 122, 124, 787, 788, 805, 806)},
+    **{n: 22 for n in range(22, 41)},
+    **{n: 78 for n in (77, 78, 88)},
+    **{n: 427 for n in (426, 427)},
+    **{n: 798 for n in (259, 798)},
+}
+#: The CWE a finding's id was first computed with, kept by admission while the owner moves the
+#: CWE within its family (an admission-owned field: a candidate never supplies it).
+CWE_IDENTITY = "cwe_identity"
+
+
+def cwe_family(cwe: Any) -> int | None:
+    """The family key of a CWE id (an int, "CWE-121", "121"), the id itself outside a family,
+    or None when no id can be read."""
+    m = re.search(r"(?:cwe-?)?(\d+)", str(cwe or ""), re.I)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return _CWE_FAMILY.get(n, n)
+
+
+def _cwe_number(cwe: Any) -> int | None:
     if isinstance(cwe, (list, tuple)):
         cwe = cwe[0] if cwe else ""
     m = re.search(r"cwe-?(\d+)", str(cwe or ""), re.I)
-    return f"cwe-{m.group(1)}" if m else ""
+    return int(m.group(1)) if m else None
 
 
-def finding_id(f: dict[str, Any], binary_sha256: str = "") -> str:
+def _cwe(f: dict[str, Any], family: bool = False) -> str:
+    """The CWE part of the identity: the finding's own CWE, or its `CWE_IDENTITY` while that is
+    in the same family; with `family`, the family's key."""
+    n = _cwe_number(f.get("cwe"))
+    if n is None:
+        return ""
+    anchor = _cwe_number(f.get(CWE_IDENTITY))
+    if anchor is not None and cwe_family(anchor) == cwe_family(n):
+        n = anchor
+    return f"cwe-{cwe_family(n) if family else n}"
+
+
+def finding_id(f: dict[str, Any], binary_sha256: str = "", *, family: bool = False) -> str:
+    """The finding's id. With `family`, the id it would have with its CWE's family key: the key
+    under which `deduplicate` looks for a restatement."""
     root = _root_cause(f)
     # Exploit-mitigation / hardening gaps are binary-wide properties uniquely identified by WHICH
     # mitigation they concern: their location ("PE headers") and CWE vary between the offline audit
@@ -118,7 +168,7 @@ def finding_id(f: dict[str, Any], binary_sha256: str = "") -> str:
     if root.startswith(("mitigation-", "hardening-", "weak-", "thirdparty-")):
         digest = hashlib.sha256("|".join([binary_sha256 or "", root]).encode("utf-8")).hexdigest()[:12]
         return "F-" + digest
-    parts = [binary_sha256 or "", root, _component(f), _location(f), _cwe(f)]
+    parts = [binary_sha256 or "", root, _component(f), _location(f), _cwe(f, family)]
     digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:12]
     return "F-" + digest
 
@@ -238,12 +288,33 @@ def _merge_two(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
     return base
 
 
+def _restates(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether `b`, whose CWE differs from `a`'s within one family, restates `a` (fix round): the
+    same owner, no reason to keep them apart (`_keep_apart`), and not both citing evidence of their
+    own. A stack and a heap overflow found in one function, each from its own records, are two
+    findings."""
+    if (a.get("origin") or "") != (b.get("origin") or "") or _keep_apart(a, b):
+        return False
+    ra = {str(r) for r in a.get("evidence_refs") or []}
+    rb = {str(r) for r in b.get("evidence_refs") or []}
+    return not (ra - rb and rb - ra)
+
+
 def deduplicate(findings: list[dict[str, Any]], binary_sha256: str = "") -> list[dict[str, Any]]:
     """Collapse equivalent findings. Returns the unique list; each carries `id` and `merged_from`."""
     by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
+    by_family: dict[str, list[str]] = {}
     for f in findings:
         fid = finding_id(f, binary_sha256)
+        if fid not in by_id:
+            fam = finding_id(f, binary_sha256, family=True)
+            for other in by_family.get(fam, ()):
+                if _restates(by_id[other], f):
+                    fid = other
+                    break
+            if fid not in by_id:
+                by_family.setdefault(fam, []).append(fid)
         if fid in by_id and _keep_apart(by_id[fid], f):
             # Another owner's look-alike with a different verdict is a separate entry (ADR 0007
             # §4): keyed by owner and verdict, so the same owner's same-verdict look-alikes still

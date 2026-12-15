@@ -49,6 +49,8 @@ from typing import Any
 
 from .. import evidence as _ev
 from . import adapter, llm_safety
+from . import dedup as _dedup
+from . import rejection as _rejection
 from . import schema as _schema
 from . import status as st
 
@@ -122,6 +124,74 @@ def normalise_cwe(value: Any) -> Any:
     if len(ids) == 1 and not isinstance(value, (list, tuple)):
         return ids[0]
     return ids
+
+
+#: Where the finding places the overwritten buffer, read from its own fields (batch 21). Only
+#: unambiguous words: Ghidra's names for stack slots and globals, the section names, and the
+#: plain words. "GlobalAlloc" is a heap allocator, so `global` must be followed by a buffer word.
+_STACK_WORDS = re.compile(r"\bstack\b|\blocal (?:buffer|array|variable)s?\b|\blocal_[0-9a-f]+\b|"
+                          r"\ba[uc]Stack_?[0-9a-f]*\b|\[(?:e|r)bp ?- ?|\[(?:e|r)sp ?\+ ?", re.I)
+_HEAP_WORDS = re.compile(r"\bheap\b|\b(?:malloc|calloc|realloc|HeapAlloc|LocalAlloc|"
+                         r"GlobalAlloc|VirtualAlloc|operator new)\b", re.I)
+_GLOBAL_PHRASE = re.compile(r"\bglobal (?:buffer|array|variable|storage)s?\b|\bstatic "
+                            r"(?:buffer|array|storage)s?\b|(?<![\w.])\.(?:bss|data)\b", re.I)
+#: A global symbol (Ghidra's `DAT_…`, a `g_` name) counts only where the finding writes to it: the
+#: first argument of a call, or after "into", "to", "at", "overwrites" and the like. Named as the
+#: SOURCE (`strcpy(local_108, DAT_00403000)`, "copies g_config into a stack buffer") it says
+#: nothing about where the overflowed buffer lives (fix round).
+_GLOBAL_DEST = re.compile(
+    r"(?:\(\s*&?\s*|\b(?:into|to|onto|in|at|overwrites?|overflows?|destination|dst|target)\s+"
+    r"(?:the\s+|a\s+)?(?:global\s+|static\s+)?(?:buffer\s+|array\s+|variable\s+)?)"
+    r"(?:DAT_[0-9a-f]+\b|g_[A-Za-z]\w*)", re.I)
+
+
+class _GlobalWords:
+    """`search` like a pattern: a global phrase, or a global symbol in a destination position."""
+
+    @staticmethod
+    def search(text: str) -> Any:
+        return _GLOBAL_PHRASE.search(text) or _GLOBAL_DEST.search(text)
+
+
+_GLOBAL_WORDS = _GlobalWords()
+#: The region each CWE names, and the CWE a contradicted one becomes.
+_REGION_CWE = {121: "stack", 122: "heap"}
+_REGION_WORDS = {"stack": _STACK_WORDS, "heap": _HEAP_WORDS, "global": _GLOBAL_WORDS}
+_REGION_TEXT = ("title", "description", "evidence", "location", "plain")
+
+
+def region_cwe(cwe: Any, finding: Mapping[str, Any]) -> tuple[Any, str]:
+    """`cwe` with a stack (121) or heap (122) overflow id corrected to the region the finding
+    itself names, and the reason; `(cwe, "")` when nothing changes.
+
+    CWE-121 is a stack-based overflow and CWE-122 a heap-based one; a model that wrote CWE-121
+    for a copy into a global buffer stated a fact the finding contradicts. Changed only when the
+    finding's own text names exactly one region, and it is not the CWE's: to CWE-121 or CWE-122
+    for the stack or the heap, to CWE-787 (out-of-bounds write) for global data. Anything else
+    (no region named, or two) is left as the writer gave it: deciding would be a guess."""
+    ids = [cwe] if isinstance(cwe, str) else list(cwe or []) if isinstance(cwe, list) else []
+    text = " ".join(str(finding.get(k) or "") for k in _REGION_TEXT)[:_MAX_TEXT]
+    named = {r for r, rx in _REGION_WORDS.items() if rx.search(text)}
+    if len(named) != 1:
+        return cwe, ""
+    (region,) = named
+    out: list[str] = []
+    changed: list[str] = []
+    for item in ids:
+        m = re.fullmatch(r"CWE-(\d{1,5})", str(item))
+        claimed = _REGION_CWE.get(int(m.group(1))) if m else None
+        if claimed is None or claimed == region:
+            out.append(item)
+            continue
+        to = {"stack": "CWE-121", "heap": "CWE-122"}.get(region, "CWE-787")
+        out.append(to)
+        changed.append(f"{item} ({claimed}-based) to {to}: the finding places the buffer "
+                       f"{'in global data' if region == 'global' else 'on the ' + region}")
+    if not changed:
+        return cwe, ""
+    out = list(dict.fromkeys(out))
+    value: Any = out[0] if isinstance(cwe, str) else out
+    return value, "normalised cwe " + "; ".join(changed)
 
 
 #: The eight CVSS 3.1 base metrics a `cvss_rationale` may explain, and the length of each line.
@@ -214,7 +284,7 @@ _ADMISSION_FIELDS = (
     "origin_history", "model_dispute", "schema_version", "admitted_at", "updated_at",
     "produced_by_tool", "produced_by_tool_version", "blocked_enrichment",
     "unresolved_evidence_refs", "migrated_from_legacy", "admission_error",
-    "cvss_justified", "cvss_score", "cvss_error",
+    "cvss_justified", "cvss_score", "cvss_error", _rejection.FIELD, _dedup.CWE_IDENTITY,
 )
 #: The admission-owned fields that would grant authority if believed; supplying one is recorded.
 #: The CVSS ones are recomputed on every review (`schema.enrich_risk`, `adapter.review`), so a
@@ -293,6 +363,31 @@ class EvidenceRequired(FindingRejected):
 
     def __init__(self, reason: str):
         super().__init__(reason, "evidence_refs")
+
+
+class NotAFinding(FindingRejected):
+    """A model's new finding at MEDIUM or above with neither a location nor a CWE (batch 21).
+
+    In a real run the one open HIGH lead was a note about the tooling (a debugger without a
+    debuggee), stored as a finding with no CWE and no location. A vulnerability is somewhere and
+    is of some class; a record that names neither is a note about the analysis. Refused, and
+    the message (fixed wording, nothing of the candidate quoted) says where such a note goes.
+    A subclass of FindingRejected, so every caller that reports a refusal reports this one.
+    """
+
+    def __init__(self, severity: str):
+        super().__init__(NOT_A_FINDING.format(severity=severity), "location")
+
+
+#: What the model is told when `NotAFinding` refuses its finding.
+NOT_A_FINDING = (
+    "Not recorded: a {severity} finding needs a location (the function or address of the "
+    "defect) or a CWE, and this one has neither. A note about the tooling or the analysis (a "
+    "tool that failed, a debugger with no debuggee, a check still to do) is not a "
+    "vulnerability: put it in missing_validation_steps of the finding it concerns, or call "
+    "wait_for_reload when a tool or the target must be reloaded first. Nothing was stored.")
+#: The bands at which a finding must say where or what it is.
+_NEEDS_PLACE = ("MEDIUM", "HIGH", "CRITICAL")
 
 
 def validate(candidate: Any) -> dict[str, Any]:
@@ -558,7 +653,7 @@ _VERDICT_FIELDS = (
     "status", "severity", "confirmed_severity", "potential_severity", "confidence", "cwe",
     "cvss_score", "cvss_vector", "remediation_priority", "declared_status", "status_ceiling",
     "status_capped", "status_capped_note", "status_reasons", "evidence_bundle", "antifp_fired",
-    "deterministic_review", "status_authority", "llm_cvss_vector",
+    "deterministic_review", "status_authority", "llm_cvss_vector", _rejection.FIELD,
 )
 
 
@@ -701,6 +796,13 @@ def admit(candidate: dict[str, Any], *, origin: str,
                             "characters removed")
     if not merged.get("title"):
         raise FindingRejected("a finding must have a title", "title")
+    severity = str(merged.get("severity") or "").strip().upper()
+    if (origin == ORIGIN_LLM and prior is None and severity in _NEEDS_PLACE
+            and not str(merged.get("location") or "").strip()
+            and merged.get("cwe") in (None, "", [])):
+        # A tooling note is not a finding (batch 21). Only a new record: an update keeps the
+        # finding it updates, and an analyzer's or an analyst's write is not a model's note.
+        raise NotAFinding(severity)
     rejected.extend(_cap_free_text(merged))
     if merged.get("cwe") not in (None, "", []):
         cwe = normalise_cwe(merged["cwe"])
@@ -710,6 +812,11 @@ def admit(candidate: dict[str, Any], *, origin: str,
                             f"{cwe if isinstance(cwe, str) else ', '.join(cwe)} (only the CWE "
                             "ids were kept)")
             merged["cwe"] = cwe
+        if origin == ORIGIN_LLM:
+            # Only a model's CWE (fix round): an analyst's or an analyzer's is kept as written.
+            merged["cwe"], region_note = region_cwe(merged["cwe"], merged)
+            if region_note:
+                rejected.append(region_note)
     if "cvss_rationale" in merged:
         rationale, notes = cvss_rationale(merged.pop("cvss_rationale"))
         if rationale:
@@ -897,9 +1004,26 @@ def admit(candidate: dict[str, Any], *, origin: str,
             merged["status"], capped_note = _provenance_cap(declared, prov, unresolved, known,
                                                             merged.get("evidence_refs") or [])
 
-    # The grounded review caps only a model's finding; an analyst's is advice (W2-9).
+    # The CWE the id is computed with (fix round): the prior's while its owner moves the CWE within
+    # the family (CWE-121 restated as CWE-787 keeps its id); the finding's own CWE otherwise.
+    anchor = (prior or {}).get(_dedup.CWE_IDENTITY) or (prior or {}).get("cwe")
+    if (prior is not None and owner == prior_origin and anchor not in (None, "", [])
+            and _dedup.cwe_family(_dedup._cwe_number(anchor))
+            == _dedup.cwe_family(_dedup._cwe_number(merged.get("cwe")))
+            and _dedup._cwe_number(merged.get("cwe")) is not None):
+        merged[_dedup.CWE_IDENTITY] = f"CWE-{_dedup._cwe_number(anchor)}"
+    else:
+        merged.pop(_dedup.CWE_IDENTITY, None)
+    # A held rejection (batch 21, `engine.rejection`) is reviewed as the rejection it is while
+    # no write states a status; a write that does (the model's next verdict, an analyst's
+    # decision) replaces it.
+    if (claimed is not None and not prose_only) or keep_owner:
+        merged.pop(_rejection.FIELD, None)
+    # The grounded review caps only a model's finding; an analyst's is advice (W2-9). A model's
+    # rejection no analyst has decided is checked against the project's evidence.
     gated = adapter.normalize([merged], binary_sha256, provenance=prov, known=known,
-                              grounding=grounding, grounding_caps=owner == ORIGIN_LLM)
+                              grounding=grounding, grounding_caps=owner == ORIGIN_LLM,
+                              hold_rejections=_holds(owner, merged) and not keep_owner)
     if not gated:
         raise FindingRejected("the finding was eliminated by deduplication during admission")
     admitted = gated[0]
@@ -974,6 +1098,12 @@ def admit(candidate: dict[str, Any], *, origin: str,
     return admitted, rejected
 
 
+def _holds(owner: str, f: Mapping[str, Any]) -> bool:
+    """Whether a rejection of `f` is checked against the project's evidence (batch 21): the
+    model's own finding, which no analyst has decided. An analyst's rejection is the review."""
+    return owner == ORIGIN_LLM and not decided(f)
+
+
 def engine_review(finding: Mapping[str, Any], *,
                   known_evidence: _ev.EvidenceStore | None = None,
                   grounding: Any | None = None) -> dict[str, Any]:
@@ -1006,7 +1136,8 @@ def engine_review(finding: Mapping[str, Any], *,
     else:
         g.pop("status_authority", None)
     reviewed = adapter.review(g, provenance=prov, known=known, grounding=grounding,
-                              grounding_caps=owner == ORIGIN_LLM)
+                              grounding_caps=owner == ORIGIN_LLM,
+                              hold_rejections=_holds(owner, g))
     if owner == ORIGIN_LLM and not _llm_has_authority():
         _withhold_model_cvss(reviewed)
     if note:

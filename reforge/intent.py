@@ -81,15 +81,23 @@ _PATTERNS = [
 # tag (agent.resolve_mode_tools), never to whatever else happens to match the words. Priority
 # order: under a tight cap the first ones are the ones that stay.
 _DECOMPILE = ("decompile_function", "decompile function", "decompile")
+#: The debugger's core under dynamic intent (batch 21): its state (the target-state gate reads it,
+#: and the model must see what the gate saw) and one break tool. A local model's capped list
+#: always keeps these two once the run is dynamic (`agent.local_tool_plan`): in the owner's real
+#: run the static pins left the debugger three slots, none of them the state, run or wait tool.
+DEBUGGER_CORE: list[tuple] = [("x64dbg_state", "debuggee state", "debug"),
+                              ("BreakAtApiAndInspect", "breakpoint api inspect", "breakpoint")]
 _MODE_TOOLS: dict[str, list[tuple]] = {
     "static": [_DECOMPILE,
                ("get_xrefs_to", "references to address xref", "xref"),
                ("list_imports", "list imports", "imports"),
                ("list_strings", "list strings", "strings")],
-    "dynamic": [("ReadCallArguments", "read call arguments", "debug"),
-                ("BreakAtApiAndInspect", "breakpoint api inspect", "breakpoint"),
+    "dynamic": [*DEBUGGER_CORE,
+                ("ReadCallArguments", "read call arguments", "debug"),
                 _DECOMPILE,
-                ("BreakAndInspect", "breakpoint address inspect", "breakpoint")],
+                ("BreakAndInspect", "breakpoint address inspect", "breakpoint"),
+                ("DebugRun", "run continue debuggee", "debug"),
+                ("WaitForBreak", "wait for breakpoint hit", "breakpoint")],
 }
 _MODE_TOOLS["auto"] = _MODE_TOOLS["static"]      # auto starts with static triage
 _MODE_INTENT = {"static": STATIC_RE, "auto": STATIC_RE, "dynamic": DYNAMIC_ANALYSIS}
@@ -110,6 +118,14 @@ _INTENT_RISKS: dict[str, tuple] = {
     STATIC_RE: _MODE_RISKS["static"],
     STRINGS_TRIAGE: _MODE_RISKS["static"],
 }
+
+
+def debugger_core() -> dict[str, Any]:
+    """The debugger's core pins, as `for_mode` returns a mode's (resolved with the dynamic
+    mode's risk classes)."""
+    return {"intent": DYNAMIC_ANALYSIS, "tools": list(DEBUGGER_CORE),
+            "risk_classes": tuple(_MODE_RISKS["dynamic"]), "queries": [],
+            "reason": "dynamic intent \u2192 the debugger's state and break tools"}
 
 
 def risk_classes_for(intent: str) -> tuple | None:

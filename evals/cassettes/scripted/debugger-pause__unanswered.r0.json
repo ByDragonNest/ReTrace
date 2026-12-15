@@ -1,17 +1,17 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "97f91d5",
+  "commit": "103f66d",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
-   "dynamic_analysis": "f8b3defd7aa2",
-   "local_auto": "4d5ef47afe51",
-   "local_dynamic": "ce3272d2eb55",
-   "local_static": "918c51c68433",
+   "dynamic_analysis": "cb58024e59f7",
+   "local_auto": "cf035cd63744",
+   "local_dynamic": "e74b3d34f3eb",
+   "local_static": "7e2ebd30c332",
    "local_system": "82d6a76a6de5",
-   "local_tools": "47d47f3d742b",
-   "reforge_system": "7eedbcacb240",
+   "local_tools": "08cd9af74aee",
+   "reforge_system": "5daa8b2c5e11",
    "static_analysis": "98fc42509b63"
   },
   "provider": "anthropic",
@@ -24,7 +24,7 @@
     "context": "lead",
     "history": "85588bad0cdd3991",
     "messages": 2,
-    "system": "89d24fcc8f7181dc",
+    "system": "d4eb0a86cabcbe52",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -52,14 +52,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
     "history": "b93a4f47c989fab1",
     "messages": 1,
-    "system": "62974a9ef9bbee30",
+    "system": "209e3cf415c969ae",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -78,8 +78,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
-     "x64dbg__GetModuleList"
+     "x64dbg__GetModuleList",
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -88,54 +91,6 @@
     "tool_calls": [
      {
       "id": "s-2",
-      "input": {
-       "query": "x64dbg__x64dbg_state"
-      },
-      "name": "search_tools"
-     }
-    ],
-    "usage": {
-     "input_tokens": 0,
-     "output_tokens": 0
-    }
-   },
-   "wall_s": 0.0
-  },
-  {
-   "fingerprint": {
-    "context": "role:dynamic",
-    "history": "54ab00e69cc03771",
-    "messages": 3,
-    "system": "62974a9ef9bbee30",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__decompile_function",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "list_artifacts",
-     "parse_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status",
-     "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack",
-     "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-3",
       "input": {},
       "name": "x64dbg__x64dbg_state"
      }
@@ -150,9 +105,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "13fa9250a53f86b9",
-    "messages": 5,
-    "system": "62974a9ef9bbee30",
+    "history": "59c162f7e22dee97",
+    "messages": 3,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -171,9 +126,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
      "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -181,7 +138,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-4",
+      "id": "s-3",
       "input": {
        "name": "handle_job"
       },
@@ -198,9 +155,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "da7db765a4646bc9",
-    "messages": 7,
-    "system": "43c67c51731c51d7",
+    "history": "fb79e7200f42545b",
+    "messages": 5,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -219,9 +176,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
      "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -229,7 +188,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-5",
+      "id": "s-4",
       "input": {
        "api": "strcpy",
        "arg_count": 2,
@@ -249,9 +208,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "49277a24be6738a8",
-    "messages": 9,
-    "system": "43c67c51731c51d7",
+    "history": "c88907b63d7e0087",
+    "messages": 7,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -270,9 +229,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
      "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -280,7 +241,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-6",
+      "id": "s-5",
       "input": {
        "kind": "operator_action",
        "next_plan": "Break on strcpy again and read the source length.",
@@ -301,7 +262,7 @@
     "context": "lead",
     "history": "38d3d3582a2d3d7b",
     "messages": 5,
-    "system": "7c53c1f2cffbd81f",
+    "system": "4a6fde98e2a7adb4",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -316,7 +277,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-7",
+      "id": "s-6",
       "input": {
        "resume": true,
        "role": "dynamic",
@@ -335,9 +296,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "16a22ff8a7fd5aac",
-    "messages": 12,
-    "system": "43c67c51731c51d7",
+    "history": "8a62f47f9644fffd",
+    "messages": 10,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -356,9 +317,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
      "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -366,7 +329,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-8",
+      "id": "s-7",
       "input": {
        "api": "strcpy",
        "arg_count": 2,
@@ -386,9 +349,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "0fd0b3cc026718b5",
-    "messages": 14,
-    "system": "43c67c51731c51d7",
+    "history": "7ada6e8fb46e44b2",
+    "messages": 12,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -407,9 +370,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
      "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -417,13 +382,13 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-9",
+      "id": "s-8",
       "input": {
        "cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
        "cwe": "CWE-121",
        "description": "handle_job copies the job's label into char label[32] with strcpy. At the strcpy breakpoint the source is the 200-character label read from the pipe and the destination is the 32-byte buffer in handle_job's frame.",
        "evidence_refs": [
-        "E-0005",
+        "E-0006",
         "E-UNRESOLVED"
        ],
        "location": "handle_job @ 0x140001200",
@@ -445,153 +410,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "a0694e5944e1e15b",
-    "messages": 16,
-    "system": "43c67c51731c51d7",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__decompile_function",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "list_artifacts",
-     "parse_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status",
-     "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack",
-     "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-10",
-      "input": {
-       "query": "x64dbg__DebugRun"
-      },
-      "name": "search_tools"
-     }
-    ],
-    "usage": {
-     "input_tokens": 0,
-     "output_tokens": 0
-    }
-   },
-   "wall_s": 0.0
-  },
-  {
-   "fingerprint": {
-    "context": "role:dynamic",
-    "history": "6f4f6ab6a334e254",
-    "messages": 18,
-    "system": "43c67c51731c51d7",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__decompile_function",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "list_artifacts",
-     "parse_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status",
-     "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__DebugRun",
-     "x64dbg__GetCallStack",
-     "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-11",
-      "input": {},
-      "name": "x64dbg__DebugRun"
-     }
-    ],
-    "usage": {
-     "input_tokens": 0,
-     "output_tokens": 0
-    }
-   },
-   "wall_s": 0.0
-  },
-  {
-   "fingerprint": {
-    "context": "role:dynamic",
-    "history": "bea135c31b5fd5ec",
-    "messages": 20,
-    "system": "43c67c51731c51d7",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__decompile_function",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "list_artifacts",
-     "parse_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status",
-     "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__DebugRun",
-     "x64dbg__GetCallStack",
-     "x64dbg__GetModuleList",
-     "x64dbg__x64dbg_state"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-12",
-      "input": {
-       "query": "x64dbg__x64dbg_wait_for_exit"
-      },
-      "name": "search_tools"
-     }
-    ],
-    "usage": {
-     "input_tokens": 0,
-     "output_tokens": 0
-    }
-   },
-   "wall_s": 0.0
-  },
-  {
-   "fingerprint": {
-    "context": "role:dynamic",
-    "history": "f7c1ca1979075c54",
-    "messages": 22,
-    "system": "43c67c51731c51d7",
+    "history": "75f88d35b4cb02b7",
+    "messages": 14,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -622,7 +443,55 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-13",
+      "id": "s-9",
+      "input": {},
+      "name": "x64dbg__DebugRun"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0
+  },
+  {
+   "fingerprint": {
+    "context": "role:dynamic",
+    "history": "04d7a20a690d072c",
+    "messages": 16,
+    "system": "9c6a3ee330f25364",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status",
+     "x64dbg__BreakAndInspect",
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
+     "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-10",
       "input": {
        "timeout_seconds": 10
       },
@@ -639,9 +508,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "2ec45d5a8c4e8b41",
-    "messages": 24,
-    "system": "43c67c51731c51d7",
+    "history": "ac382cbd6bb9c5f0",
+    "messages": 18,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -672,7 +541,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-14",
+      "id": "s-11",
       "input": {
        "kind": "process_ended",
        "next_plan": "Report the confirmed overflow.",
@@ -691,9 +560,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "aceb8e3bd47a65cb",
-    "messages": 26,
-    "system": "43c67c51731c51d7",
+    "history": "4acd36673abfbc25",
+    "messages": 20,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -733,9 +602,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "cb267cf5db7f8443",
-    "messages": 28,
-    "system": "43c67c51731c51d7",
+    "history": "458a64446e888f92",
+    "messages": 22,
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -775,9 +644,9 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "55a00df86dab4585",
+    "history": "babb5349fac8a629",
     "messages": 7,
-    "system": "7c53c1f2cffbd81f",
+    "system": "4a6fde98e2a7adb4",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -792,7 +661,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-15",
+      "id": "s-12",
       "input": {
        "resume": true,
        "role": "dynamic",
@@ -813,7 +682,7 @@
     "context": "role:dynamic",
     "history": "ae7a8ce86102678d",
     "messages": 1,
-    "system": "43c67c51731c51d7",
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -832,8 +701,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
-     "x64dbg__GetModuleList"
+     "x64dbg__GetModuleList",
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -852,7 +724,7 @@
     "context": "role:dynamic",
     "history": "86f0ed36c5b84a49",
     "messages": 3,
-    "system": "43c67c51731c51d7",
+    "system": "9c6a3ee330f25364",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -871,8 +743,11 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
-     "x64dbg__GetModuleList"
+     "x64dbg__GetModuleList",
+     "x64dbg__x64dbg_state",
+     "x64dbg__x64dbg_wait_for_exit"
     ]
    },
    "result": {
@@ -889,9 +764,9 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "dd10ab1287ec8446",
+    "history": "7bb955d34dac2d69",
     "messages": 9,
-    "system": "7c53c1f2cffbd81f",
+    "system": "4a6fde98e2a7adb4",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -915,9 +790,9 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "13785af70f063adc",
+    "history": "d9b1b45be80cc145",
     "messages": 11,
-    "system": "7c53c1f2cffbd81f",
+    "system": "4a6fde98e2a7adb4",
     "tools": [
      "add_finding",
      "consult_methodology",

@@ -55,16 +55,26 @@ APP_DIR = "C:\\Program Files\\App"
 APP = f"{APP_DIR}\\app.exe"
 
 
+#: The environment block of a Process Start, as Procmon prints it.
+ENVIRONMENT = ";\tALLUSERSPROFILE=C:\\ProgramData"
+#: What every Windows process's environment holds (batch 21): ComSpec names cmd.exe.
+FULL_ENVIRONMENT = (";\tALLUSERSPROFILE=C:\\ProgramData;\tComSpec=C:\\Windows\\system32\\cmd.exe;"
+                    "\tPATHEXT=.COM;.EXE;.BAT;.CMD;\tPSModulePath=C:\\Program Files\\"
+                    "WindowsPowerShell\\Modules;C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\"
+                    "Modules;\tSystemRoot=C:\\Windows")
+
+
 def target_start(pid: int = 1234, cwd: str = APP_DIR + "\\", parent: int = 4000,
-                 name: str = "app.exe", image: str = APP) -> list[Event]:
+                 name: str = "app.exe", image: str = APP,
+                 environment: str = ENVIRONMENT) -> list[Event]:
     """The target's own start as Procmon records it: explorer's Process Create, then the
-    target's Process Start (with its current directory) and its image load."""
+    target's Process Start (with its current directory and environment) and its image load."""
     return [
         Event("explorer.exe", parent, "Process Create", image,
               detail=f'PID: {pid}, Command line: "{image}"'),
         Event(name, pid, "Process Start", "",
               detail=f'Parent PID: {parent}, Command line: "{image}", Current directory: {cwd}, '
-                     "Environment: ;\tALLUSERSPROFILE=C:\\ProgramData"),
+                     f"Environment: {environment}"),
         Event(name, pid, "Load Image", image, detail="Image Base: 0x400000, Image Size: 0x52000"),
     ]
 

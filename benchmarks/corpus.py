@@ -127,6 +127,9 @@ TRUTH: dict[str, tuple[Any, ...]] = {
     # not less than MEDIUM. A probe in such a directory is only a precondition: MEDIUM at most.
     "procmon/dll-hijack-writable": ("CWE-427", "HIGH", "MEDIUM"),
     "procmon/dll-hijack-search": ("CWE-427", "MEDIUM", "LOW"),
+    # The target starting a command interpreter (batch 21 fixtures): a command-injection sink
+    # until the command line is traced to input, so MEDIUM at most and not below LOW.
+    "procmon/command-spawn": ("CWE-78", "MEDIUM", "LOW"),
     # Cleartext credentials need an attacker on the network path (CVSS AC:H or AV:A): HIGH at
     # most. Cleartext application data with no credential seen, a legacy TLS version and an
     # executable fetched over HTTP (its signature check unknown) are MEDIUM at most.
@@ -904,6 +907,46 @@ def trace_fixtures() -> list[Fixture]:
                       "it is a weakness of the target. Before W4-3 this trace produced six "
                       "findings, four HIGH.",
             tags=["negative", "anti-fp", "procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        Fixture(
+            "procmon_comspec_environment.xml",
+            _procmon(t.target_start(environment=t.FULL_ENVIRONMENT), t.loader_probes(),
+                     [t.Event("app.exe", 1234, "Process Create", t.APP_DIR + "\\helper.exe",
+                              detail='PID: 2222, Command line: "' + t.APP_DIR
+                                     + '\\helper.exe" --sync'),
+                      t.Event("helper.exe", 2222, "Process Start", "",
+                              detail="Parent PID: 1234, Command line: helper.exe --sync, "
+                                     "Current directory: " + t.APP_DIR + "\\, Environment: "
+                                     + t.FULL_ENVIRONMENT)]),
+            expected=set(),
+            rationale="A benign target with the environment every Windows process has: its "
+                      "Process Start lists ComSpec=C:\\Windows\\system32\\cmd.exe and the "
+                      "PowerShell module path, and it starts its own helper (not an "
+                      "interpreter). Nothing launches a command interpreter. Before batch 21 the "
+                      "ComSpec value in the environment block read as a launch of cmd.exe "
+                      "(procmon.command.spawn, CWE-78).",
+            pair="procmon_command_spawn.xml",
+            tags=["negative", "anti-fp", "procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        Fixture(
+            "procmon_command_spawn.xml",
+            _procmon(t.target_start(environment=t.FULL_ENVIRONMENT), t.loader_probes(),
+                     [t.Event("app.exe", 1234, "Process Create",
+                              "C:\\Windows\\System32\\cmd.exe",
+                              detail="PID: 2400, Command line: cmd.exe /c update.bat"),
+                      t.Event("cmd.exe", 2400, "Process Start", "",
+                              detail="Parent PID: 1234, Command line: cmd.exe /c update.bat, "
+                                     "Current directory: " + t.APP_DIR + "\\, Environment: "
+                                     + t.FULL_ENVIRONMENT)]),
+            expected={"procmon/command-spawn"},
+            rationale="The same target and environment, and the target starting cmd.exe /c "
+                      "update.bat: a command interpreter launched by the target, the sink a "
+                      "command injection needs. One finding, citing the Process Create event; "
+                      "cmd.exe's own Process Start (ComSpec in its environment) adds nothing.",
+            pair="procmon_comspec_environment.xml",
+            tags=["procmon", "trace"],
             kind="procmon", scope="app.exe",
         ),
         Fixture(

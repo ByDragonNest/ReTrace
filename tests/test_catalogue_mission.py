@@ -589,7 +589,9 @@ def test_frida_lists_only_processes_running_a_target(monkeypatch, tmp_path):
     procs = [SimpleNamespace(pid=10, name="app", parameters={"path": str(target)}),
              SimpleNamespace(pid=11, name="Mail", parameters={"path": "/Applications/Mail"}),
              SimpleNamespace(pid=12, name="ssh-agent", parameters={})]
-    fake = SimpleNamespace(enumerate_processes=lambda scope=None: procs)
+    # frida's API: the local device lists the processes (no module-level enumerate_processes).
+    fake = SimpleNamespace(get_local_device=lambda: SimpleNamespace(
+        enumerate_processes=lambda pids=None, scope=None: procs))
     monkeypatch.setattr(frida_srv, "_frida", lambda: (fake, None))
     monkeypatch.setattr(frida_srv, "confine_binary",
                         lambda p, purpose: (p, "") if p == str(target) else (None, "refused"))

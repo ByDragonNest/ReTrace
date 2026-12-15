@@ -12,7 +12,7 @@ from reforge import agent, agent_bridge, config, evidence, report_pt
 from reforge.engine import cvss, intake, schema
 from reforge.session import Session
 
-HIT = ('{\n  "breakpoint": "0x00401400",\n  "hit": true,\n  "stopped_at": "0x00401400",\n'
+HIT = ('{\n  "debuggee": {"state": "paused", "pid": 4242, "image": null},\n  "breakpoint": "0x00401400",\n  "hit": true,\n  "stopped_at": "0x00401400",\n'
        '  "arguments": [\n    {"index": 1, "value": "0x19ff40"}\n  ]\n}')
 FULL = {"AV": "N", "AC": "L", "PR": "N", "UI": "N", "S": "C", "C": "H", "I": "H", "A": "H"}
 VECTOR_10 = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"

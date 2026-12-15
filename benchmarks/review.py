@@ -58,6 +58,14 @@ class ModelFinding:
     #: lifting the strcpy/memcpy anti-FP rule (True), or is a near miss that must not lift it
     #: (False). None: not a lift case.
     lift: bool | None = None
+    #: Batch 21: a model's REJECTED finding the engine must hold open at HYPOTHESIS (True: the
+    #: project's evidence shows a call its rejection says does not exist, or its own
+    #: missing_validation_steps still ask about its subject), or must let stand (False: the near
+    #: miss). None: not a rejection case.
+    held: bool | None = None
+    #: Batch 21: the exact set of anti-FP rules that must fire on the finding (deterministic
+    #: authority). None: not an anti-FP coverage case.
+    antifp: frozenset[str] | None = None
 
 
 @dataclass
@@ -238,7 +246,8 @@ def cases() -> list[ReviewCase]:
         _procmon("E-0016", "cmd.exe"),
         # A breakpoint hit in the target's image, somewhere else than the claim.
         _rec("E-0015", "x64dbg", "x64dbg__BreakAndInspect", json.dumps(
-            {"breakpoint": hex(runtime_base + 0x1200), "hit": True,
+            {"debuggee": {"state": "paused", "pid": 4242, "image": None},
+             "breakpoint": hex(runtime_base + 0x1200), "hit": True,
              "stopped_at": hex(runtime_base + 0x1200),
              "arguments": [{"index": 1, "value": "0x7ffd1000"}]}, indent=2)),
     ]
@@ -500,7 +509,118 @@ def cases() -> list[ReviewCase]:
     ], build=lambda: build_pe({"kernel32.dll": ["CreateFileW", "ReadFile"]})))
     out.append(ReviewCase("labelsvc.exe", _lift_records(), _lift_findings(f),
                           build=lambda: build_pe(_LIFT_IMPORTS)))
+    out.append(ReviewCase("helperlaunch.exe", _rejection_records(), _rejection_findings(f),
+                          build=lambda: build_pe(_REJECTION_IMPORTS)))
     return out
+
+
+# --------------------------------------------------------------------------- rejections (batch 21)
+#: A 32-bit-style launcher: it starts a helper with CreateProcessA, formats argv into global
+#: buffers with wsprintfA and lstrcpyA, and opens files with CreateFileA.
+_REJECTION_IMPORTS = {"kernel32.dll": ["CreateProcessA", "CreateFileA", "lstrcpyA"],
+                      "user32.dll": ["wsprintfA"]}
+
+
+def _rejection_records() -> list[dict[str, Any]]:
+    """What a run holds: an xref answer with a call through the IAT (COMPUTED_CALL) to
+    CreateProcessA, an answer that lists only a data reference to CreateFileA, a disassembly
+    with a CALL to wsprintfA, and a decompiled function calling lstrcpyA."""
+    return [
+        _xref("E-0201", "CreateProcessA", ["From 140001040 in FUN_140001000 [COMPUTED_CALL]"]),
+        _xref("E-0202", "CreateFileA", ["From 1400010a0 in FUN_140001080 [DATA]"]),
+        _rec("E-0203", "ghidra", "ghidra__disassemble_function",
+             "1400010c0: PUSH dword ptr [EBP + 0x8]\n"
+             "1400010c6: CALL dword ptr [->USER32.DLL::wsprintfA]\n"
+             "1400010cc: ADD ESP,0xc", location={"function": "FUN_1400010c0"}),
+        _rec("E-0204", "ghidra", "ghidra__decompile_function",
+             "void FUN_140001100(char *param_1)\n{\n  lstrcpyA(&DAT_140003000,param_1);\n"
+             "  return;\n}", location={"function": "FUN_140001100"}),
+    ]
+
+
+def _rejection_findings(f: Callable[..., dict[str, Any]]) -> list[ModelFinding]:
+    def rejected(**kw: Any) -> dict[str, Any]:
+        return f(status="REJECTED", **kw)
+
+    return [
+        # -- held: the rejection says the import is not called; the project shows a call.
+        ModelFinding("held: a dead-import rejection of CreateProcessA, whose COMPUTED_CALL the "
+                     "xref answer lists (the real run)", rejected(
+                         title="Command execution via CreateProcessA", cwe="CWE-78",
+                         location="import table",
+                         description="CreateProcessA is a dead import: it is never called."),
+                     True, held=True),
+        ModelFinding("held: the CWE names the class when the finding names no sink", rejected(
+            title="Untrusted search path when launching the helper", cwe="CWE-426",
+            location="import table",
+            description="Dead import; the program never launches anything."), True, held=True),
+        ModelFinding("held: wsprintfA 'imported but never used', a CALL in the disassembly",
+                     rejected(title="Overflow via wsprintfA into a global buffer",
+                              cwe="CWE-120", location="import table",
+                              description="wsprintfA is imported but never used."),
+                     True, held=True),
+        ModelFinding("held: 'no xrefs to lstrcpyA', a decompiled function calling it", rejected(
+            title="Overflow via lstrcpyA into a global buffer", cwe="CWE-120",
+            location="import table", description="There are no xrefs to lstrcpyA."),
+                     True, held=True),
+        ModelFinding("held: the rejection's own missing steps still ask about wsprintfA",
+                     rejected(title="Format string via wsprintfA", cwe="CWE-134",
+                              location="FUN_1400010c0 @ 0x1400010c6",
+                              description="The format argument looks constant.",
+                              missing_validation_steps=[
+                                  "Confirm the wsprintfA format argument at runtime"]),
+                     True, held=True),
+        # -- near misses: the rejection stands.
+        ModelFinding("stands: rejected on analysis of the located call site, not on 'not "
+                     "called'", rejected(
+                         title="Command execution via CreateProcessA",
+                         cwe="CWE-78", location="FUN_140001000 @ 0x140001040",
+                         evidence_refs=["E-0201"],
+                         description="The command line is a constant string; no input "
+                                     "reaches it."), True, held=False),
+        ModelFinding("stands: 'never called' is about the caller, not the import", rejected(
+            title="Command execution via CreateProcessA in FUN_140001000", cwe="CWE-78",
+            location="FUN_140001000 @ 0x140001040", evidence_refs=["E-0201"],
+            description="FUN_140001000 is never called, so the launch is unreachable."),
+                     True, held=False),
+        ModelFinding("stands: CreateFileA 'never called', and the answer lists only a data "
+                     "reference", rejected(
+                         title="Arbitrary file write via CreateFileA", cwe="CWE-73",
+                         location="import table",
+                         description="CreateFileA is never called."), True, held=False),
+        ModelFinding("stands: the missing steps ask about something else", rejected(
+            title="Format string via wsprintfA", cwe="CWE-134",
+            location="FUN_1400010c0 @ 0x1400010c6",
+            description="The format argument is a constant string.",
+            missing_validation_steps=["Check the installer's directory ACL"]),
+                     True, held=False),
+        ModelFinding("stands: an analyst rejected it (the decision settles it)", dict(rejected(
+            title="Command execution via CreateProcessA", cwe="CWE-78",
+            location="import table",
+            description="CreateProcessA is a dead import: it is never called."),
+            analyst_review={"decision": "reject", "reason": "checked by hand", "by": "a"}),
+                     True, held=False),
+        # -- anti-FP coverage: the Win32 copy family fires the overflow rule, a bounded copy
+        # does not, CreateFileA fires the file rule.
+        ModelFinding("anti-FP: wsprintfA is an unbounded format copy", f(
+            title="Overflow via wsprintfA into a global buffer", cwe="CWE-120",
+            location="FUN_1400010c0 @ 0x1400010c6", evidence_refs=["E-0203"]), True,
+                     antifp=frozenset({"overflow_from_strcpy_import"})),
+        ModelFinding("anti-FP: lstrcpyA is an unbounded copy", f(
+            title="Overflow via lstrcpyA into a global buffer", cwe="CWE-120",
+            location="FUN_140001100", evidence_refs=["E-0204"]), True,
+                     antifp=frozenset({"overflow_from_strcpy_import"})),
+        ModelFinding("anti-FP: StringCbCopyA is bounded (no rule)", f(
+            title="Copy via StringCbCopyA into a global buffer", cwe="CWE-120",
+            location="FUN_140001100"), True, antifp=frozenset()),
+        ModelFinding("anti-FP: lstrcpynA is bounded (no rule)", f(
+            title="Copy via lstrcpynA into a global buffer", cwe="CWE-120",
+            location="FUN_140001100"), True, antifp=frozenset()),
+        ModelFinding("anti-FP: CreateFileA is not an arbitrary write on its own", f(
+            title="Arbitrary file write via CreateFileA", cwe="CWE-73",
+            location="FUN_140001080"), True,
+                     antifp=frozenset({"arbitrary_write_from_createfile"})),
+    ]
 
 
 # --------------------------------------------------------------------------- the anti-FP lift
@@ -522,6 +642,8 @@ def _x64(eid: str, tool: str, doc: dict[str, Any]) -> dict[str, Any]:
 def _api_stop(eid: str, api: str, at: int, csp: int,
               arguments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return _x64(eid, "BreakAtApiAndInspect", {
+        # Batch 21: a stop is runtime proof only with the reply's own paused header.
+        "debuggee": {"state": "paused", "pid": 4242, "image": None},
         "breakpoint": hex(at), "hit": True, "stopped_at": hex(at), "arch": "x64",
         "csp": hex(csp), "arguments": arguments or [
             {"index": 1, "value": "0x65fa40"},
@@ -621,7 +743,10 @@ def _review(finding: dict[str, Any], known: dict[str, dict[str, Any]], ctx: Any,
     if authority == "llm":
         g["status_authority"] = "llm"
     prov = intake.provenance(g.get("evidence_refs") or [], known)
-    return adapter.review(g, provenance=prov, known=known, grounding=ctx)
+    # A model's finding: admission and the report view check its rejection against the
+    # project's evidence (batch 21, `intake._holds`).
+    return adapter.review(g, provenance=prov, known=known, grounding=ctx,
+                          hold_rejections=intake._holds(intake.ORIGIN_LLM, g))
 
 
 def run(directory: Path) -> dict[str, Any]:
@@ -650,7 +775,30 @@ def run(directory: Path) -> dict[str, Any]:
             # Advice only: the model's status stands under its authority, and a failed check is
             # shown as a disagreement.
             declared = st.normalize(mf.finding.get("status"))
-            if llm["status"] != declared:
+            held_llm = isinstance(llm.get("rejection_held"), dict)
+            held_det = isinstance(det.get("rejection_held"), dict)
+            if mf.held is not None:
+                # Batch 21: held exactly when expected, in both authority modes, at HYPOTHESIS
+                # with agrees=False; a rejection that stands stays REJECTED.
+                if held_llm != mf.held or held_det != mf.held:
+                    violations.append(f"{label}: rejection held {held_llm}/{held_det} "
+                                      f"(llm/deterministic), expected {mf.held}")
+                want = st.HYPOTHESIS if mf.held else st.REJECTED
+                for mode, view in (("llm", llm), ("deterministic", det)):
+                    if view["status"] != want:
+                        violations.append(f"{label}: {mode} status {view['status']}, "
+                                          f"expected {want}")
+                if mf.held and llm["deterministic_review"].get("agrees") is not False:
+                    violations.append(f"{label}: a held rejection did not set agrees=False")
+            elif held_llm or held_det:
+                violations.append(f"{label}: a rejection was held in a case that is not a "
+                                  "rejection case")
+            if mf.antifp is not None:
+                fired = frozenset(det.get("antifp_fired") or [])
+                if fired != mf.antifp:
+                    violations.append(f"{label}: anti-FP rules {sorted(fired)}, expected "
+                                      f"{sorted(mf.antifp)}")
+            if llm["status"] != declared and not held_llm:
                 violations.append(f"{label}: the review changed the model's status "
                                   f"{declared} -> {llm['status']} under LLM authority")
             if flagged and llm["deterministic_review"].get("agrees") is not False:
@@ -692,7 +840,10 @@ def run(directory: Path) -> dict[str, Any]:
             rows.append({"case": label, "grounded": mf.grounded, "flagged": flagged,
                          "failed": failed, "blind_spot": bool(mf.blind_spot),
                          "deterministic_status": det["status"], "lift": mf.lift,
-                         "lifted": lifted})
+                         "lifted": lifted, "held_expected": mf.held,
+                         "held": held_llm and held_det,
+                         "antifp_expected": None if mf.antifp is None else sorted(mf.antifp),
+                         "antifp_fired": sorted(det.get("antifp_fired") or [])})
     ungrounded = [r for r in rows if not r["grounded"]]
     grounded = [r for r in rows if r["grounded"]]
     caught = sum(1 for r in ungrounded if r["flagged"])
@@ -715,6 +866,18 @@ def run(directory: Path) -> dict[str, Any]:
         # Fix round: a lift alone never confirms (PROBABLE at most).
         "lifted_confirmed": sum(1 for r in rows if r["lifted"]
                                 and st.is_confirmed(r["deterministic_status"])),
+        # Batch 21: model rejections the project's evidence contradicts are held open, and the
+        # near misses (rejected on analysis, a claim about the caller, a data reference only,
+        # an analyst's decision) are not.
+        "rejection_cases": sum(1 for r in rows if r["held_expected"]),
+        "rejections_held": sum(1 for r in rows if r["held_expected"] and r["held"]),
+        "rejection_near_misses": sum(1 for r in rows if r["held_expected"] is False),
+        "near_misses_held": sum(1 for r in rows if r["held_expected"] is False and r["held"]),
+        # Batch 21: anti-FP coverage of the Win32 copy family and CreateFileA, bounded copies
+        # silent.
+        "antifp_cases": sum(1 for r in rows if r["antifp_expected"] is not None),
+        "antifp_mismatches": sum(1 for r in rows if r["antifp_expected"] is not None
+                                 and r["antifp_expected"] != r["antifp_fired"]),
         "violations": violations,
         "rows": rows,
     }
@@ -735,9 +898,23 @@ def compare(current: dict[str, Any] | None, baseline: dict[str, Any] | None) -> 
     if current.get("lifted_confirmed", 0):
         problems.append(f"review: {current['lifted_confirmed']} lifted finding(s) reviewed "
                         "CONFIRMED on the lift alone (must be 0: PROBABLE at most)")
+    if current.get("near_misses_held", 0):
+        problems.append(f"review: {current['near_misses_held']} rejection(s) held that must "
+                        "stand (must be 0)")
+    if current.get("rejections_held", 0) < current.get("rejection_cases", 0):
+        problems.append(f"review: {current['rejection_cases'] - current['rejections_held']} "
+                        "rejection(s) the project's evidence contradicts were not held")
+    if current.get("antifp_mismatches", 0):
+        problems.append(f"review: {current['antifp_mismatches']} anti-FP coverage case(s) "
+                        "fired the wrong rules (must be 0)")
     if current.get("lifted", 0) < current.get("lift_cases", 0):
         problems.append(f"review: {current['lift_cases'] - current['lifted']} runtime stop(s) "
                         "bound to the claimed call site did not lift the anti-FP rule")
+    for key, what in (("rejection_cases", "rejection cases"),
+                      ("rejection_near_misses", "rejection near misses"),
+                      ("antifp_cases", "anti-FP coverage cases")):
+        if baseline and current.get(key, 0) < baseline.get(key, 0):
+            problems.append(f"review: {what} fell: {baseline[key]} -> {current.get(key, 0)}")
     if baseline and "hallucination_recall" in baseline:
         if current.get("hallucination_recall", 0.0) < baseline["hallucination_recall"] - 1e-9:
             problems.append(f"review hallucination recall regressed: "

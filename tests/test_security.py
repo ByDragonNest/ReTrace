@@ -274,8 +274,8 @@ def test_status_normalization_and_category():
 
 def test_confidence_imported_sink_lower_than_confirmed():
     imported = {"status": "HYPOTHESIS", "evidence": "API della classe exec (import table)"}
-    confirmed = {"status": "confirmed_dynamic", "location": "FUN_00416000 @0x416075",
-                 "evidence": "osservato a runtime con x64dbg: CreateProcessA('QuaniGrp.exe')",
+    confirmed = {"status": "confirmed_dynamic", "location": "FUN_00401200 @0x401234",
+                 "evidence": "osservato a runtime con x64dbg: CreateProcessA('helper.exe')",
                  "references": "Practical Malware Analysis p.214, ghidra"}
     assert fx.confidence(imported) < fx.confidence(confirmed)
     assert fx.confidence(confirmed) >= 0.9
@@ -328,7 +328,7 @@ def test_report_includes_evidence_section():
     s = Session("p", "demo"); s.target_profile = {"file": "demo"}
     eid = s.add_evidence(ev.make("static_analysis", "imported CreateProcessA", raw="import table"))
     s.add_finding({"title": "Cmd inj", "status": "HYPOTHESIS", "severity": "CRITICAL",
-                   "location": "0x416075", "evidence_refs": [eid]})
+                   "location": "0x401234", "evidence_refs": [eid]})
     md = report_pt._deterministic(s)
     assert "Collected evidence" in md and eid in md
 
@@ -486,7 +486,7 @@ def test_pt_report_has_all_sections():
     s = Session("p", "demo")
     s.target_profile = {"file": "demo.exe", "format": "PE", "arch": "x86"}
     s.add_finding({"title": "Cmd inj", "severity": "CRITICAL", "status": "CONFIRMED",
-                   "cwe": "CWE-78", "location": "0x416075"})
+                   "cwe": "CWE-78", "location": "0x401234"})
     md = asyncio.new_event_loop().run_until_complete(report_pt.generate(s))
     for sec in ("Executive Summary", "Definitions", "Conclusions", "CVSS",
                 "Vulnerability summary", "Detailed", "Appendices"):

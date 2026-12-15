@@ -131,8 +131,11 @@ def _sev(f) -> int:
 
 def _one_line(text: Any) -> str:
     """All whitespace, newlines included, collapsed: the text cannot open a heading, a section
-    or a table row of its own."""
-    return " ".join(str(text or "").split())
+    or a table row of its own. None is ""; a number prints as itself, 0 included (a zero total
+    printed blank in the hand-off's usage section). Anything else that is empty or False is ""."""
+    if text is False or (not text and not isinstance(text, (int, float))):
+        return ""
+    return " ".join(str(text).split())
 
 
 def _strip_controls(text: str) -> str:
@@ -2432,7 +2435,16 @@ def _dispute_line(f: dict[str, Any]) -> str:
     known = list(f.get("evidence_refs") or []) + list(d.get("evidence_refs") or [])
     raw = str(d.get("reason") or "")
     if not raw or raw == "no reason given":
-        reason = "none given."
+        # The model gave no `dispute_reason` (add_finding's field for it, stored here by
+        # admission; a dispute recorded before the field existed has none): its reasoning, if
+        # any, is in its prose, which admission keeps beside the finding as the model's note
+        # (`model_enrichment`), never in the dispute. Pointed to, not copied: the note is
+        # printed, labelled, with the finding. A reason it gave is printed below as model text
+        # (one line, through the unsupported-claim filter, in this line labelled as the AI
+        # model's proposal).
+        reason = ("none given as a separate reason; the text the AI model wrote with its "
+                  "changes to this finding is its Model note." if _model_note(f)
+                  else "none given.")
     else:
         reason = _model_text(raw, known) or "removed by the unsupported-claim filter."
     cited = _ids(d.get("evidence_refs")) or "none"
@@ -3036,7 +3048,10 @@ SERVER_PURPOSE = {
 PLURAL_PURPOSE = frozenset(k for k, v in SERVER_PURPOSE.items() if v.endswith("checks"))
 #: A server state in words (`team.server_report`).
 _STATE_WORDS = {"offline": "offline", "degraded": "degraded",
-                "disabled": "disabled", "not_configured": "not configured"}
+                "disabled": "disabled", "not_configured": "not configured",
+                "no_debuggee": "connected with no debuggee loaded",
+                "unconfirmed_debuggee": "connected without a confirmed live debuggee",
+                "wrong_debuggee": "connected to a debuggee that was not the project target"}
 
 
 def _role_label(role: Any) -> str:
@@ -3079,7 +3094,43 @@ _REFUSED_OUTCOME = {"approval_timeout": "unanswered", "denial_limit": "after_den
 #: Server states that limit a single-agent run: the server is enabled but did not answer as it
 #: should ("unknown": a record without a state). A disabled server (by the operator, or not
 #: started on this platform) is a choice of the deployment, listed apart for the analyst.
-SINGLE_RUN_LIMIT_STATES = frozenset({"offline", "degraded", "unknown"})
+SINGLE_RUN_LIMIT_STATES = frozenset({"offline", "degraded", "unknown", "no_debuggee",
+                                     "unconfirmed_debuggee", "wrong_debuggee"})
+#: What the debugger answers in `state` when there is no live debuggee: none loaded
+#: (`x64dbg_state`, and the wait tools), or the one loaded has exited (the wait tools
+#: `WaitForBreak` and `x64dbg_wait_for_exit`; `terminated_confirmed` is the older name). A run in
+#: which it answered one of these had a connected debugger with nothing to debug, for part of the
+#: run or all of it: the plugin's ping alone read as connected (16 runs, x64dbg degraded in 1).
+NO_DEBUGGEE_STATES = frozenset({"no_debuggee", "terminated", "terminated_confirmed"})
+#: The debugger tools whose answer carries that `state`: the state check and the two waits.
+DEBUGGEE_STATE_TOOLS = frozenset({"x64dbg_state", "WaitForBreak", "x64dbg_wait_for_exit"})
+#: The answer's own leading field (`dbg_state` reads it the same way) when the logged preview is
+#: not whole JSON: never text elsewhere in the answer, which can quote what the target wrote.
+_DEBUGGEE_STATE = _re.compile(r'\A\s*\{\s*"state"\s*:\s*"([A-Za-z_]{1,40})"')
+#: The host's target-state gate (`debuggee_gate`, `agent._target_gate`) logs the debugger calls it
+#: refused with `refused="target_state"` and its fixed refusal text, whose first line names the
+#: reason (`debuggee_gate.WHY`). Read from that first line only: the target's paths, framed,
+#: come after it.
+TARGET_STATE_REFUSED = "target_state"
+_TARGET_STATE_WHY = (("does not exist on disk", "missing_file"),
+                     ("is debugging a different file", "other_file"),
+                     ("has no debuggee loaded", "no_debuggee"),
+                     ("debuggee has terminated", "terminated"),
+                     ("did not confirm a live debuggee", "unknown"))
+#: Per reason: the coverage state a run is counted in, and the fixed phrase it is counted with.
+NO_DEBUGGEE_REASON = ("the debugger reported no debuggee loaded, or the debuggee terminated")
+DEBUGGEE_REASONS = {
+    "no_debuggee": ("no_debuggee", NO_DEBUGGEE_REASON),
+    "terminated": ("no_debuggee", NO_DEBUGGEE_REASON),
+    "unknown": ("unconfirmed_debuggee", "the debugger did not confirm a live debuggee, so "
+                                        "ReTrace refused its calls on the debuggee"),
+    "missing_file": ("wrong_debuggee", "the debuggee was not the project target: the file the "
+                                       "debugger was debugging did not exist on disk"),
+    "other_file": ("wrong_debuggee", "the debuggee was not the project target: the debugger was "
+                                     "debugging a different file"),
+}
+#: When a run had more than one of these, the one it is counted in.
+_DEBUGGEE_RANK = ("wrong_debuggee", "no_debuggee", "unconfirmed_debuggee")
 #: A host reason, or a part of one, that is advice to the operator (where to click, a setting,
 #: a platform default), not a fact about the assessment: never printed in a client deliverable.
 _ADVICE_RX = _re.compile(r"servers? panel|platform|\benable\b|enabled\b|mcp\.servers|"
@@ -3211,18 +3262,96 @@ def _gated_not_run(log: list[Any], pid: str = "") -> list[dict[str, Any]]:
     return [rows[t] for t in sorted(rows, key=lambda t: (not rows[t]["runs_target"], t))]
 
 
+def _debuggee_reason(e: dict[str, Any]) -> str:
+    """The `DEBUGGEE_REASONS` key a logged debugger call shows, or "": a call the target-state
+    gate refused (`refused="target_state"`), or a state check or wait that answered with no live
+    debuggee. A failed call, or any other refusal, shows none."""
+    if e.get("refused"):
+        if e.get("refused") != TARGET_STATE_REFUSED:
+            return ""
+        given = str(e.get("reason") or e.get("target_state") or "")
+        if given in DEBUGGEE_REASONS:
+            return given
+        first = str(e.get("result_preview") or "").split("\n", 1)[0]
+        return next((key for words, key in _TARGET_STATE_WHY if words in first), "unknown")
+    if e.get("is_error"):
+        return ""
+    if str(e.get("tool") or "").partition("__")[2] not in DEBUGGEE_STATE_TOOLS:
+        return ""
+    text = str(e.get("result_preview") or "")
+    state = None
+    try:
+        obj = json.loads(text)
+        state = obj.get("state") if isinstance(obj, dict) else None
+    except ValueError:
+        m = _DEBUGGEE_STATE.match(text)
+        state = m.group(1) if m else None
+    if not isinstance(state, str) or state not in NO_DEBUGGEE_STATES:
+        return ""
+    return "no_debuggee" if state == "no_debuggee" else "terminated"
+
+
+def _debuggee_marks(log: Any, records: list[dict[str, Any]], role: str | None
+                    ) -> list[dict[str, tuple[str, list[str]]]]:
+    """Per record (single-agent run records, or one role's reports, oldest first), the debugger
+    servers that had no usable debuggee during it, read from ReTrace's own investigation log
+    (`_debuggee_reason`): {server: (coverage state, [fixed reasons])}, the state by
+    `_DEBUGGEE_RANK` when there were several. A single-agent run spans from its start to the
+    next run's start, and owns the calls logged without a role; a role's delegation spans from
+    its previous report to its own, and owns the calls logged under its name."""
+    hits: list[tuple[float, str, str]] = []
+    for e in log or []:
+        if not isinstance(e, dict) or (str(e.get("role") or "") or None) != role:
+            continue
+        key = _debuggee_reason(e)
+        ts = e.get("ts")
+        if key and isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            hits.append((float(ts), str(e.get("tool") or "").partition("__")[0], key))
+    found: list[dict[str, dict[str, list[str]]]] = [{} for _ in records]
+    times = [r.get("ts") if isinstance(r.get("ts"), (int, float)) else None for r in records]
+    for ts, server, key in hits:
+        for i, t in enumerate(times):
+            if t is None:
+                continue
+            if role is None:              # a run starts at its record's time
+                later = [x for x in times[i + 1:] if x is not None]
+                inside = t <= ts and (not later or ts < later[0])
+            else:                         # a delegation ends at its report's time
+                earlier = [x for x in times[:i] if x is not None]
+                inside = ts <= t and (not earlier or ts > earlier[-1])
+            if inside:
+                state, reason = DEBUGGEE_REASONS[key]
+                reasons = found[i].setdefault(server, {}).setdefault(state, [])
+                if reason not in reasons:
+                    reasons.append(reason)
+                break
+    marks: list[dict[str, tuple[str, list[str]]]] = []
+    for per in found:
+        out = {}
+        for server, states in per.items():
+            state = next(st for st in _DEBUGGEE_RANK if st in states)
+            out[server] = (state, [r for st in _DEBUGGEE_RANK for r in states.get(st, [])])
+        marks.append(out)
+    return marks
+
+
 def _server_rows(records: list[dict[str, Any]], owner: dict[str, Any], count_key: str,
-                 out: dict[str, dict[str, Any]], limits: frozenset | None = None) -> int:
+                 out: dict[str, dict[str, Any]], limits: frozenset | None = None,
+                 marks: list[dict[str, tuple[str, list[str]]]] | None = None) -> int:
     """Fold the `servers` rows of `records` (role reports or single-agent run records) into
     `out`, per server: runs, runs not connected (in a state of `limits`, or any state but
     connected when `limits` is None), those states and the host's fixed reasons, and the other
-    states apart (`other_states`). Returns the number of records with no server rows."""
+    states apart (`other_states`). `marks` (`_debuggee_marks`, one per record): a server the
+    record shows connected whose debugger had no usable debuggee during it counts in the state
+    and with the reasons the mark gives (`no_debuggee`, `unconfirmed_debuggee`,
+    `wrong_debuggee`). Returns the number of records with no server rows."""
     missing = 0
-    for rec in records:
+    for i, rec in enumerate(records):
         rows = rec.get("servers")
         if not isinstance(rows, list):
             missing += 1
             continue
+        marked = marks[i] if marks is not None and i < len(marks) else {}
         for row in rows:
             if not isinstance(row, dict) or not row.get("server"):
                 continue
@@ -3232,6 +3361,9 @@ def _server_rows(records: list[dict[str, Any]], owner: dict[str, Any], count_key
                                         "other_states": {}})
             e[count_key] += 1
             state = str(row.get("state") or "unknown")
+            mark_reasons: list[str] = []
+            if state == "connected" and server in marked:
+                state, mark_reasons = marked[server]
             if state == "connected":
                 continue
             if limits is not None and state not in limits:
@@ -3239,9 +3371,9 @@ def _server_rows(records: list[dict[str, Any]], owner: dict[str, Any], count_key
                 continue
             e["not_connected"] += 1
             e["states"][state] = e["states"].get(state, 0) + 1
-            reason = str(row.get("reason") or "")
-            if reason and reason not in e["reasons"]:
-                e["reasons"].append(reason)
+            for reason in mark_reasons or [str(row.get("reason") or "")]:
+                if reason and reason not in e["reasons"]:
+                    e["reasons"].append(reason)
     return missing
 
 
@@ -3282,8 +3414,12 @@ def analysis_coverage(session) -> dict[str, Any]:
     with the state of every catalogued server when it started):
     - `single_runs`: the runs on record; `single_runs_trimmed`: as many as a project keeps;
     - `single_servers_not_connected`: per server, the runs in which it was enabled but not
-      connected (`SINGLE_RUN_LIMIT_STATES`: offline, degraded), with the states and the host's
-      fixed reasons, and the runs recorded: the limits;
+      connected (`SINGLE_RUN_LIMIT_STATES`: offline, degraded), or connected with no usable
+      debuggee (`_debuggee_marks`, also counted per delegation for a team role): its state
+      check or a wait answered that none was loaded or it had terminated (`no_debuggee`), or
+      the host's target-state gate refused its calls because the debuggee was unconfirmed
+      (`unconfirmed_debuggee`) or not the project target (`wrong_debuggee`); with the states
+      and the fixed reasons, and the runs recorded: the limits;
     - `single_servers_disabled`: per server, the runs in which it was disabled or not
       configured (an operator's or the platform's choice): informational, not a limit, with no
       reason (the host's reason for it is advice to the operator);
@@ -3316,7 +3452,9 @@ def analysis_coverage(session) -> dict[str, Any]:
                            "single_servers_not_connected": [], "single_servers_disabled": [],
                            "single_runs_unrecorded": False, "approvals_not_run": []}
     single: dict[str, dict[str, Any]] = {}
-    _server_rows(runs, {}, "runs", single, limits=SINGLE_RUN_LIMIT_STATES)
+    log = getattr(session, "investigation_log", None)
+    _server_rows(runs, {}, "runs", single, limits=SINGLE_RUN_LIMIT_STATES,
+                 marks=_debuggee_marks(log, runs, None))
     out["single_servers_not_connected"] = [
         {k: v for k, v in single[s].items() if k != "other_states"}
         for s in sorted(single) if single[s]["not_connected"]]
@@ -3354,7 +3492,7 @@ def analysis_coverage(session) -> dict[str, Any]:
                                  "paused": bool(reps[-1].get("paused"))})
         seen: dict[str, dict[str, Any]] = {}
         out["delegations_without_server_record"] += _server_rows(
-            reps, {"role": name}, "delegations", seen)
+            reps, {"role": name}, "delegations", seen, marks=_debuggee_marks(log, reps, name))
         out["servers_not_connected"] += [
             {k: v for k, v in seen[s].items() if k != "other_states"}
             for s in sorted(seen) if seen[s]["not_connected"]]
@@ -3544,7 +3682,11 @@ def _coverage_lines(cov: dict[str, Any], handoff: bool = False) -> list[str]:
                  "report, when none of the role's servers is connected; such a role is listed "
                  "as not performed. A single-agent run records the state of every catalogued "
                  "server when it starts; only an enabled server that is offline or degraded "
-                 "is a limit. A check that needed the operator's approval and did not run "
+                 "is a limit. A debugger that answered its state check or a wait with no "
+                 "debuggee loaded, or with the debuggee terminated, during a run or a "
+                 "delegation, or whose calls ReTrace refused because it could not confirm the "
+                 "project target loaded and alive, counts as not fully available for it (from "
+                 "ReTrace's own investigation log), even when its plugin answered. A check that needed the operator's approval and did not run "
                  "(denied, unanswered, not asked again after denials, changed after approval, "
                  "or refused in a static project) is counted from ReTrace's own investigation "
                  "log.")

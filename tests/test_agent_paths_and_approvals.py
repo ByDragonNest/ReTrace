@@ -354,7 +354,8 @@ def test_the_timeout_rule_resets_with_the_next_operator_message(env, monkeypatch
     llm.steps = [ToolCall("c2", EXEC, {})]
     asyncio.run(agent.run_turn(s, host=host, registry=Registry(host), user_text="I am here now",
                                agent_mode="single"))
-    assert approvals and host.calls == [(EXEC, {})]
+    # The file to start was missing: ReTrace put in the project's target (batch 21).
+    assert approvals and host.calls == [(EXEC, {"binary": s.target_path})]
 
 
 def test_the_model_records_the_hypothesis_with_its_runtime_check(env, monkeypatch):

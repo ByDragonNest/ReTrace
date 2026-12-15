@@ -359,7 +359,8 @@ def _mcp_json(value):
 
 
 #: A real BreakAndInspect success: the shape servers/x64dbg.py returns when the breakpoint is hit.
-X64DBG_HIT = _mcp_json({"breakpoint": "0x00401400", "hit": True, "stopped_at": "0x00401400",
+X64DBG_HIT = _mcp_json({"debuggee": {"state": "paused", "pid": 4242, "image": None}, 
+                        "breakpoint": "0x00401400", "hit": True, "stopped_at": "0x00401400",
                         "arch": "x64", "csp": "0x19fe00",
                         "arguments": [{"index": 1, "value": "0x19ff40",
                                        "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]})
@@ -659,20 +660,25 @@ _PROCMON_EVENT = {"Process_Name": "svc.exe", "Operation": "CreateFile",
 OBSERVED = [
     ("x64dbg__BreakAndInspect", X64DBG_HIT),
     ("x64dbg__BreakAtApiAndInspect", _mcp_json({
+        "debuggee": {"state": "paused", "pid": 4242, "image": None}, 
         "breakpoint": "0x7ffb1c2d1230", "hit": True, "stopped_at": "0x7ffb1c2d1230",
         "arch": "x64", "csp": "0x19fe00",
         "arguments": [{"index": 1, "value": "0x0", }, {"index": 2, "value": "0x19ff40",
                                                       "as_string": "cmd.exe /c calc"}],
         "api": "kernel32.dll!CreateProcessW", "api_address": "0x7ffb1c2d1230"})),
-    ("x64dbg__ReadCallArguments", _mcp_json({"arch": "x64", "csp": "0x19fe00", "arguments": [
+    ("x64dbg__ReadCallArguments", _mcp_json({"debuggee": {"state": "paused", "pid": 4242, "image": None}, "arch": "x64", "csp": "0x19fe00",
+                                             "layout": "function_entry", "arguments": [
         {"index": 1, "value": "0x19ff40", "as_string": "C:\\Users\\Public\\x.dll"}]})),
     ("x64dbg__WaitForBreak", _mcp_json({"paused": True, "state": "paused", "cip": "0x401400",
                                         "waited_seconds": 1.4})),
     ("x64dbg__GetCallStack", _mcp_json({"total": 2, "entries": [
         {"addr": "0x401400", "from": "0x401980", "to": "0x401400", "comment": "svc.parse"}]})),
-    ("x64dbg__ReadStringSmart", _mcp_json({"address": "0x19ff40", "string": "cmd.exe /c calc",
+    ("x64dbg__ReadStringSmart", _mcp_json({"debuggee": {"state": "paused", "pid": 4242, "image": None}, "address": "0x19ff40",
+                                           "region": "not_image", "string": "cmd.exe /c calc",
                                            "method": "utf16", "truncated": False})),
-    ("x64dbg__MemoryRead", "41414141414141414141414141414141"),
+    ("x64dbg__MemoryRead", _mcp_json({"debuggee": {"state": "paused", "pid": 4242, "image": None}, "address": "0x19ff40",
+                                      "size": "16", "hex": "41414141414141414141414141414141",
+                                      "region": "not_image"})),
     ("frida__trace_sinks", None),          # FRIDA_TRACE
     ("procmon__procmon_query_events", _mcp_json({"count": 1, "events": [_PROCMON_EVENT]})),
     # Longer than the 1500-character excerpt: read from truncated JSON.
