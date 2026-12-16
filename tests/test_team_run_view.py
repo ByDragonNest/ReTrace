@@ -960,6 +960,11 @@ _DOM_PRELUDE = r"""
 let mbStatusProfile = "";
 function mbRoleBinding(){ return null; }
 function renderModelChip(){}
+// The runtime plans (tested in test_ui_batch25): handle() hands them their status events and the
+// end of a turn, and a tool card names its plan. No plan here.
+function planTurnOver(){}
+function planStatusEvent(){}
+function planTagHtml(id){ return id ? `<span class="plan-tag">plan ${id}</span>` : ""; }
 class El {
   constructor(tag){ this.tagName=tag; this.children=[]; this.className=""; this.dataset={};
     this.attrs={}; this.hidden=false; this._text=""; this._html=""; this._q={}; this.parent=null;
