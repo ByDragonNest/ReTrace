@@ -3130,6 +3130,29 @@ textarea.af-text{height:auto;min-height:64px;padding:var(--sp-2) var(--sp-3);lin
 .lib-tag-wins,.lib-tag-cur{background:var(--ok-soft);color:var(--ok)}
 .lib-tag-shadow{background:var(--surface-3);color:var(--muted)}
 .lib-tag-off{background:var(--gate-soft);color:var(--gate)}
+.lib-tag-bad{background:var(--deny-soft);color:var(--deny)}
+.lib-tag-del{background:var(--surface-3);color:var(--muted)}
+.lib-withheld{display:block;font-size:var(--fs-badge);color:var(--gate);white-space:nowrap}
+
+/* what the listing could not load: the server's words, above the rows */
+.lib-problems{padding:var(--sp-3) var(--sp-4);background:var(--deny-soft);border:1px solid var(--deny-line);
+  border-radius:var(--r-md)}
+.lib-problems .lib-sec-h{color:var(--deny)}
+.lib-problem-list{margin-top:var(--sp-2);display:flex;flex-direction:column;gap:2px}
+.lib-problem-list li{font-size:var(--fs-mono-sm);color:var(--text);overflow-wrap:anywhere;
+  padding-left:var(--sp-3);border-left:2px solid var(--deny-line)}
+
+/* deleted items: collapsed until asked for */
+.lib-deleted{margin-top:var(--sp-4);border:1px solid var(--line);border-radius:var(--r-md);background:var(--surface)}
+.lib-deleted summary{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);
+  font-size:var(--fs-sm);font-weight:600;color:var(--muted)}
+.lib-deleted summary:hover{color:var(--text)}
+.lib-deleted summary .ic{transition:transform var(--dur-fast) var(--ease)}
+.lib-deleted[open] summary .ic{transform:rotate(90deg)}
+.lib-deleted > .lib-help{padding:0 var(--sp-3) var(--sp-2)}
+.lib-del-tbl{border-top:1px solid var(--line)}
+.lib-tbl tbody th.lib-del-name{font-size:var(--fs-mono-sm);font-weight:400;color:var(--muted);overflow-wrap:anywhere}
+.lib-detail > .lib-actions{margin:var(--sp-3) 0}
 
 /* names the model asked for that do not exist */
 .lib-missing{margin-top:var(--sp-4);padding:var(--sp-3) var(--sp-4);background:var(--surface);
