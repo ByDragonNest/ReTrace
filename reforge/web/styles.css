@@ -102,6 +102,13 @@
   --egress-lab:var(--sev-low);   --egress-lab-soft:var(--low-soft);
   --egress-cloud:var(--gate);    --egress-cloud-soft:var(--gate-soft);
 
+  /* ── change and visibility (batch 26, the library). Aliases of tested
+     status pairs: a line added or a skill a role can load reads as ok, a
+     line removed as deny. No new hue. ───────────────────────────────── */
+  --diff-add:var(--ok);   --diff-add-soft:var(--ok-soft);
+  --diff-del:var(--deny); --diff-del-soft:var(--deny-soft);
+  --vis-yes:var(--ok);    --vis-yes-soft:var(--ok-soft);
+
   /* ── chrome metrics ───────────────────────────────────────────────── */
   --rail-w:244px; --topbar-h:58px; --card-pad:clamp(16px,2.2vw,22px);
 }
@@ -501,7 +508,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 .s2s-state,.cf-verdict-status,.tm-d-type-badge,.tm-node-badge,.imp-cls,
 .str-ai-badge,.ev-src,.ev-trunc,.tl-ok,.tl-err,.safety-badge,.cost-badge,
 .mitig-tag,.nav-badge,.egress-badge,.run-fb,.mb-src,.mb-flag,.mb-reads,
-.plan-kind,.plan-tag{
+.plan-kind,.plan-tag,.lib-scope,.lib-tag,.lib-mx-tag{
   display:inline-flex;align-items:center;gap:5px;
   font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;
   letter-spacing:.03em;line-height:1;
@@ -3063,3 +3070,157 @@ textarea.af-text{height:auto;min-height:64px;padding:var(--sp-2) var(--sp-3);lin
 .mb-row-note{color:var(--muted)}
 .mb-flag{background:var(--gate-soft);color:var(--gate);margin-right:var(--sp-1)}
 @media (max-width:900px){.mb-ed{grid-template-columns:minmax(0,1fr)}.mb-cell{min-width:200px}}
+.mb-origin{display:inline-block;margin-left:var(--sp-2);font-family:var(--sans);font-size:var(--fs-badge);
+  font-weight:500;line-height:1.3;color:var(--muted);padding:1px 5px;border:1px solid var(--line);
+  border-radius:var(--r-xs)}
+
+/* ══════════════════════════════════════════════════════════════════════
+   Library (batch 26): the analyst's skills and roles. A list on the left,
+   the item on the right, the matrix full width.
+   - Identity is mono: names, versions, authors, times, hashes, diff lines.
+   - Scope is a badge: install is a flat tint, project an outline (as in
+     Team & models), so the two read apart without colour.
+   - Meaning only: ok for a line added and for "this role can load it",
+     deny for a line removed and for a bound exceeded, gate for names the
+     model asked for that are missing. Selection is the accent edge.
+   - Counters sit on the label's line, right-aligned, and turn deny past
+     their bound; a field's error is one line under its help.
+   ══════════════════════════════════════════════════════════════════════ */
+.lib{display:flex;flex-direction:column;gap:var(--sp-3);max-width:var(--content-max)}
+.lib-head-actions{display:flex;gap:var(--sp-2);flex-wrap:wrap}
+.lib-bar{display:flex;flex-wrap:wrap;align-items:flex-end;gap:var(--sp-2) var(--sp-5);
+  border-bottom:1px solid var(--line)}
+.lib-bar .lib-tabs{margin:0;border-bottom:0}
+.lib-scope-f,.lib-filter-f{display:flex;align-items:center;gap:var(--sp-2);padding-bottom:var(--sp-2)}
+.lib .seg label:has(input:disabled){opacity:.5;cursor:not-allowed}
+.lib-filter{width:200px;height:30px}
+.lib-note{margin:0 0 0 auto;padding-bottom:var(--sp-2);max-width:48ch}
+.lib-note:empty{display:none}
+.lib-l{font-size:var(--fs-label);font-weight:600;color:var(--muted);padding:0}
+.lib-help{margin:0;font-size:var(--fs-caption);color:var(--faint);line-height:var(--lh-snug);
+  max-width:var(--measure)}
+.lib-empty{margin:0;padding:var(--sp-4);font-size:var(--fs-sm);color:var(--muted);
+  border:1px dashed var(--line);border-radius:var(--r-md);max-width:var(--measure);line-height:var(--lh-normal)}
+.lib-grid{display:grid;grid-template-columns:minmax(380px,1fr) minmax(440px,1.2fr);gap:var(--sp-5);
+  align-items:start}
+@media (max-width:1180px){.lib-grid{grid-template-columns:minmax(0,1fr)}}
+.lib-pane{min-width:0}
+
+/* the list */
+.lib-tbl th,.lib-tbl td{padding:var(--sp-2)}
+.lib-tbl th:first-child,.lib-tbl td:first-child{padding-left:var(--sp-3)}
+.lib-tbl th:last-child,.lib-tbl td:last-child{padding-right:var(--sp-3)}
+.lib-tbl tbody th{position:static;text-transform:none;letter-spacing:0;white-space:normal;
+  background:none;font-size:var(--fs-sm);font-weight:400;color:var(--text);
+  border-bottom:1px solid var(--line-soft);vertical-align:top}
+.lib-tbl tr:last-child th{border-bottom:0}
+.lib-tbl .lib-name-cell{min-width:16ch}
+.lib-tbl .lib-tag{display:flex;width:max-content;margin:var(--sp-1) 0 0}
+.lib-row.sel{background:var(--surface-2);box-shadow:inset 2px 0 0 var(--accent)}
+.lib-name{display:inline;background:none;border:0;padding:0;height:auto;text-align:left;cursor:pointer;
+  font-family:var(--mono);font-size:var(--fs-mono);font-weight:600;color:var(--text);overflow-wrap:break-word}
+.lib-name:hover{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.lib-desc{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
+  margin-top:2px;font-size:var(--fs-label);color:var(--muted);line-height:var(--lh-snug)}
+.lib-edit .mono{display:block;font-size:var(--fs-mono-sm)}
+.lib-when{color:var(--muted);font-size:var(--fs-badge);white-space:nowrap}
+.lib-scope[data-scope="install"]{background:var(--surface-3);color:var(--muted)}
+.lib-scope[data-scope="project"]{background:transparent;color:var(--text);box-shadow:inset 0 0 0 1px var(--line-strong)}
+.lib-tag{margin-left:var(--sp-1)}
+.lib-tag-wins,.lib-tag-cur{background:var(--ok-soft);color:var(--ok)}
+.lib-tag-shadow{background:var(--surface-3);color:var(--muted)}
+.lib-tag-off{background:var(--gate-soft);color:var(--gate)}
+
+/* names the model asked for that do not exist */
+.lib-missing{margin-top:var(--sp-4);padding:var(--sp-3) var(--sp-4);background:var(--surface);
+  border:1px solid var(--line);box-shadow:inset 2px 0 0 var(--gate);border-radius:var(--r-md)}
+.lib-sec-h{display:flex;align-items:center;gap:var(--sp-2);margin:0 0 var(--sp-1);
+  font-size:var(--fs-h3);font-weight:650;color:var(--text)}
+.lib-miss-list{margin-top:var(--sp-2)}
+.lib-miss-list li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;
+  gap:var(--sp-3);padding:var(--sp-1) 0;border-top:1px solid var(--line-soft)}
+.lib-miss-name{font-size:var(--fs-mono-sm);color:var(--text);overflow-wrap:anywhere}
+.lib-miss-n{font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted)}
+
+/* the item */
+.lib-detail{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);
+  padding:var(--sp-4)}
+.lib-none{color:var(--muted);font-size:var(--fs-sm);display:flex;flex-direction:column;gap:var(--sp-2)}
+.lib-none p{margin:0}
+.lib-dhead{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);flex-wrap:wrap}
+.lib-dtitle{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;min-width:0}
+.lib-dtitle h3{margin:0;font-size:var(--fs-h2);font-weight:650;color:var(--text);overflow-wrap:anywhere}
+.lib-kind{font-size:var(--fs-micro);font-weight:600;text-transform:uppercase;letter-spacing:.12em;color:var(--muted)}
+.lib-ver{font-size:var(--fs-badge);color:var(--muted)}
+.lib-prec{margin:var(--sp-3) 0 0;padding:var(--sp-2) var(--sp-3);font-size:var(--fs-sm);color:var(--text);
+  line-height:var(--lh-snug);background:var(--surface-2);border-left:2px solid var(--line-strong);
+  border-radius:var(--r-sm)}
+.lib-prec:empty{display:none}
+.lib-dtabs{margin:var(--sp-3) 0}
+
+/* the editor */
+.lib-form{display:flex;flex-direction:column;gap:var(--sp-3);margin-top:var(--sp-3)}
+.lib-f{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0;margin:0;padding:0;border:0}
+.lib-lrow{display:flex;align-items:baseline;justify-content:space-between;gap:var(--sp-2)}
+.lib-count{font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);font-variant-numeric:tabular-nums}
+.lib-count.over{color:var(--deny);font-weight:600}
+.lib-err{margin:0;font-size:var(--fs-label);color:var(--deny);line-height:var(--lh-snug)}
+.lib-err:empty{display:none}
+.lib-form [aria-invalid="true"]{border-color:var(--deny)}
+.lib-form .field-in[readonly]{color:var(--muted);background:var(--surface-3);cursor:default}
+.lib-fs legend{margin-bottom:var(--sp-1)}
+.lib-checks{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);padding:var(--sp-2) var(--sp-3);
+  background:var(--surface-2);border:1px solid var(--line-soft);border-radius:var(--r-md)}
+.lib-check{color:var(--text)}
+.lib-check .mono{font-size:var(--fs-mono-sm)}
+.lib-steps{width:12ch}
+.lib-body-in{height:auto;min-height:280px;padding:var(--sp-3);line-height:var(--lh-normal);resize:vertical;tab-size:2}
+.lib-models{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;margin:0;
+  font-size:var(--fs-sm);color:var(--muted)}
+.lib-actions{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap}
+.lib-actions kbd{font-family:var(--mono);font-size:var(--fs-micro);padding:1px 4px;border:1px solid var(--line);
+  border-radius:var(--r-xs);background:var(--surface-2);color:var(--muted)}
+
+/* history and diff */
+.lib-hist th,.lib-hist td{padding:var(--sp-2) var(--sp-3)}
+.lib-hist td.mono{font-size:var(--fs-mono-sm)}
+.lib-hist td.num,.lib-hist th.num{text-align:left;white-space:nowrap}
+.lib-hist tr.sel{background:var(--surface-2);box-shadow:inset 2px 0 0 var(--accent)}
+.lib-vnote{max-width:36ch;overflow-wrap:anywhere}
+.lib-acts{text-align:right;white-space:nowrap}
+.lib-diff-pane{display:flex;flex-direction:column;gap:var(--sp-2);margin-top:var(--sp-3)}
+.lib-diff-pane:empty{display:none}
+.lib-diff-h{margin:0;display:flex;align-items:baseline;gap:var(--sp-2);font-size:var(--fs-sm);font-weight:600;color:var(--text)}
+.lib-d-plus,.lib-d-minus{font-family:var(--mono);font-size:var(--fs-badge)}
+.lib-d-plus{color:var(--diff-add)}
+.lib-d-minus{color:var(--diff-del)}
+.lib-diff-wrap{max-height:480px;overflow:auto;border-radius:var(--r-md)}
+.lib-diff{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:var(--fs-mono-sm);line-height:1.55}
+.lib-diff td{padding:0 var(--sp-2);vertical-align:top}
+.lib-d-n{width:1%;text-align:right;white-space:nowrap;color:var(--muted);user-select:none;
+  border-right:1px solid var(--line-soft);font-variant-numeric:tabular-nums}
+.lib-d-s{width:1%;color:var(--muted);user-select:none}
+.lib-d-t{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)}
+.lib-d-add{background:var(--diff-add-soft)}
+.lib-d-add .lib-d-s{color:var(--diff-add);font-weight:600}
+.lib-d-del{background:var(--diff-del-soft)}
+.lib-d-del .lib-d-s{color:var(--diff-del);font-weight:600}
+.lib-d-fold td{padding:2px var(--sp-3);font-family:var(--sans);font-size:var(--fs-caption);color:var(--muted);
+  background:var(--surface-2)}
+
+/* the matrix */
+.lib-mx-legend{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);margin:0;font-size:var(--fs-label);color:var(--muted)}
+.lib-mx-legend div{display:flex;align-items:center;gap:var(--sp-1)}
+.lib-mx-pane{display:flex;flex-direction:column;gap:var(--sp-3)}
+.lib-mx-wrap{max-height:70vh;align-self:flex-start;max-width:100%}
+.lib-mx{width:auto}
+.lib-mx th,.lib-mx td{padding:var(--sp-1) var(--sp-3)}
+.lib-mx thead .lib-mx-col{text-align:center;text-transform:none;letter-spacing:0;font-family:var(--mono);color:var(--text)}
+.lib-mx tbody th{position:sticky;left:0;top:auto;z-index:1;text-transform:none;letter-spacing:0;
+  background:var(--surface);font-size:var(--fs-mono-sm);font-weight:600;color:var(--text);
+  border-bottom:1px solid var(--line-soft)}
+.lib-mx-cell{text-align:center}
+.lib-mx-tag[data-why="role"],.lib-mx-tag[data-why="skill"],.lib-mx-tag[data-why="both"]{
+  background:var(--vis-yes-soft);color:var(--vis-yes)}
+.lib-mx-tag[data-why="all"]{background:var(--surface-3);color:var(--muted)}
+.lib-mx-no{color:var(--muted)}
