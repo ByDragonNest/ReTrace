@@ -262,6 +262,13 @@ class Session:
         #: Checklists the model asked vuln_checklist for that ReTrace does not have (batch 23,
         #: `knowledge.note_miss`): the keys only, bounded; the raw export lists them.
         self.checklist_misses: dict[str, Any] = {"keys": {}, "malformed": 0, "dropped": 0}
+        #: Loads of analyst library items in this project (batch 26, `library.note_use`): per
+        #: item and version {kind, name, scope, version, sha256, count, roles, last}, bounded.
+        #: The report lists the skills loaded; the Library view counts uses.
+        self.library_usage: dict[str, Any] = {"loads": [], "dropped": 0}
+        #: Transient: the list the running run (a single-agent turn, or a delegation) records
+        #: its library loads in (`agent.note_library_load`); None outside a run.
+        self._run_library: list[dict[str, Any]] | None = None
         self.agent_mode: str | None = None               # None = settings default (single|team)
         #: The project's override of the install's model settings (ADR 0009, D3), or None:
         #: {"operating_profile", "role_models", "role_fallbacks"}, each None when not overridden.
@@ -1086,6 +1093,7 @@ class Session:
             "findings": self.findings, "evidence": self.evidence, "ev_seq": self._ev_seq,
             "leads": self.leads, "ledger_outcomes": dict(self.ledger_outcomes or {}),
             "checklist_misses": self.checklist_misses,
+            "library_usage": self.library_usage,
             "agent_mode": self.agent_mode,
             "model_settings": load_model_settings(self.model_settings),
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
@@ -1204,6 +1212,8 @@ class Session:
         s.ledger_outcomes = _ledger.load_outcomes(d.get("ledger_outcomes"))
         from . import knowledge as _knowledge
         s.checklist_misses = _knowledge.load_misses(d.get("checklist_misses"))
+        from . import library as _library
+        s.library_usage = _library.load_usage(d.get("library_usage"))
         s.agent_mode = d.get("agent_mode")
         # The stored row is not trusted to be in shape: what cannot be read fails closed.
         s.model_settings = load_model_settings(d.get("model_settings"))
@@ -1323,8 +1333,9 @@ def remove_project_files(pid: str) -> dict[str, Any]:
 
     In order: the project is tombstoned (`workspace.mark_deleted`), so an upload, evidence write
     or persist still in flight cannot recreate anything; its jobs are cancelled and their persisted
-    records removed; `workspace/<pid>/` is removed through the confined
-    `workspace.remove_project_dir`; and, when Neo4j sync is on, its graph nodes are deleted there.
+    records removed; its analyst library (`library.remove_project`) and `workspace/<pid>/` are
+    removed, confined (`workspace.remove_project_dir`); and, when Neo4j sync is on, its graph
+    nodes are deleted there.
 
     The caller deletes the row and the JSON mirror only when ``workspace_removed`` is true. When
     the files could not be removed the tombstone is lifted and the project is kept, whole, so the
@@ -1345,6 +1356,14 @@ def remove_project_files(pid: str) -> dict[str, Any]:
         out["jobs_removed"] = _jobs.forget_project(pid)
     except Exception:                       # noqa: BLE001 - never block the file removal on jobs
         pass
+    # The project's analyst library (batch 26, `library/project/<pid>/`), first: if it cannot go,
+    # nothing else has gone yet and the deletion can be retried whole.
+    from . import library as _library
+    lib = _library.remove_project(pid)
+    if not lib["removed"]:
+        out["workspace_error"] = f"the project's library could not be removed: {lib['error']}"
+        workspace.unmark_deleted(pid)
+        return out
     ws = workspace.remove_project_dir(pid)
     out.update(workspace_removed=ws["removed"], files_removed=ws["files_removed"],
                bytes_removed=ws["bytes_removed"])

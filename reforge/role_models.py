@@ -24,6 +24,8 @@ Nothing here lets a role file or a model choose a model: bindings come from sett
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import re
 from typing import Any
@@ -176,10 +178,31 @@ def same_family(a: str, b: str) -> bool:
 
 
 # --------------------------------------------------------------------------- roles
-def _roles() -> dict[str, dict[str, Any]]:
+#: The project whose analyst library roles a binding check may name (`roles_of`); None: the
+#: install's only.
+_PROJECT: contextvars.ContextVar = contextvars.ContextVar("retrace_binding_project",
+                                                         default=None)
+
+
+@contextlib.contextmanager
+def roles_of(project):
+    """Inside: `validate`, `warnings` and `code_reading` know `project`'s library roles (an id
+    or a session; batch 26). A project's roles are never known outside its own check."""
+    token = _PROJECT.set(project)
+    try:
+        yield
+    finally:
+        _PROJECT.reset(token)
+
+
+def _roles(project=None) -> dict[str, dict[str, Any]]:
+    """The roles a binding may name: `team.roles_for(project)` (else the project `roles_of`
+    names), the analyst library's roles of the install and of that project included."""
+    if project is None:
+        project = _PROJECT.get()
     try:
         from . import team
-        return team.load_roles()
+        return team.roles_for(project)
     except Exception:  # noqa: BLE001 - an unreadable role directory is no role
         return {}
 
@@ -210,11 +233,11 @@ def code_servers() -> set:
     return set(_CODE_SERVERS)
 
 
-def code_reading(role: Any) -> bool:
+def code_reading(role: Any, project=None) -> bool:
     """Whether a role reads code: by its job (`CODE_READING_ROLES`) or because one of its
     servers returns decompiled code, disassembly, strings dumps or memory (`code_servers`)."""
     if isinstance(role, str):
-        name, servers = role, (_roles().get(role) or {}).get("servers") or []
+        name, servers = role, (_roles(project).get(role) or {}).get("servers") or []
     elif isinstance(role, dict):
         name, servers = str(role.get("name") or ""), role.get("servers") or []
     else:
@@ -478,14 +501,15 @@ def mixing_problem(session, cfg=None) -> str:
     fallbacks = _refs_parse("role_fallbacks", fallbacks, [])
     if not bindings and not fallbacks:
         return ""
-    rows = _effective_rows(bindings, fallbacks, _roles(), cfg)
+    rows = _effective_rows(bindings, fallbacks, _roles(session), cfg)
     return _mixing(rows, str(eff["profile"]))
 
 
 def validate(bindings: dict, fallbacks: dict, profile: str, cfg=None) -> list[str]:
     """Why this binding may not be saved under `profile`; [] when it may.
 
-    - every key is `lead`, `*` or a known role, every value a reference;
+    - every key is `lead`, `*` or a known role (the library roles of the project `roles_of`
+      names included), every value a reference;
     - `local_only` / `offline_deterministic`: no reference may be cloud (a `local:` model must
       run on loopback or on a declared `local_model_hosts` entry);
     - D1: outside `hybrid` the lead, the roles and the fallbacks are all of one family;

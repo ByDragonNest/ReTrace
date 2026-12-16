@@ -1909,6 +1909,10 @@ def reproducibility(session: Session) -> dict[str, Any]:
         "analysis_config": _analysis_config_fingerprint(session),
         "step_limits": _step_limits(session),
         "roles": _roles_used(session),
+        # The analyst library (batch 26): the skills loaded, by version and hash, and the names
+        # the model asked for that exist neither as a checklist nor as a skill.
+        "skills": skills_loaded(session),
+        "skills_missing": skills_missing(session),
         "model_use": _model_use(session),
         "model_binding": model_binding(session),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
@@ -1922,26 +1926,55 @@ _HEX64 = _re.compile(r"[0-9a-f]{64}")
 
 def _roles_used(session: Session) -> list[dict[str, Any]]:
     """The team roles this project's delegations ran, as their reports recorded them: the role,
-    where its text came from (`team.ORIGIN_*`: built-in, analyst override, analyst-defined) and
-    the SHA-256 of the role file used, with how many delegations ran it. A role whose file
-    changed between delegations is listed once per text. Reports written before this was
-    recorded read `not recorded`."""
-    seen: dict[tuple[str, str, str], int] = {}
+    where its text came from (`team.ORIGIN_*`: built-in, analyst override, analyst-defined; or
+    `library.ORIGIN`: analyst library, install or project) and the SHA-256 of the role text
+    used, with how many delegations ran it; a library role also its `version`. A role whose
+    text changed between delegations is listed once per text (and per library version: a
+    restored version has an earlier one's hash). Reports written before this was recorded read
+    `not recorded`."""
+    seen: dict[tuple[str, str, str, int | None], int] = {}
     for rep in getattr(session, "role_reports", None) or []:
         if not isinstance(rep, dict):
             continue
         origin = str(rep.get("role_origin") or "")
         sha = str(rep.get("role_sha256") or "").lower()
+        origin = origin if origin in _ROLE_ORIGINS else ROLE_ORIGIN_UNRECORDED
+        version = rep.get("role_version")
+        version = (version if origin in _LIBRARY_ORIGINS and isinstance(version, int)
+                   and not isinstance(version, bool) and 1 <= version <= 9999 else None)
         # A role name in a plain table cell: the role grammar's characters only (`_who_text`).
-        key = (_who_text(rep.get("role")),
-               origin if origin in _ROLE_ORIGINS else ROLE_ORIGIN_UNRECORDED,
-               sha if _HEX64.fullmatch(sha) else "")
+        key = (_who_text(rep.get("role")), origin, sha if _HEX64.fullmatch(sha) else "", version)
         seen[key] = seen.get(key, 0) + 1
-    return [{"role": r, "origin": o, "sha256": h, "delegations": n}
-            for (r, o, h), n in seen.items()]
+    return [{"role": r, "origin": o, "sha256": h, "delegations": n,
+             **({"version": v} if v is not None else {})}
+            for (r, o, h, v), n in seen.items()]
 
 
-_ROLE_ORIGINS = ("built-in", "analyst override", "analyst-defined")
+#: A library role's origin (`library.ORIGIN`, batch 26).
+_LIBRARY_ORIGINS = ("analyst library (install)", "analyst library (project)")
+_ROLE_ORIGINS = ("built-in", "analyst override", "analyst-defined") + _LIBRARY_ORIGINS
+_SKILL_NAME = _re.compile(r"[a-z][a-z0-9_-]{1,47}")
+
+
+def skills_loaded(session: Session) -> list[dict[str, Any]]:
+    """The analyst skills this project's runs loaded (`session.library_usage`, read through
+    `library.load_usage`): name, scope, version, SHA-256, loads, and whether the data policy
+    withheld it from a model (a withheld load is recorded on its run only)."""
+    from . import library
+    rec = library.load_usage(getattr(session, "library_usage", None))
+    return [{"name": e["name"], "scope": e["scope"], "version": e["version"],
+             "sha256": e["sha256"], "loads": e["count"]}
+            for e in sorted(rec["loads"], key=lambda e: (e["name"], e["scope"], e["version"]))
+            if e["kind"] == library.KIND_SKILL]
+
+
+def skills_missing(session: Session) -> list[dict[str, Any]]:
+    """What the model asked vuln_checklist for that is neither a checklist nor a skill it may
+    load (batch 23's record, `knowledge.load_misses`: keys in a key's shape only)."""
+    from . import knowledge
+    misses = knowledge.load_misses(getattr(session, "checklist_misses", None))
+    return [{"name": k, "requests": n}
+            for k, n in sorted(misses["keys"].items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
 def _model_use(session: Session) -> list[dict[str, Any]]:
@@ -2204,6 +2237,7 @@ def _reproducibility_section(session: Session) -> list[str]:
     L += _binding_table(data.get("model_binding"))
     L += _fallbacks_table(data.get("model_binding"))
     L += _roles_table(data.get("roles") or [])
+    L += _skills_table(data.get("skills") or [], data.get("skills_missing") or [])
     if data["tools"]:
         # Tool names reach this table from finding records (a bridge writer names its own).
         L += ["**Analyzer versions**", "", "| tool | version |", "|---|---|"]
@@ -2314,6 +2348,12 @@ def _model_use_table(rows: list[dict[str, Any]]) -> list[str]:
     return L + [""]
 
 
+def role_origin_text(r: dict[str, Any]) -> str:
+    """A role's origin as the tables print it; a library role's with its version."""
+    return (f"{r['origin']}, version {r['version']}" if isinstance(r.get("version"), int)
+            else r["origin"])
+
+
 def _roles_table(rows: list[dict[str, Any]]) -> list[str]:
     """The team roles the delegations ran, with the origin and SHA-256 of the role text used."""
     if not rows:
@@ -2321,9 +2361,27 @@ def _roles_table(rows: list[dict[str, Any]]) -> list[str]:
     L = ["**Team roles used** (origin of each role's text and the SHA-256 of the role file as "
          "it ran; an analyst override replaces the built-in role of the same name)", "",
          "| role | origin | role text SHA-256 | delegations |", "|---|---|---|---|"]
-    L += [_row(r["role"], r["origin"], f"`{r['sha256']}`" if r["sha256"] else "not recorded",
+    L += [_row(r["role"], role_origin_text(r),
+               f"`{r['sha256']}`" if r["sha256"] else "not recorded",
                r["delegations"]) for r in rows]
     return L + [""]
+
+
+def _skills_table(rows: list[dict[str, Any]], missing: list[dict[str, Any]]) -> list[str]:
+    """The analyst skills the runs loaded (batch 26), and the names asked for and not found."""
+    L: list[str] = []
+    if rows:
+        L += ["**Analyst skills loaded** (guidance from the analyst library that a role loaded "
+              "with vuln_checklist, by version and the SHA-256 of the text as it was loaded)", "",
+              "| skill | scope | version | SHA-256 | loads |", "|---|---|---|---|---|"]
+        L += [_row(r["name"] if _SKILL_NAME.fullmatch(str(r["name"])) else "?", r["scope"],
+                   r["version"], f"`{_ident(r['sha256'], 64)}`", r["loads"]) for r in rows]
+        L.append("")
+    if missing:
+        L += ["Checklists or analyst skills requested and not available: "
+              + ", ".join(f"`{_ident(m['name'], 48)}` ({m['requests']})" for m in missing[:50]),
+              ""]
+    return L
 
 
 def _methodology(rv: dict[str, Any]) -> list[str]:
@@ -4251,7 +4309,7 @@ def analysis_coverage(session) -> dict[str, Any]:
     if not team_mode:
         return out
     try:
-        roster = _team.load_roles() if _team is not None else {}
+        roster = _team.roles_for(session) if _team is not None else {}
     except Exception:  # noqa: BLE001 - the report still lists what the reports show
         roster = {}
     by_role: dict[str, list[dict[str, Any]]] = {}
