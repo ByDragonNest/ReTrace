@@ -762,6 +762,9 @@ function renderReloadWait(e){
   return c;
 }
 function syncDecisionDrawer(){}
+// The runtime plans (app.js, tested in test_ui_batch25) count in the pill and the drawer: none here.
+function planPendingCount(){ return 0; }
+function planDecisionItems(){ return []; }
 function closeModal(){}
 let sends = [];
 let sendResult = true;

@@ -500,7 +500,8 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 .tool-badge,.art-type-badge,.pb-dyn,.pb-custom,.ap-class,.ap-risk,
 .s2s-state,.cf-verdict-status,.tm-d-type-badge,.tm-node-badge,.imp-cls,
 .str-ai-badge,.ev-src,.ev-trunc,.tl-ok,.tl-err,.safety-badge,.cost-badge,
-.mitig-tag,.nav-badge,.egress-badge,.run-fb,.mb-src,.mb-flag,.mb-reads{
+.mitig-tag,.nav-badge,.egress-badge,.run-fb,.mb-src,.mb-flag,.mb-reads,
+.plan-kind,.plan-tag{
   display:inline-flex;align-items:center;gap:5px;
   font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;
   letter-spacing:.03em;line-height:1;
@@ -1379,6 +1380,94 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .pause-reason{color:var(--muted)}
 .pause-hint{font-size:var(--fs-sm);line-height:var(--lh-relaxed);color:var(--text);font-weight:500}
 .reload-wait .rw-actions{display:flex;margin-top:var(--sp-2)}
+
+/* ── runtime plan (ADR 0008) ────────────────────────────────────────────
+   One card approves one bounded runtime check. It reads as a manifest, not
+   a prompt: the lead, the model's hypothesis behind the foreign edge, the
+   file and its hash, then every bound in mono as a checkbox that can only be
+   unchecked, and a budget select that only goes down. Its gate edge is
+   heavier than a per-call card's (4px against 2px) and its head says PLAN,
+   so the two never read as the same thing; a per-call card raised while a
+   plan runs says it is outside it. The strip under the top bar is the plan
+   while it runs (gate tone) and why it ended (neutral).
+
+   Tokens used: gate / gate-soft / gate-line (needs or holds a decision),
+   deny (a revoke, a refusal, the last minute), --foreign-line (model text),
+   mono for every id, address, expression, hash and count.               */
+.plan-card{border-left-width:4px}
+.plan-kind{background:var(--gate-soft);color:var(--gate);border-color:var(--gate-line);
+  text-transform:uppercase;letter-spacing:.08em}
+.plan-kind.ended{background:var(--surface-3);color:var(--muted);border-color:var(--line)}
+.plan-id{font-size:var(--fs-mono-sm);font-weight:600;color:var(--text)}
+.plan-lede{font-size:var(--fs-sm);color:var(--muted);line-height:var(--lh-snug);max-width:var(--measure)}
+.plan-grid{margin-top:0}
+.plan-lead-title{color:var(--text)}
+.plan-hyp{margin:0;padding:var(--sp-2) var(--sp-3);border:1px dashed var(--foreign-line);border-radius:var(--r-md)}
+.plan-hyp figcaption{font-size:var(--fs-label);color:var(--muted);margin-bottom:var(--sp-1)}
+.plan-hyp blockquote{margin:0;font-size:var(--fs-sm);line-height:var(--lh-normal);color:var(--text);
+  white-space:pre-wrap;overflow-wrap:anywhere}
+.plan-sha{font-size:var(--fs-mono-sm);overflow-wrap:anywhere}
+.plan-unverified{display:flex;align-items:flex-start;gap:var(--sp-2);margin-top:var(--sp-2);
+  padding:var(--sp-2) var(--sp-3);font-size:var(--fs-sm);line-height:var(--lh-snug);color:var(--text);
+  background:var(--gate-soft);border:1px solid var(--gate-line);border-radius:var(--r-md)}
+.plan-unverified .ic{color:var(--gate);flex:none;margin-top:2px}
+.plan-unverified strong{color:var(--gate)}
+.plan-bounds{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:var(--sp-3)}
+.plan-set{min-width:0;margin:0;padding:var(--sp-2) var(--sp-3) var(--sp-3);
+  border:1px solid var(--line);border-radius:var(--r-md);background:var(--surface-2)}
+.plan-set legend{display:flex;align-items:baseline;gap:var(--sp-2);padding:0 var(--sp-1);
+  font-size:var(--fs-label);font-weight:600;color:var(--text)}
+.plan-hint{font-weight:400;color:var(--faint);font-size:var(--fs-caption)}
+.plan-none{font-size:var(--fs-sm);color:var(--faint)}
+.plan-keep{display:flex;align-items:baseline;gap:var(--sp-2);padding:3px 0;cursor:pointer;min-width:0}
+.plan-keep input{flex:none;accent-color:var(--gate);margin:0}
+.plan-keep input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.plan-v{font-size:var(--fs-mono-sm);color:var(--text);overflow-wrap:anywhere;min-width:0}
+.plan-x{flex:none;margin-left:auto;font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted)}
+.plan-keep:has(input:not(:checked)) .plan-v{color:var(--faint);text-decoration:line-through}
+.plan-keep:has(input:disabled){cursor:default}
+.plan-budget{display:flex;align-items:flex-end;gap:var(--sp-4);flex-wrap:wrap}
+.plan-runs{display:flex;flex-direction:column;gap:var(--sp-1)}
+.plan-runs select{min-width:150px;font-family:var(--mono)}
+.plan-narrowed{font-size:var(--fs-sm);color:var(--gate);font-weight:600;padding-bottom:var(--sp-2)}
+.plan-narrowed:empty{display:none}
+.plan-scope,.plan-outside{display:flex;align-items:flex-start;gap:var(--sp-2);
+  font-size:var(--fs-sm);line-height:var(--lh-snug);color:var(--muted)}
+.plan-scope .ic,.plan-outside .ic{flex:none;margin-top:2px;color:var(--faint)}
+.plan-outside{padding:var(--sp-2) var(--sp-3);border:1px solid var(--line);border-radius:var(--r-md);
+  background:var(--surface-2);color:var(--text)}
+.plan-errors{padding:var(--sp-2) var(--sp-3);font-size:var(--fs-sm);color:var(--deny);
+  background:var(--deny-soft);border:1px solid var(--deny-line);border-radius:var(--r-md)}
+.plan-errors ul{margin:var(--sp-1) 0 0 var(--sp-5)}
+.plan-errors li{overflow-wrap:anywhere}
+.plan-wait{font-size:var(--fs-sm);color:var(--muted)}
+.plan-blocked{flex-basis:100%;text-align:right;font-size:var(--fs-sm);color:var(--deny)}
+/* a call made under a plan, in the run view and the Tool log */
+.plan-tag{background:var(--gate-soft);color:var(--gate);border-color:var(--gate-line)}
+.tool-head .plan-tag{flex:none}
+/* the drawer's pointer to a plan card */
+.pause-item.plan-item{border-color:var(--gate-line);border-left-color:var(--gate)}
+.pause-item.plan-item .ap-flag{color:var(--gate)}
+
+/* the strip: the running plan, then why it ended */
+.plan-strip{flex:none;display:flex;align-items:center;gap:var(--sp-2) var(--sp-4);flex-wrap:wrap;
+  padding:var(--sp-2) clamp(16px,2.4vw,26px);font-size:var(--fs-sm);color:var(--text);
+  background:var(--gate-soft);border-bottom:1px solid var(--gate-line)}
+.plan-strip[data-state="ended"]{background:var(--surface-2);border-bottom-color:var(--line)}
+.plan-s-runs{display:inline-flex;align-items:center;gap:var(--sp-2);color:var(--muted)}
+.plan-s-runs strong{color:var(--text);font-size:var(--fs-mono-sm)}
+.plan-meter{display:inline-flex;gap:2px}
+.plan-meter i{width:8px;height:8px;border-radius:2px;background:var(--surface-4);border:1px solid var(--line-strong)}
+.plan-meter i.on{background:var(--gate);border-color:transparent}
+.plan-left{font-size:var(--fs-mono-sm);color:var(--text);font-variant-numeric:tabular-nums;min-width:9ch}
+.plan-left[data-soon="1"]{color:var(--deny);font-weight:600}
+.plan-s-lead{color:var(--muted)}
+.plan-s-name{font-size:var(--fs-label);color:var(--gate);font-weight:600}
+.plan-s-end{color:var(--text)}
+.plan-s-actions{margin-left:auto;display:inline-flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.plan-s-q{font-weight:600}
+.plan-s-note{flex-basis:100%;color:var(--deny)}
+.plan-s-reads{font-size:var(--fs-label);color:var(--muted);font-weight:600}
 .reload-wait .rw-status{color:var(--text)!important;font-size:var(--fs-sm)}
 @media (max-width:640px){.decision-pill{padding:0 var(--sp-2)}}
 

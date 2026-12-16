@@ -350,6 +350,11 @@ def as_tool_result(call: "ToolCall", result: Any) -> dict[str, Any]:
         # ReTrace cut this output for the model (W2-8): the view offers read_evidence from the
         # flag, never from text in the result, which the target can write.
         out["cut"] = True
+    plan_id = result.get("plan_id")
+    if isinstance(plan_id, str) and re.fullmatch(r"P-[0-9a-f]{8}", plan_id):
+        # The call ran under this runtime plan without its own card (ADR 0008): kept with the
+        # result, so the transcript's tool item says so. Providers read only id and content.
+        out["plan_id"] = plan_id
     return out
 
 

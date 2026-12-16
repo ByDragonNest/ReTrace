@@ -173,8 +173,10 @@ def validate(session) -> list[dict[str, Any]]:
                               "msg": f"'{title}' marked confirmed_dynamic but the evidence "
                                      "does not cite a runtime confirmation."})
     # Truncated tool outputs anywhere in the investigation.
+    from . import runtime_plan
     log = getattr(session, "investigation_log", []) or []
-    if any("truncat" in str(e).lower() for e in log):
+    # Tool calls only: a runtime plan's record (its hypothesis is the model's text) is not one.
+    if any("truncat" in str(e).lower() for e in log if not runtime_plan.is_record(e)):
         warns.append({"level": "info", "kind": "truncated",
                       "msg": "Some tool outputs were truncated: a manual review may be needed."})
     return warns

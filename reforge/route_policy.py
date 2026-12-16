@@ -182,6 +182,12 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
 
     # --- authorising a gated tool call --------------------------------------------------------
     ("POST", "/api/approve"): Permission.APPROVAL_GRANT.value,
+    # Runtime plans (ADR 0008): deciding one (approve, narrow, deny) and revoking an active one
+    # authorise running the target, as a single approval does. Listing them is reading the
+    # project. Plans are this process's and never persisted.
+    ("GET", "/api/projects/{pid}/plans"): Permission.PROJECT_READ.value,
+    ("POST", "/api/projects/{pid}/plans/{plan_id}"): Permission.APPROVAL_GRANT.value,
+    ("POST", "/api/projects/{pid}/plans/{plan_id}/revoke"): Permission.APPROVAL_GRANT.value,
 
     # --- administration -------------------------------------------------------------------------
     ("GET", "/api/settings"): Permission.SETTINGS_READ.value,

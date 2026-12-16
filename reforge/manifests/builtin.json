@@ -57,6 +57,12 @@
       "cost": "fast"
     },
     {
+      "name": "propose_runtime_plan",
+      "risk_class": "safe_read",
+      "capability": "Proposes a bounded runtime plan for one lead to the operator (ADR 0008). Nothing runs until the operator approves it on one card; the host then enforces its bounds.",
+      "cost": "fast"
+    },
+    {
       "name": "read_artifact",
       "risk_class": "sensitive_read",
       "capability": "Reads a bounded head of an uploaded artifact.",

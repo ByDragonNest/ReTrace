@@ -42,6 +42,9 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
   operator approval before it executes. In `autonomous` mode approved workflows run without per-action
   prompts. Regardless of mode, **delete breakpoints** (`DebugDeleteBreakpoint`) once you have the
   observation, and keep the session tidy.
+- **One card per check.** When `propose_runtime_plan` is offered, propose it before the runtime
+  calls for one lead: the operator approves its breakpoints, reads, tools and runs once, and any
+  call outside it still asks.
 - **Check what the debugger holds.** Before a run, or a read of the debuggee's memory, registers or
   call arguments, ReTrace reads `x64dbg_state` and refuses the call when no debuggee is loaded, it
   has ended, or the file x64dbg is debugging is not the project's target (its SHA-256 differs). The

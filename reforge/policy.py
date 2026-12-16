@@ -173,8 +173,31 @@ UNISOLATED_REASON = ("the target will run unisolated on this machine (no VM), wi
                      "privileges; running the target always asks, in every safety mode")
 
 
+#: What a plan can cover: running the target and reading the debuggee. Writes (`write_or_patch`:
+#: patching, setting registers, writing memory) and `network` always keep a card per call, in
+#: every mode, and so does a tool that spawns a file (a manifest's `run_file_arg`).
+PLAN_CLASSES = frozenset({"dynamic_execution", "sensitive_read", "safe_read"})
+
+
+def plan_may_cover(decision: dict, safety_mode: str, qualified_tool: str = "") -> bool:
+    """Whether a runtime plan the host found covering a call (`agent._plan_covers`) may replace
+    its card: the plan's mode, one of the plan tools of the plan's debugger
+    (`runtime_plan.PLAN_TOOLS`: never `ExecCommand`, a step or a write), a class a plan can
+    hold, a tool the manifest allows and does not force to always ask, and no file spawned."""
+    from . import runtime_plan
+
+    server, _sep, bare = str(qualified_tool or "").partition("__")
+    # The only safety mode with plans is `runtime_plan.PLAN_MODE` (owner decision 3): in `safe`
+    # every gated call keeps its own card; `autonomous` is unchanged.
+    return (safety_mode == runtime_plan.PLAN_MODE and server == runtime_plan.PLAN_SERVER
+            and bare in runtime_plan.PLAN_TOOLS and bool(decision.get("allowed", True))
+            and not decision.get("requires_approval_always")
+            and str(decision.get("risk_class") or "") in PLAN_CLASSES
+            and not decision.get("run_file_arg"))
+
+
 def requires_approval(qualified_tool: str, safety_mode: str,
-                      catalogue_hint: str = "") -> tuple[bool, str, str]:
+                      catalogue_hint: str = "", plan_id: str = "") -> tuple[bool, str, str]:
     """Return (requires_approval, risk_class, reason) for the given tool under safety_mode.
 
     Work that runs the target asks in every safety mode, `autonomous` included, while no
@@ -182,6 +205,11 @@ def requires_approval(qualified_tool: str, safety_mode: str,
     `dynamic_execution` call, as nothing offers a VM). A string planted in the target can steer
     the model to such a call, and in autonomous mode nobody else would see it before it ran on
     the analyst's machine. With a VM target, autonomous runs it without asking, as before.
+
+    `plan_id`: the active runtime plan the host found covering this call (ADR 0008, which amends
+    the 2026-12-01 rule): the operator approved the whole check on one card, which stated the
+    unisolated run once, so the call does not ask again. Only where `plan_may_cover` holds; the
+    host decides the coverage, never the model.
     """
     from . import execution
 
@@ -193,6 +221,8 @@ def requires_approval(qualified_tool: str, safety_mode: str,
         # A tool whose risk the class system understates - an irreversible action that happens to
         # read. The manifest can force the gate; it can never remove it.
         return True, rc, "the manifest marks this tool as always requiring approval"
+    if plan_id and plan_may_cover(decision, safety_mode, qualified_tool):
+        return False, rc, f"covered by runtime plan {plan_id}"
     if execution.runs_target(rc) and execution.unisolated(rc):
         return True, rc, UNISOLATED_REASON
     if safety_mode == "autonomous":
