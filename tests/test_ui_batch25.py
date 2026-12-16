@@ -3,23 +3,25 @@
 What has to hold:
 - One card per plan, from `status` with `code="awaiting_plan"`. It shows the lead (a link to its
   case file), the hypothesis framed as the model's unverified text, the file and its SHA-256, or,
-  when `image_verified` is false, the warning "file matched by name only, hash not verified"
-  instead of a hash; every breakpoint, read (expression and max_bytes) and tool; the run budget;
-  the unisolated warning exactly once.
+  when `image_verified` is false, the host's `image_note` ("file matched by name only, hash not
+  verified") instead of a hash; every breakpoint, read (expression and max_bytes) and tool; the
+  host's `reads_note`; the run budget; and, only for a plan that runs the target unisolated
+  (`runs_target` and `unisolated_reason`), "Runs the target" and the unisolated warning, once.
 - Approve, deny, approve with a note. Narrowing: uncheck breakpoints, reads or tools, lower
   max_runs. Nothing can widen the plan: a drop names only what the plan holds, the budget select
   only offers lower values and refuses anything else. The body is the contract's, with `narrow`
-  only when something was narrowed. A 422 lists the server's messages on the card.
-- The active-plan strip: plan id, runs used out of the budget, a live countdown (a timer with a
-  function, no inline code), Revoke that asks first; `plan_ended` in plain words; restored on
-  reload from GET /api/projects/{pid}/plans.
+  only when something was narrowed. A 422 lists the server's messages on the card; a 404 closes it.
+- The active-plan strip: plan id, runs used out of the budget (from `plan_active`), a live
+  countdown (a timer with a function, no inline code), Revoke that asks first; `plan_ended` in
+  plain words; restored on reload from GET /api/projects/{pid}/plans.
 - Calls made under a plan carry a "plan P-…" tag in the run view and the Tool log. A per-call card
   raised while a plan is active says it is outside the plan.
 - Everything a model or the server wrote is escaped; inputs are labelled; nothing inline (CSP);
   English only.
 
-The JavaScript runs in node against stubbed SSE events and fetch answers shaped like the batch 25
-contract (docs/proposals/2026-12-16-batch25-contract.md).
+The JavaScript runs in node against stubbed SSE events and fetch answers shaped like what the
+server sends (`runtime_plan.view`, `runtime_plan.listing`, the `status` events of agent.py,
+runtime_plan.py and server.py).
 """
 from __future__ import annotations
 
@@ -62,18 +64,18 @@ _PLAN = APP[APP.index("/* ---------- runtime plans (ADR 0008"):APP.index("/* Run
 _BASE = "\n".join(_block(s) for s in (
     "const ESC_MAP", "const esc =", "function icon(", "class ApiError", "async function api(",
     "function apiAnnounces(", "function apiStatusLine(", "function apiErrorText(",
-    "function visibleText(", "function capText(",
+    "function visibleText(", "function capText(", "const DECISION_SIGN_IN",
 )) + "\n" + _PLAN
 
 _HARNESS = r"""
 const apiProblem = (e) => e;
 let sessionId = "P1";
 const findingsData = [{id: "F-0007", title: "Stack overflow in parse_header"}];
-let routes = {}, sent = [], announced = [], intervals = [], cleared = [];
+let routes = {}, sent = [], announced = [], intervals = [], cleared = [], signals = 0;
 async function fetch(path, init){
   const method = ((init && init.method) || "GET").toUpperCase();
   sent.push({method, path, body: init && init.body ? JSON.parse(init.body) : null});
-  const a = routes[method + " " + path] || {status: 404, body: ""};
+  const a = routes[method + " " + path] || {status: 404, body: {error: {code: "not_found", message: "Not Found"}}};
   const body = typeof a.body === "string" ? a.body : JSON.stringify(a.body);
   return {ok: a.status >= 200 && a.status < 300, status: a.status, statusText: a.statusText || "",
           text: async () => body};
@@ -86,8 +88,10 @@ function fakeEl(tag){
     addEventListener(t, f){ (this.listeners[t] = this.listeners[t] || []).push(f); },
     appendChild(c){ this.children.push(c); return c; },
     querySelector(){ return fakeEl("q"); }, querySelectorAll(){ return []; },
-    focus(){ document.activeElement = this; }, contains(){ return false; }, remove(){}};
+    focus(){ document.activeElement = this; }, contains(){ return false; }, remove(){},
+    scrollIntoView(){}};
 }
+// The page the section lives in (app.js): the chat stream, the strip, the decision signals.
 const stream = fakeEl("stream");
 stream.querySelector = () => null;
 const els = {planStrip: fakeEl("section"), planLive: fakeEl("div")};
@@ -96,27 +100,47 @@ els.planStrip.querySelector = () => null;
 const document = {activeElement: null, createElement: (t) => fakeEl(t)};
 function $(sel){ return sel.startsWith("#") ? (els[sel.slice(1)] || null) : null; }
 function announceDecision(key, text){ announced.push(text); }
+function renderDecisionSignals(){ signals++; }
+function clearEmpty(){} function endAssistant(){} function scrollDown(){}
+function runSinkFor(){ return stream; }
+function closeModal(){} function switchTab(){} function openFindingRef(){}
 function setInterval(fn, ms){ intervals.push({fn: typeof fn, ms}); return intervals.length; }
 function clearInterval(h){ cleared.push(h); }
 function setTimeout(fn, ms){ return 0; }       // a scheduled refresh is not run in these tests
 function clearTimeout(){}
 
 const NOW = Date.parse("2026-12-16T10:00:00Z");
+const UNISOLATED = "the target will run unisolated on this machine (no VM), with your privileges; running the target always asks, in every safety mode";
+const NAME_ONLY = "file matched by name only, hash not verified";
+const READS_NOTE = "ReadCallArguments and ReadStringSmart read the call's arguments and the strings they point to, beyond the reads listed here.";
+// runtime_plan.view(plan): the plan's fields, image_note only when not verified, runs_target,
+// unisolated_reason only for a plan that runs the target unisolated, reads_note.
 function plan(over){
-  return Object.assign({
+  const p = Object.assign({
     plan_id: "P-1a2b3c4d", finding_id: "F-0007",
     hypothesis: "The length field is copied into a 256-byte stack buffer without a check.",
     target_sha256: "ab".repeat(32), image_verified: true, image_name: "sample.exe",
     breakpoints: ["0x401000", "kernel32!CreateFileW", "0x402a10"],
     reads: [{expr: "[rsp+0x20]", max_bytes: 256}, {expr: "rcx", max_bytes: 64}],
     tools: ["BreakAtApiAndInspect", "ReadCallArguments", "MemoryRead", "DebugRun"],
-    max_runs: 3, runs_used: 0, expires_at: new Date(NOW + 15*60*1000).toISOString(),
-    state: "proposed", end_reason: null, decision: null, plan_sha256: "cd".repeat(32),
+    max_runs: 3, runs_used: 0, created_at: new Date(NOW).toISOString(),
+    expires_at: new Date(NOW + 15*60*1000).toISOString(),
+    state: "proposed", end_reason: null, decision: null, plan_sha256: "cd".repeat(32), calls: [],
+    runs_target: true, unisolated_reason: UNISOLATED, reads_note: READS_NOTE,
   }, over || {});
+  if(!p.image_verified && !("image_note" in (over || {}))) p.image_note = NAME_ONLY;
+  if(p.state === "active" && !("expires_in_s" in (over || {}))) p.expires_in_s = 900;
+  return p;
 }
-const REASON = "the target will run unisolated on this machine (no VM), with your privileges; running the target always asks, in every safety mode";
-function awaiting(over){ return {kind: "status", code: "awaiting_plan", text: "Awaiting plan approval", busy: true,
-  plan: plan(over), reason: REASON, ts: NOW/1000}; }
+// agent.py: the awaiting_plan event (the card's wait is `expires_in_s`, the plan is view(plan)).
+function awaiting(over){ return {kind: "status", code: "awaiting_plan", plan: plan(over), busy: true,
+  expires_in_s: 300, text: "Awaiting approval: runtime plan " + ((over && over.plan_id) || "P-1a2b3c4d"),
+  consequence: "Runs the target process under the debugger.", risk_level: "HIGH",
+  provenance: {proposed_by: "model", provider: "local", model: "qwen3:8b"}, ts: NOW/1000}; }
+// runtime_plan.listing(session)
+function listing(rows, active){ return {plans: rows, active: active || null, max_runs_cap: 5, plan_minutes: 15,
+  plan_tools: ["BreakAtApiAndInspect", "BreakAndInspect", "ReadCallArguments", "ReadStringSmart",
+               "MemoryRead", "DebugRun", "WaitForBreak", "GetCallStack"]}; }
 const card = () => stream.children[stream.children.length - 1];
 const cardHtml = () => card().innerHTML + card().children.map(c => c.innerHTML).join("");
 const out = {};
@@ -188,23 +212,22 @@ out.cards = stream.children.length;
 
 
 @needs_node
-def test_an_unverified_image_shows_the_name_only_warning_instead_of_a_hash():
+def test_an_unverified_image_shows_the_hosts_image_note_instead_of_a_hash():
     out = _node(r"""
-planStatusEvent(awaiting({image_verified: false, target_sha256: "ab".repeat(32), image_name: "sample.exe"}));
+planStatusEvent(awaiting({image_verified: false, target_sha256: null}));
 out.html = cardHtml();
-// a missing flag is not taken as verified
+// verified: no warning, even if a note came along
 stream.children.length = 0;
-const p = plan({plan_id: "P-00000002"}); delete p.image_verified;
-planStatusEvent({kind: "status", code: "awaiting_plan", plan: p});
-out.missing = cardHtml();
+planStatusEvent(awaiting({plan_id: "P-00000002", image_note: "unused"}));
+out.verified = cardHtml();
 """)
     html = out["html"]
-    assert "Warning: file matched by name only, hash not verified." in html
+    assert "<strong>Warning: file matched by name only, hash not verified.</strong>" in html
     assert "plan-unverified" in html and 'role="note"' in html
-    assert "<dt>SHA-256</dt>" not in html and "ab" * 32 not in html
-    assert "sample.exe" in html
-    assert "file matched by name only, hash not verified" in out["missing"]
-
+    assert "<dt>SHA-256</dt>" not in html and "sample.exe" in html
+    assert "unused" not in out["verified"] and "plan-unverified" not in out["verified"]
+    # the warning is the server's text: the SPA keeps no copy of its own
+    assert "file matched by name only" not in APP
 
 @needs_node
 def test_the_budget_select_only_goes_down():
@@ -247,9 +270,6 @@ out.still = planDecisionBody(st, "approve");
 // checked again: no longer dropped
 planSetDrop(st, "reads", 0, false);
 out.recheck = planDecisionBody(st, "approve").narrow;
-// the plan the tab falls back to is only ever smaller
-const ap = planApplyNarrow(st);
-out.applied = {breakpoints: ap.breakpoints, reads: ap.reads, tools: ap.tools, max_runs: ap.max_runs};
 """)
     assert out["plain"] == {"decision": "approve"}
     assert out["narrowed"] == {"decision": "approve", "narrow": {
@@ -259,10 +279,6 @@ out.applied = {breakpoints: ap.breakpoints, reads: ap.reads, tools: ap.tools, ma
     assert out["bad"] == [False, False, False, False]
     assert out["still"] == out["narrowed"]
     assert out["recheck"] == {"drop_breakpoints": ["kernel32!CreateFileW"], "drop_tools": ["DebugRun"],
-                              "max_runs": 1}
-    assert out["applied"] == {"breakpoints": ["0x401000", "0x402a10"],
-                              "reads": [{"expr": "[rsp+0x20]", "max_bytes": 256}, {"expr": "rcx", "max_bytes": 64}],
-                              "tools": ["BreakAtApiAndInspect", "ReadCallArguments", "MemoryRead"],
                               "max_runs": 1}
 
 
@@ -354,18 +370,19 @@ const a = plans.cards.get("P-1a2b3c4d"), b = plans.cards.get("P-00000002");
 // a note typed on the deny, narrowing is not sent with a deny
 planSetNote(a, "  wrong lead, check the import thunk first  ");
 planSetDrop(a, "tools", 0, true);
-routes["POST /api/projects/P1/plans/P-1a2b3c4d"] = {status: 200, body: {ok: true}};
+routes["POST /api/projects/P1/plans/P-1a2b3c4d"] = {status: 200, body: {ok: true, plan: plan({state: "denied"})}};
 await decidePlan("P-1a2b3c4d", "deny");
 out.deny = sent[0].body; out.denied = a.outcome; out.activeAfterDeny = plans.active;
 // approve with a note: the button says so, the note is bounded
 planSetNote(b, "only read the buffer after the call " + "x".repeat(600));
 out.label = planCardDyn(b).approveLabel;
 out.noteLen = b.note.length;
-routes["POST /api/projects/P1/plans/P-00000002"] = {status: 200, body: {ok: true}};
+routes["POST /api/projects/P1/plans/P-00000002"] = {status: 200, body: {ok: true,
+  plan: plan({plan_id: "P-00000002", state: "active"})}};
 await decidePlan("P-00000002", "approve");
 out.approve = sent[1].body;
 out.approved = b.outcome;
-// without the server's copy, the plan as approved here
+// the server's copy of the approved plan starts the strip
 out.active = plans.active && plans.active.plan_id;
 """)
     assert out["deny"] == {"decision": "deny", "note": "wrong lead, check the import thunk first"}
@@ -498,19 +515,26 @@ out.active = !!plans.active; out.note = plans.stripNote; out.html = els.planStri
 @needs_node
 def test_plan_ended_says_why_in_plain_words():
     out = _node(r"""
-const reasons = ["budget", "expired", "revoked", "target_changed", "no_debuggee", "turn_end", "name_mismatch", "made_up", ""];
+const reasons = ["budget", "expired", "revoked", "target_changed", "no_debuggee", "turn_end", "name_mismatch",
+                 "role_end", "mode_static", "unanswered", "made_up", ""];
+plans.minutes = 15;                                 // from the listing
 out.texts = {};
 for(const r of reasons){
   planActivate(plan({state: "active", runs_used: r === "budget" ? 3 : 1}));
-  planStatusEvent({kind: "status", code: "plan_ended", plan_id: "P-1a2b3c4d", end_reason: r,
-    plan: plan({state: "ended", end_reason: r, runs_used: r === "budget" ? 3 : 1})});
+  // runtime_plan.flush: plan_id, end_reason, text, plan (and busy)
+  planStatusEvent({kind: "status", code: "plan_ended", plan_id: "P-1a2b3c4d", end_reason: r, busy: true,
+    text: "Runtime plan P-1a2b3c4d ended.", plan: plan({state: "ended", end_reason: r, runs_used: r === "budget" ? 3 : 1})});
   out.texts[r] = els.planStrip.innerHTML.match(/<span class="plan-s-end">([^<]*)<\/span>/)[1];
 }
 out.active = plans.active;
 """)
     t = out["texts"]
     assert t["budget"] == "Plan P-1a2b3c4d ended: the run budget was spent. 3 of 3 runs used."
-    assert t["expired"].startswith("Plan P-1a2b3c4d ended: its time ran out")
+    assert t["expired"].startswith("Plan P-1a2b3c4d ended: its time ran out (a plan lasts until the end "
+                                   "of the turn or 15 minutes, whichever comes first).")
+    assert "the role that proposed it finished" in t["role_end"]
+    assert "the project was switched to static" in t["mode_static"]
+    assert "a per-call approval went unanswered" in t["unanswered"]
     assert t["revoked"] == "Plan P-1a2b3c4d ended: it was revoked. 1 of 3 runs used."
     assert "loaded a different file from the one the plan was approved for" in t["target_changed"]
     assert "no program was loaded in the debugger" in t["no_debuggee"]
@@ -527,11 +551,13 @@ def test_a_plan_card_settles_when_its_plan_ends_or_the_turn_ends():
 planStatusEvent(awaiting());
 planStatusEvent(awaiting({plan_id: "P-00000002"}));
 // approved elsewhere: a status event carrying the active plan
-planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active"})});
+planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active"}), busy: true,
+  text: "Runtime plan P-1a2b3c4d active"});
 out.first = plans.cards.get("P-1a2b3c4d").outcome;
 planTurnOver();
 out.second = plans.cards.get("P-00000002").outcome;
-planStatusEvent({kind: "status", code: "plan_ended", plan_id: "P-1a2b3c4d", end_reason: "turn_end"});
+planStatusEvent({kind: "status", code: "plan_ended", plan_id: "P-1a2b3c4d", end_reason: "turn_end", busy: false,
+  text: "Runtime plan P-1a2b3c4d ended: the turn ended.", plan: plan({state: "ended", end_reason: "turn_end"})});
 out.firstEnded = [plans.cards.get("P-1a2b3c4d").outcome, plans.cards.get("P-1a2b3c4d").outcomeText];
 out.pending = planPendingCount();
 """)
@@ -541,58 +567,54 @@ out.pending = planPendingCount();
 
 
 @needs_node
-def test_runs_used_follow_the_calls_made_under_the_plan():
-    out = _node(r"""
-planActivate(plan({state: "active"}));
-planToolEvent({kind: "tool_call", tool: "x64dbg__DebugRun", plan_id: "P-1a2b3c4d", plan_runs_used: 2});
-out.used = plans.active.runs_used;
-out.html = els.planStrip.innerHTML;
-// another plan's call changes nothing
-planToolEvent({kind: "tool_call", tool: "x64dbg__DebugRun", plan_id: "P-ffffffff", plan_runs_used: 3});
-out.still = plans.active.runs_used;
-""")
-    assert out["used"] == 2 and "<strong class=\"mono\">2/3</strong>" in out["html"]
-    assert out["still"] == 2
-
-
-@needs_node
 def test_a_reload_restores_the_strip_and_a_waiting_plan_from_the_listing():
     out = _async(r"""
-routes["GET /api/projects/P1/plans"] = {status: 200, body: {plans: [
-  plan({state: "active", runs_used: 2, plan_id: "P-aaaaaaaa"}),
+// newest first, as runtime_plan.listing returns them
+routes["GET /api/projects/P1/plans"] = {status: 200, body: listing([
   plan({state: "proposed", plan_id: "P-bbbbbbbb"}),
+  plan({state: "active", runs_used: 2, plan_id: "P-aaaaaaaa"}),
   plan({state: "ended", end_reason: "budget", plan_id: "P-cccccccc"}),
-]}};
+], "P-aaaaaaaa")};
 await planRestore("P1");
 out.active = plans.active && [plans.active.plan_id, plans.active.runs_used];
 out.strip = els.planStrip.innerHTML; out.hidden = els.planStrip.hidden;
 out.cards = [...plans.cards.keys()];
 out.restored = cardHtml().includes("Restored after reload");
+out.wait = cardHtml().includes("If nobody answers");   // a listed plan has no card wait to show
 out.focus = document.activeElement;                // a restored card does not take focus
 out.timer = intervals.length;
+out.minutes = plans.minutes;
 // the listing again: nothing drawn twice
 await planRestore("P1");
 out.drawn = stream.children.length;
-// the server restarted: plans are not kept, the strip says the plan is gone
-routes["GET /api/projects/P1/plans"] = {status: 200, body: {plans: []}};
+// the plan ended while this tab was away: the listing says why
+routes["GET /api/projects/P1/plans"] = {status: 200, body: listing([
+  plan({state: "proposed", plan_id: "P-bbbbbbbb"}),
+  plan({state: "ended", end_reason: "role_end", runs_used: 2, plan_id: "P-aaaaaaaa"})], null)};
+await planRestore("P1");
+out.ended = els.planStrip.innerHTML;
+// the server restarted: plans are not kept
+planDismiss();
+planActivate(plan({state: "active", plan_id: "P-dddddddd"}));
+routes["GET /api/projects/P1/plans"] = {status: 200, body: listing([], null)};
 await planRestore("P1");
 out.gone = els.planStrip.innerHTML;
 out.cardAfter = plans.cards.get("P-bbbbbbbb").outcome;
-// an older server without the route: nothing happens, nothing thrown
+// no rights or no answer: nothing changes, nothing thrown
 plans = plansFresh();
-routes["GET /api/projects/P1/plans"] = {status: 404, body: ""};
+routes["GET /api/projects/P1/plans"] = {status: 403, body: {error: {code: "forbidden", message: "no"}}};
 await planRestore("P1");
-out.old = plans.active;
+out.refused = plans.active;
 """)
     assert out["active"] == ["P-aaaaaaaa", 2]
     assert out["hidden"] is False and "<strong class=\"mono\">2/3</strong>" in out["strip"]
-    assert out["cards"] == ["P-bbbbbbbb"] and out["restored"] is True
-    assert out["focus"] is None and out["timer"] == 1
+    assert out["cards"] == ["P-bbbbbbbb"] and out["restored"] is True and out["wait"] is False
+    assert out["focus"] is None and out["timer"] == 1 and out["minutes"] == 15
     assert out["drawn"] == 1
-    assert "Plan P-aaaaaaaa ended: the server no longer lists it" in out["gone"]
+    assert "Plan P-aaaaaaaa ended: the role that proposed it finished. 2 of 3 runs used." in out["ended"]
+    assert "Plan P-dddddddd ended: the server no longer lists it" in out["gone"]
     assert out["cardAfter"] == "closed"
-    assert out["old"] is None
-
+    assert out["refused"] is None
 
 # =========================================================================== the plan tag
 @needs_node
@@ -622,19 +644,49 @@ out.log = els.toollogList.innerHTML;
 def test_the_tag_and_the_events_are_wired_where_the_contract_says():
     handle = _fn("handle")
     status = handle[handle.index('case "status":'):handle.index('case "error":')]
-    assert 'typeof planStatusEvent==="function") planStatusEvent(e);' in status
+    assert "planStatusEvent(e);" in status
     tool_call = handle[handle.index('case "tool_call":'):handle.index('case "tool_result":')]
-    assert "planToolEvent(e)" in tool_call and "planTagHtml(e.plan_id)" in tool_call
-    assert "planToolEvent(e)" in handle[handle.index('case "tool_result":'):handle.index('case "awaiting_approval":')]
+    assert "planTagHtml(e.plan_id)" in tool_call
+    # the runs count comes from plan_active only; tool events do not move it
+    assert "planToolEvent" not in APP and "plan_runs_used" not in APP
     for kind in ("done", "stopped"):
         case = handle[handle.index(f'case "{kind}":'):]
         assert "planTurnOver()" in case[:case.index("break;")], kind
     assert "plan_id:it.plan_id" in _fn("restoreTool")
     assert "planRestore(id)" in _fn("resyncTurnState") and "planRestore(id)" in _fn("openProject")
     assert "planReset()" in _fn("openProject") and "planReset()" in _fn("deselectProject")
-    assert "planPendingCount()" in _fn("renderDecisionSignals")
-    assert "planDecisionItems()" in _fn("syncDecisionDrawer")
+    assert "+ planPendingCount();" in _fn("renderDecisionSignals")
+    assert "items.push(...planDecisionItems());" in _fn("syncDecisionDrawer")
+    # no dormant code: nothing in app.js asks whether one of its own plan functions exists
+    assert not re.search(r'typeof plan[A-Za-z]*\s*===?\s*"function"', APP)
+    assert not re.search(r'typeof (stream|findingsData|DECISION_SIGN_IN)\s*!==?\s*"undefined"', _PLAN)
 
+
+@needs_node
+def test_a_status_event_that_is_not_busy_does_not_stop_the_spinner_mid_turn():
+    out = _node(_fn("handle") + r"""
+const status = {hidden: true, cls: new Set(), classList: {toggle(c, on){ on ? status.cls.add(c) : status.cls.delete(c); }}};
+const text = {textContent: "Working"}, stop = {hidden: false};
+els.status = status; els.statusText = text; els.stopBtn = stop;
+function runStatusLine(){}
+let seen = [];
+function planStatusEvent(e){ seen.push(e.code); }
+// server.py: plan_decided with its text and busy (false: the decision itself is not work)
+handle({kind: "status", code: "plan_decided", plan_id: "P-1a2b3c4d", decision: "approve", busy: false,
+  text: "Runtime plan P-1a2b3c4d approved", plan: plan({state: "active"})});
+out.midTurn = [status.cls.has("busy"), text.textContent];
+handle({kind: "status", code: "plan_ended", plan_id: "P-1a2b3c4d", end_reason: "budget", busy: false,
+  text: "Runtime plan P-1a2b3c4d ended: its run budget was spent.", plan: plan({state: "ended"})});
+out.ended = [status.cls.has("busy"), text.textContent];
+stop.hidden = true;                                 // the turn is over (setIdle)
+handle({kind: "status", code: "plan_ended", plan_id: "P-1a2b3c4d", end_reason: "turn_end", busy: false, text: "ended"});
+out.after = status.cls.has("busy");
+out.seen = seen;
+""")
+    assert out["midTurn"] == [True, "Runtime plan P-1a2b3c4d approved"]
+    assert out["ended"] == [True, "Runtime plan P-1a2b3c4d ended: its run budget was spent."]
+    assert out["after"] is False
+    assert out["seen"] == ["plan_decided", "plan_ended", "plan_ended"]
 
 # =========================================================================== per-call vs plan
 @needs_node
@@ -648,20 +700,20 @@ out.active = planOutsideHtml();
     assert "Outside plan <code class=\"mono\">P-1a2b3c4d</code>" in out["active"]
     assert "this call is a write, or uses a tool, address, read size or run the plan does not cover" in out["active"]
     render = _fn("renderApproval")
-    assert '!opts.drawer && typeof planOutsideHtml==="function" ? planOutsideHtml() : ""' in render
+    assert '${opts.drawer ? "" : planOutsideHtml()}' in render
     # the two cards never look alike: the plan card has its own head, edge and kind
     assert ".plan-card{border-left-width:4px}" in CSS
     assert '<span class="plan-kind">Plan</span>' in _PLAN
-
 
 # =========================================================================== escaping
 @needs_node
 def test_every_model_written_field_is_escaped():
     out = _node(r"""
 const hostile = plan({plan_id: PAY, finding_id: PAY, hypothesis: PAY + "‮gnp.exe", target_sha256: PAY,
-  image_name: PAY, breakpoints: [PAY], reads: [{expr: PAY, max_bytes: PAY}], tools: [PAY], expires_at: PAY});
+  image_name: PAY, breakpoints: [PAY], reads: [{expr: PAY, max_bytes: PAY}], tools: [PAY], expires_at: PAY,
+  unisolated_reason: PAY, reads_note: PAY, image_note: PAY});
 findingsData.push({id: PAY, title: PAY});
-planStatusEvent({kind: "status", code: "awaiting_plan", plan: hostile, reason: PAY});
+planStatusEvent({kind: "status", code: "awaiting_plan", plan: hostile, expires_in_s: 300});
 out.card = cardHtml();
 plans.active = planNormalize(Object.assign({}, hostile, {state: "active"}));
 out.strip = planStripHtml(plans, NOW);
@@ -673,12 +725,18 @@ out.outside = (plans.active = planNormalize(hostile), planOutsideHtml());
 out.tag = planTagHtml(PAY);
 out.drawer = planDecisionItems().map(i => i.build().innerHTML).join("");
 const unver = planNormalize(Object.assign({}, hostile, {image_verified: false}));
-out.unver = planCardHtml(planCardState({plan: unver, reason: PAY}));
+out.unver = planCardHtml(planCardState({plan: unver}));
+out.unverStrip = (plans.active = unver, planStripHtml(plans, NOW));
+out.endText = esc(planEndText(PAY, unver));
 """.replace("PAY", json.dumps(PAYLOAD)))
     for name, html in out.items():
         assert "<img" not in html and "<script>" not in html, name
         assert not re.search(r"""\sstyle\s*=|\son[a-z]+\s*=\s*["']""", html), name
     assert "&lt;img src=x onerror=alert(1)&gt;" in out["card"]
+    esc_pay = "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"
+    assert f"<strong>Unisolated:</strong> {esc_pay}" in out["card"]          # unisolated_reason
+    assert f'plan-reads-note">' in out["card"] and out["card"].count(esc_pay) >= 8  # reads_note and the rest
+    assert f"<strong>Warning: {esc_pay}" in out["unver"] and esc_pay in out["unverStrip"]  # image_note
     assert "⟨U+202E⟩" in out["card"], "a bidi override in the hypothesis is made visible"
     # an attribute never carries raw model text: indexes only on the checkboxes
     assert all(re.fullmatch(r'data-i="\d+"', m) for m in re.findall(r'data-i="[^"]*"', out["card"]))
@@ -727,11 +785,14 @@ def test_the_screen_is_english_only():
 def test_plan_active_moves_the_strip_and_keeps_it_for_reads_after_the_last_run():
     out = _node(r"""
 planStatusEvent(awaiting());
-planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 0})});
+planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 0}), busy: true,
+  text: "Runtime plan P-1a2b3c4d: 0 of 3 runs used"});
 out.card = plans.cards.get("P-1a2b3c4d").outcome;
-planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 2})});
+planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 2}), busy: true,
+  text: "Runtime plan P-1a2b3c4d: 2 of 3 runs used"});
 out.two = els.planStrip.innerHTML;
-planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 3})});
+planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 3}), busy: true,
+  text: "Runtime plan P-1a2b3c4d: 3 of 3 runs used"});
 out.three = els.planStrip.innerHTML;
 out.active = !!plans.active;
 """)
@@ -746,11 +807,13 @@ def test_plan_decided_closes_the_card_in_every_tab():
     out = _node(r"""
 planStatusEvent(awaiting());
 planStatusEvent(awaiting({plan_id: "P-00000002"}));
-planStatusEvent({kind: "status", code: "plan_decided", plan_id: "P-00000002", decision: "deny",
+planStatusEvent({kind: "status", code: "plan_decided", plan_id: "P-00000002", decision: "deny", busy: true,
+  text: "Runtime plan P-00000002 denied",
   plan: plan({plan_id: "P-00000002", state: "denied"})});
 out.denied = plans.cards.get("P-00000002").outcome;
 out.noStrip = plans.active;
-planStatusEvent({kind: "status", code: "plan_decided", plan_id: "P-1a2b3c4d", decision: "approve",
+planStatusEvent({kind: "status", code: "plan_decided", plan_id: "P-1a2b3c4d", decision: "approve", busy: true,
+  text: "Runtime plan P-1a2b3c4d approved",
   plan: plan({state: "active"})});
 out.approved = plans.cards.get("P-1a2b3c4d").outcome;
 out.strip = plans.active && plans.active.plan_id;
@@ -761,24 +824,42 @@ out.pending = planPendingCount();
 
 
 @needs_node
-def test_image_note_and_expires_in_s_from_awaiting_plan():
+def test_the_card_waits_as_long_as_awaiting_plan_says():
     out = _node(r"""
-const p = plan({image_verified: false, target_sha256: null, image_note: "x64dbg runs in a VM: " + PAY, expires_in_s: 900});
-delete p.expires_at;
-planStatusEvent({kind: "status", code: "awaiting_plan", plan: p, reason: REASON});
-out.html = cardHtml();
-const left = Date.parse(plans.cards.get("P-1a2b3c4d").plan.expires_at) - Date.now();
-out.left = left > 890000 && left <= 900000;
-// verified: no note
+planStatusEvent(Object.assign(awaiting(), {expires_in_s: 600}));
+out.ten = cardHtml();
 stream.children.length = 0;
-planStatusEvent({kind: "status", code: "awaiting_plan", plan: plan({plan_id: "P-00000002", image_note: "unused"}), reason: REASON});
-out.verified = cardHtml();
-""".replace("PAY", json.dumps(PAYLOAD)))
-    assert 'class="plan-image-note">x64dbg runs in a VM: &quot;&gt;&lt;img' in out["html"]
-    assert "<img" not in out["html"]
-    assert out["left"] is True
-    assert "unused" not in out["verified"]
+const e = awaiting({plan_id: "P-00000002"}); delete e.expires_in_s;
+planStatusEvent(e);
+out.none = cardHtml();
+// the plan's own expires_in_s (an active plan's time left) is not the card's wait
+stream.children.length = 0;
+const f = awaiting({plan_id: "P-00000003", expires_in_s: 42}); delete f.expires_in_s;
+planStatusEvent(f);
+out.planOwn = cardHtml();
+""")
+    assert "If nobody answers within 10 minutes, the plan is not run." in out["ten"]
+    assert "If nobody answers" not in out["none"] and "If nobody answers" not in out["planOwn"]
 
+
+@needs_node
+def test_a_plan_that_does_not_run_the_target_has_no_run_warning_and_shows_the_reads_note():
+    out = _node(r"""
+planStatusEvent(awaiting({tools: ["ReadCallArguments", "GetCallStack"], runs_target: false, unisolated_reason: null}));
+out.reads = cardHtml();
+stream.children.length = 0;
+// runs the target, but isolated: no unisolated_reason, no warning
+planStatusEvent(awaiting({plan_id: "P-00000002", runs_target: true, unisolated_reason: null}));
+out.isolated = cardHtml();
+""")
+    for html in (out["reads"], out["isolated"]):
+        assert "Runs the target</span>" not in html and "plan-unisolated" not in html
+        assert "unisolated on this machine" not in html
+    assert "ReadCallArguments and ReadStringSmart read the call&#39;s arguments" in out["reads"]
+    assert 'class="plan-scope plan-reads-note"' in out["reads"]
+    # no run budget to lower on a plan that never runs the target
+    assert "<dt>Runs</dt><dd>None: no tool in this plan runs the target." in out["reads"]
+    assert '<div class="plan-budget" hidden>' in out["reads"] and '<div class="plan-budget">' in out["isolated"]
 
 @needs_node
 def test_plan_widened_and_plan_not_found():
@@ -797,15 +878,11 @@ out.gone = [st.outcome, st.outcomeText];
     assert out["gone"] == ["closed", "No longer pending: the server no longer has this plan"]
 
 
-@needs_node
-def test_the_listing_shape_plan25_returns_is_read():
-    out = _async(r"""
-routes["GET /api/projects/P1/plans"] = {status: 200, body: {
-  plans: [plan({state: "proposed", plan_id: "P-bbbbbbbb"}), plan({state: "active", runs_used: 1, plan_id: "P-aaaaaaaa"})],
-  active: plan({state: "active", runs_used: 1, plan_id: "P-aaaaaaaa"}),
-  max_runs_cap: 5, plan_minutes: 15, plan_tools: ["DebugRun"]}};
-await planRestore("P1");
-out.active = plans.active && [plans.active.plan_id, plans.active.runs_used];
-out.cards = [...plans.cards.keys()];
-""")
-    assert out["active"] == ["P-aaaaaaaa", 1] and out["cards"] == ["P-bbbbbbbb"]
+def test_only_the_shapes_the_server_sends_are_read():
+    restore = _fn("planRestore") + _fn("planList")
+    for gone in ("recent", "as_of", ".now", "skew", "Array.isArray(j)"):
+        assert gone not in restore, gone
+    norm = _fn("planNormalize")
+    assert "expires_in_s" not in norm
+    assert "PLAN_UNISOLATED_FALLBACK" not in APP and "PLAN_RUNS_MAX" not in APP
+    assert "e.reason" not in _PLAN and "plan.reason" not in _PLAN

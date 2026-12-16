@@ -1440,6 +1440,7 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
   background:var(--deny-soft);border:1px solid var(--deny-line);border-radius:var(--r-md)}
 .plan-errors ul{margin:var(--sp-1) 0 0 var(--sp-5)}
 .plan-errors li{overflow-wrap:anywhere}
+.plan-wait{font-size:var(--fs-sm);color:var(--muted)}
 .plan-blocked{flex-basis:100%;text-align:right;font-size:var(--fs-sm);color:var(--deny)}
 /* a call made under a plan, in the run view and the Tool log */
 .plan-tag{background:var(--gate-soft);color:var(--gate);border-color:var(--gate-line)}
@@ -1467,7 +1468,6 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .plan-s-q{font-weight:600}
 .plan-s-note{flex-basis:100%;color:var(--deny)}
 .plan-s-reads{font-size:var(--fs-label);color:var(--muted);font-weight:600}
-.plan-image-note{color:var(--muted)}
 .reload-wait .rw-status{color:var(--text)!important;font-size:var(--fs-sm)}
 @media (max-width:640px){.decision-pill{padding:0 var(--sp-2)}}
 
