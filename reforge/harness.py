@@ -263,6 +263,9 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/projects/{pid}/evidence/{eid}/raw"): (DERIVED, False),  # full tool output
     ("GET", "/api/projects/{pid}/strings"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/toollog"): (DERIVED, False),
+    # Runtime plans (ADR 0008): the model's hypothesis, addresses, API names, read expressions,
+    # the target's SHA-256 and, in a VM, the debugged file's name, like the tool log.
+    ("GET", "/api/projects/{pid}/plans"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/graph"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/graph/summary"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/graph/runtime"): (DERIVED, False),

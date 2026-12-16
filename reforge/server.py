@@ -4390,6 +4390,10 @@ async def set_project_mode(pid: str, body: ModeIn, request: Request):
     if body.mode == execution.STATIC_MODE:
         denied = session.deny_pending(
             lambda meta: execution.runs_target(str(meta.get("risk_class") or "")))
+        # A runtime plan runs the target: a static project ends it, proposed or active.
+        from . import runtime_plan as _rplan
+        _rplan.end_open(session, "revoked")
+        await _rplan.flush(session)
     for approval_id in denied:
         await session.emit("approval_resolved", approval_id=approval_id, decision="deny")
     await session.emit("mode", mode=body.mode, previous=old)
@@ -4472,6 +4476,98 @@ async def approve(body: ApproveIn, request: Request):
         await session.emit("approval_resolved", approval_id=body.approval_id,
                            decision=body.decision)
     return {"ok": ok}
+
+
+# ---- Runtime plans (ADR 0008, batch 25) ------------------------------------------------------
+class PlanNarrowIn(BaseModel):
+    """What the operator removes or lowers before approving a plan. Only these four keys; an
+    unknown one (an "add_..." of any kind) is a 422, and so is anything `runtime_plan.narrow`
+    finds would widen the plan."""
+    model_config = {"extra": "forbid"}
+    max_runs: int | None = None
+    drop_breakpoints: list[str] | None = Field(None, max_length=64)
+    drop_reads: list[int] | None = Field(None, max_length=64)
+    drop_tools: list[str] | None = Field(None, max_length=64)
+
+
+class PlanDecisionIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    decision: Literal["approve", "deny"]
+    # The operator's optional note, as with a single approval (`ApproveIn.note`).
+    note: str = Field("", max_length=APPROVAL_NOTE_MAX)
+    narrow: PlanNarrowIn | None = None
+
+
+def _plan_or_404(session, plan_id: str) -> dict[str, Any]:
+    from . import runtime_plan as _rplan
+    plan = _rplan.get(session, plan_id)
+    if plan is None:
+        # Plans are this process's: an unknown id, a malformed one and one from before a restart
+        # get the same answer.
+        raise APIError("plan_not_found", "No such runtime plan in this project.", status=404)
+    return plan
+
+
+@app.get("/api/projects/{pid}/plans")
+async def list_plans(pid: str, request: Request):
+    """The active and recent runtime plans of this process (never persisted)."""
+    from . import runtime_plan as _rplan
+    _actor, session = require_project(request, pid, Permission.PROJECT_READ)
+    out = _rplan.listing(session)            # an expired plan ends here
+    await _rplan.flush(session)
+    return out
+
+
+@app.post("/api/projects/{pid}/plans/{plan_id}")
+async def decide_plan(pid: str, plan_id: str, body: PlanDecisionIn, request: Request):
+    """The operator's decision on a proposed runtime plan: approve (optionally narrowed) or deny,
+    with an optional note. Narrowing can only remove or lower (422 otherwise, nothing decided).
+    The audit gets the plan's hash, the decision, what was narrowed, whether the image was
+    verified, and the note's length and HMAC, never its text."""
+    from . import runtime_plan as _rplan
+    actor, session = require_project(request, pid, Permission.APPROVAL_GRANT)
+    plan = _plan_or_404(session, plan_id)
+    note = body.note or ""
+    noted = _approval_note_digest(pid, note) if note else {}
+    note_hmac = noted.get("note_hmac_sha256") or noted.get("note_sha256")
+    approve = body.decision == "approve"
+    narrowing = body.narrow.model_dump(exclude_none=True) if (body.narrow and approve) else {}
+    try:
+        ok = _rplan.decide(session, plan_id, approve, note=note, narrowing=narrowing,
+                           by=str(getattr(actor, "subject", "") or ""), note_hmac=note_hmac)
+    except _rplan.Widening as exc:
+        audit.record("plan.narrow_refused", principal=actor, project_id=pid, outcome="refused",
+                     plan_id=plan_id, reason=str(exc))
+        raise APIError("plan_widened", f"The plan was not decided: {exc}.", status=422) from None
+    action = ("plan." + ("approve" if approve else "deny")) if ok else "plan.late"
+    decided = plan.get("decision") or {}
+    audit.record(action, principal=actor, project_id=pid,
+                 outcome="applied" if ok else "no proposed plan",
+                 plan_id=plan_id, plan_sha256=plan.get("plan_sha256"), decision=body.decision,
+                 narrowed=decided.get("narrowed") if ok else None,
+                 image_verified=bool(plan.get("image_verified")),
+                 note_hmac=note_hmac if note else None,
+                 **({"note_chars": len(note)} if note else {}))
+    if ok:
+        await session.emit("status", code="plan_decided", plan_id=plan_id,
+                           decision=body.decision, plan=_rplan.view(plan))
+    return {"ok": ok, "plan": _rplan.view(plan)}
+
+
+@app.post("/api/projects/{pid}/plans/{plan_id}/revoke")
+async def revoke_plan(pid: str, plan_id: str, request: Request):
+    """End an active runtime plan now. Every later call asks for its own card again."""
+    from . import runtime_plan as _rplan
+    actor, session = require_project(request, pid, Permission.APPROVAL_GRANT)
+    plan = _plan_or_404(session, plan_id)
+    ok = _rplan.revoke(session, plan_id, by=str(getattr(actor, "subject", "") or ""))
+    audit.record("plan.revoke", principal=actor, project_id=pid,
+                 outcome="applied" if ok else "not active", plan_id=plan_id,
+                 plan_sha256=plan.get("plan_sha256"), runs_used=plan.get("runs_used"))
+    # The plan's record is in the investigation log; the turn it belongs to saves it when it
+    # ends (a plan is only ever active inside a turn).
+    await _rplan.flush(session)
+    return {"ok": ok, "plan": _rplan.view(plan)}
 
 
 #: How long an idle event stream waits before its keepalive (and before re-checking that its

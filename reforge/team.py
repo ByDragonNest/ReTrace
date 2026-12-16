@@ -650,7 +650,11 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
               # W3-8: the lead's delegate call this answers, the role's own findings, the tool
               # calls it logged, and the rules its stored text already follows.
               "call_id": call_id, "role_findings": own,
-              "tool_calls": max(0, len(getattr(session, "investigation_log", None) or []) - log_from),
+              # Tool calls only: a runtime plan's record (ADR 0008) is not a call.
+              "tool_calls": sum(1 for e in (getattr(session, "investigation_log", None)
+                                            or [])[log_from:]
+                                if not (isinstance(e, dict)
+                                        and e.get("kind") == "runtime_plan")),
               "text_rules": REPORT_TEXT_RULES,
               # What the role had to work with (W2-10), for the report's coverage limits.
               "servers": [dict(r) for r in servers],

@@ -891,6 +891,9 @@ def build_markdown(session) -> str:
         parts.append("_(empty log)_\n")
     parts.append("\n")
 
+    # ---- Runtime plans (ADR 0008) -------------------------------------------
+    parts += _plans_md(session, key)
+
     # ---- Token usage ------------------------------------------------------
     usage = [u for u in getattr(session, "llm_usage", None) or [] if isinstance(u, dict)]
     roles = rp._roles_used(session)
@@ -910,6 +913,58 @@ def build_markdown(session) -> str:
 
     parts.append("---\n_End of export. Document generated offline by ReTrace._\n")
     return "".join(parts)
+
+
+def plans_json(session, key: Any = None) -> list[dict[str, Any]]:
+    """Every runtime plan's latest record (`report_pt.runtime_plans`), the model's hypothesis
+    masked and labelled unverified."""
+    out = []
+    for p in rp.runtime_plans(session):
+        row = {k: p.get(k) for k in ("plan_id", "finding_id", "plan_sha256", "state",
+                                    "end_reason", "decision", "runs_used", "max_runs",
+                                    "image_verified", "image_name", "target_sha256",
+                                    "breakpoints", "reads", "tools", "created_at",
+                                    "expires_at", "ended_at", "calls")}
+        row["image_note"] = (None if p.get("image_verified")
+                             else "file matched by name only, hash not verified")
+        row["hypothesis"] = _unverified("llm", text=_masked(str(p.get("hypothesis") or ""), key))
+        out.append(row)
+    return out
+
+
+def _plans_md(session, key: Any = None) -> list[str]:
+    """The export's "Runtime plans": each plan as the client report's Appendix E states it,
+    with the calls made under it. [] when no plan was proposed."""
+    plans = rp.runtime_plans(session)
+    if not plans:
+        return []
+    parts = [_h(2, "Runtime plans"), "\n" + rp.PLANS_INTRO + "\n\n"]
+    rows = []
+    for p in plans:
+        verified = bool(p.get("image_verified"))
+        rows.append([rp._id_text(p.get("plan_id"), 12) or "?",
+                     rp._id_text(p.get("finding_id"), 40) or "?",
+                     rp._code(rp._id_text(p.get("plan_sha256"), 64)),
+                     rp.plan_decision_text(p),
+                     f"{rp._count(p.get('runs_used'))} of {rp._count(p.get('max_runs'))}",
+                     (rp.PLAN_END_WORDS.get(str(p.get("end_reason") or ""), "not recorded")
+                      if p.get("state") != "denied" else "denied"),
+                     f"image_verified: {'true' if verified else 'false'}"
+                     + ("" if verified else " (file matched by name only, hash not verified)"),
+                     "; ".join(f"{c.get('at') or '?'} {rp._ident(c.get('tool'), 60)}"
+                               + (f" {rp._id_text(c.get('evidence_id'), 40)}"
+                                  if c.get("evidence_id") else "")
+                               for c in p.get("calls") or [] if isinstance(c, dict)) or "none"])
+    parts.append(_table(["plan", "lead", "bounds hash", "decision", "runs used", "ended",
+                         "target binding", "calls under it"], rows))
+    parts.append("\n")
+    for p in plans:
+        hyp = _masked(str(p.get("hypothesis") or ""), key)
+        if hyp:
+            parts.append(f"- {rp._id_text(p.get('plan_id'), 12)}: hypothesis (AI model, "
+                         f"unverified): {rp._model_text(hyp, (), clip=300)}\n")
+    parts.append("\n")
+    return parts
 
 
 def _heuristic_block(findings: list[dict[str, Any]]) -> str:
@@ -954,6 +1009,8 @@ _REFUSED_WORDS = {
     "undeclared_argument": "not run: it named an argument the tool does not declare",
     "target_state": ("not run: ReTrace could not confirm the project target loaded and alive "
                      "in the debugger"),
+    "plan_name_mismatch": ("not run: under a runtime plan bound by file name, the debugger held "
+                           "a file of another name (the plan ended)"),
 }
 #: Why the target-state gate refused a debugger call (`report_pt._debuggee_reason`), in words.
 _TARGET_STATE_WORDS = {
@@ -994,15 +1051,22 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
     wrote them, a brief as the lead AI model wrote it); finding text is not repeated here, the
     finding is named by its id."""
     events: list[dict[str, Any]] = []
+    # "run under plan P-..., approved by <who> at <when>" (ADR 0008), from each plan's record.
+    decided = {p.get("plan_id"): rp.plan_decision_text(p) for p in rp.runtime_plans(session)}
     for i, e in enumerate(getattr(session, "investigation_log", None) or []):
         if not isinstance(e, dict):
             continue
         ts = _num(e.get("ts", e.get("time")))
         if not e.get("tool"):
             text = e.get("summary", e.get("detail", e.get("text", "")))
-            events.append({"ts": ts, "seq": (0, i), "kind": str(e.get("kind") or e.get("type")
-                                                                or "entry"),
-                           "detail": _masked(str(text or ""), key)})
+            row = {"ts": ts, "seq": (0, i), "kind": str(e.get("kind") or e.get("type")
+                                                        or "entry"),
+                   "detail": _masked(str(text or ""), key)}
+            if e.get("kind") == "runtime_plan":
+                row["plan_id"] = str(e.get("plan_id") or "")[:12] or None
+                if e.get("operator_note"):
+                    row["operator_note"] = _masked(str(e["operator_note"]), key)
+            events.append(row)
             continue
         approved = e.get("approved")
         refused = str(e.get("refused") or "")
@@ -1024,6 +1088,9 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
             ev["target_state"] = rp._debuggee_reason(e) or "unknown"
         if e.get("operator_note"):
             ev["operator_note"] = _masked(str(e["operator_note"]), key)
+        if e.get("plan_id"):
+            ev["plan_id"] = str(e["plan_id"])[:12]
+            ev["plan_decision"] = decided.get(e["plan_id"]) or "not recorded"
         if e.get("produced_by"):
             ev["produced_by"] = str(e["produced_by"])
         if e.get("duration_ms") is not None:
@@ -1091,6 +1158,9 @@ def _log_kind(ev: dict[str, Any]) -> str:
     kind = ev.get("kind")
     if kind == "tool_call":
         role = f" ({ev['role']} role)" if ev.get("role") else ""
+        if ev.get("plan_id"):
+            return (f"tool call{role}, run under runtime plan {ev['plan_id']}, "
+                    f"{ev.get('plan_decision') or 'not recorded'}")
         if ev.get("approval") == "approved":
             return f"tool call{role}, approved by the operator"
         if ev.get("approval") == "denied":
@@ -1109,6 +1179,8 @@ def _log_kind(ev: dict[str, Any]) -> str:
     if kind == "finding":
         return "finding " + _FINDING_ACTION_WORDS.get(ev.get("action") or "",
                                                        str(ev.get("action") or "changed"))
+    if kind == "runtime_plan":
+        return "runtime plan"
     return str(kind or "")
 
 
@@ -1135,7 +1207,10 @@ def _log_detail(ev: dict[str, Any]) -> str:
     if kind == "finding":
         return (f"{ev.get('finding_id') or '?'} by {ev.get('origin') or '?'}"
                 + (f" ({ev['by']})" if ev.get("by") else ""))
-    return str(ev.get("detail") or "")[:LOG_DETAIL_CHARS]
+    text = str(ev.get("detail") or "")[:LOG_DETAIL_CHARS]
+    if kind == "runtime_plan" and ev.get("operator_note"):
+        text += f"; operator's note: {ev['operator_note']}"
+    return text
 
 
 # ------------------------------------------------------------------ model usage
@@ -1505,6 +1580,13 @@ def build_bundle(session) -> dict[str, Any]:
                   "ReTrace's wording, empty when none), omitted (entries beyond the listing "
                   "cap, not listed) and model_settled (the ids of HIGH or CRITICAL entries the "
                   "AI model alone set to refuted, not_applicable or blocked). "
+                  "runtime_plans lists every runtime plan (ADR 0008: one operator approval for "
+                  "one bounded runtime check of one lead): plan_id, the lead (finding_id), "
+                  "plan_sha256 (the hash of the approved bounds), the decision (by, at, "
+                  "note_hmac, narrowed: what the operator removed or lowered), runs_used of "
+                  "max_runs, end_reason, image_verified (false: the debugged file was matched "
+                  "by name only, its hash not verified), the bounds and the calls made under "
+                  "it; hypothesis is the AI model's line, unverified. A plan confirms nothing. "
                   "runtime_quotes_verified on a finding are "
                   "verbatim quotes of the cited host runtime records, each checked by ReTrace "
                   "against the record's stored output when the finding was recorded; the words "
@@ -1530,6 +1612,7 @@ def build_bundle(session) -> dict[str, Any]:
             getattr(session, "llm_usage", None) or []).items() if k != "by_phase"},
         "checklists_requested_not_available": misses_json(
             getattr(session, "checklist_misses", None), rp.project_fp_key(session)),
+        "runtime_plans": plans_json(session, rp.project_fp_key(session)),
     }
 
 

@@ -21,6 +21,7 @@ from . import knowledge as _kb
 from . import llm as _llm_mod
 from . import llm_repeat as _repeat
 from . import redact as _redact_mod
+from . import runtime_plan as _plan
 from .engine import intake as _intake
 from .knowledge import get_kb
 from .llm import ToolCall, get_llm
@@ -603,6 +604,36 @@ WAIT_FOR_RELOAD = {
         "reason": {"type": "string", "description": "The x64dbg_state output showing the exit, or numbered steps for the operator."},
         "next_plan": {"type": "string", "description": "What you will do once resumed."},
     }, "required": ["reason"]},
+}
+
+#: The runtime plan (ADR 0008, batch 25): one card for one bounded check of one lead. The
+#: description says when to use it; a 20-30B model reads it before it chooses.
+PROPOSE_RUNTIME_PLAN = {
+    "name": "propose_runtime_plan",
+    "description": ("Before a runtime check of one lead in x64dbg, ask the operator once for the "
+                    "whole check: its breakpoints, the memory reads, the x64dbg tools and how "
+                    "many runs. Calls inside the approved plan run without a card; anything "
+                    "else still asks. Writes are never in a plan. A plan confirms nothing."),
+    "input_schema": {"type": "object", "properties": {
+        "finding_id": {"type": "string", "description": "The open finding (F-...) it checks."},
+        "hypothesis": {"type": "string", "maxLength": _plan.HYPOTHESIS_MAX,
+                       "description": "One line: what the check should show."},
+        "breakpoints": {"type": "array", "maxItems": _plan.MAX_BREAKPOINTS,
+                        "items": {"type": "string"},
+                        "description": "Addresses (0x401234) or module!api "
+                                       "(kernel32.dll!CreateProcessA)."},
+        "reads": {"type": "array", "maxItems": _plan.MAX_READS,
+                  "description": "Memory reads: an address or a register expression "
+                                 "(rcx, [rsp+0x28]) with its size.",
+                  "items": {"type": "object", "properties": {
+                      "expr": {"type": "string"},
+                      "max_bytes": {"type": "integer", "minimum": 1,
+                                    "maximum": _plan.MAX_READ_BYTES}},
+                      "required": ["expr"]}},
+        "tools": {"type": "array", "items": {"type": "string", "enum": list(_plan.PLAN_TOOLS)}},
+        "max_runs": {"type": "integer", "minimum": 1, "maximum": _plan.MAX_RUNS_CAP,
+                     "default": _plan.MAX_RUNS_DEFAULT}},
+        "required": ["finding_id", "hypothesis", "tools"]},
 }
 
 LIST_ARTIFACTS = {
@@ -1205,7 +1236,28 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> list
         meta.append(READ_EVIDENCE)
     if settle_offered(session):
         meta.append(settle_spec(session))
+    if registry is not None and plans_offered(session, registry):
+        meta.append(PROPOSE_RUNTIME_PLAN)
     return meta
+
+
+def plans_offered(session: Session, registry: ToolRegistry) -> bool:
+    """propose_runtime_plan is offered (ADR 0008): in `assisted` mode only (owner decision 3),
+    to an agent that may use a connected x64dbg, in a project that is not static, never to a
+    team lead (it delegates)."""
+    from . import team as _team
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        return False
+    if getattr(config, "SAFETY_MODE", "assisted") != _plan.PLAN_MODE:
+        return False
+    if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
+        return False
+    try:
+        names = registry.all_qualified()
+    except Exception:  # noqa: BLE001 - a registry that cannot list itself offers no debugger
+        return False
+    prefix = _plan.PLAN_SERVER + "__"
+    return any(q.startswith(prefix) and _team.tool_allowed(session, q) for q in names)
 
 
 def settle_offered(session: Session, *, compact: bool = False) -> bool:
@@ -1260,6 +1312,9 @@ def local_meta_names(session: Session, debugger: bool = False) -> set:
         names.add("read_evidence")
     if settle_offered(session, compact=True):
         names.add("settle_callsite")
+    if mode == "dynamic" or debugger:
+        # Offered only where plans are (`plans_offered`, through `_full_meta`).
+        names.add("propose_runtime_plan")
     return names
 
 
@@ -1267,7 +1322,7 @@ def local_meta_names(session: Session, debugger: bool = False) -> set:
 _META_NAMES = {"search_tools", "add_finding", "consult_methodology", "attack_surface",
                "vuln_checklist", "exploitability", "record_dataflow", "workflow_status",
                "wait_for_reload", "list_artifacts", "read_artifact", "parse_artifact",
-               "review_leads", "read_evidence", "settle_callsite"}
+               "review_leads", "read_evidence", "settle_callsite", "propose_runtime_plan"}
 
 
 def _phase_meta(session: Session) -> set:
@@ -3919,9 +3974,15 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                              refused="foreign_project")
             await session.emit("tool_result", tool=qualified, is_error=True, text=refusal)
         return _refused(refusal, foreign_project=True)
+    # A runtime plan the operator approved may stand for this call's card (ADR 0008): the host
+    # decides the coverage from the validated plan and the gate's reading, and the policy decides
+    # whether a plan may cover this class of call at all. Never for ReTrace's own probes.
+    plan_id = "" if probe else _plan_covers(session, host, registry, qualified, args)
     requires, rclass, reason = policy.requires_approval(
         qualified, getattr(config, "SAFETY_MODE", "assisted"),
-        getattr(info, "risk_class", "") or "")
+        getattr(info, "risk_class", "") or "", **({"plan_id": plan_id} if plan_id else {}))
+    if requires:
+        plan_id = ""
     # Where may this class of work run? Checked BEFORE the approval prompt: asking an operator to
     # authorise something the deployment must not do at all is not a decision they should be
     # offered. On a shared deployment this refuses outright (threat T-3). A static project
@@ -3958,7 +4019,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             shown_red = None
         await session.emit("tool_call", tool=qualified,
                            args=shown_red if shown_red is not None else _withheld_shown(shown),
-                           gated=requires, risk=rclass)
+                           gated=requires, risk=rclass,
+                           **({"plan_id": plan_id} if plan_id else {}))
 
     approved = None
     op_note = ""                            # the operator's note with the decision, if any
@@ -4116,13 +4178,15 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     _note_debugger_reading(session, host, qualified, res)
     session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms,
                      truncated=bool(res.get("truncated")),
-                     redacted_args=shown_red if display_args is None else None)
+                     redacted_args=shown_red if display_args is None else None,
+                     plan_id=plan_id or None)
     _log_operator_note(session, op_note)
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
     await session.emit("tool_result", tool=qualified, text=out_text[:4000], is_error=is_err,
-                       truncated=bool(res.get("truncated")))
+                       truncated=bool(res.get("truncated")),
+                       **({"plan_id": plan_id} if plan_id else {}))
     # Cap what we feed back to the model so the context window doesn't fill up over many steps,
     # and frame it as DATA so the model does not treat embedded text as instructions.
     # The frame redacts (its own seam) and only then cuts to the cap.
@@ -4145,6 +4209,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                    + llm_context.stub(frame, lead=False)[0])
         # The operator's note with an approval still reaches the model on a repeat (batch 21).
         content += operator_note_line(op_note)
+        if plan_id:
+            await _plan_ran(session, plan_id, qualified, seen, is_err)
         return {"executed": True, "is_error": False, "text": out_text, "evidence_id": seen,
                 "raw": res, "content": content, "cut": True, "duplicate": True}
     if not is_err and out_text.strip():
@@ -4162,6 +4228,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                            summary=f"{qualified}: {first}", raw=out_text,
                            location=loc, truncated=bool(res.get("truncated")))
         ev[llm_context.MASKS_DEFUSED] = True
+        if plan_id:
+            ev["plan_id"] = plan_id           # run under the operator's plan (ADR 0008)
         # Stored whole whenever the model is shown less, so read_evidence can read the rest.
         eid = session.add_evidence(ev, raw_full=out_text, store_over=cap or 2000)
         _remember_output(session, qualified, args, out_text, eid)
@@ -4175,8 +4243,25 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         # redacted as the frame's was, so the offset is the same in both.
         content += llm_context.cut_line(eid, cut["at"], cut["total"])
     content += operator_note_line(op_note)
+    if plan_id:
+        await _plan_ran(session, plan_id, qualified, eid, is_err)
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
             "raw": res, "content": content, "cut": bool(cut and eid)}
+
+
+async def _plan_ran(session: Session, plan_id: str, qualified: str, eid: str | None,
+                    is_err: bool) -> None:
+    """A call ran under a runtime plan: kept on the plan; a run spends its budget, and the
+    active-plan strip is told the runs used."""
+    plan = _plan.get(session, plan_id)
+    if plan is None:
+        return
+    runs = int(plan.get("runs_used", 0))
+    _plan_note_call(session, plan_id, qualified, executed=True, evidence_id=eid, is_error=is_err)
+    if int(plan.get("runs_used", 0)) != runs and plan.get("state") == "active":
+        await session.emit("status", code="plan_active", plan=_plan.view(plan),
+                           text=f"Runtime plan {plan_id}: {plan['runs_used']} of "
+                                f"{plan['max_runs']} runs used", busy=True)
 
 
 #: Said before the stub of a result that repeats an earlier one exactly (batch 21).
@@ -4414,6 +4499,7 @@ def _note_state_reading(session: Session, state_tool: str, raw: Any,
     if verdict == _gate.REFUSE:
         if key in _gate.BLOCKING:
             blocks[server] = key
+            _plan_lost_target(session, server, key)    # a runtime plan ends with its debuggee
         # `unknown` refuses the call at hand only: the next gated call asks again.
     elif server in blocks:
         del blocks[server]
@@ -4509,25 +4595,7 @@ async def _target_gate(session: Session, host, registry,
         last = (_gate_store(session, "_target_reading").get(server) or {}).get("reading")
         return (_gate.BLOCKED.format(why=_gate.why(blocked, last))
                 + _target_block(session)), "", True
-    epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
-    rec = _gate_store(session, "_target_reading").get(server)
-    if not rec or rec.get("epoch") != epoch:
-        schema = getattr((getattr(host, "tools", None) or {}).get(state_tool), "schema", None) or {}
-        args = {"include_threads": False} if "include_threads" in (schema.get("properties")
-                                                                   or {}) else {}
-        try:
-            checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
-        except Exception:  # noqa: BLE001 - an unreachable debugger is an unknown state
-            checked = {"executed": True, "raw": {"is_error": True}}
-        if not checked.get("executed"):
-            # ReTrace may not take the reading itself (the manifest gates the state tool): the
-            # call goes ahead, said to be unchecked, once per debugger epoch.
-            rec = {"reading": None, "verdict": _gate.WARN, "key": "unchecked", "epoch": epoch,
-                   "warned": False}
-            _gate_store(session, "_target_reading")[server] = rec
-        else:
-            _note_state_reading(session, state_tool, checked.get("raw"))
-            rec = _gate_store(session, "_target_reading").get(server) or {}
+    rec = await _gate_reading(session, host, registry, state_tool)
     verdict, key = rec.get("verdict"), rec.get("key", "")
     if verdict == _gate.REFUSE:
         log.info("[%s] ✋ %s refused at the target-state gate (%s)", session.id, qualified, key)
@@ -4543,6 +4611,284 @@ async def _target_gate(session: Session, host, registry,
             warning += expected_file_block(session)
         return "", warning, False
     return "", "", False
+
+
+async def _gate_reading(session: Session, host, registry, state_tool: str) -> dict[str, Any]:
+    """The gate's reading of the debugger for the current epoch ({reading, verdict, key, epoch,
+    warned}): the one held, else taken now (`x64dbg_state` as a probe: no approval, no
+    evidence). When ReTrace may not take it itself (the manifest gates the state tool), the
+    record says `unchecked`, once per debugger epoch."""
+    server = state_tool.partition("__")[0]
+    epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
+    rec = _gate_store(session, "_target_reading").get(server)
+    if rec and rec.get("epoch") == epoch:
+        return rec
+    schema = getattr((getattr(host, "tools", None) or {}).get(state_tool), "schema", None) or {}
+    args = {"include_threads": False} if "include_threads" in (schema.get("properties")
+                                                               or {}) else {}
+    try:
+        checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
+    except Exception:  # noqa: BLE001 - an unreachable debugger is an unknown state
+        checked = {"executed": True, "raw": {"is_error": True}}
+    if not checked.get("executed"):
+        rec = {"reading": None, "verdict": _gate.WARN, "key": "unchecked", "epoch": epoch,
+               "warned": False}
+        _gate_store(session, "_target_reading")[server] = rec
+        return rec
+    _note_state_reading(session, state_tool, checked.get("raw"))
+    return _gate_store(session, "_target_reading").get(server) or {}
+
+
+# ---- Runtime plans (ADR 0008, batch 25) -------------------------------------------------------
+#: The model's answers about a plan. Fixed text: nothing the model or the target wrote is
+#: repeated, and the bounds are named from the validated plan only.
+#: The compact prompt's line on plans, added while `propose_runtime_plan` is on the menu.
+LOCAL_PLAN_LINE = ("\nBefore a runtime check of one lead, call propose_runtime_plan first: one "
+                   "approval covers the whole check.")
+PLAN_MODE_REFUSAL = ("Not proposed: plans are not available in this safety mode. Each runtime "
+                     "call asks the operator on its own.")
+PLAN_NO_DEBUGGER = ("Not proposed: no x64dbg server is connected for this agent, so there is "
+                    "nothing a plan could cover.")
+PLAN_NO_LEAD = ("Not proposed: finding_id must be the id (F-...) of a recorded finding that is "
+                "still open (not rejected, not confirmed at runtime). Record the lead with "
+                "add_finding first, then propose the plan for its id.")
+PLAN_OPEN = ("Not proposed: runtime plan {plan_id} is already {state}. Work inside it, or wait "
+             "for it to end; one plan at a time.")
+PLAN_UNBOUND_TEXT = ("Not proposed: {why}. A plan binds to the project target loaded in x64dbg. "
+                     "Call x64dbg_state; if the target is not loaded, call wait_for_reload with "
+                     "kind=\"operator_action\" so the operator loads it.")
+PLAN_TIMEOUT_TEXT = (
+    "NOT APPROVED: no operator answered the runtime plan within {minutes}, so nothing runs under "
+    "it and ReTrace will not ask again in this turn. Record the lead as HYPOTHESIS with the "
+    "runtime check in missing_validation_steps, and continue with static analysis.")
+PLAN_DENIED_TEXT = ("DENIED by operator: runtime plan {plan_id} was not approved, so nothing runs "
+                    "under it. Each runtime call would ask on its own.")
+PLAN_WITHDRAWN_TEXT = "NOT APPROVED: runtime plan {plan_id} ended before a decision ({why})."
+PLAN_NAME_MISMATCH = (
+    "Not run: runtime plan {plan_id} is bound to the file by its name (x64dbg reports no "
+    "SHA-256), and the file x64dbg is debugging now has another name, so this call was refused "
+    "and the plan has ended. Call wait_for_reload with kind=\"operator_action\" so the operator "
+    "loads the project target, then propose a new plan.")
+PLAN_ENDED_NOTE = ("[ReTrace: runtime plan {plan_id} ended: {why}. Runtime calls ask the "
+                   "operator one by one again.]\n")
+
+
+def _plan_approved_text(plan: dict[str, Any]) -> str:
+    """What the model is told about an approved plan: its bounds, from the validated plan."""
+    reads = ", ".join(f"{r['expr']} ({r['max_bytes']} bytes)" for r in plan["reads"]) or "none"
+    text = (f"APPROVED: runtime plan {plan['plan_id']} for {plan['finding_id']}. Until it ends "
+            f"(at most {plan['max_runs']} run(s) of the target; it expires at "
+            f"{plan['expires_at']} or at the end of this turn), these calls run without a "
+            f"card: tools {', '.join(plan['tools'])}; breakpoints "
+            f"{', '.join(plan['breakpoints']) or 'none'}; reads {reads}. Any other call asks "
+            "the operator as usual. The plan confirms nothing: cite the runtime records its "
+            "calls produce.")
+    narrowed = ((plan.get("decision") or {}).get("narrowed")) or {}
+    if narrowed:
+        bits = []
+        if "max_runs" in narrowed:
+            bits.append(f"max_runs lowered to {narrowed['max_runs']['to']}")
+        for key in ("breakpoints", "tools"):
+            if narrowed.get(key):
+                bits.append(f"{key} removed: {', '.join(narrowed[key])}")
+        if narrowed.get("reads"):
+            bits.append("reads removed: " + ", ".join(r["expr"] for r in narrowed["reads"]))
+        text += " The operator narrowed it (" + "; ".join(bits) + ")."
+    return text
+
+
+async def _plan_binding(session: Session, host, registry) -> tuple[bool, str, str]:
+    """(image_verified, image_name, refusal) for a plan proposed now, from the gate's reading of
+    the debugger (taken now when the one held is stale)."""
+    from . import tool_registry as _tr
+    state_tool = _tr.state_tool_in((getattr(host, "tools", None) if host is not None else None)
+                                   or {})
+    server = state_tool.partition("__")[0]
+    blocked = _gate_store(session, "_dyn_block").get(server)
+    if blocked:
+        why = _gate.PLAN_UNBOUND["other_file" if blocked == "other_file" else
+                                 "missing_file" if blocked == "missing_file" else "not_alive"]
+        return False, "", PLAN_UNBOUND_TEXT.format(why=why)
+    rec = await _gate_reading(session, host, registry, state_tool)
+    verified, name, why = _gate.plan_image(rec.get("reading"), rec.get("verdict", ""),
+                                           rec.get("key", ""), project_file_names(session))
+    if why:
+        return False, "", PLAN_UNBOUND_TEXT.format(why=_gate.PLAN_UNBOUND[why])
+    return verified, name, ""
+
+
+def _lead_open(session: Session, finding_id: str) -> bool:
+    """The finding exists and is open: not rejected, not confirmed at runtime. A finding
+    confirmed statically is still a lead for a runtime check (a HIGH or CRITICAL one needs it)."""
+    f = session.finding_by_id(finding_id)
+    if not isinstance(f, dict):
+        return False
+    status = str(f.get("status") or "").upper()
+    return status not in ("REJECTED", "CONFIRMED_DYNAMIC")
+
+
+async def _propose_plan(session: Session, host, registry, args: dict[str, Any]) -> tuple[str, bool]:
+    """propose_runtime_plan: validate, bind to the debuggee, show one card, wait for the
+    operator. (text for the model, is_error)."""
+    from . import team as _team
+    from . import tool_registry as _tr
+    if getattr(config, "SAFETY_MODE", "assisted") != _plan.PLAN_MODE:
+        return PLAN_MODE_REFUSAL, True
+    static = execution.static_refusal("dynamic_execution", getattr(session, "mode", None), None)
+    if static:
+        return static, True
+    tools = getattr(host, "tools", None) if host is not None else None
+    state_tool = _tr.state_tool_in(tools or {})
+    if not state_tool or state_tool.partition("__")[0] != _plan.PLAN_SERVER \
+            or not _team.tool_allowed(session, state_tool):
+        return PLAN_NO_DEBUGGER, True
+    try:
+        bounds = _plan.parse_bounds(args)
+    except _plan.PlanError as exc:
+        return f"Not proposed: {exc}.", True
+    if not _lead_open(session, bounds["finding_id"]):
+        return PLAN_NO_LEAD, True
+    _plan.active(session)                      # an expired plan ends here
+    current = _plan.open_plan(session)
+    if current is not None:
+        return PLAN_OPEN.format(plan_id=current["plan_id"], state=current["state"]), True
+    if getattr(session, "_approval_unanswered", False):
+        return APPROVAL_UNANSWERED_REFUSAL, True
+    if int(getattr(session, "_approval_denials", 0) or 0) >= APPROVAL_DENIAL_LIMIT:
+        return APPROVAL_DENIAL_REFUSAL, True
+    if int(getattr(session, "_exec_denials", 0) or 0) >= EXEC_DENIAL_LIMIT:
+        return EXEC_DENIAL_REFUSAL, True
+    verified, image_name, refusal = await _plan_binding(session, host, registry)
+    if refusal:
+        return refusal, True
+    deadline = getattr(session, "_run_deadline", None)
+    wall_deadline = (_plan.now() + max(0.0, deadline - time.monotonic())
+                     if isinstance(deadline, (int, float)) else None)
+    sha = await asyncio.to_thread(project_sha256, session)
+    plan = _plan.build(bounds, target_sha256=sha or None, image_verified=verified,
+                       image_name=image_name,
+                       hypothesis=_evidence_redact(bounds["hypothesis"], session),
+                       turn_deadline=wall_deadline)
+    _plan.add(session, plan)
+    runs = any(t in _plan.RUN_TOOLS for t in plan["tools"])
+    event = {"text": f"Awaiting approval: runtime plan {plan['plan_id']}",
+             "consequence": policy.consequence("dynamic_execution" if runs else "sensitive_read"),
+             "risk_level": policy.risk_level("dynamic_execution" if runs else "sensitive_read"),
+             "provenance": approval_provenance(session), **session.requester()}
+    if runs and execution.unisolated("dynamic_execution"):
+        # Said once for every run in the plan (ADR 0008 item 2).
+        event["unisolated_reason"] = policy.UNISOLATED_REASON
+    log.info("[%s] ⏸ awaiting a decision on runtime plan %s", session.id, plan["plan_id"])
+    minutes = approval_timeout_minutes()
+    answer = await _plan.request(session, plan, timeout=minutes * 60, event=event)
+    if answer is None:
+        session._approval_unanswered = True
+        return PLAN_TIMEOUT_TEXT.format(minutes=_minutes_text(minutes)), True
+    if answer.get("ended"):
+        return PLAN_WITHDRAWN_TEXT.format(plan_id=plan["plan_id"],
+                                          why=_plan.END_WORDS.get(answer["ended"], "")), True
+    note = operator_note_line(str(answer.get("note") or ""))
+    # The card may have been open while the project was switched to static: the mode decides.
+    late = execution.static_refusal("dynamic_execution", getattr(session, "mode", None), None)
+    if late:
+        _plan.end(session, plan, "revoked")
+        return late, True
+    if not answer.get("approve"):
+        session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
+        session._approval_denials = int(getattr(session, "_approval_denials", 0) or 0) + 1
+        return PLAN_DENIED_TEXT.format(plan_id=plan["plan_id"]) + note, True
+    await session.emit("status", code="plan_active", plan=_plan.view(plan),
+                       text=f"Runtime plan {plan['plan_id']} active", busy=True)
+    return _plan_approved_text(plan) + note, False
+
+
+def _plan_covers(session: Session, host, registry, qualified: str, args: dict[str, Any]) -> str:
+    """The id of the active runtime plan that covers this call, else "" (ADR 0008): the tool is
+    in the plan, every address and read is inside its bounds, a run has budget left, and the
+    gate's reading for this debugger epoch binds the debuggee to the plan's file. A run asked for
+    with the budget spent ends the plan. Decided by the host from the validated plan, never by
+    anything the model or the target wrote; `policy.requires_approval` has the last word."""
+    plan = _plan.active(session)
+    if plan is None:
+        return ""
+    server, _sep, bare = qualified.partition("__")
+    if server != _plan.PLAN_SERVER:
+        return ""
+    if _plan.budget_spent_by(plan, bare):
+        _plan.end(session, plan, "budget")
+        return ""
+    if not _plan.covers(plan, bare, args):
+        return ""
+    state_tool = _target_gate_applies(session, host, registry, qualified)
+    if not state_tool:
+        return ""
+    epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
+    rec = _gate_store(session, "_target_reading").get(server) or {}
+    if rec.get("epoch") != epoch:
+        return ""
+    outcome = _gate.plan_binding(rec.get("reading"), rec.get("verdict", ""), rec.get("key", ""),
+                                 image_verified=bool(plan.get("image_verified")),
+                                 image_name=str(plan.get("image_name") or ""),
+                                 plan_sha256=plan.get("target_sha256"),
+                                 project_sha256=project_sha256(session))
+    return plan["plan_id"] if outcome == "ok" else ""
+
+
+def _plan_gate(session: Session, host, registry, qualified: str, refused: bool) -> str:
+    """After the target gate, for a gated call on the plan's debugger while a plan is active:
+    end the plan when the debugger holds another file or no debuggee, and refuse the call on a
+    name mismatch under an unverified hash (outside a plan, batch 22 only warns). Returns the
+    refusal, else ""."""
+    plan = _plan.active(session)
+    if plan is None:
+        return ""
+    server = qualified.partition("__")[0]
+    if server != _plan.PLAN_SERVER or not _target_gate_applies(session, host, registry, qualified):
+        return ""
+    if refused:
+        blocked = _gate_store(session, "_dyn_block").get(server)
+        if blocked:
+            _plan.end(session, plan, "no_debuggee" if blocked in ("no_debuggee", "terminated")
+                      else "target_changed")
+        return ""
+    rec = _gate_store(session, "_target_reading").get(server) or {}
+    outcome = _gate.plan_binding(rec.get("reading"), rec.get("verdict", ""), rec.get("key", ""),
+                                 image_verified=bool(plan.get("image_verified")),
+                                 image_name=str(plan.get("image_name") or ""),
+                                 plan_sha256=plan.get("target_sha256"),
+                                 project_sha256=project_sha256(session))
+    if outcome in ("ok", "uncovered"):
+        return ""
+    _plan.end(session, plan, outcome)
+    if outcome == "name_mismatch":
+        return PLAN_NAME_MISMATCH.format(plan_id=plan["plan_id"]) + expected_file_block(session)
+    return ""
+
+
+def _plan_lost_target(session: Session, server: str, key: str) -> None:
+    """A reading that pauses the debugger's tools (no debuggee, an ended one, another or a
+    missing file) ends the active plan on that debugger."""
+    if server != _plan.PLAN_SERVER or key not in _gate.BLOCKING:
+        return
+    plan = _plan.active(session)
+    if plan is not None:
+        _plan.end(session, plan, "no_debuggee" if key in ("no_debuggee", "terminated")
+                  else "target_changed")
+
+
+def _plan_ended_note(session: Session) -> str:
+    """ReTrace's line for each plan that ended since the last flush (the model is told once)."""
+    return "".join(PLAN_ENDED_NOTE.format(plan_id=e["plan_id"],
+                                          why=_plan.END_WORDS.get(e["end_reason"], ""))
+                   for e in list(getattr(session, "plan_events", None) or []))
+
+
+def _plan_note_call(session: Session, plan_id: str, qualified: str, *, executed: bool,
+                    evidence_id: str | None, is_error: bool) -> None:
+    plan = _plan.get(session, plan_id)
+    if plan is not None:
+        _plan.note_call(session, plan, qualified.partition("__")[2], executed=executed,
+                        evidence_id=evidence_id, is_error=is_error)
 
 
 def expected_file_block(session: Session) -> str:
@@ -5122,6 +5468,15 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if tc.name == "wait_for_reload":
         return await _handle_wait_for_reload(session, host, registry, tc, args)
 
+    if tc.name == "propose_runtime_plan":
+        await session.emit("tool_call", tool="propose_runtime_plan",
+                           args=redacted_args(args, session), gated=False, meta=True)
+        text, failed = await _propose_plan(session, host, registry, args)
+        await _plan.flush(session)               # the answer above says how the plan ended
+        await session.emit("tool_result", tool="propose_runtime_plan", text=text,
+                           is_error=failed, meta=True)
+        return {"id": tc.id, "content": text, "is_error": failed}
+
     if tc.name == "exploitability":
         await session.emit("status", text="Assessing exploitability\u2026", busy=True)
         text = await _handle_exploitability(session, args)
@@ -5169,11 +5524,18 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         await session.emit("tool_result", tool=qualified, is_error=True, text=polled)
         return {"id": tc.id, "content": polled, "is_error": True}
     refusal, warning, blocking = await _target_gate(session, host, registry, qualified)
+    # A runtime plan follows its debuggee: another file or none ends it, and a name mismatch
+    # under an unverified hash refuses the call (ADR 0008, owner decision 4).
+    plan_refusal = _plan_gate(session, host, registry, qualified, bool(refusal))
     ev_before = len(getattr(session, "evidence", None) or [])
     if refusal:
         out = _refused(refusal, target_gate=blocking)
         session.log_tool(qualified, args, refusal, True, None, refused="target_state")
         await session.emit("tool_result", tool=qualified, is_error=True, text=refusal)
+    elif plan_refusal:
+        out = _refused(plan_refusal, plan_name_mismatch=True)
+        session.log_tool(qualified, args, plan_refusal, True, None, refused="plan_name_mismatch")
+        await session.emit("tool_result", tool=qualified, is_error=True, text=plan_refusal)
     else:
         out = await _gated_mcp_call(session, host, registry, qualified, args)
     _note_debugger_call(session, host, registry, qualified, out)
@@ -5189,6 +5551,11 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         content = PATH_DEFAULT_NOTE + content
     if placed and out.get("executed", True):
         content = PLACEHOLDER_NOTE + content
+    # A plan that ended during this call is said once, before the result; a refusal on a name
+    # mismatch already says it.
+    ended = "" if plan_refusal else _plan_ended_note(session)
+    await _plan.flush(session)
+    content = ended + content
     return {"id": tc.id, "content": content, "is_error": out["is_error"],
             "cut": out.get("cut", False)}
 
@@ -5818,6 +6185,11 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             sys_prompt = system_prompt(sys_prompt)
         if budget is not None and budget.target_chars:
             sys_prompt += WITHHELD_NOTE          # the code tools are not on its menu: say why
+        if _compact(provider_name) and any(t.get("name") == "propose_runtime_plan"
+                                           for t in tools):
+            # Said only while the tool is on the menu: the compact prompt has no room for a line
+            # about a tool the model cannot call (the full prompt says it in dynamic_analysis.md).
+            sys_prompt += LOCAL_PLAN_LINE
         # What the model is sent of the history: complete while it fits, then older results as
         # stubs, a working memory, and whole old steps left out if needed; requests and briefs
         # always stay. `session.messages` itself is never changed (persistence, audit, resume).
@@ -6279,6 +6651,12 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         session.last_search = []
         session.active_role = None
         session.role_task = None
+        # A runtime plan never outlives its turn (ADR 0008): its record goes to the log, which
+        # is persisted next.
+        try:
+            _plan.end_open(session, "turn_end")
+        except Exception:  # noqa: BLE001 - nothing must keep the turn from finishing
+            log.debug("[%s] closing runtime plans failed", session.id, exc_info=True)
         try:
             session.persist()
         except Exception:
@@ -6288,6 +6666,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         # On a normal end these reach the UI; on cancellation the awaits are interrupted
         # and the /api/stop handler emits the closing events instead.
         try:
+            await _plan.flush(session)
             await session.emit("status", text="Ready", busy=False)
             from . import workflow as _wf
             await session.emit("phase", **_wf.guidance(session))
