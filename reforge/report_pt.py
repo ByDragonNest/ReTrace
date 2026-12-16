@@ -1957,13 +1957,13 @@ _SKILL_NAME = _re.compile(r"[a-z][a-z0-9_-]{1,47}")
 
 
 def skills_loaded(session: Session) -> list[dict[str, Any]]:
-    """The analyst skills this project's runs loaded (`session.library_usage`, read through
-    `library.load_usage`): name, scope, version, SHA-256, loads, and whether the data policy
-    withheld it from a model (a withheld load is recorded on its run only)."""
+    """The analyst skills this project's runs asked for (`session.library_usage`, read through
+    `library.load_usage`): name, scope, version, SHA-256, `loads` (sent to the model) and
+    `withheld` (asked for and kept from the model by the data policy; never counted as a load)."""
     from . import library
     rec = library.load_usage(getattr(session, "library_usage", None))
     return [{"name": e["name"], "scope": e["scope"], "version": e["version"],
-             "sha256": e["sha256"], "loads": e["count"]}
+             "sha256": e["sha256"], "loads": e["count"], "withheld": e["withheld"]}
             for e in sorted(rec["loads"], key=lambda e: (e["name"], e["scope"], e["version"]))
             if e["kind"] == library.KIND_SKILL]
 
@@ -2367,15 +2367,23 @@ def _roles_table(rows: list[dict[str, Any]]) -> list[str]:
     return L + [""]
 
 
+def loads_text(r: dict[str, Any]) -> str:
+    """A skill's loads cell: the loads, and the requests the data policy withheld, apart."""
+    withheld = int(r.get("withheld") or 0)
+    return str(int(r.get("loads") or 0)) + (f"; withheld by data policy {withheld}"
+                                             if withheld else "")
+
+
 def _skills_table(rows: list[dict[str, Any]], missing: list[dict[str, Any]]) -> list[str]:
     """The analyst skills the runs loaded (batch 26), and the names asked for and not found."""
     L: list[str] = []
     if rows:
         L += ["**Analyst skills loaded** (guidance from the analyst library that a role loaded "
-              "with vuln_checklist, by version and the SHA-256 of the text as it was loaded)", "",
-              "| skill | scope | version | SHA-256 | loads |", "|---|---|---|---|---|"]
+              "with vuln_checklist, by version and the SHA-256 of the text as it was loaded; a "
+              "request the data policy kept from the model is counted apart, never as a load)",
+              "", "| skill | scope | version | SHA-256 | loads |", "|---|---|---|---|---|"]
         L += [_row(r["name"] if _SKILL_NAME.fullmatch(str(r["name"])) else "?", r["scope"],
-                   r["version"], f"`{_ident(r['sha256'], 64)}`", r["loads"]) for r in rows]
+                   r["version"], f"`{_ident(r['sha256'], 64)}`", loads_text(r)) for r in rows]
         L.append("")
     if missing:
         L += ["Checklists or analyst skills requested and not available: "

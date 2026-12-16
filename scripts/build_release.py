@@ -39,6 +39,8 @@ FORBIDDEN_PARTS = (
     ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache", "__pycache__",
     "projects", "sessions", "jobs", "workspace", "uploads", ".venv", "venv",
     "benchmarks", "mcp_servers", "evals",
+    # The analyst library (batch 26): an install's own skills and roles, never shipped.
+    "library",
 )
 # A wheel must be able to serve the UI on its own.
 REQUIRED_IN_WHEEL = (

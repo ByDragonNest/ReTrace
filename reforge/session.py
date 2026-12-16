@@ -1333,8 +1333,8 @@ def remove_project_files(pid: str) -> dict[str, Any]:
 
     In order: the project is tombstoned (`workspace.mark_deleted`), so an upload, evidence write
     or persist still in flight cannot recreate anything; its jobs are cancelled and their persisted
-    records removed; its analyst library (`library.remove_project`) and `workspace/<pid>/` are
-    removed, confined (`workspace.remove_project_dir`); and, when Neo4j sync is on, its graph
+    records removed; `workspace/<pid>/` and then its analyst library (`library.remove_project`)
+    are removed, confined (`workspace.remove_project_dir`); and, when Neo4j sync is on, its graph
     nodes are deleted there.
 
     The caller deletes the row and the JSON mirror only when ``workspace_removed`` is true. When
@@ -1356,20 +1356,23 @@ def remove_project_files(pid: str) -> dict[str, Any]:
         out["jobs_removed"] = _jobs.forget_project(pid)
     except Exception:                       # noqa: BLE001 - never block the file removal on jobs
         pass
-    # The project's analyst library (batch 26, `library/project/<pid>/`), first: if it cannot go,
-    # nothing else has gone yet and the deletion can be retried whole.
-    from . import library as _library
-    lib = _library.remove_project(pid)
-    if not lib["removed"]:
-        out["workspace_error"] = f"the project's library could not be removed: {lib['error']}"
-        workspace.unmark_deleted(pid)
-        return out
     ws = workspace.remove_project_dir(pid)
     out.update(workspace_removed=ws["removed"], files_removed=ws["files_removed"],
                bytes_removed=ws["bytes_removed"])
     if ws.get("error"):
         out["workspace_error"] = ws["error"]
     if not ws["removed"]:
+        workspace.unmark_deleted(pid)
+        return out
+    # The project's analyst library (batch 26, `library/project/<pid>/`), after the workspace:
+    # the tombstone is still set, so no save can start (`library._project_guard`). If it cannot
+    # go, the row is kept (`workspace_removed` false) and the deletion can be retried: removing
+    # a workspace already gone succeeds.
+    from . import library as _library
+    lib = _library.remove_project(pid)
+    if not lib["removed"]:
+        out["workspace_removed"] = False
+        out["workspace_error"] = f"the project's library could not be removed: {lib['error']}"
         workspace.unmark_deleted(pid)
         return out
     try:

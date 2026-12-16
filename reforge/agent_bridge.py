@@ -286,7 +286,10 @@ async def call_meta_tool(pid: str, name: str, body: MetaIn, request: Request):
     handler = {
         "record_dataflow": _agent._handle_record_dataflow,
         "exploitability": _agent._handle_exploitability,
-        "vuln_checklist": _agent._handle_vuln_checklist,
+        # The harness is no role and no run: never read or recorded as one running in this
+        # project at the time (its own egress gate judges what it hands over).
+        "vuln_checklist": lambda s, a: _agent._handle_vuln_checklist(s, a, role=None, run=None,
+                                                                      ctx={}),
         "attack_surface": _agent._handle_attack_surface,
         "consult_methodology": _agent._handle_consult,
     }[name]

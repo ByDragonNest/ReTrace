@@ -3383,6 +3383,8 @@ def _library_error(exc: Exception) -> APIError:
                                     "server log", status=409)
     if isinstance(exc, library.Conflict):
         return APIError("conflict", str(exc), status=409)
+    if isinstance(exc, library.Busy):
+        return APIError("busy", f"{exc}. Try again.", status=503)
     raise exc
 
 
@@ -3444,7 +3446,8 @@ async def _library_write(request: Request, actor, pid: str, scope: str, kind: st
         else:
             view = await asyncio.to_thread(library.delete, scope, kind, name, principal=actor,
                                            project=pid or None)
-    except (library.Invalid, library.NotFound, library.Conflict, library.UnsafePath) as exc:
+    except (library.Invalid, library.NotFound, library.Conflict, library.UnsafePath,
+            library.Busy) as exc:
         _library_audit(actor, pid, action, kind, scope, name, None, outcome="refused",
                        reason=type(exc).__name__)
         raise _library_error(exc) from None
@@ -3458,10 +3461,12 @@ async def library_list(request: Request):
     """The analyst library: the install's skills and roles and, with `?project=<pid>`, that
     project's (a project item replaces a same-named install item inside its project:
     `shadowed`), each with its current version, author and time; the problems found loading it
-    (`errors`) and the rules a save is checked against (`limits`)."""
+    (`errors`) and the rules a save is checked against (`limits`). `?deleted=1`: the deleted
+    items only, each with `deleted: true` (what the analyst can restore)."""
     from . import library
     _actor, pid = _library_project(request, "", Permission.PROJECT_READ)
-    return await asyncio.to_thread(library.listing, pid or None)
+    deleted = request.query_params.get("deleted") in ("1", "true")
+    return await asyncio.to_thread(lambda: library.listing(pid or None, deleted=deleted))
 
 
 @app.get("/api/library/usage")

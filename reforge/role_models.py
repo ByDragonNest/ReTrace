@@ -233,11 +233,12 @@ def code_servers() -> set:
     return set(_CODE_SERVERS)
 
 
-def code_reading(role: Any, project=None) -> bool:
+def code_reading(role: Any) -> bool:
     """Whether a role reads code: by its job (`CODE_READING_ROLES`) or because one of its
-    servers returns decompiled code, disassembly, strings dumps or memory (`code_servers`)."""
+    servers returns decompiled code, disassembly, strings dumps or memory (`code_servers`). A
+    role named by a string is looked up among the roles of the project `roles_of` names."""
     if isinstance(role, str):
-        name, servers = role, (_roles(project).get(role) or {}).get("servers") or []
+        name, servers = role, (_roles().get(role) or {}).get("servers") or []
     elif isinstance(role, dict):
         name, servers = str(role.get("name") or ""), role.get("servers") or []
     else:

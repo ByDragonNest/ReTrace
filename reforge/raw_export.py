@@ -1268,9 +1268,10 @@ def _skills_md(skills: list[dict[str, Any]]) -> list[str]:
     if not skills:
         return []
     return ["\n_Analyst skills loaded (guidance from the analyst library a role loaded with "
-            "vuln_checklist; version and SHA-256 of the text as it was loaded)_\n\n",
+            "vuln_checklist; version and SHA-256 of the text as it was loaded; a request the "
+            "data policy kept from the model is counted apart, never as a load)_\n\n",
             _table(["skill", "scope", "version", "SHA-256", "loads"],
-                   [[r["name"], r["scope"], r["version"], r["sha256"], r["loads"]]
+                   [[r["name"], r["scope"], r["version"], r["sha256"], rp.loads_text(r)]
                     for r in skills])]
 
 
