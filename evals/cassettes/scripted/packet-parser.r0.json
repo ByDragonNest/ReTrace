@@ -1,11 +1,11 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "5b92e1b",
+  "commit": "f6fe694",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
-   "dynamic_analysis": "cb58024e59f7",
+   "dynamic_analysis": "a6b425ee099c",
    "local_auto": "cf035cd63744",
    "local_dynamic": "e74b3d34f3eb",
    "local_static": "7e2ebd30c332",
@@ -350,7 +350,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -483,6 +483,7 @@
      "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
+     "propose_runtime_plan",
      "record_dataflow",
      "review_leads",
      "search_tools",
@@ -538,6 +539,7 @@
      "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
+     "propose_runtime_plan",
      "record_dataflow",
      "review_leads",
      "search_tools",
@@ -600,6 +602,7 @@
      "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
+     "propose_runtime_plan",
      "record_dataflow",
      "review_leads",
      "search_tools",
@@ -645,6 +648,7 @@
      "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
+     "propose_runtime_plan",
      "record_dataflow",
      "review_leads",
      "search_tools",
