@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import secrets
 import time
@@ -38,6 +39,8 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("reforge.runtime_plan")
 
 #: The debugger server a plan covers (the first version: x64dbg only, ADR 0008).
 PLAN_SERVER = "x64dbg"
@@ -61,10 +64,33 @@ PLANS_KEPT = 20
 PLAN_MODE = "assisted"
 
 END_REASONS = ("budget", "expired", "revoked", "target_changed", "no_debuggee", "turn_end",
-               "name_mismatch")
+               "name_mismatch", "role_end", "mode_static", "unanswered")
+#: Endings that come from the plan's life running out rather than from an event. When the run
+#: budget had been spent by then, the record says `budget` (the plan had done what it allowed).
+_PASSIVE_ENDS = frozenset({"turn_end", "expired", "role_end"})
 
-#: Shown on the card and in the report for a plan bound by file name (owner decision 4).
+#: Shown on the card and in the report for a plan bound by file name (owner decision 4). The
+#: single source: the card (`view`), the report and the export read it from here.
 NAME_ONLY_NOTE = "file matched by name only, hash not verified"
+#: What the card says the plan reads beyond its read list (`view`, `reads_note`).
+READS_NOTE = ("Beyond the listed reads: ReadCallArguments, BreakAndInspect and "
+              "BreakAtApiAndInspect read the call's arguments and the strings they point to, and "
+              "GetCallStack reads the whole call stack, without a size bound.")
+
+#: The argument names each plan tool may carry under a plan (the x64dbg bridge's own
+#: parameters, `servers/x64dbg.py`). A call with any other key is not covered: it asks for its
+#: own card. `keep_breakpoint` is left out: a breakpoint a plan set does not outlive its call.
+ALLOWED_ARGS = {
+    "BreakAndInspect": frozenset({"addr", "arg_count", "as_strings", "timeout_seconds"}),
+    "BreakAtApiAndInspect": frozenset({"module", "api", "arg_count", "as_strings",
+                                       "timeout_seconds"}),
+    "ReadCallArguments": frozenset({"count", "as_strings", "at"}),
+    "ReadStringSmart": frozenset({"addr", "max_len"}),
+    "MemoryRead": frozenset({"addr", "size"}),
+    "DebugRun": frozenset(),
+    "WaitForBreak": frozenset({"timeout_seconds", "poll_interval_ms"}),
+    "GetCallStack": frozenset(),
+}
 
 #: What each ending means, for the model, the event and the report. Fixed text.
 END_WORDS = {
@@ -76,6 +102,9 @@ END_WORDS = {
     "turn_end": "the turn ended",
     "name_mismatch": ("the file x64dbg was debugging was not named as the plan's file (hash not "
                       "verified)"),
+    "role_end": "the role that proposed it returned to the lead",
+    "mode_static": "the project was switched to static analysis",
+    "unanswered": "a call outside the plan was not answered by the operator in time",
 }
 
 _PLAN_ID = re.compile(r"P-[0-9a-f]{8}")
@@ -100,19 +129,18 @@ class Widening(ValueError):
 
 
 def now() -> float:
-    """The wall clock plans read (a test replaces it)."""
+    """The wall clock plans show (`created_at`, `expires_at`; a test replaces it)."""
     return time.time()
+
+
+def mono() -> float:
+    """The clock expiry is enforced on: monotonic, so a wall-clock change neither extends nor
+    cuts a plan (a test replaces it)."""
+    return time.monotonic()
 
 
 def iso(ts: float) -> str:
     return datetime.fromtimestamp(float(ts), timezone.utc).isoformat(timespec="seconds")
-
-
-def _ts(value: Any) -> float | None:
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except (TypeError, ValueError):
-        return None
 
 
 def _derive_run_tools() -> frozenset:
@@ -254,7 +282,7 @@ def parse_bounds(args: dict[str, Any]) -> dict[str, Any]:
 
 #: The fields the plan's hash covers: the bounds the operator approved, and what binds them.
 _HASHED = ("plan_id", "finding_id", "target_sha256", "image_verified", "image_name",
-           "breakpoints", "reads", "tools", "max_runs", "expires_at")
+           "image_size", "breakpoints", "reads", "tools", "max_runs", "expires_at")
 
 
 def plan_hash(plan: dict[str, Any]) -> str:
@@ -264,14 +292,18 @@ def plan_hash(plan: dict[str, Any]) -> str:
 
 
 def build(bounds: dict[str, Any], *, target_sha256: str | None, image_verified: bool,
-          image_name: str, hypothesis: str, turn_deadline: float | None = None) -> dict[str, Any]:
+          image_name: str, hypothesis: str, turn_deadline: float | None = None,
+          image_size: int | None = None, role: str = "", call_id: str = "") -> dict[str, Any]:
     """A proposed plan from validated bounds (`parse_bounds`) and the host's binding.
-    `hypothesis` is the caller's redacted copy of the model's line. `turn_deadline`: the wall
-    time the turn's own limit ends it, when it has one (the plan never outlives it)."""
-    created = now()
-    expires = created + PLAN_MINUTES * 60
+    `hypothesis` is the caller's redacted copy of the model's line. `turn_deadline`: the
+    monotonic time (`mono`) the turn's own limit ends it, when it has one (the plan never
+    outlives it). `image_size`: the debugged file's size when x64dbg reported one (a plan bound
+    by name binds to it too). `role`, `call_id`: the team role that proposed it and the lead's
+    delegation it runs under ("" for a single agent); the plan ends when that role returns."""
+    created, started = now(), mono()
+    left = PLAN_MINUTES * 60.0
     if turn_deadline is not None:
-        expires = min(expires, turn_deadline)
+        left = max(0.0, min(left, float(turn_deadline) - started))
     plan = {
         "plan_id": "P-" + secrets.token_hex(4),
         "finding_id": bounds["finding_id"],
@@ -279,13 +311,18 @@ def build(bounds: dict[str, Any], *, target_sha256: str | None, image_verified: 
         "target_sha256": target_sha256 or None,
         "image_verified": bool(image_verified),
         "image_name": str(image_name or ""),
+        "image_size": image_size if isinstance(image_size, int) and image_size > 0 else None,
+        "role": str(role or ""),
+        "call_id": str(call_id or ""),
         "breakpoints": list(bounds["breakpoints"]),
         "reads": [dict(r) for r in bounds["reads"]],
         "tools": list(bounds["tools"]),
         "max_runs": int(bounds["max_runs"]),
         "runs_used": 0,
         "created_at": iso(created),
-        "expires_at": iso(expires),
+        "expires_at": iso(created + left),
+        # Enforced on this, never on the wall-clock text above (kept out of views and records).
+        "_expires_mono": started + left,
         "state": "proposed",
         "end_reason": None,
         "decision": None,
@@ -390,6 +427,8 @@ def covers(plan: dict[str, Any], bare: str, args: dict[str, Any]) -> bool:
     left. The target binding and the expiry are checked by the caller."""
     if plan.get("state") != "active" or bare not in plan.get("tools", ()):
         return False
+    if not isinstance(args, dict) or set(args) - ALLOWED_ARGS.get(bare, frozenset()):
+        return False                         # an argument the plan does not know: a card
     named = call_bounds(bare, args)
     if named is None:
         return False
@@ -404,6 +443,24 @@ def covers(plan: dict[str, Any], bare: str, args: dict[str, Any]) -> bool:
     return True
 
 
+def canonical_args(bare: str, args: dict[str, Any]) -> dict[str, Any]:
+    """A covered call's arguments with its bounded ones in the form the plan holds them, so what
+    runs is exactly what was approved: `addr` as the breakpoint or read key (`0x401234`, `rcx`,
+    `[rsp+0x28]`), `module` and `api` split from the `module!api` key. Call only after `covers`."""
+    out = dict(args)
+    if bare == "BreakAndInspect":
+        out["addr"] = _call_address(args.get("addr"))
+    elif bare == "BreakAtApiAndInspect":
+        key = breakpoint_key(f"{str(args.get('module') or '').strip()}!"
+                             f"{str(args.get('api') or '').strip()}")
+        out["module"], _sep, out["api"] = key.partition("!")
+    elif bare in ("MemoryRead", "ReadStringSmart"):
+        out["addr"] = read_key(args.get("addr"))
+        if bare == "MemoryRead":
+            out["size"] = str(_int(args.get("size")))
+    return out
+
+
 def budget_spent_by(plan: dict[str, Any], bare: str) -> bool:
     """A run asked for with no run left in the budget: the plan ends ("budget")."""
     return (plan.get("state") == "active" and bare in RUN_TOOLS
@@ -411,9 +468,16 @@ def budget_spent_by(plan: dict[str, Any], bare: str) -> bool:
             and int(plan.get("runs_used", 0)) >= int(plan["max_runs"]))
 
 
+def seconds_left(plan: dict[str, Any]) -> float:
+    """Seconds until the plan expires, on the monotonic clock (0 when it has)."""
+    deadline = plan.get("_expires_mono")
+    if not isinstance(deadline, (int, float)):
+        return 0.0
+    return max(0.0, float(deadline) - mono())
+
+
 def expired(plan: dict[str, Any]) -> bool:
-    ts = _ts(plan.get("expires_at"))
-    return ts is None or now() >= ts
+    return seconds_left(plan) <= 0
 
 
 # --------------------------------------------------------------------------- session state
@@ -476,14 +540,27 @@ def active(session: Any) -> dict[str, Any] | None:
     return plan
 
 
+def runs_target(plan: dict[str, Any]) -> bool:
+    """Whether the plan lists a tool that runs the target (`RUN_TOOLS`)."""
+    return any(t in RUN_TOOLS for t in plan.get("tools") or ())
+
+
 def view(plan: dict[str, Any]) -> dict[str, Any]:
-    """The plan as the API, the events and the UI show it (the contract's fields, plus the
-    calls made under it and the time left)."""
+    """The plan as the API, the events and the UI show it: the contract's fields, the calls
+    made under it, and what the card must say: the time left (`expires_in_s`, while proposed or
+    active), whether it runs the target (`runs_target`) and, then only, that the target runs
+    unisolated (`unisolated_reason`), what the tools read beyond the read list (`reads_note`),
+    and for a plan bound by name `image_note`."""
+    from . import execution, policy
     out = {k: (json.loads(json.dumps(v)) if isinstance(v, (dict, list)) else v)
            for k, v in plan.items() if not k.startswith("_")}
-    if plan.get("state") == "active":
-        ts = _ts(plan.get("expires_at"))
-        out["expires_in_s"] = max(0, int(ts - now())) if ts is not None else 0
+    if plan.get("state") in ("proposed", "active"):
+        out["expires_in_s"] = int(seconds_left(plan))
+    runs = runs_target(plan)
+    out["runs_target"] = runs
+    out["unisolated_reason"] = (policy.UNISOLATED_REASON
+                                if runs and execution.unisolated("dynamic_execution") else None)
+    out["reads_note"] = READS_NOTE
     if not plan.get("image_verified"):
         out["image_note"] = NAME_ONLY_NOTE
     return out
@@ -492,10 +569,16 @@ def view(plan: dict[str, Any]) -> dict[str, Any]:
 def record(plan: dict[str, Any]) -> dict[str, Any]:
     """What the investigation log keeps of a plan (and the report and the export read)."""
     keep = ("plan_id", "finding_id", "hypothesis", "target_sha256", "image_verified",
-            "image_name", "breakpoints", "reads", "tools", "max_runs", "runs_used",
+            "image_name", "image_size", "role", "call_id", "breakpoints", "reads", "tools", "max_runs", "runs_used",
             "created_at", "expires_at", "ended_at", "state", "end_reason", "decision",
             "plan_sha256", "calls")
     return {k: json.loads(json.dumps(plan.get(k))) for k in keep if k in plan}
+
+
+def is_record(entry: Any) -> bool:
+    """A runtime plan's record in the investigation log, which is not a tool call: every count or
+    scan of tool calls skips it."""
+    return isinstance(entry, dict) and entry.get("kind") == "runtime_plan"
 
 
 def _log(session: Any, plan: dict[str, Any], summary: str, note: str = "") -> None:
@@ -532,18 +615,21 @@ def summary(plan: dict[str, Any]) -> str:
 async def request(session: Any, plan: dict[str, Any], *, timeout: float | None,
                   event: dict[str, Any]) -> dict[str, Any] | None:
     """Show the plan's card (`status` with code `awaiting_plan`) and wait for the operator:
-    their decision {"approve", "note"}, or None when nobody answered within `timeout`
-    seconds (the plan then ends, `expired`)."""
+    their decision {"approve", "note"}, or None when nobody answered in time (the plan then
+    ends, `expired`). The wait is the shorter of `timeout` (the approval timeout) and the plan's
+    own time left; `expires_in_s` on the event is that wait."""
     fut: asyncio.Future = asyncio.get_running_loop().create_future()
     _waiters(session)[plan["plan_id"]] = fut
-    limit = float(timeout) if timeout and float(timeout) > 0 else None
+    limit = seconds_left(plan)
+    if timeout and float(timeout) > 0:
+        limit = min(limit, float(timeout))
     try:
-        await session.emit("status", code="awaiting_plan", plan=view(plan), busy=True,
-                           **({"expires_in_s": int(limit)} if limit else {}), **event)
+        card = view(plan)
+        card["expires_in_s"] = int(limit)
+        await session.emit("status", code="awaiting_plan", plan=card, busy=True,
+                           expires_in_s=int(limit), **event)
         try:
-            if limit is None:
-                return dict(await fut)
-            return dict(await asyncio.wait_for(fut, limit))
+            return dict(await asyncio.wait_for(fut, max(limit, 0.001)))
         except asyncio.TimeoutError:
             if plan.get("state") == "proposed":
                 end(session, plan, "expired")
@@ -557,10 +643,13 @@ def decide(session: Any, plan_id: str, approve: bool, *, note: str = "",
            ) -> bool:
     """The operator's answer to a proposed plan. Narrowing is applied first and raises Widening
     (nothing is decided then). Returns False when the plan is not waiting for a decision (late,
-    withdrawn, already answered)."""
+    withdrawn, already answered, or past its expiry: it ends then, `expired`)."""
     plan = get(session, plan_id)
     fut = _waiters(session).get(plan_id)
     if plan is None or plan.get("state") != "proposed" or fut is None or fut.done():
+        return False
+    if expired(plan):
+        end(session, plan, "expired")
         return False
     changed = narrow(plan, narrowing) if approve else {}
     plan["state"] = "active" if approve else "denied"
@@ -589,6 +678,9 @@ def end(session: Any, plan: dict[str, Any], reason: str) -> bool:
     investigation log and a `plan_ended` event is queued (`flush`). False when it had ended."""
     if plan.get("state") not in ("proposed", "active") or reason not in END_REASONS:
         return False
+    if reason in _PASSIVE_ENDS and plan.get("state") == "active" and runs_target(plan) \
+            and int(plan.get("runs_used") or 0) >= int(plan.get("max_runs") or 0):
+        reason = "budget"
     was = plan["state"]
     plan["state"] = "ended"
     plan["end_reason"] = reason
@@ -635,15 +727,37 @@ def note_call(session: Any, plan: dict[str, Any], bare: str, *, executed: bool,
         "executed": bool(executed)})
 
 
+async def _emit_ended(session: Any, payload: dict[str, Any]) -> None:
+    body = {k: v for k, v in payload.items() if not k.startswith("_")}
+    try:
+        await session.emit("status", code="plan_ended",
+                           busy=bool(getattr(session, "busy", False)), **body)
+    except Exception:  # noqa: BLE001 - the plan has ended whatever the stream does
+        log.debug("plan_ended event for %s not sent", body.get("plan_id"), exc_info=True)
+
+
 async def flush(session: Any) -> None:
-    """Emit the queued `plan_ended` events."""
+    """The running turn's flush: emit the queued `plan_ended` events not emitted yet, and take
+    them off the queue (the turn has told its model, `agent._plan_ended_note`)."""
     queued = _queued(session)
     while queued:
         payload = queued.pop(0)
-        try:
-            await session.emit("status", code="plan_ended", **payload)
-        except Exception:  # noqa: BLE001 - the plan has ended whatever the stream does
-            pass
+        if not payload.get("_emitted"):
+            await _emit_ended(session, payload)
+
+
+async def announce(session: Any) -> None:
+    """A route's flush (revoke, the listing, the static switch): emit the queued `plan_ended`
+    events at once, but leave them queued, so the running turn still tells its model."""
+    for payload in list(_queued(session)):
+        if not payload.get("_emitted"):
+            payload["_emitted"] = True
+            await _emit_ended(session, payload)
+
+
+def forget_ended(session: Any) -> None:
+    """At a turn's start: endings queued outside any turn concern no model; drop them."""
+    _queued(session).clear()
 
 
 def listing(session: Any) -> dict[str, Any]:

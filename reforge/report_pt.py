@@ -38,6 +38,7 @@ from collections import Counter, OrderedDict
 from typing import Any
 
 from . import findings as fx
+from . import runtime_plan as _rplan
 from .report_export import disarm_emphasis, escape_cell, escape_inline_html, lead_escape
 from .session import Session
 
@@ -1256,7 +1257,9 @@ def examination(session) -> dict[str, Any]:
       sinks          the dangerous sinks of the attack surface; `traced` and `untraced` split
                      them (`_traced_sinks`)
     """
-    log = [e for e in getattr(session, "investigation_log", None) or [] if _ran(e)]
+    # Tool calls that ran; a runtime plan's record is not a call (`runtime_plan.is_record`).
+    log = [e for e in getattr(session, "investigation_log", None) or []
+           if _ran(e) and not _rplan.is_record(e)]
     code: Counter = Counter(str(e.get("tool")) for e in _code_calls(session))
     logged = set(code)
     for e in _code_records(session):
@@ -1520,7 +1523,7 @@ def _tool_summary(session: Session) -> list[str]:
     calls: Counter[str] = Counter()
     errors: Counter[str] = Counter()
     for e in log:
-        if isinstance(e, dict) and e.get("kind") == "runtime_plan":
+        if _rplan.is_record(e):
             continue                     # a runtime plan's record, not a call (Appendix E)
         tname = e.get("tool", "?")
         calls[tname] += 1
@@ -2495,7 +2498,7 @@ def _activity_window(session: Session) -> str:
     """First and last recorded tool call, or "" when the log holds no timestamp."""
     stamps = []
     for e in getattr(session, "investigation_log", None) or []:
-        if isinstance(e, dict) and e.get("kind") == "runtime_plan":
+        if _rplan.is_record(e):
             continue                     # a runtime plan's record, not a call
         try:
             stamps.append(float(e.get("ts")))
@@ -3609,7 +3612,7 @@ def _appendices(session: Session, rv: dict[str, Any],
     section = _ledger_section(ledger, project_fp_key(session))
     if section:
         L += [""] + section
-    plans = _plans_section(runtime_plans(session))
+    plans = _plans_section(runtime_plans(session), project_fp_key(session))
     if plans:
         L += [""] + plans
     return L + [""]
@@ -3624,7 +3627,7 @@ PLANS_INTRO = ("A runtime plan is one approval by the operator for one bounded r
                "nothing: a finding is confirmed at runtime only by the runtime records it cites.")
 #: The decision, the binding and the end, in words.
 PLAN_IMAGE_WORDS = {True: "SHA-256 of the debugged file verified against the target",
-                    False: "file matched by name only, hash not verified"}
+                    False: _rplan.NAME_ONLY_NOTE}
 PLAN_END_WORDS = {
     "budget": "its run budget was spent",
     "expired": "it expired",
@@ -3633,13 +3636,15 @@ PLAN_END_WORDS = {
     "no_debuggee": "the debugger had no live debuggee",
     "turn_end": "the analysis turn ended",
     "name_mismatch": "the debugged file was not named as the plan's file (hash not verified)",
+    "role_end": "the role that proposed it returned to the lead",
+    "mode_static": "the project was switched to static analysis",
+    "unanswered": "a call outside the plan went unanswered by the operator",
 }
 
 
 def runtime_plans(session) -> list[dict[str, Any]]:
     """Each runtime plan's latest record in the investigation log, oldest first
     (`runtime_plan.logged_plans`)."""
-    from . import runtime_plan as _rplan
     try:
         return _rplan.logged_plans(session)
     except Exception:  # noqa: BLE001 - a report without the appendix is still the report
@@ -3654,13 +3659,11 @@ def _count(value: Any) -> int:
 def _bp_text(value: Any) -> str:
     """A plan's breakpoint as printed: only what the plan grammar accepts
     (`runtime_plan.breakpoint_key`), in a code span; "?" otherwise."""
-    from . import runtime_plan as _rplan
     return _code(_rplan.breakpoint_key(value)) or "?"
 
 
 def _read_text(value: Any) -> str:
     """A plan's read expression as printed (`runtime_plan.read_key`), in a code span."""
-    from . import runtime_plan as _rplan
     return _code(_rplan.read_key(value)) or "?"
 
 
@@ -3692,7 +3695,20 @@ def plan_decision_text(p: dict[str, Any]) -> str:
     return text
 
 
-def _plans_section(plans: list[dict[str, Any]]) -> list[str]:
+#: No evidence id is cited by a plan's hypothesis: `claims.review` then drops any E- id it names
+#: (a known set that holds only an id no record has, so the check is never skipped).
+_NO_CITATIONS = ("E-none",)
+
+
+def plan_hypothesis(p: dict[str, Any], key: Any = None) -> str:
+    """A plan's hypothesis as the report and the export print it: the model's line, its
+    secret-looking values masked with the project's key, then the unsupported-claim filter with
+    no citation allowed, one line, at most 300 characters. "" when nothing survives."""
+    return _model_text(redact_text(str(p.get("hypothesis") or ""), key), _NO_CITATIONS,
+                       clip=300)
+
+
+def _plans_section(plans: list[dict[str, Any]], key: Any = None) -> list[str]:
     """Appendix E: every runtime plan, what it allowed, who decided and when, the runs it used,
     how it ended and the calls made under it. [] when no plan was proposed."""
     if not plans:
@@ -3706,7 +3722,7 @@ def _plans_section(plans: list[dict[str, Any]]) -> list[str]:
         L += ["| Field | Value |", "| --- | --- |"]
         L.append(_row("Lead checked", lead))
         L.append(_row("Hypothesis (AI model, unverified)",
-                      _model_text(p.get("hypothesis"), (), clip=300) or "—"))
+                      plan_hypothesis(p, key) or "—"))
         L.append(_row("Bounds hash (SHA-256)", _code(_id_text(p.get("plan_sha256"), 64))))
         L.append(_row("Decision", decision))
         L.append(_row("Runs of the target", f"{_count(p.get('runs_used'))} used of "

@@ -312,6 +312,22 @@ PLAN_UNBOUND = {
 }
 
 
+def plan_name_key(name: Any) -> str:
+    """A file name as a plan binds to it: NFC, then only the ASCII letters lowered (no case
+    folding of other scripts, which can make two different names equal). "" for a name a plan
+    cannot bind to: empty, or carrying a control or format character (a name that could look like
+    another on the card)."""
+    text = unicodedata.normalize("NFC", str(name or "").strip())
+    if not text or any(unicodedata.category(ch)[0] == "C" for ch in text):
+        return ""
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)
+
+
+def image_size_of(image: dict[str, Any] | None) -> int | None:
+    size = (image or {}).get("size")
+    return size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else None
+
+
 def plan_image(reading: dict[str, Any] | None, verdict: str, key: str,
                names: tuple[str, ...] | list[str] = ()) -> tuple[bool, str, str]:
     """(image_verified, image_name, "") a plan binds to, or (False, "", PLAN_UNBOUND key).
@@ -332,17 +348,17 @@ def plan_image(reading: dict[str, Any] | None, verdict: str, key: str,
         return False, "", key
     if key != "unverified" or image is None:
         return False, "", "no_reading"
-    known = {name_key(basename(n)) for n in names or ()} - {""}
+    known = {plan_name_key(basename(n)) for n in names or ()} - {""}
     if not known:
         return False, "", "no_name"
-    if not name or name_key(name) not in known:
+    if not plan_name_key(name) or plan_name_key(name) not in known:
         return False, "", "other_name"
     return False, name, ""
 
 
 def plan_binding(reading: dict[str, Any] | None, verdict: str, key: str, *,
                  image_verified: bool, image_name: str, plan_sha256: str | None,
-                 project_sha256: str) -> str:
+                 project_sha256: str, image_size: int | None = None) -> str:
     """Whether a debugger call may run under a plan, by what the gate read before it:
 
     * "ok": the debuggee is the plan's file (its SHA-256 equals the plan's, or, for a plan bound
@@ -352,7 +368,10 @@ def plan_binding(reading: dict[str, Any] | None, verdict: str, key: str, *,
     * an end reason: "no_debuggee", "target_changed" (another file, a missing one, a hash where
       the plan had a name and the other way round, or a project target changed since), or
       "name_mismatch" (unverified hash, another file name): the plan ends, and on a name
-      mismatch the call is refused (batch 22 only warns; inside a plan it refuses)."""
+      mismatch the call is refused (batch 22 only warns; inside a plan it refuses).
+
+    Names compare by `plan_name_key`. `image_size`: the size the plan was bound with, when x64dbg
+    reported one; a different reported size is another file ("target_changed")."""
     project = str(project_sha256 or "").strip().lower()
     if plan_sha256 and project and plan_sha256 != project:
         return "target_changed"
@@ -379,4 +398,10 @@ def plan_binding(reading: dict[str, Any] | None, verdict: str, key: str, *,
     name = basename(image.get("path"))
     if not name:
         return "uncovered"
-    return "ok" if name_key(name) == name_key(image_name) and name_key(name) else "name_mismatch"
+    shown = plan_name_key(name)
+    if not shown or shown != plan_name_key(image_name):
+        return "name_mismatch"
+    size = image_size_of(image)
+    if image_size and size and size != image_size:
+        return "target_changed"
+    return "ok"

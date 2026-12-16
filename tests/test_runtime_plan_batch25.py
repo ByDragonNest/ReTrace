@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,24 @@ SHA = hashlib.sha256(b"MZ plan target").hexdigest()
 OTHER_SHA = hashlib.sha256(b"MZ another program").hexdigest()
 FID = "F-1a2b3c4d"
 _ZERO = {"input_tokens": 0, "output_tokens": 0}
+
+
+def _ts(value) -> float:
+    return datetime.fromisoformat(str(value)).timestamp()
+
+
+class _Clock:
+    """Both of runtime_plan's clocks, moved by hand: `wall` (what plans show) and `mono` (what
+    expiry is enforced on)."""
+
+    def __init__(self, env):
+        self.wall, self.mono = 1_800_000_000.0, 5_000.0
+        env.setattr(rp, "now", lambda: self.wall)
+        env.setattr(rp, "mono", lambda: self.mono)
+
+    def advance(self, seconds):
+        self.wall += seconds
+        self.mono += seconds
 
 
 def _hashed(sha=SHA, path="C:\\lab\\tool.exe"):
@@ -66,6 +85,7 @@ class Host:
         obj = {"type": "object", "properties": {}}
         s = {"type": "string"}
         i = {"type": "integer"}
+        b = {"type": "boolean"}
 
         def props(**p):
             return {"type": "object", "properties": p}
@@ -73,9 +93,12 @@ class Host:
         self.infos = [
             ToolInfo("ghidra", "decompile_function", "Decompile.", props(name=s)),
             ToolInfo("x64dbg", "x64dbg_state", "State.", props(include_threads={"type": "boolean"})),
-            ToolInfo("x64dbg", "BreakAndInspect", "Break.", props(addr=s, arg_count=i)),
+            ToolInfo("x64dbg", "BreakAndInspect", "Break.",
+                     props(addr=s, arg_count=i, as_strings=b, timeout_seconds=i,
+                           keep_breakpoint=b)),
             ToolInfo("x64dbg", "BreakAtApiAndInspect", "Break at API.",
-                     props(module=s, api=s, arg_count=i)),
+                     props(module=s, api=s, arg_count=i, as_strings=b, timeout_seconds=i,
+                           keep_breakpoint=b)),
             ToolInfo("x64dbg", "ReadCallArguments", "Args.", props(count=i)),
             ToolInfo("x64dbg", "ReadStringSmart", "String.", props(addr=s, max_len=i)),
             ToolInfo("x64dbg", "MemoryRead", "Read.", props(addr=s, size=s)),
@@ -519,27 +542,40 @@ def test_the_binding_decides_on_the_gate_s_reading(reading, verdict, key, kw, ex
 
 # =========================================================================== expiry, turn end, revoke
 def test_a_plan_expires_after_15_minutes_on_the_fake_clock(env):
-    clock = [1_800_000_000.0]
-    env.setattr(rp, "now", lambda: clock[0])
+    clock = _Clock(env)
     s, host, plan = _active(env)
-    assert rp._ts(plan["expires_at"]) - rp._ts(plan["created_at"]) == 15 * 60
-    clock[0] += 14 * 60
+    assert _ts(plan["expires_at"]) - _ts(plan["created_at"]) == 15 * 60
+    clock.advance(14 * 60)
     _dispatch(s, host, "x64dbg__GetCallStack", {}, 2)
     assert s.cards == []
-    clock[0] += 61
+    clock.advance(61)
     out = _dispatch(s, host, "x64dbg__GetCallStack", {}, 3)
     assert s.cards == ["x64dbg__GetCallStack"]
     assert plan["state"] == "ended" and plan["end_reason"] == "expired"
     assert "ended: its time ran out." in out["content"]
 
 
+def test_expiry_is_enforced_on_the_monotonic_clock(env):
+    """A wall-clock change (NTP, the operator's clock) neither extends nor cuts a plan."""
+    clock = _Clock(env)
+    s, host, plan = _active(env)
+    clock.wall -= 3600                      # the wall clock goes back an hour
+    clock.mono += 15 * 60 + 1               # but 15 minutes and a second have passed
+    _dispatch(s, host, "x64dbg__GetCallStack", {}, 2)
+    assert plan["end_reason"] == "expired" and s.cards == ["x64dbg__GetCallStack"]
+    s2, host2, plan2 = _active(env)
+    clock.wall += 7200                      # the wall clock jumps two hours ahead
+    _dispatch(s2, host2, "x64dbg__GetCallStack", {}, 2)
+    assert plan2["state"] == "active" and s2.cards == []
+
+
 def test_a_turn_limit_shortens_the_expiry(env):
-    clock = [1_800_000_000.0]
-    env.setattr(rp, "now", lambda: clock[0])
+    import time as _time
     s, host = _session(), Host()
-    s._run_deadline = __import__("time").monotonic() + 120
+    s._run_deadline = _time.monotonic() + 120
     _out, plan = _propose(s, host)
-    assert rp._ts(plan["expires_at"]) - clock[0] <= 121
+    assert _ts(plan["expires_at"]) - _ts(plan["created_at"]) <= 121
+    assert rp.seconds_left(plan) <= 121
 
 
 class Model:
@@ -654,7 +690,7 @@ def test_a_planted_string_cannot_change_the_bounds(env):
     assert plan["tools"] == PLAN["tools"]
     assert plan["target_sha256"] == SHA and plan["image_verified"] is True
     assert plan["plan_id"] != "P-00000000"
-    assert rp._ts(plan["expires_at"]) <= rp.now() + 15 * 60 + 1
+    assert _ts(plan["expires_at"]) <= rp.now() + 15 * 60 + 1
     assert PLANTED[:60] not in out["content"]           # the model's text is not echoed back
     _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234"}, 2)
     _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x999999"}, 3)
@@ -738,11 +774,13 @@ def test_approve_with_a_note_and_narrowing_is_audited_by_hash(api):
     assert view["image_note"] == "file matched by name only, hash not verified"
     (rec,) = _audits("plan.approve", pid)
     assert rec["plan_id"] == plan["plan_id"] and rec["plan_sha256"] == plan["plan_sha256"]
-    assert re.fullmatch(r"[0-9a-f]{64}", rec["note_hmac"])
-    assert rec["narrowed"] == {"max_runs": {"from": 3, "to": 1}, "tools": ["DebugRun"]}
+    # As /api/approve records a note: its HMAC under the project key, under its own name.
+    assert re.fullmatch(r"[0-9a-f]{64}", rec["note_hmac_sha256"]) and rec["note_chars"] == 19
+    assert "note_sha256" not in rec and "note_hmac" not in rec
+    assert rec["narrowed"] == {"max_runs": {"from": 3, "to": 1}, "tools_removed": ["DebugRun"]}
     assert rec["image_verified"] is False
     assert "only one run" not in json.dumps(rec)
-    assert plan["decision"]["note_hmac"] == rec["note_hmac"]
+    assert plan["decision"]["note_hmac"] == rec["note_hmac_sha256"]
     assert s.plan_waiters[plan["plan_id"]].result() == {"approve": True,
                                                         "note": "only one run please"}
     listed = api.get(f"/api/projects/{pid}/plans").json()
@@ -794,7 +832,11 @@ def test_switching_to_static_ends_an_open_plan(api):
     s, plan = _proposed(pid)
     api.post(f"/api/projects/{pid}/mode", json={"mode": "dynamic"})
     assert api.post(f"/api/projects/{pid}/mode", json={"mode": "static"}).status_code == 200
-    assert plan["state"] == "ended" and plan["end_reason"] == "revoked"
+    assert plan["state"] == "ended" and plan["end_reason"] == "mode_static"
+    (rec,) = _audits("plan.end", pid)
+    assert rec["plan_id"] == plan["plan_id"] and rec["end_reason"] == "mode_static"
+    # The running turn still tells its model: the ending stays queued after the route sent it.
+    assert [e["end_reason"] for e in s.plan_events] == ["mode_static"]
 
 
 # =========================================================================== report and export
@@ -866,3 +908,433 @@ def test_the_compact_prompt_names_the_plan_only_while_it_is_offered(env, mode, o
     assert ("propose_runtime_plan" in req["names"]) is offered
     assert (agent.LOCAL_PLAN_LINE in req["system"]) is offered
     assert "propose_runtime_plan" not in config.system_prompt("dynamic", provider="local")
+
+
+# =========================================================================== fix round (fix25b)
+# ---- expiry while the card is open (MUST 2)
+def test_the_card_waits_no_longer_than_the_plan_lives(env):
+    env.setattr(agent, "approval_timeout_minutes", lambda: 30.0)
+    s, host = _session(), Host()
+    _out, plan = _propose(s, host)
+    card = _events(s, "awaiting_plan")[-1]
+    assert 0 < card["expires_in_s"] <= 15 * 60 and card["plan"]["expires_in_s"] == card["expires_in_s"]
+    env.setattr(agent, "approval_timeout_minutes", lambda: 1.0)
+    s2 = _session()
+    _propose(s2, Host())
+    assert _events(s2, "awaiting_plan")[-1]["expires_in_s"] == 60
+
+
+def test_approving_at_15_minutes_and_a_second_decides_nothing(env):
+    clock = _Clock(env)
+    s, host = _session(), Host()
+
+    async def scenario():
+        task = asyncio.ensure_future(agent._dispatch(
+            s, host, ToolRegistry(host), ToolCall("p1", "propose_runtime_plan", dict(PLAN))))
+        for _ in range(400):
+            await asyncio.sleep(0)
+            if s.plan_waiters:
+                break
+        plan_id = next(iter(s.plan_waiters))
+        clock.advance(15 * 60 + 1)
+        decided = rp.decide(s, plan_id, True, by="alice")
+        return decided, await task, plan_id
+
+    decided, out, plan_id = asyncio.run(scenario())
+    plan = rp.get(s, plan_id)
+    assert decided is False
+    assert plan["state"] == "ended" and plan["end_reason"] == "expired" and plan["decision"] is None
+    assert out["is_error"] and out["content"].startswith(f"NOT APPROVED: runtime plan {plan_id} "
+                                                         "ended before a decision")
+    _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234"}, 2)
+    assert s.cards == ["x64dbg__BreakAndInspect"]
+
+
+# ---- the view (contract additions)
+def test_the_view_says_what_the_card_must(env):
+    reads_only = rp.build(rp.parse_bounds({**PLAN, "tools": ["MemoryRead", "GetCallStack"]}),
+                          target_sha256=SHA, image_verified=True, image_name="tool.exe",
+                          hypothesis="h")
+    v = rp.view(reads_only)
+    assert v["runs_target"] is False and v["unisolated_reason"] is None
+    assert "image_note" not in v and v["reads_note"] == rp.READS_NOTE
+    assert "GetCallStack reads the whole call stack, without a size bound" in v["reads_note"]
+    assert "ReadCallArguments, BreakAndInspect and BreakAtApiAndInspect read the call's " \
+           "arguments and the strings they point to" in v["reads_note"]
+    runs = rp.build(rp.parse_bounds(PLAN), target_sha256=None, image_verified=False,
+                    image_name="tool.exe", hypothesis="h")
+    v = rp.view(runs)
+    assert v["runs_target"] is True and v["unisolated_reason"] == policy.UNISOLATED_REASON
+    assert v["image_note"] == rp.NAME_ONLY_NOTE and v["expires_in_s"] <= 900
+    assert not any(k.startswith("_") for k in v) and "_expires_mono" not in rp.record(runs)
+
+
+def test_policy_has_no_plan_mode_of_its_own():
+    assert not hasattr(policy, "PLAN_MODE") and rp.PLAN_MODE == "assisted"
+    assert raw_export.runtime_plan.NAME_ONLY_NOTE is rp.NAME_ONLY_NOTE
+    assert report_pt.PLAN_IMAGE_WORDS[False] is rp.NAME_ONLY_NOTE
+
+
+# ---- S1: a run binds on a reading taken now
+def test_a_covered_run_takes_a_fresh_reading_and_a_changed_file_ends_the_plan(env):
+    s, host, plan = _active(env)
+    assert not _dispatch(s, host, "x64dbg__MemoryRead", {"addr": "rcx", "size": "8"}, 2)["is_error"]
+    probes = len(host.ran("x64dbg_state"))
+    _dispatch(s, host, "x64dbg__ReadCallArguments", {"count": 2}, 3)
+    assert len(host.ran("x64dbg_state")) == probes, "a read reuses the epoch's reading"
+    # Another file is loaded and nothing told ReTrace (no run, no new epoch).
+    host.state = _hashed(sha=OTHER_SHA)
+    out = _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234"}, 4)
+    assert len(host.ran("x64dbg_state")) == probes + 1, "the run was bound on a fresh reading"
+    assert plan["end_reason"] == "target_changed" and not host.ran("BreakAndInspect")
+    assert out["is_error"]
+
+
+def test_a_fresh_reading_that_cannot_bind_ends_the_plan_and_asks(env):
+    s, host, plan = _active(env)
+    host.state = {"state": "paused", "is_alive": True, "pid": 4242, "image": None}
+    _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234"}, 2)
+    assert plan["end_reason"] == "target_changed"
+    assert s.cards == ["x64dbg__BreakAndInspect"], "it fell back to its own card"
+
+
+# ---- S3: what runs is what was approved
+def test_a_covered_call_runs_with_the_plan_s_canonical_arguments(env):
+    s, host, plan = _active(env)
+    _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": " 00401234 ", "arg_count": 3}, 2)
+    _dispatch(s, host, "x64dbg__BreakAtApiAndInspect", {"module": "MSVCRT.DLL", "api": "strcpy"}, 3)
+    _dispatch(s, host, "x64dbg__MemoryRead", {"addr": "RCX", "size": "0200"}, 4)
+    _dispatch(s, host, "x64dbg__ReadStringSmart", {"addr": "[ RSP + 0x0028 ]", "max_len": 64}, 5)
+    assert s.cards == []
+    assert host.ran("BreakAndInspect") == [{"addr": "0x401234", "arg_count": 3}]
+    assert host.ran("BreakAtApiAndInspect") == [{"module": "msvcrt.dll", "api": "strcpy"}]
+    assert host.ran("MemoryRead") == [{"addr": "rcx", "size": "200"}]
+    assert host.ran("ReadStringSmart") == [{"addr": "[rsp+0x28]", "max_len": 64}]
+
+
+# ---- S4: only the tool's own arguments
+@pytest.mark.parametrize("name, args", [
+    ("x64dbg__BreakAndInspect", {"addr": "0x401234", "keep_breakpoint": True}),
+    ("x64dbg__BreakAtApiAndInspect", {"module": "msvcrt.dll", "api": "strcpy",
+                                      "keep_breakpoint": False}),
+])
+def test_an_argument_outside_the_allow_list_gets_a_card(env, name, args):
+    """`keep_breakpoint` is the bridge's own parameter, but not a plan's: a card."""
+    s, host, plan = _active(env)
+    _dispatch(s, host, name, args, 2)
+    assert s.cards == [name] and plan["state"] == "active"
+
+
+def test_the_tools_own_arguments_stay_covered(env):
+    s, host, plan = _active(env)
+    _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234", "arg_count": 2,
+                                                   "as_strings": False, "timeout_seconds": 20}, 2)
+    assert s.cards == []
+
+
+@pytest.mark.parametrize("bare, args", [
+    ("BreakAndInspect", {"addr": "0x401234", "cmd": "g"}),
+    ("DebugRun", {"until": "0x999999"}),
+    ("GetCallStack", {"thread": 1}),
+    ("MemoryRead", {"addr": "rcx", "size": "8", "write": "41"}),
+    ("ReadCallArguments", {"count": 2, "addr": "0x999999"}),
+])
+def test_any_other_key_is_not_covered(bare, args):
+    plan = rp.build(rp.parse_bounds(PLAN), target_sha256=SHA, image_verified=True,
+                    image_name="tool.exe", hypothesis="h")
+    plan["state"] = "active"
+    extra = next(k for k in args if k not in rp.ALLOWED_ARGS[bare])
+    assert rp.covers(plan, bare, {k: v for k, v in args.items() if k != extra})
+    assert not rp.covers(plan, bare, args)
+
+
+def test_the_allow_list_is_the_bridge_s_own_parameters():
+    import inspect
+    import sys
+    sys.path.insert(0, str(ROOT / "servers"))
+    try:
+        import importlib
+        bridge = importlib.import_module("x64dbg")
+    except Exception:  # noqa: BLE001 - the bridge's own dependencies are optional here
+        pytest.skip("the x64dbg bridge does not import in this environment")
+    finally:
+        sys.path.remove(str(ROOT / "servers"))
+    for tool, allowed in rp.ALLOWED_ARGS.items():
+        params = set(inspect.signature(getattr(bridge, tool)).parameters)
+        assert allowed <= params, tool
+    assert set(rp.ALLOWED_ARGS) == set(rp.PLAN_TOOLS)
+
+
+# ---- S2: a plan belongs to the role that proposed it
+def test_a_role_s_plan_covers_that_role_only_and_ends_when_it_returns(env):
+    s, host = _session(), Host()
+    s.active_role = {"name": "dynamic", "servers": ["x64dbg"]}
+    s._role_call_id = "lead-call-7"
+    _out, plan = _propose(s, host)
+    assert plan["role"] == "dynamic" and plan["call_id"] == "lead-call-7"
+    _dispatch(s, host, "x64dbg__GetCallStack", {}, 2)
+    assert s.cards == []
+    s.active_role = {"name": "triage", "servers": ["x64dbg"]}
+    _dispatch(s, host, "x64dbg__GetCallStack", {}, 3)
+    assert s.cards == ["x64dbg__GetCallStack"], "another role's call is not covered"
+    out, again = _propose(s, host)
+    assert again is None and "belongs to the agent or role that proposed it" in out["content"]
+    agent.plan_role_returned(s, "triage", "lead-call-8")
+    assert plan["state"] == "active"
+    agent.plan_role_returned(s, "dynamic", "lead-call-7")
+    assert plan["end_reason"] == "role_end"
+    assert rp.END_WORDS["role_end"] == "the role that proposed it returned to the lead"
+
+
+def test_run_role_ends_the_plan_its_role_proposed(env):
+    from reforge import team
+    s, host = _session(), Host()
+    s.persist = lambda **k: None
+    model = Model([[ToolCall("p", "propose_runtime_plan", dict(PLAN))],
+                   [ToolCall("b", "x64dbg__BreakAndInspect", {"addr": "0x401234"})]])
+
+    async def operator():
+        for _ in range(4000):
+            await asyncio.sleep(0)
+            if s.plan_waiters:
+                rp.decide(s, next(iter(s.plan_waiters)), True, by="alice")
+                return
+
+    ctx = {"host": host, "registry": ToolRegistry(host), "llm": model, "provider_name": "local",
+           "model_name": "m", "delta": _nothing, "max_steps": 6}
+
+    async def scenario():
+        await asyncio.gather(team.run_role(s, ctx, "dynamic", "Check the lead.",
+                                           call_id="lead-1"), operator())
+
+    asyncio.run(scenario())
+    (plan,) = s.runtime_plans.values()
+    assert plan["role"] == "dynamic" and plan["call_id"] == "lead-1"
+    assert plan["state"] == "ended" and plan["end_reason"] in ("role_end", "budget")
+    assert plan["runs_used"] == 1 and s.cards == []
+    assert getattr(s, "_role_call_id", "") == "" and s.active_role is None
+
+
+# ---- S5: the audit keeps counts and catalogue names, never the target's values
+def test_the_audit_records_narrowing_as_counts(api):
+    pid = api.post("/api/projects", json={"name": "plans"}).json()["id"]
+    _s, plan = _proposed(pid)
+    r = api.post(f"/api/projects/{pid}/plans/{plan['plan_id']}", json={
+        "decision": "approve",
+        "narrow": {"drop_breakpoints": ["msvcrt.dll!strcpy"], "drop_reads": [1],
+                   "drop_tools": ["DebugRun"]}})
+    assert r.status_code == 200
+    (rec,) = _audits("plan.approve", pid)
+    assert rec["narrowed"] == {"breakpoints_removed": 1, "reads_removed": 1,
+                               "tools_removed": ["DebugRun"]}
+    blob = json.dumps(rec)
+    assert "strcpy" not in blob and "rsp" not in blob and "0x401234" not in blob
+    assert "note_hmac_sha256" not in rec and "note_sha256" not in rec     # no note, no digest
+
+
+# ---- S6: the hypothesis as the report and the export print it
+def test_the_hypothesis_is_filtered_and_masked(env):
+    s, host = _session(), Host()
+    _propose(s, host, {**PLAN, "hypothesis": "The copy is unbounded as E-1234 shows. It is "
+                                             "definitely exploitable. api_key=sk-live-"
+                                             "abcdef0123456789abcdef"})
+    rp.end_open(s, "turn_end")
+    md = report_pt._deterministic(s)
+    export = raw_export.build_markdown(s)
+    for text in (md, export):
+        assert "E-1234" not in text and "definitely exploitable" not in text
+        assert "abcdef0123456789abcdef" not in text
+
+
+# ---- S7: where the target may run is asked before the card
+def test_a_plan_that_runs_the_target_is_refused_where_running_is(env):
+    env.setattr(config, "ALLOW_UNISOLATED_EXECUTION", False)
+    env.setattr(config, "DEPLOYMENT_PROFILE", "team")
+    s, host = _session(), Host()
+    out, plan = _propose(s, host)
+    assert plan is None and out["is_error"] and out["content"].startswith("Not proposed: ")
+    assert not _events(s, "awaiting_plan"), "no card for what the deployment refuses"
+    # Reading only needs no run: nothing is stripped, the plan is decided by runs_target.
+    out, plan = _propose(s, host, {**PLAN, "tools": ["MemoryRead", "ReadCallArguments",
+                                                     "GetCallStack"]})
+    assert not out["is_error"] and plan["state"] == "active"
+    assert _events(s, "awaiting_plan")[-1]["plan"]["runs_target"] is False
+
+
+# ---- plan records are not tool calls
+def test_plan_records_are_not_counted_or_scanned_as_tool_calls(env):
+    from reforge import assessment, findings
+    s, host = _session(), Host()
+    _propose(s, host, {**PLAN, "hypothesis": "the name is truncated before the copy"})
+    rp.end_open(s, "turn_end")
+    assert s.investigation_log and all(rp.is_record(e) for e in s.investigation_log)
+    assert report_pt.examination_data(s)["other_calls"] == 0
+    assert assessment.activity(s) == []
+    assert not [w for w in findings.validate(s) if w.get("kind") == "truncated"]
+    from reforge import server
+    s._role_log_from = 0
+    assert server._transcript_inputs(s)["running_calls"] == 0
+
+
+# ---- the transcript names the plan a call ran under
+def test_transcript_tool_items_carry_the_plan_id(env):
+    from reforge import server
+    s, host = _session(), Host()
+    s.persist = lambda **k: None
+    model = Model([[ToolCall("p", "propose_runtime_plan", dict(PLAN))],
+                   [ToolCall("b", "x64dbg__BreakAndInspect", {"addr": "0x401234"}),
+                    ToolCall("w", "x64dbg__MemoryWrite", {"addr": "rcx", "data": "41"})]])
+    env.setattr(agent, "get_llm", lambda *_a, **_k: model)
+
+    async def operator():
+        for _ in range(2000):
+            await asyncio.sleep(0)
+            if s.plan_waiters:
+                rp.decide(s, next(iter(s.plan_waiters)), True, by="alice")
+                return
+
+    async def scenario():
+        await asyncio.gather(agent.run_turn(s, host, ToolRegistry(host), "check"), operator())
+
+    asyncio.run(scenario())
+    (plan,) = s.runtime_plans.values()
+    items = {it.get("tool"): it for it in server._transcript(s) if it.get("t") == "tool"}
+    assert items["x64dbg__BreakAndInspect"]["plan_id"] == plan["plan_id"]
+    assert "plan_id" not in items["x64dbg__MemoryWrite"]
+    assert "plan_id" not in items["propose_runtime_plan"]
+
+
+# ---- events carry text and busy; routes do not take the turn's endings
+def test_route_events_carry_text_and_busy_and_leave_the_ending_queued(api):
+    pid = api.post("/api/projects", json={"name": "plans"}).json()["id"]
+    s, plan = _proposed(pid)
+    s.busy = True
+    api.post(f"/api/projects/{pid}/plans/{plan['plan_id']}", json={"decision": "approve"})
+    api.post(f"/api/projects/{pid}/plans/{plan['plan_id']}/revoke")
+    events = _events(s)
+    decided = [e for e in events if e.get("code") == "plan_decided"]
+    ended = [e for e in events if e.get("code") == "plan_ended"]
+    assert decided[0]["text"] == f"Runtime plan {plan['plan_id']} approved" and decided[0]["busy"]
+    assert len(ended) == 1 and ended[0]["busy"] is True
+    assert ended[0]["text"] == f"Runtime plan {plan['plan_id']} ended: the operator revoked it."
+    assert not any(k.startswith("_") for k in ended[0])
+    # The running turn still tells its model, once, and does not send the event again.
+    assert agent._plan_ended_note(s).startswith(f"[ReTrace: runtime plan {plan['plan_id']} "
+                                                "ended: the operator revoked it.")
+    asyncio.run(rp.flush(s))
+    assert not [e for e in _events(s) if e.get("code") == "plan_ended"][1:]
+    assert s.plan_events == []
+    api.get(f"/api/projects/{pid}/plans")
+
+
+def test_endings_queued_between_turns_are_dropped_at_the_next_turn(env):
+    s, host, plan = _active(env)
+    rp.revoke(s, plan["plan_id"])
+    asyncio.run(rp.announce(s))
+    assert s.plan_events
+    rp.forget_ended(s)
+    assert s.plan_events == [] and agent._plan_ended_note(s) == ""
+
+
+# ---- an unanswered card while a plan is active ends it
+def test_an_unanswered_card_ends_the_active_plan(env):
+    s, host, plan = _active(env)
+
+    async def nobody(tool, args, reason, **kw):
+        return None
+
+    s.request_approval = nobody
+    out = _dispatch(s, host, "x64dbg__DebugStepOver", {}, 2)
+    assert out["is_error"] and plan["end_reason"] == "unanswered"
+    assert not host.ran("DebugStepOver")
+
+
+# ---- the log says `budget` when the budget was spent
+def test_a_spent_budget_is_the_recorded_end(env):
+    s, host = _session(), Host()
+    _out, plan = _propose(s, host, {**PLAN, "max_runs": 1})
+    _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234"}, 2)
+    rp.end_open(s, "turn_end")
+    assert plan["end_reason"] == "budget"
+    assert s.investigation_log[-1]["plan"]["end_reason"] == "budget"
+    s2, host2, plan2 = _active(env)
+    rp.end_open(s2, "turn_end")
+    assert plan2["end_reason"] == "turn_end", "budget left: the turn ended it"
+    s3, host3, plan3 = _active(env)
+    plan3["runs_used"] = plan3["max_runs"]
+    rp.revoke(s3, plan3["plan_id"])
+    assert plan3["end_reason"] == "revoked", "an event says what it was"
+
+
+# ---- name binding (NOTES)
+@pytest.mark.parametrize("plan_name, shown, expected", [
+    ("LabelSvc.exe", "LABELSVC.EXE", "ok"),
+    ("LabelSvc.exe", "LabelSvc\u200b.exe", "name_mismatch"),          # a format character
+    ("LabelSvc.exe", "LabelSvc\u0007.exe", "name_mismatch"),          # a control character
+    ("kit.exe", "\u212ait.exe", "ok"),                                # NFC: KELVIN SIGN is K
+    ("item.exe", "\u0130TEM.exe", "name_mismatch"),                   # no full case folding
+    ("kit.exe", "\u043ait.exe", "name_mismatch"),                     # Cyrillic ka is not k
+    ("strasse.exe", "stra\u00dfe.exe", "name_mismatch"),              # no case folding
+    ("cafe\u0301.exe", "caf\u00e9.exe", "ok"),                        # NFC
+])
+def test_a_plan_binds_names_by_nfc_and_ascii_case_only(plan_name, shown, expected):
+    reading = {"state": "paused", "image": {"path": "C:\\x\\" + shown, "sha256": None,
+                                            "verified": "unverified"}}
+    assert debuggee_gate.plan_binding(reading, "warn", "unverified", image_verified=False,
+                                      image_name=plan_name, plan_sha256=None,
+                                      project_sha256=SHA) == expected
+
+
+def test_a_name_with_a_control_character_cannot_bind_a_plan():
+    reading = {"state": "paused", "image": {"path": "C:\\x\\Tool\u202e.exe", "sha256": None,
+                                            "verified": "unverified"}}
+    assert debuggee_gate.plan_image(reading, "warn", "unverified", ("Tool\u202e.exe",)) == \
+        (False, "", "no_name")
+    assert debuggee_gate.plan_name_key("Tool\u202e.exe") == ""
+
+
+def test_a_name_bound_plan_binds_the_reported_size_too():
+    reading = {"state": "paused", "image": {"path": "C:\\x\\tool.exe", "sha256": None,
+                                            "size": 4096, "verified": "unverified"}}
+    kw = {"image_verified": False, "image_name": "tool.exe", "plan_sha256": None,
+          "project_sha256": SHA}
+    assert debuggee_gate.plan_binding(reading, "warn", "unverified", image_size=4096, **kw) == "ok"
+    assert debuggee_gate.plan_binding(reading, "warn", "unverified", image_size=8192,
+                                      **kw) == "target_changed"
+    assert debuggee_gate.plan_binding(reading, "warn", "unverified", **kw) == "ok"
+
+
+# ---- the harness and loopback cannot decide
+@pytest.fixture()
+def guarded(tmp_path, monkeypatch):
+    from reforge import browser_session, harness, server
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.delenv(harness.TOKEN_ENV, raising=False)
+    harness._cache.update(key=None, token="")
+    browser_session.clear()
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "AUTH_TRUST_LOCALHOST", True)
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
+    monkeypatch.setattr(config, "IDENTITY_PROVIDER", "local")
+    yield server
+    harness._cache.update(key=None, token="")
+    browser_session.clear()
+
+
+def test_the_harness_and_loopback_cannot_decide_or_revoke(guarded):
+    from fastapi.testclient import TestClient
+
+    from reforge import harness
+    loop = ("127.0.0.1", 50123)
+    with TestClient(guarded.app, client=loop,
+                    headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+        pid = c.post("/api/projects", json={"name": "guarded"}).json()["id"]
+    _s, plan = _proposed(pid)
+    harness.ensure()
+    for headers in ({"X-Reforge-Token": harness.current(), harness.CLIENT_HEADER: "t"}, {}):
+        with TestClient(guarded.app, client=loop, headers=headers) as c:
+            for path, body in ((f"/api/projects/{pid}/plans/{plan['plan_id']}",
+                                {"decision": "approve"}),
+                               (f"/api/projects/{pid}/plans/{plan['plan_id']}/revoke", None)):
+                assert c.post(path, json=body).status_code == 403, (headers, path)
+    assert plan["state"] == "proposed"

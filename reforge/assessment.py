@@ -436,7 +436,10 @@ def next_actions(session, buckets: dict[str, list[dict[str, Any]]],
 # --------------------------------------------------------------------------------------
 def activity(session, limit: int = 12) -> list[dict[str, Any]]:
     """Most recent investigation events, newest first. Tool calls only — the factual record."""
-    log = list(getattr(session, "investigation_log", []) or [])
+    from . import runtime_plan
+    # A runtime plan's record is not a tool call (`runtime_plan.is_record`).
+    log = [e for e in getattr(session, "investigation_log", []) or []
+           if not runtime_plan.is_record(e)]
     rows = []
     for entry in reversed(log[-limit:]):
         rows.append({

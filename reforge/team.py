@@ -589,6 +589,8 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     # From here to the end of the role, nothing may raise outside the try blocks below: the
     # role, its task and its tag are set together and cleared together.
     session.active_role = role
+    # The lead's delegation this run answers: a runtime plan the role proposes belongs to it.
+    session._role_call_id = call_id or ""
     # The role's own context while it runs (its model, ADR 0009): what the approval cards, the
     # tool search and the result caps read (`session._turn_ctx`). The lead's comes back after.
     lead_ctx = getattr(session, "_turn_ctx", None)
@@ -607,6 +609,7 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
          session.mode_tools, session.last_search, session.debugger_pins) = saved
         session._call_failures = saved_failures
         session.active_role = None
+        session._role_call_id = ""
         session._turn_ctx = lead_ctx
         session.role_task = None
         session._role_log_from = None
@@ -626,11 +629,15 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
         else:
             session.role_threads.pop(role_name, None)
     finally:
+        # A runtime plan the role proposed ends with it (ADR 0008, `role_end`): the lead never
+        # inherits a plan it did not propose.
+        agent.plan_role_returned(session, role_name, call_id)
         role_messages = session.messages
         (session.messages, session.loaded_tools, session.loaded_order,
          session.mode_tools, session.last_search, session.debugger_pins) = saved
         session._call_failures = saved_failures
         session.active_role = None
+        session._role_call_id = ""
         session._turn_ctx = lead_ctx
         session.role_task = None
         session._role_log_from = None
