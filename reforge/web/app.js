@@ -5583,8 +5583,7 @@ function handle(e){
       if(typeof planStatusEvent==="function") planStatusEvent(e);
       break; }
     case "error": runClose("failed"); runDelegate=null; addMsg("assistant",e.text); setIdle(); break;
-    case "stopped": if(e.turn_cancelled!==false) runClose("stopped"); addNote("Turn stopped.","warn"); decisionsTurnOver(e.turn_cancelled!==false, eventTime(e));
-      if(typeof planTurnOver==="function") planTurnOver(); setIdle(); break;
+    case "stopped": if(e.turn_cancelled!==false) runClose("stopped"); addNote("Turn stopped.","warn"); decisionsTurnOver(e.turn_cancelled!==false, eventTime(e)); if(typeof planTurnOver==="function") planTurnOver(); setIdle(); break;
     case "user_message": {
       // A new turn answers the pause the last one ended on, whoever sent it (W3-5).
       clearPendingReload("resumed", eventTime(e));
@@ -5596,8 +5595,7 @@ function handle(e){
       if(replayBefore(e) && replayTake(replaySeen.user, e.text)) break;
       addMsg("user",e.text);
       break; }
-    case "done": if(typeof staleLedger==="function") staleLedger(); endAssistant(); runClose("ended"); decisionsTurnOver(false, eventTime(e));
-      if(typeof planTurnOver==="function") planTurnOver(); setIdle(); break;
+    case "done": if(typeof staleLedger==="function") staleLedger(); endAssistant(); runClose("ended"); decisionsTurnOver(false, eventTime(e)); if(typeof planTurnOver==="function") planTurnOver(); setIdle(); break;
   }
 }
 /* A pause has two kinds (W2-12): the process ended and must be reloaded, or the operator must do
