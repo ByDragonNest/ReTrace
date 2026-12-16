@@ -44,7 +44,7 @@ import logging
 from typing import Any
 
 from . import report_pt as rp
-from . import string_signal
+from . import runtime_plan, string_signal
 
 log = logging.getLogger(__name__)
 
@@ -925,8 +925,7 @@ def plans_json(session, key: Any = None) -> list[dict[str, Any]]:
                                     "image_verified", "image_name", "target_sha256",
                                     "breakpoints", "reads", "tools", "created_at",
                                     "expires_at", "ended_at", "calls")}
-        row["image_note"] = (None if p.get("image_verified")
-                             else "file matched by name only, hash not verified")
+        row["image_note"] = None if p.get("image_verified") else runtime_plan.NAME_ONLY_NOTE
         row["hypothesis"] = _unverified("llm", text=_masked(str(p.get("hypothesis") or ""), key))
         out.append(row)
     return out
@@ -950,7 +949,7 @@ def _plans_md(session, key: Any = None) -> list[str]:
                      (rp.PLAN_END_WORDS.get(str(p.get("end_reason") or ""), "not recorded")
                       if p.get("state") != "denied" else "denied"),
                      f"image_verified: {'true' if verified else 'false'}"
-                     + ("" if verified else " (file matched by name only, hash not verified)"),
+                     + ("" if verified else f" ({runtime_plan.NAME_ONLY_NOTE})"),
                      "; ".join(f"{c.get('at') or '?'} {rp._ident(c.get('tool'), 60)}"
                                + (f" {rp._id_text(c.get('evidence_id'), 40)}"
                                   if c.get("evidence_id") else "")
@@ -959,10 +958,10 @@ def _plans_md(session, key: Any = None) -> list[str]:
                          "target binding", "calls under it"], rows))
     parts.append("\n")
     for p in plans:
-        hyp = _masked(str(p.get("hypothesis") or ""), key)
+        hyp = rp.plan_hypothesis(p, key)
         if hyp:
             parts.append(f"- {rp._id_text(p.get('plan_id'), 12)}: hypothesis (AI model, "
-                         f"unverified): {rp._model_text(hyp, (), clip=300)}\n")
+                         f"unverified): {hyp}\n")
     parts.append("\n")
     return parts
 

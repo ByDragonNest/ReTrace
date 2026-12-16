@@ -534,27 +534,50 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   until the next message.
 - **runtime plans** (ADR 0008, `assisted` mode only): before a runtime check of one open lead
   in x64dbg, the model can propose one plan (`propose_runtime_plan`) instead of asking call by
-  call. One card shows the lead, the model's hypothesis (unverified), the file and its SHA-256,
-  every breakpoint (at most 8 addresses or `module!api`), every memory read (at most 8, each at
-  most 4096 bytes), the x64dbg tools from a closed list (`BreakAtApiAndInspect`,
-  `BreakAndInspect`, `ReadCallArguments`, `ReadStringSmart`, `MemoryRead`, `DebugRun`,
-  `WaitForBreak`, `GetCallStack`), the run budget (default 3, at most 5) and, once for all its
-  runs, that the target runs unisolated. The operator approves, denies or approves with a note,
-  and can narrow the plan first (lower the runs, drop breakpoints, reads or tools); nothing can
-  widen it (`POST /api/projects/{pid}/plans/{plan_id}`, `approval:grant`; a widening request is
-  a 422). While it is active, an x64dbg call runs without its own card only when its tool,
-  addresses and read sizes are inside the plan, the target gate passes and the debuggee is the
-  plan's file, and, for a run, the budget is not spent; any other call asks as before. Writes
-  (memory, registers, patches), network calls and anything that spawns a file are never in a
-  plan. A plan ends when a run is asked for with the budget spent, after 15 minutes or at the end
-  of the turn (whichever is first), on **Revoke** (`POST .../plans/{plan_id}/revoke`), or when
-  the gate sees another file or no debuggee. With x64dbg in a VM (no hash) a plan binds to the
-  file's name, the card says "file matched by name only, hash not verified", and a call on a
-  file of another name is refused and ends the plan. Plans live in memory only
+  call. An open lead is a recorded finding that is not REJECTED and not CONFIRMED_DYNAMIC: a
+  CONFIRMED_STATIC finding counts as open, since a HIGH one still needs its runtime check. One
+  card shows the lead, the model's hypothesis (unverified), the file and its SHA-256, every
+  breakpoint (at most 8 addresses or `module!api`), every memory read (at most 8 expressions, each
+  at most 4096 bytes, usable any number of times), the x64dbg tools from a closed list
+  (`BreakAtApiAndInspect`, `BreakAndInspect`, `ReadCallArguments`, `ReadStringSmart`,
+  `MemoryRead`, `DebugRun`, `WaitForBreak`, `GetCallStack`), the run budget (default 3, at most
+  5) and, once for all its runs, that the target runs unisolated. It also says what the plan
+  reads beyond its read list: `ReadCallArguments` and the two Break tools read the call's
+  arguments and the strings they point to, and `GetCallStack` reads the whole stack. A run is
+  bounded in number, not in the code the target executes: the Break tools wait at most 90 s for
+  their breakpoint, and `DebugRun` resumes the target until it stops or is paused.
+  Where the deployment refuses to run the target, a plan with a run tool is refused before any
+  card; a plan that only reads is not.
+  The operator approves, denies or approves with a note, and can narrow the plan first (lower
+  the runs, drop breakpoints, reads or tools); nothing can widen it
+  (`POST /api/projects/{pid}/plans/{plan_id}`, `approval:grant`, which the harness and a
+  loopback caller without the analyst's session do not have; a widening request is a 422). The
+  card waits no longer than the plan lives, and a decision that arrives after the plan's
+  15 minutes decides nothing.
+  While it is active, an x64dbg call runs without its own card only when the role that proposed
+  the plan makes it, its tool is in the plan, it carries only that tool's own arguments
+  (`keep_breakpoint` is not one), its addresses and read sizes are inside the plan, the target
+  gate passes and the debuggee is the plan's file (for a run, on a reading taken just before
+  it), and, for a run, the budget is not spent. The call then runs with the plan's own form of
+  its address or API, exactly as approved. Any other call asks as before. Writes (memory,
+  registers, patches), network calls and anything that spawns a file are never covered by a
+  plan; they keep the approval their mode requires.
+  A plan ends when a run is asked for with the budget spent (after the last run, reads stay
+  covered), after 15 minutes or at the end of the turn (whichever is first), when the role that
+  proposed it returns to the lead, on **Revoke** (`POST .../plans/{plan_id}/revoke`), when the
+  project is switched to static, when a card for a call outside it goes unanswered, or when the
+  gate sees another file or no debuggee. When the run budget was spent by then, the record says
+  `budget`. With x64dbg in a VM (no hash) a plan binds to the file's name (Unicode NFC, ASCII
+  letters compared without case; a name with a control or format character cannot bind) and, when
+  x64dbg reports it, the file's size; the card says "file matched by name only, hash not
+  verified", and a call on a file of another name is refused and ends the plan. A library target
+  gets no plan: x64dbg's main image is its host process, so nothing binds the plan to the
+  project's file, and each call asks on its own. Plans live in memory only
   (`GET /api/projects/{pid}/plans`); each finished plan is recorded in the investigation log,
   the report's Appendix E and the raw export's "Runtime plans", with the calls made under it,
   and the audit records the decision with the plan's hash, the note's HMAC and what was
-  narrowed. A plan confirms nothing. `safe` and `autonomous` have no plans: nothing changes there.
+  narrowed (counts and tool names only). A plan confirms nothing. `safe` and `autonomous` have
+  no plans: nothing changes there.
 - the **approval timeout** (`approval_timeout_minutes`, default 30, 1 to 1440): a card nobody
   answers in that time expires and its call is **not run**. The model is told to record the
   hypothesis with the runtime check that would confirm it (`missing_validation_steps`, shown in

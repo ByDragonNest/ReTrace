@@ -37,6 +37,7 @@ from . import artifact_overview as overview_mod
 from . import artifacts as artifacts_mod
 from . import leads as _leads
 from . import mcp_host as mcp_host_mod
+from . import runtime_plan as _rplan
 from .identity import SESSION_ONLY as _SESSION_ONLY
 from .identity import Permission
 from .knowledge import get_kb, peek_kb
@@ -3494,7 +3495,10 @@ def _transcript_inputs(session) -> dict:
     rule, `as_of`)."""
     role = getattr(session, "active_role", None)
     log_from = getattr(session, "_role_log_from", None)
-    log_len = len(getattr(session, "investigation_log", None) or [])
+    log = list(getattr(session, "investigation_log", None) or [])
+    # Tool calls only: a runtime plan's record is not one (`runtime_plan.is_record`).
+    log_len = (sum(1 for e in log[log_from:] if not _rplan.is_record(e)) + log_from
+               if isinstance(log_from, int) and not isinstance(log_from, bool) else len(log))
     return {"messages": list(getattr(session, "messages", None) or []),
             "reports": list(getattr(session, "role_reports", None) or []),
             "busy": bool(getattr(session, "busy", False)),
@@ -3549,6 +3553,9 @@ def _build_transcript(inp: dict, session, *, roles: bool = True, call_ids: bool 
                 elif hit:
                     hit["result"] = (res.get("content") or "")[:4000]
                     hit["error"] = bool(res.get("is_error"))
+                    if _rplan.valid_id(res.get("plan_id")):
+                        # Run under this runtime plan, without its own card (ADR 0008).
+                        hit["plan_id"] = res["plan_id"]
     if roles:
         _role_items(session, inp, [(k, it) for k, it in enumerate(items) if it["t"] == "role"],
                     last_user)
@@ -4390,10 +4397,13 @@ async def set_project_mode(pid: str, body: ModeIn, request: Request):
     if body.mode == execution.STATIC_MODE:
         denied = session.deny_pending(
             lambda meta: execution.runs_target(str(meta.get("risk_class") or "")))
-        # A runtime plan runs the target: a static project ends it, proposed or active.
-        from . import runtime_plan as _rplan
-        _rplan.end_open(session, "revoked")
-        await _rplan.flush(session)
+        # A runtime plan runs or reads the target: a static project ends it, proposed or active.
+        for plan_id in _rplan.end_open(session, "mode_static"):
+            ended = _rplan.get(session, plan_id) or {}
+            audit.record("plan.end", principal=actor, project_id=pid, outcome="applied",
+                         plan_id=plan_id, plan_sha256=ended.get("plan_sha256"),
+                         end_reason="mode_static", runs_used=ended.get("runs_used"))
+        await _rplan.announce(session)
     for approval_id in denied:
         await session.emit("approval_resolved", approval_id=approval_id, decision="deny")
     await session.emit("mode", mode=body.mode, previous=old)
@@ -4499,7 +4509,6 @@ class PlanDecisionIn(BaseModel):
 
 
 def _plan_or_404(session, plan_id: str) -> dict[str, Any]:
-    from . import runtime_plan as _rplan
     plan = _rplan.get(session, plan_id)
     if plan is None:
         # Plans are this process's: an unknown id, a malformed one and one from before a restart
@@ -4511,10 +4520,27 @@ def _plan_or_404(session, plan_id: str) -> dict[str, Any]:
 @app.get("/api/projects/{pid}/plans")
 async def list_plans(pid: str, request: Request):
     """The active and recent runtime plans of this process (never persisted)."""
-    from . import runtime_plan as _rplan
     _actor, session = require_project(request, pid, Permission.PROJECT_READ)
     out = _rplan.listing(session)            # an expired plan ends here
-    await _rplan.flush(session)
+    await _rplan.announce(session)           # the running turn still tells its model
+    return out
+
+
+def _narrowed_for_audit(narrowed: Any) -> dict[str, Any]:
+    """What the audit keeps of a narrowing: how many breakpoints and reads were removed, the
+    run budget's change and the tools' names (ReTrace's own catalogue), never an address, an API
+    or a read expression of the target (the audit outlives the project)."""
+    if not isinstance(narrowed, dict) or not narrowed:
+        return {}
+    out: dict[str, Any] = {}
+    runs = narrowed.get("max_runs")
+    if isinstance(runs, dict):
+        out["max_runs"] = {"from": runs.get("from"), "to": runs.get("to")}
+    for key in ("breakpoints", "reads"):
+        if narrowed.get(key):
+            out[f"{key}_removed"] = len(narrowed[key])
+    if narrowed.get("tools"):
+        out["tools_removed"] = [t for t in narrowed["tools"] if t in _rplan.PLAN_TOOLS]
     return out
 
 
@@ -4524,10 +4550,11 @@ async def decide_plan(pid: str, plan_id: str, body: PlanDecisionIn, request: Req
     with an optional note. Narrowing can only remove or lower (422 otherwise, nothing decided).
     The audit gets the plan's hash, the decision, what was narrowed, whether the image was
     verified, and the note's length and HMAC, never its text."""
-    from . import runtime_plan as _rplan
     actor, session = require_project(request, pid, Permission.APPROVAL_GRANT)
     plan = _plan_or_404(session, plan_id)
     note = body.note or ""
+    # As /api/approve records it: `note_hmac_sha256` under the project key, or `note_sha256`
+    # when the project has none, each under its own name, and the note's length.
     noted = _approval_note_digest(pid, note) if note else {}
     note_hmac = noted.get("note_hmac_sha256") or noted.get("note_sha256")
     approve = body.decision == "approve"
@@ -4542,22 +4569,24 @@ async def decide_plan(pid: str, plan_id: str, body: PlanDecisionIn, request: Req
     action = ("plan." + ("approve" if approve else "deny")) if ok else "plan.late"
     decided = plan.get("decision") or {}
     audit.record(action, principal=actor, project_id=pid,
-                 outcome="applied" if ok else "no proposed plan",
+                 outcome="applied" if ok else (
+                     "expired" if plan.get("end_reason") == "expired" else "no proposed plan"),
                  plan_id=plan_id, plan_sha256=plan.get("plan_sha256"), decision=body.decision,
-                 narrowed=decided.get("narrowed") if ok else None,
-                 image_verified=bool(plan.get("image_verified")),
-                 note_hmac=note_hmac if note else None,
-                 **({"note_chars": len(note)} if note else {}))
+                 narrowed=_narrowed_for_audit(decided.get("narrowed")) if ok else None,
+                 image_verified=bool(plan.get("image_verified")), **noted)
     if ok:
+        word = "approved" if approve else "denied"
         await session.emit("status", code="plan_decided", plan_id=plan_id,
-                           decision=body.decision, plan=_rplan.view(plan))
+                           decision=body.decision, plan=_rplan.view(plan),
+                           text=f"Runtime plan {plan_id} {word}",
+                           busy=bool(getattr(session, "busy", False)))
+    await _rplan.announce(session)           # a plan that expired before the decision
     return {"ok": ok, "plan": _rplan.view(plan)}
 
 
 @app.post("/api/projects/{pid}/plans/{plan_id}/revoke")
 async def revoke_plan(pid: str, plan_id: str, request: Request):
     """End an active runtime plan now. Every later call asks for its own card again."""
-    from . import runtime_plan as _rplan
     actor, session = require_project(request, pid, Permission.APPROVAL_GRANT)
     plan = _plan_or_404(session, plan_id)
     ok = _rplan.revoke(session, plan_id, by=str(getattr(actor, "subject", "") or ""))
@@ -4565,8 +4594,9 @@ async def revoke_plan(pid: str, plan_id: str, request: Request):
                  outcome="applied" if ok else "not active", plan_id=plan_id,
                  plan_sha256=plan.get("plan_sha256"), runs_used=plan.get("runs_used"))
     # The plan's record is in the investigation log; the turn it belongs to saves it when it
-    # ends (a plan is only ever active inside a turn).
-    await _rplan.flush(session)
+    # ends (a plan is only ever active inside a turn), and tells its model (`announce` leaves
+    # the ending queued for it).
+    await _rplan.announce(session)
     return {"ok": ok, "plan": _rplan.view(plan)}
 
 

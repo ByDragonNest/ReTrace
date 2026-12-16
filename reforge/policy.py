@@ -173,10 +173,6 @@ UNISOLATED_REASON = ("the target will run unisolated on this machine (no VM), wi
                      "privileges; running the target always asks, in every safety mode")
 
 
-#: The only safety mode in which a runtime plan can stand for the per-call card (ADR 0008, owner
-#: decision 3 of 2026-12-16). In `safe` every gated call keeps its own card; `autonomous` is
-#: unchanged.
-PLAN_MODE = "assisted"
 #: What a plan can cover: running the target and reading the debuggee. Writes (`write_or_patch`:
 #: patching, setting registers, writing memory) and `network` always keep a card per call, in
 #: every mode, and so does a tool that spawns a file (a manifest's `run_file_arg`).
@@ -191,7 +187,9 @@ def plan_may_cover(decision: dict, safety_mode: str, qualified_tool: str = "") -
     from . import runtime_plan
 
     server, _sep, bare = str(qualified_tool or "").partition("__")
-    return (safety_mode == PLAN_MODE and server == runtime_plan.PLAN_SERVER
+    # The only safety mode with plans is `runtime_plan.PLAN_MODE` (owner decision 3): in `safe`
+    # every gated call keeps its own card; `autonomous` is unchanged.
+    return (safety_mode == runtime_plan.PLAN_MODE and server == runtime_plan.PLAN_SERVER
             and bare in runtime_plan.PLAN_TOOLS and bool(decision.get("allowed", True))
             and not decision.get("requires_approval_always")
             and str(decision.get("risk_class") or "") in PLAN_CLASSES

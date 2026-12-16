@@ -3983,6 +3983,10 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         getattr(info, "risk_class", "") or "", **({"plan_id": plan_id} if plan_id else {}))
     if requires:
         plan_id = ""
+    else:
+        # What runs is exactly what the operator approved: the bounded arguments in the plan's
+        # own form (`0x401234`, `msvcrt.dll`/`strcpy`, `[rsp+0x28]`).
+        args = _plan.canonical_args(qualified.partition("__")[2], args) if plan_id else args
     # Where may this class of work run? Checked BEFORE the approval prompt: asking an operator to
     # authorise something the deployment must not do at all is not a decision they should be
     # offered. On a shared deployment this refuses outright (threat T-3). A static project
@@ -4092,6 +4096,10 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         if approved is None:
             # Nobody answered in time: NOT RUN, whatever the mode or the risk (W25-4, R2-22a).
             session._approval_unanswered = True
+            # Nobody is there to answer: an active runtime plan ends too (`unanswered`).
+            current = _plan.active(session)
+            if current is not None:
+                _plan.end(session, current, "unanswered")
             text = APPROVAL_TIMEOUT_TEXT.format(minutes=_minutes_text(minutes))
             log.info("[%s] ⌛ no answer within %s: %s not run", session.id,
                      _minutes_text(minutes), qualified)
@@ -4212,7 +4220,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         if plan_id:
             await _plan_ran(session, plan_id, qualified, seen, is_err)
         return {"executed": True, "is_error": False, "text": out_text, "evidence_id": seen,
-                "raw": res, "content": content, "cut": True, "duplicate": True}
+                "raw": res, "content": content, "cut": True, "duplicate": True,
+                **({"plan_id": plan_id} if plan_id else {})}
     if not is_err and out_text.strip():
         server = qualified.split("__", 1)[0]
         # The first line of the output, or of a server frame's content (not its label or fence).
@@ -4246,7 +4255,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     if plan_id:
         await _plan_ran(session, plan_id, qualified, eid, is_err)
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
-            "raw": res, "content": content, "cut": bool(cut and eid)}
+            "raw": res, "content": content, "cut": bool(cut and eid),
+            **({"plan_id": plan_id} if plan_id else {})}
 
 
 async def _plan_ran(session: Session, plan_id: str, qualified: str, eid: str | None,
@@ -4652,8 +4662,9 @@ PLAN_NO_DEBUGGER = ("Not proposed: no x64dbg server is connected for this agent,
 PLAN_NO_LEAD = ("Not proposed: finding_id must be the id (F-...) of a recorded finding that is "
                 "still open (not rejected, not confirmed at runtime). Record the lead with "
                 "add_finding first, then propose the plan for its id.")
-PLAN_OPEN = ("Not proposed: runtime plan {plan_id} is already {state}. Work inside it, or wait "
-             "for it to end; one plan at a time.")
+PLAN_OPEN = ("Not proposed: runtime plan {plan_id} is already {state}. A plan belongs to the "
+             "agent or role that proposed it and ends when that role returns; work inside it, or "
+             "wait for it to end. One plan at a time.")
 PLAN_UNBOUND_TEXT = ("Not proposed: {why}. A plan binds to the project target loaded in x64dbg. "
                      "Call x64dbg_state; if the target is not loaded, call wait_for_reload with "
                      "kind=\"operator_action\" so the operator loads it.")
@@ -4697,9 +4708,10 @@ def _plan_approved_text(plan: dict[str, Any]) -> str:
     return text
 
 
-async def _plan_binding(session: Session, host, registry) -> tuple[bool, str, str]:
-    """(image_verified, image_name, refusal) for a plan proposed now, from the gate's reading of
-    the debugger (taken now when the one held is stale)."""
+async def _plan_binding(session: Session, host,
+                        registry) -> tuple[bool, str, int | None, str]:
+    """(image_verified, image_name, image_size, refusal) for a plan proposed now, from the gate's
+    reading of the debugger (taken now when the one held is stale)."""
     from . import tool_registry as _tr
     state_tool = _tr.state_tool_in((getattr(host, "tools", None) if host is not None else None)
                                    or {})
@@ -4708,13 +4720,15 @@ async def _plan_binding(session: Session, host, registry) -> tuple[bool, str, st
     if blocked:
         why = _gate.PLAN_UNBOUND["other_file" if blocked == "other_file" else
                                  "missing_file" if blocked == "missing_file" else "not_alive"]
-        return False, "", PLAN_UNBOUND_TEXT.format(why=why)
+        return False, "", None, PLAN_UNBOUND_TEXT.format(why=why)
     rec = await _gate_reading(session, host, registry, state_tool)
     verified, name, why = _gate.plan_image(rec.get("reading"), rec.get("verdict", ""),
                                            rec.get("key", ""), project_file_names(session))
     if why:
-        return False, "", PLAN_UNBOUND_TEXT.format(why=_gate.PLAN_UNBOUND[why])
-    return verified, name, ""
+        return False, "", None, PLAN_UNBOUND_TEXT.format(why=_gate.PLAN_UNBOUND[why])
+    reading = rec.get("reading") if isinstance(rec.get("reading"), dict) else {}
+    image = reading.get("image") if isinstance(reading.get("image"), dict) else None
+    return verified, name, _gate.image_size_of(image), ""
 
 
 def _lead_open(session: Session, finding_id: str) -> bool:
@@ -4748,6 +4762,15 @@ async def _propose_plan(session: Session, host, registry, args: dict[str, Any]) 
         return f"Not proposed: {exc}.", True
     if not _lead_open(session, bounds["finding_id"]):
         return PLAN_NO_LEAD, True
+    if any(t in _plan.RUN_TOOLS for t in bounds["tools"]):
+        # Where may the target run at all? Asked before the card, as for a single call: the
+        # operator is never asked to approve what the deployment refuses. A plan that only
+        # reads needs no run.
+        try:
+            execution.check("dynamic_execution", config, project_mode=getattr(session, "mode", None),
+                            tool=f"{_plan.PLAN_SERVER}__DebugRun")
+        except execution.ExecutionRefused as exc:
+            return f"Not proposed: {exc}", True
     _plan.active(session)                      # an expired plan ends here
     current = _plan.open_plan(session)
     if current is not None:
@@ -4758,17 +4781,19 @@ async def _propose_plan(session: Session, host, registry, args: dict[str, Any]) 
         return APPROVAL_DENIAL_REFUSAL, True
     if int(getattr(session, "_exec_denials", 0) or 0) >= EXEC_DENIAL_LIMIT:
         return EXEC_DENIAL_REFUSAL, True
-    verified, image_name, refusal = await _plan_binding(session, host, registry)
+    verified, image_name, image_size, refusal = await _plan_binding(session, host, registry)
     if refusal:
         return refusal, True
     deadline = getattr(session, "_run_deadline", None)
-    wall_deadline = (_plan.now() + max(0.0, deadline - time.monotonic())
+    # The turn's own limit is on the monotonic clock, as the plan's expiry is.
+    turn_deadline = (_plan.mono() + max(0.0, deadline - time.monotonic())
                      if isinstance(deadline, (int, float)) else None)
     sha = await asyncio.to_thread(project_sha256, session)
     plan = _plan.build(bounds, target_sha256=sha or None, image_verified=verified,
-                       image_name=image_name,
+                       image_name=image_name, image_size=image_size,
                        hypothesis=_evidence_redact(bounds["hypothesis"], session),
-                       turn_deadline=wall_deadline)
+                       turn_deadline=turn_deadline, role=_plan_role(session),
+                       call_id=str(getattr(session, "_role_call_id", "") or ""))
     _plan.add(session, plan)
     runs = any(t in _plan.RUN_TOOLS for t in plan["tools"])
     event = {"text": f"Awaiting approval: runtime plan {plan['plan_id']}",
@@ -4791,7 +4816,7 @@ async def _propose_plan(session: Session, host, registry, args: dict[str, Any]) 
     # The card may have been open while the project was switched to static: the mode decides.
     late = execution.static_refusal("dynamic_execution", getattr(session, "mode", None), None)
     if late:
-        _plan.end(session, plan, "revoked")
+        _plan.end(session, plan, "mode_static")
         return late, True
     if not answer.get("approve"):
         session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
@@ -4812,8 +4837,8 @@ def _plan_covers(session: Session, host, registry, qualified: str, args: dict[st
     if plan is None:
         return ""
     server, _sep, bare = qualified.partition("__")
-    if server != _plan.PLAN_SERVER:
-        return ""
+    if server != _plan.PLAN_SERVER or plan.get("role", "") != _plan_role(session):
+        return ""                            # a plan covers the role that proposed it only
     if _plan.budget_spent_by(plan, bare):
         _plan.end(session, plan, "budget")
         return ""
@@ -4826,19 +4851,59 @@ def _plan_covers(session: Session, host, registry, qualified: str, args: dict[st
     rec = _gate_store(session, "_target_reading").get(server) or {}
     if rec.get("epoch") != epoch:
         return ""
-    outcome = _gate.plan_binding(rec.get("reading"), rec.get("verdict", ""), rec.get("key", ""),
-                                 image_verified=bool(plan.get("image_verified")),
-                                 image_name=str(plan.get("image_name") or ""),
-                                 plan_sha256=plan.get("target_sha256"),
-                                 project_sha256=project_sha256(session))
-    return plan["plan_id"] if outcome == "ok" else ""
+    return plan["plan_id"] if _plan_bound(session, plan, rec) == "ok" else ""
 
 
-def _plan_gate(session: Session, host, registry, qualified: str, refused: bool) -> str:
+def _plan_role(session: Session) -> str:
+    """The team role running now ("" for a single agent): the one a plan proposed now belongs
+    to, and the only one it covers."""
+    role = getattr(session, "active_role", None)
+    return str(role.get("name") or "") if isinstance(role, dict) else ""
+
+
+def _plan_bound(session: Session, plan: dict[str, Any], rec: dict[str, Any]) -> str:
+    """`debuggee_gate.plan_binding` of the plan against one gate reading record."""
+    return _gate.plan_binding(rec.get("reading"), rec.get("verdict", ""), rec.get("key", ""),
+                              image_verified=bool(plan.get("image_verified")),
+                              image_name=str(plan.get("image_name") or ""),
+                              image_size=plan.get("image_size"),
+                              plan_sha256=plan.get("target_sha256"),
+                              project_sha256=project_sha256(session))
+
+
+def _plan_fresh_reading(session: Session, host, registry, qualified: str,
+                        args: dict[str, Any]) -> bool:
+    """Before a run the active plan's bounds cover: drop the gate's cached reading of the
+    debugger, so the target gate takes a fresh one and the plan binds on it (S1). True when it
+    did."""
+    plan = _plan.active(session)
+    server, _sep, bare = qualified.partition("__")
+    if plan is None or server != _plan.PLAN_SERVER or bare not in _plan.RUN_TOOLS \
+            or plan.get("role", "") != _plan_role(session) \
+            or not _plan.covers(plan, bare, args) \
+            or not _target_gate_applies(session, host, registry, qualified):
+        return False
+    _gate_store(session, "_target_reading").pop(server, None)
+    return True
+
+
+def plan_role_returned(session: Session, role: str, call_id: str | None = None) -> None:
+    """`team.run_role` when a role returns: the plan it proposed (under this delegation) ends,
+    `role_end`. A plan never outlives the role it belongs to."""
+    plan = _plan.open_plan(session)
+    if plan is not None and plan.get("role") == role and role \
+            and (not call_id or plan.get("call_id") in ("", call_id)):
+        _plan.end(session, plan, "role_end")
+
+
+def _plan_gate(session: Session, host, registry, qualified: str, refused: bool, *,
+               fresh: bool = False) -> str:
     """After the target gate, for a gated call on the plan's debugger while a plan is active:
     end the plan when the debugger holds another file or no debuggee, and refuse the call on a
-    name mismatch under an unverified hash (outside a plan, batch 22 only warns). Returns the
-    refusal, else ""."""
+    name mismatch under an unverified hash (outside a plan, batch 22 only warns). `fresh`: the
+    reading was taken now for a run the plan covers (`_plan_fresh_reading`); a reading that does
+    not bind the plan then ends it (`target_changed`), and the call asks for its own card.
+    Returns the refusal, else ""."""
     plan = _plan.active(session)
     if plan is None:
         return ""
@@ -4850,13 +4915,13 @@ def _plan_gate(session: Session, host, registry, qualified: str, refused: bool) 
         if blocked:
             _plan.end(session, plan, "no_debuggee" if blocked in ("no_debuggee", "terminated")
                       else "target_changed")
+        elif fresh:
+            _plan.end(session, plan, "target_changed")
         return ""
     rec = _gate_store(session, "_target_reading").get(server) or {}
-    outcome = _gate.plan_binding(rec.get("reading"), rec.get("verdict", ""), rec.get("key", ""),
-                                 image_verified=bool(plan.get("image_verified")),
-                                 image_name=str(plan.get("image_name") or ""),
-                                 plan_sha256=plan.get("target_sha256"),
-                                 project_sha256=project_sha256(session))
+    outcome = _plan_bound(session, plan, rec)
+    if outcome == "uncovered" and fresh:
+        outcome = "target_changed"
     if outcome in ("ok", "uncovered"):
         return ""
     _plan.end(session, plan, outcome)
@@ -5523,10 +5588,13 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         session.log_tool(qualified, args, polled, True, None, refused="polling")
         await session.emit("tool_result", tool=qualified, is_error=True, text=polled)
         return {"id": tc.id, "content": polled, "is_error": True}
+    # A run the plan would cover is bound on a reading taken now, never on one cached before
+    # (ADR 0008, S1): the file in the debugger may have changed since the last reading.
+    fresh = _plan_fresh_reading(session, host, registry, qualified, args)
     refusal, warning, blocking = await _target_gate(session, host, registry, qualified)
     # A runtime plan follows its debuggee: another file or none ends it, and a name mismatch
     # under an unverified hash refuses the call (ADR 0008, owner decision 4).
-    plan_refusal = _plan_gate(session, host, registry, qualified, bool(refusal))
+    plan_refusal = _plan_gate(session, host, registry, qualified, bool(refusal), fresh=fresh)
     ev_before = len(getattr(session, "evidence", None) or [])
     if refusal:
         out = _refused(refusal, target_gate=blocking)
@@ -5557,7 +5625,9 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     await _plan.flush(session)
     content = ended + content
     return {"id": tc.id, "content": content, "is_error": out["is_error"],
-            "cut": out.get("cut", False)}
+            "cut": out.get("cut", False),
+            # The transcript's tool item names the plan it ran under (ADR 0008).
+            **({"plan_id": out["plan_id"]} if out.get("plan_id") else {})}
 
 
 # ---- The polling guard on debugger waits (batch 22, from ARTEX) -------------------------------
@@ -6437,6 +6507,8 @@ def _session_bound(fn):
 async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user_text: str,
                    llm_route: str | None = None, agent_mode: str | None = None) -> None:
     session.busy = True
+    # Plan endings queued outside any turn (a revoke between turns) concern no model now.
+    _plan.forget_ended(session)
     # A mode named for this turn is the project's from now on, as POST /api/message stores it:
     # a caller that runs the turn directly (the eval harness, a script) must not leave the
     # project's agent pill saying "single" for a project that ran as a team.
