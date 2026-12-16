@@ -28,10 +28,10 @@ version; `meta.json` is replaced atomically.
 
 A text is checked whole at save time (`validate`): grammar and size bounds, known front-matter
 keys only, English (`language.italian_in`), nothing `redact` would mask, no URL carrying
-credentials, no control or bidirectional-override character. Refusals say which rule and which
-line, never what the line says. At load time (`active`) the stored text must still hash to the
-digest `meta.json` records and still parse under the same key and bound rules; an item that does
-not is left out and named in `errors`.
+credentials, no hidden character (`hidden_at`). Refusals say which rule and which line, never
+what the line says. At load time (`active`) the stored text must still hash to the digest
+`meta.json` records, still parse under the same key and bound rules and still hold no hidden
+character; an item that does not is left out and named in `errors`.
 """
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,8 +62,9 @@ SKILL_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
 #: A role's name: the grammar of a role binding key (`role_models.KEY_RE`, batch 24), so every
 #: library role can be bound on its own.
 ROLE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-#: Binding keys that are not roles (`role_models.ROLE_KEYS`): never a role's name.
-RESERVED_ROLE_NAMES = ("lead", "*")
+#: Never a role's name: the binding keys that are not roles (`role_models.ROLE_KEYS`) and
+#: `single`, the name a single-agent run's loads are recorded under (`agent._library_who`).
+RESERVED_ROLE_NAMES = ("lead", "*", "single")
 
 DESCRIPTION_MAX = 200
 #: The Markdown body, in UTF-8 bytes.
@@ -73,8 +75,14 @@ TEXT_MAX_BYTES = BODY_MAX_BYTES + FRONT_MAX_BYTES + 16
 NOTE_MAX = 200
 #: Entries in one front-matter list (roles, classes, servers, skills).
 LIST_MAX = 24
-#: Versions one item may have (`versions/NNNN.md`).
-VERSIONS_MAX = 9999
+#: Versions one item may have (`versions/NNNN.md`); a save beyond is refused (422).
+VERSIONS_MAX = 200
+#: Items one scope may hold (an install's, or one project's; skills and roles together).
+ITEMS_MAX = 500
+#: Seconds a write waits for another writer of the same item before it gives up (503).
+LOCK_WAIT_S = 5.0
+#: The highest `max_steps` a stored role is loaded with (the save checks the lead's limit).
+_LOAD_STEPS_MAX = 100_000
 #: `meta.json` larger than this is not read (9,999 versions with notes fit).
 META_MAX_BYTES = 8 * 1024 * 1024
 #: The step limit a library role may ask for when `max_agent_steps` sets none (0).
@@ -92,18 +100,28 @@ ORIGIN = {SCOPE_INSTALL: "analyst library (install)", SCOPE_PROJECT: "analyst li
 
 #: A CWE id as a class (the Library editor's own check: `CWE-` and a number without a leading 0).
 _CWE = re.compile(r"^CWE-[1-9][0-9]{0,5}$")
-#: A URL with a user (and maybe a password) before the host: `https://user:pass@host/`.
-_CREDENTIAL_URL = re.compile(r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/@?#]+@", re.I)
-#: C0 controls but tab, newline and carriage return; DEL and C1; and the Unicode characters that
-#: reorder or hide text (bidirectional overrides and isolates, zero-width marks): what reads one
-#: way to the analyst and another to the model.
-_HIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f​-‏‪-‮"
-                     "⁠-⁤⁦-⁩﻿]")
+#: Credentials before a host: `https://user:pass@host/`, `ftp://user@host`, and the same without
+#: a scheme, `user:pass@host` (role_models.CREDENTIAL_RE's second form, bounded to one token so a
+#: sentence with a colon and an e-mail address is not one).
+_CREDENTIAL_URL = re.compile(
+    r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/@?#]+@"
+    r"|(?<![^\s(<\[\"'`])[^\s:/@?#()<>\[\]\"'`]+:[^\s/@?#()<>\[\]\"'`]+@[A-Za-z0-9][A-Za-z0-9.-]*",
+    re.I)
+#: The characters that read one way to the analyst and another to the model: C0 controls but tab,
+#: newline and carriage return; DEL and C1; redaction's invisible class (zero-width, bidirectional
+#: controls, variation selectors, tag characters); and every character of Unicode category Cf
+#: (format), Co (private use) or Cn (unassigned), checked one by one (`hidden_at`). U+2028,
+#: U+2029 and U+0085 are line breaks to YAML and to many readers: refused too.
+_HIDDEN_CLASS = None
+#: Line breaks a one-line field may not hold (YAML reads U+0085, U+2028 and U+2029 as breaks).
+_LINE_BREAKS = ("\n", "\r", "\x85", "\u2028", "\u2029")
 #: A plain token that may be named in a refusal (a front-matter key, a server name).
 _SHOWABLE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _FRONT = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
 _VERSION_FILE = re.compile(r"^(\d{4})\.md$")
 
+#: Held only for short, non-blocking work (the item count before a new item); never while a
+#: writer waits for another (`_item_lock` waits on the file lock alone).
 _LOCK = threading.RLock()
 #: Bumped by every write in this process: cached views (`active`) are rebuilt after it.
 _GENERATION = [0]
@@ -129,6 +147,30 @@ class UnsafePath(OSError):
     """A link, or a path leaving `library/`, where an item's directory should be."""
 
 
+class Busy(RuntimeError):
+    """Another writer held the item (or the project's removal held the project) for longer than
+    `LOCK_WAIT_S`: 503, try again."""
+
+
+def _hidden_re() -> re.Pattern:
+    global _HIDDEN_CLASS
+    if _HIDDEN_CLASS is None:
+        from . import redact
+        _HIDDEN_CLASS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029"
+                                   + redact._INVISIBLE_CLASS + "]")
+    return _HIDDEN_CLASS
+
+
+def hidden_at(text: str) -> int | None:
+    """The index of the first hidden character in `text` (see `_HIDDEN_CLASS`), or None."""
+    m = _hidden_re().search(text)
+    first = m.start() if m else None
+    for i, ch in enumerate(text if first is None else text[:first]):
+        if ord(ch) >= 0x80 and unicodedata.category(ch) in ("Cf", "Co", "Cn"):
+            return i
+    return first
+
+
 @dataclass(frozen=True)
 class Item:
     """One item's current version, as a run reads it."""
@@ -148,12 +190,14 @@ class Item:
 
 # --------------------------------------------------------------------------- names and paths
 def valid_name(kind: str, name: Any) -> bool:
+    """Whether `name` is in `kind`'s grammar: what may become a path component. A reserved name
+    (`RESERVED_ROLE_NAMES`) is in the grammar and refused by the save's rules (422)."""
     if not isinstance(name, str):
         return False
     if kind == KIND_SKILL:
         return SKILL_NAME.fullmatch(name) is not None
     if kind == KIND_ROLE:
-        return ROLE_NAME.fullmatch(name) is not None and name not in RESERVED_ROLE_NAMES
+        return ROLE_NAME.fullmatch(name) is not None
     return False
 
 
@@ -287,22 +331,66 @@ def _replace(path: Path, data: bytes) -> None:
         raise
 
 
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
 @contextlib.contextmanager
-def _item_lock(directory: Path):
-    """This process's lock and, where the platform has one, an advisory lock on the item's
-    `.lock` file: two writers of one item take turns."""
-    with _LOCK:
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(directory / ".lock", flags, 0o600)
+def _file_lock(path: Path, *, shared: bool = False):
+    """An advisory lock on `path` (created owner-only, never through a link), exclusive unless
+    `shared`, taken without blocking and retried for `LOCK_WAIT_S` seconds, then Busy. Two
+    writers of one item take turns; no process-wide lock is held while waiting. `flock` locks
+    belong to the open file, so two threads of this process exclude each other as two processes
+    do. Without `fcntl` (not POSIX), a per-path thread lock with the same bounded wait."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
         try:
+            import fcntl
+        except ImportError:  # pragma: no cover - not POSIX
+            with _LOCK:
+                lock = _THREAD_LOCKS.setdefault(str(path), threading.Lock())
+            if not lock.acquire(timeout=LOCK_WAIT_S):
+                raise Busy("another write of this library item is in progress") from None
             try:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except ImportError:  # pragma: no cover - not POSIX: the process lock alone
-                pass
-            yield
-        finally:
-            os.close(fd)
+                yield
+            finally:
+                lock.release()
+            return
+        mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, mode)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Busy("another write of this library item is in progress") from None
+                time.sleep(0.01)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _item_lock(directory: Path):
+    return _file_lock(directory / ".lock")
+
+
+@contextlib.contextmanager
+def _project_guard(scope: str, pid: str):
+    """For a project item's write: the project's lock, shared (writes of different items run
+    side by side; `remove_project` takes it exclusive), and the project not deleted, checked
+    under it. A save racing the project's hard delete either finishes before the removal starts
+    or is refused: it never recreates a removed project's library."""
+    if scope != SCOPE_PROJECT:
+        yield
+        return
+    parent = _walk([SCOPE_PROJECT], create=True)
+    assert parent is not None
+    with _file_lock(parent / f".{pid}.lock", shared=True):
+        from . import workspace
+        if workspace.is_deleted(pid):
+            raise NotFound("no such project")
+        yield
 
 
 # --------------------------------------------------------------------------- parsing
@@ -324,6 +412,12 @@ class _UniqueKeyLoader:
                 seen = set()
                 for key_node, _value in node.value:
                     key = loader.construct_object(key_node, deep=deep)
+                    try:
+                        hash(key)
+                    except TypeError:
+                        raise yaml.constructor.ConstructorError(
+                            None, None, "a key is not a plain value", key_node.start_mark
+                        ) from None
                     if key in seen:
                         raise yaml.constructor.ConstructorError(
                             None, None, "a key is given twice", key_node.start_mark)
@@ -346,6 +440,8 @@ def split(text: str) -> tuple[dict[str, Any], str]:
         raise Invalid([f"the front matter is longer than {FRONT_MAX_BYTES} bytes"])
     try:
         meta = yaml.load(m.group(1), Loader=_UniqueKeyLoader.get())  # noqa: S506 - SafeLoader subclass
+    except (RecursionError, TypeError, ValueError):
+        raise Invalid(["the front matter is not valid YAML"]) from None
     except yaml.YAMLError as exc:
         line = getattr(getattr(exc, "problem_mark", None), "line", None)
         where = f" (front matter line {line + 1})" if isinstance(line, int) else ""
@@ -377,8 +473,12 @@ def _str_field(meta: dict[str, Any], key: str, errors: list[str], *, required: b
     value = value.strip()
     if required and not value:
         errors.append(f"{key}: required")
-    if "\n" in value or "\r" in value:
+    if any(b in value for b in _LINE_BREAKS):
         errors.append(f"{key}: must be one line")
+    elif hidden_at(value) is not None:
+        # A YAML escape (`"\u200b"`, `"\U000E0041"`) puts in the value what the text does not show.
+        errors.append(f"{key}: contains a control, zero-width, bidirectional or other invisible "
+                      "character")
     if len(value) > limit:
         errors.append(f"{key}: at most {limit} characters")
     return value
@@ -418,15 +518,13 @@ def _structure(kind: str, meta: dict[str, Any], body: str, errors: list[str], *,
                       f"(a {kind} takes only: {', '.join(KEYS[kind])})")
     clean: dict[str, Any] = {}
     name = meta.get("name")
-    if not valid_name(kind, name):
-        if kind == KIND_ROLE and name in RESERVED_ROLE_NAMES:
-            errors.append("name: lead and * are binding keys of the model settings, not role "
-                          "names")
-        else:
-            errors.append("name: " + ("a lowercase letter, then 1 to 47 lowercase letters, "
-                                      "digits, _ or -" if kind == KIND_SKILL else
-                                      "a lowercase letter, then up to 31 lowercase letters, "
-                                      "digits, _ or -"))
+    if isinstance(name, str) and name in RESERVED_ROLE_NAMES:
+        errors.append("name: reserved (the lead, the fallback binding and the single agent)")
+    elif not valid_name(kind, name):
+        errors.append("name: " + ("a lowercase letter, then 1 to 47 lowercase letters, digits, "
+                                  "_ or -" if kind == KIND_SKILL else
+                                  "a lowercase letter, then up to 31 lowercase letters, digits, "
+                                  "_ or -"))
     else:
         clean["name"] = name
     clean["description"] = _str_field(meta, "description", errors, required=True,
@@ -444,7 +542,7 @@ def _structure(kind: str, meta: dict[str, Any], body: str, errors: list[str], *,
         if not clean["servers"] and len(errors) == before:
             errors.append("servers: name at least one configured MCP server")
         steps = meta.get("max_steps")
-        top = steps_max if steps_max is not None else VERSIONS_MAX
+        top = steps_max if steps_max is not None else _LOAD_STEPS_MAX
         if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int)
                                   or not 1 <= steps <= top):
             errors.append(f"max_steps: a whole number from 1 to {top}")
@@ -487,10 +585,10 @@ def content_problems(text: str, label: str = "the text") -> list[str]:
     the rule and the line, never what the line says."""
     from . import language, redact
     out: list[str] = []
-    m = _HIDDEN.search(text)
-    if m:
-        out.append(f"{label} contains a control, zero-width or bidirectional formatting "
-                   f"character (line {_line_of(text, m.start())})")
+    at = hidden_at(text)
+    if at is not None:
+        out.append(f"{label} contains a control, zero-width, bidirectional or other invisible "
+                   f"character (line {_line_of(text, at)})")
     line = language.italian_line(text)
     if line is not None:
         out.append(f"{label} must be in English (owner decision S3): line {line} reads as "
@@ -501,10 +599,11 @@ def content_problems(text: str, label: str = "the text") -> list[str]:
         out.append(f"{label} could not be checked for secrets")
     else:
         if masked != text:
-            at = next((i for i, (a, b) in enumerate(zip(text, masked)) if a != b),
+            at = next((i for i, (a, b) in enumerate(zip(text, masked, strict=False)) if a != b),
                       min(len(text), len(masked)))
             out.append(f"{label} contains what looks like a secret (line {_line_of(text, at)}); "
-                       "remove it: library text reaches the model")
+                       "remove it: library text reaches the model (a keyword such as password "
+                       "followed by a value reads as a secret)")
     m = _CREDENTIAL_URL.search(text)
     if m:
         out.append(f"{label} contains a URL with credentials (line {_line_of(text, m.start())})")
@@ -531,7 +630,7 @@ def validate(kind: str, name: str, text: Any, *, scope: str, project: Any = None
         else:
             if len(note) > NOTE_MAX:
                 errors.append(f"note: at most {NOTE_MAX} characters")
-            if "\n" in note or "\r" in note:
+            if any(b in note for b in _LINE_BREAKS):
                 errors.append("note: must be one line")
             errors += content_problems(note, "the note")
     errors += content_problems(text)
@@ -540,6 +639,10 @@ def validate(kind: str, name: str, text: Any, *, scope: str, project: Any = None
     except Invalid as exc:
         raise Invalid(errors + exc.messages) from None
     clean = _structure(kind, meta, body, errors, steps_max=max_steps_ceiling())
+    if clean.get("description"):
+        # The value as parsed: a YAML escape can spell in it what the raw text does not show.
+        errors += [p for p in content_problems(clean["description"], "the description")
+                   if "invisible" not in p]
     if clean.get("name") and clean["name"] != name:
         errors.append("name: the front matter's name must be the name in the address")
     if valid_name(kind, name):
@@ -556,16 +659,17 @@ def validate(kind: str, name: str, text: Any, *, scope: str, project: Any = None
 
 
 def _name_taken(kind: str, name: str, scope: str, project: Any) -> list[str]:
-    """Why `name` may not be saved as a `kind` in `scope` (lead decision, batch 26): a built-in
-    checklist key or alias (built-in checklists are found first), a built-in role (and, for a
-    role, a role file in the state directory: a built-in role is overridden only by a file), or
+    """Why `name` may not be saved as a `kind` in `scope` (lead decision, batch 26): for a skill,
+    a built-in checklist key or alias (vuln_checklist finds the checklists first; a role is never
+    looked up there), a built-in role (and, for a role, a role file in the state directory: a
+    built-in role is overridden only by a file), `lead`, `*` or `single`, or
     an item of the other kind in the same scope (a name is unique within one scope). The same
     name at install and project level is allowed: the project item wins in its project."""
     from . import knowledge, team
     out: list[str] = []
     if name in RESERVED_ROLE_NAMES:
-        out.append("name: reserved (the lead and the fallback binding)")
-    if knowledge.checklist_name_taken(name):
+        return out          # `_structure` refuses it already
+    if kind == KIND_SKILL and knowledge.checklist_name_taken(name):
         out.append("name: a built-in checklist already answers to this name; choose another "
                    "(built-in checklists are found first)")
     taken = team.file_role_names()
@@ -595,7 +699,7 @@ def configured_servers() -> list[str]:
         try:
             return sorted(str(n) for n in host.server_names())
         except Exception:  # noqa: BLE001 - a host that cannot list itself: the files below
-            pass
+            log.debug("the MCP host did not list its servers", exc_info=True)
     names: set = set()
     try:
         from . import config
@@ -605,14 +709,14 @@ def configured_servers() -> list[str]:
             names.update(str(k) for k in (data.get("mcpServers", data) or {})
                          if not str(k).startswith("_"))
     except Exception:  # noqa: BLE001 - an unreadable catalogue: the shipped roles' servers
-        pass
+        log.debug("the MCP server catalogue was not read", exc_info=True)
     if not names:
         try:
             from . import team
             for role in team.builtin_roles().values():
                 names.update(role.get("servers") or [])
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - no catalogue at all: no server is configured
+            log.debug("the built-in roles' servers were not read", exc_info=True)
     return sorted(names)
 
 
@@ -653,39 +757,67 @@ def _entry(meta: dict[str, Any], n: int) -> dict[str, Any] | None:
 
 def _append(scope: str, kind: str, name: str, pid: str, data: bytes, *, author: str,
             note: str | None, restored_from: int | None = None) -> dict[str, Any]:
-    """Append one version under the item's lock; returns the new meta."""
-    directory = _item_dir(scope, kind, name, pid, create=True)
-    assert directory is not None
-    _walk(_scope_parts(scope, pid) + [kind, name, "versions"], create=True)
-    with _item_lock(directory):
+    """Append one version under the project's guard and the item's lock; returns the new meta.
+    Refused (Invalid) beyond `VERSIONS_MAX` versions, or for a new item beyond `ITEMS_MAX` in
+    its scope."""
+    with _project_guard(scope, pid):
+        with _LOCK:
+            directory = _item_dir(scope, kind, name, pid, create=False)
+            if directory is None:
+                if _scope_count(scope, pid) >= ITEMS_MAX:
+                    raise Invalid([f"this library already holds {ITEMS_MAX} items (skills and "
+                                   "roles together); delete one before adding another"])
+                directory = _item_dir(scope, kind, name, pid, create=True)
+        assert directory is not None
+        _walk(_scope_parts(scope, pid) + [kind, name, "versions"], create=True)
+        with _item_lock(directory):
+            return _append_locked(directory, scope, kind, name, data, author=author, note=note,
+                                  restored_from=restored_from)
+
+
+def _scope_count(scope: str, pid: str) -> int:
+    """Items in one scope, both kinds, deleted ones included (their versions stay on disk)."""
+    n = 0
+    for kind in KINDS:
+        directory = _walk(_scope_parts(scope, pid) + [kind], create=False)
+        if directory is None:
+            continue
+        with os.scandir(directory) as it:
+            n += sum(1 for e in it if valid_name(kind, e.name))
+    return n
+
+
+def _append_locked(directory: Path, scope: str, kind: str, name: str, data: bytes, *,
+                   author: str, note: str | None, restored_from: int | None) -> dict[str, Any]:
+    try:
+        meta = _read_meta(directory)
+    except (OSError, ValueError) as exc:
+        raise Conflict("the item's record cannot be read; nothing was saved") from exc
+    meta = meta or {"kind": kind, "name": name, "scope": scope, "created": time.time(),
+                    "versions": []}
+    taken = {v.get("n") for v in meta["versions"] if isinstance(v, dict)}
+    n = max([0] + [x for x in taken if isinstance(x, int)]) + 1
+    while True:
+        if n > VERSIONS_MAX:
+            raise Invalid([f"this item has reached {VERSIONS_MAX} versions; save the text "
+                           "under a new name"])
         try:
-            meta = _read_meta(directory)
-        except (OSError, ValueError) as exc:
-            raise Conflict("the item's record cannot be read; nothing was saved") from exc
-        meta = meta or {"kind": kind, "name": name, "scope": scope, "created": time.time(),
-                        "versions": []}
-        taken = {v.get("n") for v in meta["versions"] if isinstance(v, dict)}
-        n = max([0] + [x for x in taken if isinstance(x, int)]) + 1
-        while True:
-            if n > VERSIONS_MAX:
-                raise Conflict(f"this item has reached {VERSIONS_MAX} versions")
-            try:
-                _write_new(_version_path(directory, n), data)
-                break
-            except FileExistsError:
-                n += 1          # a version file no record names: never overwritten, skipped
-        now = time.time()
-        entry: dict[str, Any] = {"n": n, "sha256": hashlib.sha256(data).hexdigest(),
-                                 "size": len(data), "author": author, "ts": now}
-        if note:
-            entry["note"] = note
-        if restored_from is not None:
-            entry["restored_from"] = restored_from
-        meta["versions"].append(entry)
-        meta.update(current=n, deleted=False, updated=now, updated_by=author)
-        _replace(directory / "meta.json", json.dumps(meta, indent=1).encode("utf-8"))
-        _GENERATION[0] += 1
-        return meta
+            _write_new(_version_path(directory, n), data)
+            break
+        except FileExistsError:
+            n += 1          # a version file no record names: never overwritten, skipped
+    now = time.time()
+    entry: dict[str, Any] = {"n": n, "sha256": hashlib.sha256(data).hexdigest(),
+                             "size": len(data), "author": author, "ts": now}
+    if note:
+        entry["note"] = note
+    if restored_from is not None:
+        entry["restored_from"] = restored_from
+    meta["versions"].append(entry)
+    meta.update(current=n, deleted=False, updated=now, updated_by=author)
+    _replace(directory / "meta.json", json.dumps(meta, indent=1).encode("utf-8"))
+    _GENERATION[0] += 1
+    return meta
 
 
 def _author(principal: Any) -> str:
@@ -723,20 +855,21 @@ def delete(scope: str, kind: str, name: str, *, principal: Any = None,
            project: Any = None) -> dict[str, Any]:
     """Mark the item deleted: invisible to runs and listed as deleted; its versions stay."""
     pid = _check_address(scope, kind, name, project)
-    directory = _item_dir(scope, kind, name, pid, create=False)
-    if directory is None:
-        raise NotFound("no such library item")
-    with _item_lock(directory):
-        try:
-            meta = _read_meta(directory)
-        except (OSError, ValueError) as exc:
-            raise Conflict("the item's record cannot be read") from exc
-        if meta is None or meta.get("deleted"):
+    with _project_guard(scope, pid):
+        directory = _item_dir(scope, kind, name, pid, create=False)
+        if directory is None:
             raise NotFound("no such library item")
-        now = time.time()
-        meta.update(deleted=True, updated=now, updated_by=_author(principal))
-        _replace(directory / "meta.json", json.dumps(meta, indent=1).encode("utf-8"))
-        _GENERATION[0] += 1
+        with _item_lock(directory):
+            try:
+                meta = _read_meta(directory)
+            except (OSError, ValueError) as exc:
+                raise Conflict("the item's record cannot be read") from exc
+            if meta is None or meta.get("deleted"):
+                raise NotFound("no such library item")
+            now = time.time()
+            meta.update(deleted=True, updated=now, updated_by=_author(principal))
+            _replace(directory / "meta.json", json.dumps(meta, indent=1).encode("utf-8"))
+            _GENERATION[0] += 1
     return summary(describe(meta, scope=scope, kind=kind, name=name))
 
 
@@ -789,7 +922,18 @@ def read(scope: str, kind: str, name: str, *, project: Any = None) -> dict[str, 
         raise NotFound("no such library item")
     out = describe(meta, scope=scope, kind=kind, name=name)
     out["text"] = _checked_text(directory, meta, out["version"]) if out["version"] else ""
+    out["front"] = front_of(kind, out["text"])
     return out
+
+
+def front_of(kind: str, text: str) -> dict[str, Any]:
+    """The front matter of a stored text as the server reads it (`_structure`'s clean dict: the
+    fields that passed, each in its type), {} when it does not parse. For the editor's form."""
+    try:
+        meta, body = split(text)
+    except Invalid:
+        return {}
+    return _structure(kind, meta, body, [])
 
 
 def read_version(scope: str, kind: str, name: str, n: Any, *, project: Any = None
@@ -878,6 +1022,8 @@ def _load_scope(scope: str, kind: str, pid: str) -> tuple[dict[str, Item], list[
             front, body = split(text)
             problems: list[str] = []
             clean = _structure(kind, front, body, problems)
+            if hidden_at(text) is not None:
+                problems.append("hidden character")
             if problems or clean.get("name") != name:
                 raise ValueError("its stored text no longer passes the library's rules")
         except (OSError, ValueError, Conflict, Invalid) as exc:
@@ -969,8 +1115,9 @@ _LISTED_FIELDS = {KIND_SKILL: {"roles": list, "classes": list},
                   KIND_ROLE: {"servers": list, "max_steps": lambda: None, "skills": list}}
 
 
-def listing(project: Any = None) -> dict[str, Any]:
-    """The install's items (and `project`'s), deleted ones left out, each flat: kind, scope,
+def listing(project: Any = None, *, deleted: bool = False) -> dict[str, Any]:
+    """The install's items (and `project`'s), deleted ones left out (`deleted`: those only, each
+    with `deleted: true`, for the restore list), each flat: kind, scope,
     name, description, version, sha256, author and `updated_at` of the last write, and its
     front-matter fields (a skill always `roles` and `classes`, a role always `servers`,
     `max_steps`, null for the default, and `skills`); `shadowed` for an install item a same-named
@@ -1001,12 +1148,24 @@ def listing(project: Any = None) -> dict[str, Any]:
                 except (OSError, ValueError):
                     errors.append(f"{scope} {kind} {entry.name}: its record cannot be read")
                     continue
-                if meta is None or meta.get("deleted"):
+                if meta is None:
+                    continue
+                if bool(meta.get("deleted")) != deleted:
+                    if not meta.get("deleted"):
+                        names.setdefault((kind, scope), set()).add(entry.name)
                     continue
                 view = describe(meta, scope=scope, kind=kind, name=entry.name)
-                rows.append({k: view[k] for k in ("kind", "scope", "name", "version", "sha256",
-                                                  "author", "updated_at")})
-                names.setdefault((kind, scope), set()).add(entry.name)
+                row = {k: view[k] for k in ("kind", "scope", "name", "version", "sha256",
+                                            "author", "updated_at")}
+                if deleted:
+                    row["deleted"] = True
+                    try:
+                        row["_front"] = front_of(kind, _checked_text(d, meta, view["version"]))
+                    except (Conflict, OSError, ValueError, TypeError):
+                        row["_front"] = {}
+                else:
+                    names.setdefault((kind, scope), set()).add(entry.name)
+                rows.append(row)
     loaded: dict[tuple[str, str, str], Item] = {}
     for kind in KINDS:
         items, errs = active_with_errors(kind, pid or None)
@@ -1015,13 +1174,13 @@ def listing(project: Any = None) -> dict[str, Any]:
             loaded[(kind, it.scope, it.name)] = it
     for row in rows:
         it = loaded.get((row["kind"], row["scope"], row["name"]))
-        front = it.meta if it else {}
+        front = row.pop("_front", None) or (it.meta if it else {})
         row["description"] = str(front.get("description") or "")
         for key, default in _LISTED_FIELDS[row["kind"]].items():
             value = front.get(key)
             row[key] = list(value) if isinstance(value, list) else (
                 value if value is not None else default())
-        row["shadowed"] = bool(row["scope"] == SCOPE_INSTALL
+        row["shadowed"] = bool(row["scope"] == SCOPE_INSTALL and not deleted
                                and row["name"] in names.get((row["kind"], SCOPE_PROJECT), set()))
         row["loadable"] = it is not None
     from . import team
@@ -1031,14 +1190,22 @@ def listing(project: Any = None) -> dict[str, Any]:
 
 
 def limits() -> dict[str, Any]:
-    """The rules a save is checked against, for the editor."""
+    """The rules a save is checked against, for the editor: `classes` lists the checklist keys
+    and aliases a skill's `classes:` may name (a CWE id is also accepted); `max_steps_default` is
+    the limit of a role whose text sets none."""
+    from . import knowledge, team
+    classes = sorted({name for vc in knowledge.vuln_classes().values()
+                      for name in (vc.key, *vc.aliases)})
+    steps = max_steps_ceiling()
     return {"skill_name": SKILL_NAME.pattern, "role_name": ROLE_NAME.pattern,
             "reserved_role_names": list(RESERVED_ROLE_NAMES),
-            "description_max": DESCRIPTION_MAX, "body_max_bytes": BODY_MAX_BYTES,
-            "front_matter_max_bytes": FRONT_MAX_BYTES, "note_max": NOTE_MAX,
-            "list_max": LIST_MAX, "max_steps_max": max_steps_ceiling(),
+            "desc_max": DESCRIPTION_MAX, "description_max": DESCRIPTION_MAX,
+            "body_max_bytes": BODY_MAX_BYTES, "front_matter_max_bytes": FRONT_MAX_BYTES,
+            "note_max": NOTE_MAX, "list_max": LIST_MAX, "max_steps_max": steps,
+            "max_steps_default": min(team._MAX_STEPS_DEFAULT, steps),
+            "versions_max": VERSIONS_MAX, "items_max": ITEMS_MAX,
             "skill_keys": list(SKILL_KEYS), "role_keys": list(ROLE_KEYS),
-            "servers": configured_servers()}
+            "classes": classes, "servers": configured_servers()}
 
 
 #: Distinct loaded items a project's usage record keeps; loads of further ones are counted.
@@ -1068,25 +1235,28 @@ def load_usage(raw: Any) -> dict[str, Any]:
         if (kind not in KINDS or scope not in SCOPES or not valid_name(kind, name)
                 or isinstance(version, bool) or not isinstance(version, int)
                 or not 1 <= version <= VERSIONS_MAX or not _HEX64.fullmatch(sha)
-                or not count(e.get("count"))):
+                or not (count(e.get("count")) or count(e.get("withheld")))):
             continue
         roles = [r for r in (e.get("roles") or []) if isinstance(r, str)
                  and (valid_name(KIND_ROLE, r) or r == "single")][:USAGE_ROLES_MAX]
         out.append({"kind": kind, "name": name, "scope": scope, "version": version,
-                    "sha256": sha, "count": count(e.get("count")), "roles": roles,
+                    "sha256": sha, "count": count(e.get("count")),
+                    "withheld": count(e.get("withheld")), "roles": roles,
                     "last": float(e["last"]) if isinstance(e.get("last"), (int, float))
                     and not isinstance(e.get("last"), bool) else 0.0})
     return {"loads": out, "dropped": count(raw.get("dropped"))}
 
 
-def note_use(record: Any, item: Item, who: str) -> dict[str, Any]:
+def note_use(record: Any, item: Item, who: str, *, withheld: bool = False) -> dict[str, Any]:
     """`record` (as `load_usage` reads it) with one more load of `item` by `who` (a role name,
-    or "single")."""
+    or "single"); `withheld`: asked for and not sent (the data policy), counted apart, never as a
+    load."""
     out = load_usage(record)
+    field_ = "withheld" if withheld else "count"
     key = (item.kind, item.name, item.scope, item.version, item.sha256)
     for e in out["loads"]:
         if (e["kind"], e["name"], e["scope"], e["version"], e["sha256"]) == key:
-            e["count"] = min(e["count"] + 1, USAGE_COUNT_MAX)
+            e[field_] = min(e[field_] + 1, USAGE_COUNT_MAX)
             if who and who not in e["roles"] and len(e["roles"]) < USAGE_ROLES_MAX:
                 e["roles"].append(who)
             e["last"] = time.time()
@@ -1094,14 +1264,16 @@ def note_use(record: Any, item: Item, who: str) -> dict[str, Any]:
     if len(out["loads"]) >= USAGE_MAX:
         out["dropped"] = min(out["dropped"] + 1, USAGE_COUNT_MAX)
         return out
-    out["loads"].append({**item.record(), "count": 1, "roles": [who] if who else [],
+    out["loads"].append({**item.record(), "count": 0 if withheld else 1,
+                         "withheld": 1 if withheld else 0, "roles": [who] if who else [],
                          "last": time.time()})
     return out
 
 
 def usage(session: Any) -> dict[str, Any]:
-    """Loads per item (`count`, all versions together, and per version) in one project, and the
-    names the model asked for that exist neither as a checklist nor as a skill (batch 23's
+    """Loads per item (`count`, all versions together, and per version) in one project, the
+    requests the data policy did not let reach the model (`withheld_count`, never a load), and
+    the names the model asked for that exist neither as a checklist nor as a skill (batch 23's
     counter). Loads are a project's: with no project (None), both lists are empty."""
     from . import knowledge
     rec = load_usage(getattr(session, "library_usage", None) if session is not None else None)
@@ -1109,9 +1281,13 @@ def usage(session: Any) -> dict[str, Any]:
     for e in rec["loads"]:
         row = by_item.setdefault((e["kind"], e["scope"], e["name"]),
                                  {"kind": e["kind"], "scope": e["scope"], "name": e["name"],
-                                  "count": 0, "versions": {}, "roles": []})
+                                  "count": 0, "withheld_count": 0, "versions": {},
+                                  "roles": []})
         row["count"] += e["count"]
-        row["versions"][str(e["version"])] = row["versions"].get(str(e["version"]), 0) + e["count"]
+        row["withheld_count"] += e["withheld"]
+        if e["count"]:
+            row["versions"][str(e["version"])] = (row["versions"].get(str(e["version"]), 0)
+                                                  + e["count"])
         row["roles"] = list(dict.fromkeys(row["roles"] + e["roles"]))[:USAGE_ROLES_MAX]
     misses = knowledge.load_misses(getattr(session, "checklist_misses", None)
                                    if session is not None else None)
@@ -1125,9 +1301,8 @@ def usage(session: Any) -> dict[str, Any]:
 # --------------------------------------------------------------------------- project removal
 def remove_project(pid: str) -> dict[str, Any]:
     """Delete `library/project/<pid>/` for good (the project's hard delete and purge): confined
-    like `workspace.remove_project_dir`, a link removed and never followed."""
-    import shutil
-    import sys
+    like `workspace.remove_project_dir`, a link removed and never followed. Waits for the
+    project's writes in progress (`_project_guard`), at most `LOCK_WAIT_S`."""
     out: dict[str, Any] = {"removed": False, "error": ""}
     from . import workspace
     if not workspace.is_project_id(pid):
@@ -1141,6 +1316,20 @@ def remove_project(pid: str) -> dict[str, Any]:
     if parent is None:
         out["removed"] = True
         return out
+    try:
+        # Exclusive: every write of this project holds the lock shared and checks the tombstone
+        # under it (`_project_guard`), so none is half-way through while the directory goes, and
+        # none starts after.
+        with _file_lock(parent / f".{pid}.lock"):
+            return _remove_project_locked(parent, pid, out)
+    except Busy:
+        out["error"] = "a write of the project's library is still in progress; try again"
+        return out
+
+
+def _remove_project_locked(parent: Path, pid: str, out: dict[str, Any]) -> dict[str, Any]:
+    import shutil
+    import sys
     target = parent / pid
     if os.path.islink(target):
         try:

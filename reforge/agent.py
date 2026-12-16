@@ -600,13 +600,20 @@ SKILL_INDEX_MAX = 24
 _SKILL_DESC_CHARS = 100
 
 
-def visible_skills(session: Session) -> dict[str, Any]:
+#: `_handle_vuln_checklist`'s reader when it is the running agent (`role`, `run`, `ctx` read from
+#: the session). The harness bridge passes its own: no role, no run list, no model context.
+_FROM_SESSION = object()
+
+
+def visible_skills(session: Session, role: Any = _FROM_SESSION) -> dict[str, Any]:
     """The analyst skills this agent may load now (`library.visible_skills`: its role's own, the
-    ones naming its role, the ones naming none); {} when the library cannot be read."""
+    ones naming its role, the ones naming none); {} when the library cannot be read. `role`: the
+    reader's role (default: the session's running role; None: a single agent)."""
     from . import library
+    if role is _FROM_SESSION:
+        role = getattr(session, "active_role", None)
     try:
-        return library.visible_skills(getattr(session, "id", None),
-                                      getattr(session, "active_role", None))
+        return library.visible_skills(getattr(session, "id", None), role)
     except Exception as exc:  # noqa: BLE001 - no library, no skills: the checklists stand
         log.warning("[%s] analyst skills not listed: %s", getattr(session, "id", "?"),
                     type(exc).__name__)
@@ -627,13 +634,31 @@ def vuln_checklist_spec(session: Session, *, compact: bool = False) -> dict[str,
         listing = ", ".join(shown)
     else:
         def about(n: str) -> str:
-            desc = " ".join(defuse_markers(skills[n].meta.get("description") or "").split())
-            return f"{n} ({_cut(desc, _SKILL_DESC_CHARS)})"
+            desc = library_description(session, skills[n].meta.get("description") or "")
+            return f"{n} ({_cut(desc, _SKILL_DESC_CHARS)})" if desc else n
         listing = "; ".join(about(n) for n in shown)
     more = (f"; {len(names) - len(shown)} more, listed by the audit workflow"
             if len(names) > len(shown) else "")
     return {**base, "description": (base["description"] + " Analyst skills (vuln_class=<name>): "
                                     + listing + more + ".")}
+
+
+def library_description(session: Session, text: str) -> str:
+    """An analyst library item's description as a tool's description may carry it to the model
+    running now: defused and on one line, or "" when the data policy keeps text of its class
+    from that model (`model_gateway.classify_authored`, `withholds`: a description with code in
+    it, for a cloud model under `hybrid`). The item is then listed by name only. What cannot be
+    decided is not listed."""
+    desc = " ".join(defuse_markers(str(text or "")).split())
+    if not desc:
+        return ""
+    ctx = getattr(session, "_turn_ctx", None) or {}
+    try:
+        held = model_gateway.withholds(config, str(ctx.get("provider_name") or ""),
+                                       model_gateway.classify_authored(desc), ctx.get("llm"))
+    except Exception:  # noqa: BLE001
+        held = True
+    return "" if held else desc
 
 
 WORKFLOW_STATUS = {
@@ -2950,7 +2975,19 @@ async def _handle_exploitability(session, args) -> str:
             + "Use this severity in add_finding, citing the evidence (static + dynamic).")
 
 
-async def _handle_vuln_checklist(session, args) -> str:
+async def _handle_vuln_checklist(session, args, *, role: Any = _FROM_SESSION,
+                                 run: Any = _FROM_SESSION, ctx: Any = _FROM_SESSION) -> str:
+    """vuln_checklist: a built-in checklist, else an analyst skill the reader may load, else the
+    audit overview. The reader is the running agent (its role, its run's load list, its model
+    context: the session's), unless the caller names another: the harness bridge passes
+    `role=None, run=None, ctx={}`, so a harness call never reads or records as a role running in
+    the same project at the time."""
+    if role is _FROM_SESSION:
+        role = getattr(session, "active_role", None)
+    if run is _FROM_SESSION:
+        run = getattr(session, "_run_library", None)
+    if ctx is _FROM_SESSION:
+        ctx = getattr(session, "_turn_ctx", None) or {}
     asked = str(args.get("vuln_class") or "").strip()
     key = _kb.resolve_class(asked) if asked else "overview"
     exists = False
@@ -2958,13 +2995,12 @@ async def _handle_vuln_checklist(session, args) -> str:
         # Not a built-in class: an analyst skill this agent may load (batch 26).
         from . import library
         try:
-            skill, exists = library.find_skill(getattr(session, "id", None),
-                                               getattr(session, "active_role", None), asked)
+            skill, exists = library.find_skill(getattr(session, "id", None), role, asked)
         except Exception as exc:  # noqa: BLE001 - an unreadable library: the overview follows
             log.warning("[%s] analyst skill lookup failed: %s", session.id, type(exc).__name__)
             skill = None
         if skill is not None:
-            return await _skill_answer(session, skill)
+            return await _skill_answer(session, skill, role=role, run=run, ctx=ctx)
     unknown = key is None
     vc = _kb.vuln_classes().get(key or "overview")
     if unknown and vc is not None and not exists:
@@ -2982,10 +3018,15 @@ async def _handle_vuln_checklist(session, args) -> str:
     await session.emit("consult", query=f"checklist {vc.key}", count=len(vc.lines))
     head = (f"Checklist — {vc.key}" + (f" ({', '.join(vc.cwe)})" if vc.cwe else "")
             + f": {vc.title}\n")
-    if unknown:
+    skills = visible_skills(session, role)
+    if unknown and skills:
         head = ("No checklist matches that class, and no analyst skill you may load has that "
                 "name: the audit overview follows. Pass a class key from the list at the end, a "
                 "CWE id, or a skill name.\n") + head
+    elif unknown:
+        # Without a skill to load, the wording the model has always had.
+        head = ("No checklist matches that class: the audit overview follows. Pass a class key "
+                "from the list at the end, or a CWE id.\n") + head
     body = "\n".join(vc.lines)
     if vc.scoring == "memory":
         body += (f"\nSeverity: exploitability(vuln_class='{vc.key}', reachable, controllable) "
@@ -2995,22 +3036,22 @@ async def _handle_vuln_checklist(session, args) -> str:
                  "reachable, controllable) adds CVSS guidance once reachable.")
     if vc.key == "overview":
         body += "\n\nAvailable classes (vuln_class=<key>): " + _class_listing() + "."
-        skills = sorted(visible_skills(session))
         if skills:
-            body += "\nAnalyst skills (vuln_class=<name>): " + ", ".join(skills) + "."
+            body += "\nAnalyst skills (vuln_class=<name>): " + ", ".join(sorted(skills)) + "."
     else:
-        hooked = _skills_on_class(session, vc)
+        hooked = _skills_on_class(skills, vc)
         if hooked:
             body += ("\nAnalyst skills on this class (vuln_class=<name>): "
                      + ", ".join(hooked) + ".")
     return head + body
 
 
-def _skills_on_class(session: Session, vc) -> list[str]:
-    """The visible skills whose `classes:` name this checklist (its key, an alias or a CWE id)."""
+def _skills_on_class(skills: dict[str, Any], vc) -> list[str]:
+    """The skills (of `skills`) whose `classes:` name this checklist (its key, an alias or a CWE
+    id)."""
     out = []
     own = {vc.key} | {c.upper() for c in vc.cwe}
-    for name, item in sorted(visible_skills(session).items()):
+    for name, item in sorted(skills.items()):
         for c in item.meta.get("classes") or []:
             if c.upper() in own or _kb.exact_class(c) == vc.key:
                 out.append(name)
@@ -3026,47 +3067,55 @@ def skill_text(item) -> str:
             + SKILL_RULES.format(name=item.name))
 
 
-def _library_who(session: Session) -> str:
-    return str((getattr(session, "active_role", None) or {}).get("name") or "single")
+def _library_who(role: Any) -> str:
+    return str((role or {}).get("name") or "single")
 
 
-def note_library_load(session: Session, item, *, withheld: bool = False) -> dict[str, Any]:
-    """Record one load of a library item: in the project's usage (`library.note_use`) and in the
-    run it happened in (the role's delegation report, or the single-agent run record)."""
+def note_library_load(session: Session, item, *, withheld: bool = False,
+                      role: Any = _FROM_SESSION, run: Any = _FROM_SESSION) -> dict[str, Any]:
+    """Record one request of a library item: in the project's usage (`library.note_use`; a
+    request the data policy withheld is counted apart, never as a load) and in the run it
+    happened in (`run`: the role's delegation report, or the single-agent run record; None: no
+    run, the harness)."""
     from . import library
+    if role is _FROM_SESSION:
+        role = getattr(session, "active_role", None)
+    if run is _FROM_SESSION:
+        run = getattr(session, "_run_library", None)
     rec = item.record()
     if withheld:
         rec["withheld"] = True
     try:
         session.library_usage = library.note_use(getattr(session, "library_usage", None), item,
-                                                 _library_who(session))
+                                                 _library_who(role), withheld=withheld)
     except Exception as exc:  # noqa: BLE001 - a usage record never stops a load
         log.warning("[%s] library usage not recorded: %s", session.id, type(exc).__name__)
-    run = getattr(session, "_run_library", None)
     if isinstance(run, list) and rec not in run and len(run) < 64:
         run.append(rec)
     return rec
 
 
-async def _skill_answer(session: Session, item) -> str:
+async def _skill_answer(session: Session, item, *, role: Any = _FROM_SESSION,
+                        run: Any = _FROM_SESSION, ctx: Any = _FROM_SESSION) -> str:
     """vuln_checklist's answer for an analyst skill: framed, and only when the data policy lets
     this agent's model receive it. A skill is authored text (`model_gateway.classify_authored`):
     a cloud model under `hybrid` does not get one with code pasted in, and the gateway still
     decides every request it is part of."""
+    if ctx is _FROM_SESSION:
+        ctx = getattr(session, "_turn_ctx", None) or {}
     text = skill_text(item)
-    ctx = getattr(session, "_turn_ctx", None) or {}
-    provider = str(ctx.get("provider_name") or "")
+    provider = str((ctx or {}).get("provider_name") or "")
     try:
         held = model_gateway.withholds(config, provider, model_gateway.classify_authored(text),
-                                       ctx.get("llm"))
+                                       (ctx or {}).get("llm"))
     except Exception:  # noqa: BLE001 - what cannot be decided is not sent
         held = True
     if held:
-        note_library_load(session, item, withheld=True)
+        note_library_load(session, item, withheld=True, role=role, run=run)
         log.info("[%s] analyst skill %s v%d withheld by the data policy", session.id, item.name,
                  item.version)
         return SKILL_WITHHELD.format(name=item.name)
-    note_library_load(session, item)
+    note_library_load(session, item, role=role, run=run)
     log.info("[%s] ✓ vuln_checklist: analyst skill %s v%d (%s)", session.id, item.name,
              item.version, item.scope)
     await session.emit("consult", query=f"skill {item.name}", count=item.body.count("\n") + 1)
@@ -3117,7 +3166,7 @@ _DEFUSED = "\uff3b"
 #: ReTrace writes those, and they are never passed through `defuse_markers` themselves.
 _MARKER_TAGS = ("ENDUNTRUSTED", "UNTRUSTED", "ENDTOOLOUTPUT", "SYSTEM", "TASKFROMTHELEAD",
                 "CUTBYRETRACE", "SHORTENEDBYRETRACE", "RETRACE", "ANALYSTSKILL",
-                "ENDOFANALYSTSKILL",
+                "ENDOFANALYSTSKILL", "ENDOFANALYSTROLE",
                 "WORKFLOW", "AUTOMATICSTATICANALYSIS", "THEOPERATOR", "OPERATOR")
 _MASK_TAGS = ("REDACTED",)
 #: Letters that render as the Latin letters of those words (one shared table).

@@ -498,7 +498,53 @@ def _string_values(value: Any, out: list[str] | None = None) -> list[str]:
     return out
 
 
-def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = False):
+def _schema_texts(value: Any, out: list[str] | None = None) -> list[str]:
+    """The words of a tool's input schema a model reads: every `description` and `enum` value."""
+    out = [] if out is None else out
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k == "description" and isinstance(v, str):
+                out.append(v)
+            elif k == "enum" and isinstance(v, list):
+                out.extend(str(x) for x in v)
+            else:
+                _schema_texts(v, out)
+    elif isinstance(value, list):
+        for v in value:
+            _schema_texts(v, out)
+    return out
+
+
+def _tool_spec_text(tool: Any) -> str:
+    """A tool spec as text: its name, its description and its schema's words."""
+    if not isinstance(tool, dict):
+        return str(tool or "")
+    return "\n".join([str(tool.get("name") or ""), str(tool.get("description") or "")]
+                     + _schema_texts(tool.get("input_schema")))
+
+
+def _redact_tools(tools: Any) -> Any:
+    """`tools` with every description in them redacted (`redact.redact`), as the messages are;
+    the same list when nothing changes, so a request without a secret in its tools is sent
+    exactly as built."""
+    if not tools:
+        return tools
+    from . import redact as _redact
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: (_redact.redact(v) if k == "description" and isinstance(v, str)
+                        else walk(v)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        return value
+
+    out = [walk(t) for t in tools]
+    return tools if out == list(tools) else out
+
+
+def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = False,
+                   tools: Any = None):
     """The request as parts for the egress gate (`model_gateway.classify_parts`), in either
     provider's message shape (Anthropic blocks, OpenAI messages).
 
@@ -511,9 +557,10 @@ def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = Fal
     a call's arguments are authored text as their decoded string values, one per line.
     `target_tail`: the last message is a caller's payload (`complete`, `complete_json`:
     strings, a local-assist context, findings for the report), classified as target content
-    whole, as it always was."""
-    from .model_gateway import (AUTHORED_OUTPUT_TOOLS, PART_LISTING, PART_TARGET, Part,
-                                authored_parts)
+    whole, as it always was. `tools`: the tool specs sent with the request, authored text one
+    tool per part (`tool_spec:<name>`): a description can carry an analyst library item's words
+    (batch 26), and the gate judges what is sent, all of it."""
+    from .model_gateway import AUTHORED_OUTPUT_TOOLS, PART_LISTING, PART_TARGET, Part, authored_parts
 
     names: dict[str, str] = {}
 
@@ -527,6 +574,10 @@ def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = Fal
         return [Part(kind, text, "tool_result", tool)]
 
     parts = authored_parts(str(system or ""), "system")
+    for tool in tools or []:
+        parts.extend(authored_parts(_tool_spec_text(tool),
+                                    "tool_spec:" + str((tool or {}).get("name") or "")
+                                    if isinstance(tool, dict) else "tool_spec"))
     msgs = list(messages or [])
     tail = msgs.pop() if (target_tail and msgs) else None
     for message in msgs:
@@ -735,8 +786,9 @@ class AnthropicLLM(BaseLLM):
         # Redacted part by part, then guarded: the decision is made on the payload as it came,
         # and the ledger counts the redactions on exactly what is sent.
         original = _payload_text(system, messages)
-        parts = _payload_parts(system, messages)
+        parts = _payload_parts(system, messages, tools=tools)
         system, messages = _apply_redaction(system, messages)
+        tools = _redact_tools(tools)
         self._guard(original, purpose="agent_turn", sent=_payload_text(system, messages),
                     parts=parts)
         from .model_gateway import end_send
@@ -810,26 +862,30 @@ class _OpenAICompatLLM(BaseLLM):
     def _usage(self, resp) -> dict[str, Any]:
         return _model_obj_to_dict(getattr(resp, "usage", None))
 
-    def _guarded(self, msgs: list[dict], purpose: str, *, target_tail: bool = False) -> list[dict]:
+    def _guarded(self, msgs: list[dict], purpose: str, *, target_tail: bool = False,
+                 tools: Any = None, with_tools: bool = False) -> Any:
         """The messages to send, after the model gateway: classified part by part, redacted when
         the request leaves this machine, recorded with its real destination. Raises EgressDenied.
 
         The same gate as the cloud provider, for the same reason: a check at the call site is the
         check the next call site forgets. Every method below that reaches the network calls this
         first. `target_tail`: the last message is a caller's payload (`_payload_parts`).
+        `with_tools` (an agent turn): the tool specs `tools` are judged with the messages and
+        redacted with them when the request leaves this machine; returns (messages, tools).
         """
         from . import model_gateway
 
         endpoint = self._endpoint()
         original = _payload_text("", msgs)
-        parts = _payload_parts("", msgs, target_tail=target_tail)
-        out = msgs
+        parts = _payload_parts("", msgs, target_tail=target_tail, tools=tools)
+        out, sent_tools = msgs, tools
         if endpoint.off_host:
             _system, out = _apply_redaction("", msgs)
+            sent_tools = _redact_tools(tools)
         model_gateway.guard(original, provider=self.provider_name, model=self._model,
                             purpose=purpose, cfg=config, sent=_payload_text("", out),
                             endpoint=endpoint, parts=parts)
-        return out
+        return (out, sent_tools) if with_tools else out
 
     @staticmethod
     def _to_messages(system: str, history: list[dict]) -> list[dict]:
@@ -1029,7 +1085,8 @@ class LocalLLM(_OpenAICompatLLM):
         from . import llm_ollama
         # Before the payload's own decision: the detection probe is a request of its own.
         native = await llm_ollama.server_kind(self) == llm_ollama.OLLAMA
-        msgs = self._guarded(self._to_messages(system, history), purpose="agent_turn")
+        msgs, tools = self._guarded(self._to_messages(system, history), purpose="agent_turn",
+                                    tools=tools, with_tools=True)
         local_tools = self._to_tools(tools) if tools else []
         from .model_gateway import end_send
         try:
@@ -1174,7 +1231,8 @@ class OpenRouterLLM(_OpenAICompatLLM):
         return await llm_openrouter.ensure_price(self)
 
     async def run(self, system, history, tools, on_delta):
-        msgs = self._guarded(self._to_messages(system, history), purpose="agent_turn")
+        msgs, tools = self._guarded(self._to_messages(system, history), purpose="agent_turn",
+                                    tools=tools, with_tools=True)
         api_tools = self._to_tools(tools) if tools else []
         from .model_gateway import end_send
         try:

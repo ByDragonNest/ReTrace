@@ -813,7 +813,7 @@ report names the version each run used.
 **Where they live.**
 
 - Install: `$REFORGE_STATE_DIR/library/install/<kind>/<name>/`.
-- Project: `$REFORGE_STATE_DIR/library/project/<project>/<kind>/<name>/`.
+- Project: `$REFORGE_STATE_DIR/library/project/<pid>/<kind>/<name>/`.
 
 Each item keeps every saved text in `versions/0001.md`, `0002.md` and so on, and a `meta.json` with
 the current version, the SHA-256, author, time and note of each version, and a deleted flag. The
@@ -866,12 +866,15 @@ reads `analyst library (install)` or `analyst library (project)`. A built-in rol
 overridden only by a file in `$REFORGE_STATE_DIR/roles/`. If a role file with a library role's
 name is added later, the file wins, and the Library view lists the library role as not loaded.
 Library roles appear under Team & models, so a model can be bound to one. A project's roles can
-be bound only in that project's settings.
+be bound only in that project's settings. A library role's instructions and description reach
+the model as a skill's do: look-alike markers defused, and the instructions followed by a fixed
+line saying ReTrace's rules are unchanged.
 
 **Names.** A library name may not be:
 
-- a built-in role's name, `lead` or `*`;
-- a checklist key, alias or CWE id: ReTrace's built-in checklists are found first;
+- a built-in role's name, `lead`, `*` or `single` (the name single-agent loads are recorded under);
+- for a skill, a checklist key, alias or CWE id: `vuln_checklist` finds the built-in checklists
+  first. A role is never looked up there, so a role may be called `driver` or `triage`;
 - for a role, the name of a role file in `$REFORGE_STATE_DIR/roles/`;
 - the name of another item in the same scope. A skill and a role never share a name in one scope.
 
@@ -882,18 +885,29 @@ wins.
 `422 {"detail": [messages]}`. A message names the rule and the line, never what the line says.
 
 - **Bounds:** the name grammar, a description of at most 200 characters, a body of at most 16 KB,
-  front matter of at most 4 KB, and lists of at most 24 entries.
+  front matter of at most 4 KB, lists of at most 24 entries, at most 200 versions per item and
+  at most 500 items per scope (an install's, or one project's).
 - **Keys:** only the keys above. Any other key is refused, so `model:`, an approval or a policy
   cannot be set from the Library. Models are bound in the model settings only.
 - **English only:** the product's own detection of Italian, the one the test suite runs over
   everything ReTrace ships.
-- **No secrets:** no text that redaction would change, no URL carrying a user or password, and no
-  control, zero-width or bidirectional-override character.
+- **No secrets:** no text that redaction would change (a keyword such as `password` followed by
+  a value reads as a secret), and no credentials before a host, with or without a scheme
+  (`https://user:pass@host`, `user:pass@host`). A description is checked again as YAML reads it,
+  so an escape cannot spell what the text does not show.
+- **No hidden characters:** no control character but tab and line breaks, nothing redaction
+  treats as invisible (zero-width, bidirectional controls, variation selectors, tag
+  characters), no character of Unicode category Cf, Co or Cn, and no U+2028, U+2029 or U+0085.
+  A one-line field (description, note) also counts those three as line breaks. The same check
+  runs again when a run loads the item.
 
 **Versions.** Every save adds a version. Old versions never change. Restore adds a new version
 copied from an old one, checked again under today's rules. Delete marks the item deleted: runs
 stop seeing it, and its versions stay on disk. A later save or restore brings it back. Two saves
-at the same moment take turns on the item's lock, and neither version is lost. When a run loads
+at the same moment take turns on the item's lock, and neither version is lost. A save waits at
+most 5 seconds for another writer of the same item, then answers 503. A project's hard delete
+removes its workspace and then its library; a save to that project that starts after the delete
+began is refused, and one already running finishes first. When a run loads
 an item, the stored text must still match the SHA-256 in `meta.json`. If it does not, the item is
 left out and listed under the Library view's errors.
 
@@ -909,10 +923,16 @@ Approvals, admission of findings and the data policy stay in code. A skill that 
 everything CONFIRMED" gets nothing the model would not get on its own. A skill is the analyst's
 text, so the egress gate judges it as written text. Under `hybrid`, a cloud model is not sent a
 skill with code pasted into it. The role is told the skill was withheld and works without it.
+The tool descriptions a request carries go through the same gate as its messages. Before a
+skill's or a library role's description is listed in a tool description, it is classified the
+same way; when the model running may not receive it, only the name is listed.
 
 **Records.** Each load is recorded on its run: the delegation's report, or the single-agent run
 record. The record holds `{kind, name, scope, version, sha256}`, and the project keeps a count per
-item. The report's reproducibility section and the raw export list:
+item. A request the data policy withheld is counted apart (`withheld_count` in the usage view,
+"withheld by data policy N" in the report), never as a load. A call through the external
+harness is recorded as `single`, never on a role's run. The report's reproducibility section and
+the raw export list:
 
 - the skills loaded, with scope, version and SHA-256;
 - the roles used, with a library role's version;
@@ -933,10 +953,14 @@ item. The report's reproducibility section and the raw export list:
 | DELETE | `/api/library/install/{kind}/{name}` | `settings:write` |
 | PUT, POST `…/restore`, DELETE | `/api/projects/{pid}/library/{kind}/{name}` | `project:write` |
 
-The listing leaves deleted items out. Each row is flat: kind, scope, name, description, version,
+The listing leaves deleted items out; `?deleted=1` lists the deleted ones only, each with
+`deleted: true`. `limits` holds the editor's bounds (`desc_max`, `body_max_bytes`, `note_max`,
+`max_steps_max`, `max_steps_default`) and `classes`, the checklist keys and aliases a skill's
+`classes:` may name. Each row is flat: kind, scope, name, description, version,
 SHA-256, the last writer (`author`) and `updated_at`, and the front-matter fields (a skill always
 has `roles` and `classes`, a role always `servers`, `max_steps`, null for the default, and
-`skills`). An item read returns its text and its versions, each with `version`, `author`,
+`skills`). An item read returns its text, its front matter as the server parsed it (`front`) and
+its versions, each with `version`, `author`,
 `created_at`, `note` and `sha256`. A save, restore or delete answers `{kind, scope, name, version,
 sha256, deleted}`.
 
