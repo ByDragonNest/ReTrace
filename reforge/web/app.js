@@ -883,6 +883,8 @@ async function resyncTurnState(id){
     if(typeof applyProjectAgentMode==="function") applyProjectAgentMode(p, true);
     // The approvals and the pause waiting for the analyst, as the server holds them (W3-5).
     reconcilePending(p.pending, !!p.busy);
+    // The runtime plans: the strip and any plan still waiting, as the server lists them.
+    if(typeof planRestore==="function") planRestore(id);
   }catch(e){ /* the next event will tell */ }
 }
 /* The project's event stream (server-sent events), read through the wrapped `fetch` rather than
@@ -1103,6 +1105,8 @@ function addTool(e){
   const run=e.role!=null && e.role!=="" ? runEnsure(e.role) : null;
   const card=document.createElement("div"); card.className="tool"+(e.gated?" gated":"");
   card.innerHTML=`<div class="tool-head">${run?`<span class="tool-role" title="Run by the ${esc(run.name)} role">${esc(run.name)}</span>`:""}<span class="tool-name">${esc(e.tool)}</span>`+
+    // A call made under a runtime plan (ADR 0008) ran without a card of its own: it says which plan.
+    `${e.plan_id && typeof planTagHtml==="function" ? planTagHtml(e.plan_id) : ""}`+
     `<span class="tool-badge">${e.gated?"gated":"read"}</span><span class="tool-status">…</span></div>`+
     `<div class="tool-args">${esc(JSON.stringify(e.args,null,2))}</div><div class="tool-out"></div>`;
   card.querySelector(".tool-head").onclick=()=>card.classList.toggle("open");
@@ -1632,7 +1636,7 @@ function toolFill(card, e){
 }
 /* A transcript tool item, drawn as a live call draws it. */
 function restoreTool(it){
-  const c=addTool({tool:it.tool, args:it.args, gated:false, tool_call_id:it.id});
+  const c=addTool({tool:it.tool, args:it.args, gated:false, tool_call_id:it.id, plan_id:it.plan_id});
   c.dataset.restored="1";
   if(it.result!=null) toolFill(c, {text:it.result, is_error:it.error});
   return c;
@@ -2936,7 +2940,8 @@ function renderToollog(filter){
       ? `<span class="tl-appr">${icon("check")}${esc("approved")}</span>`
       : (e.approved===false ? `<span class="tl-deny">${icon("x")}${esc("denied")}</span>` : "");
     return `<div class="tl-row ${e.is_error?'err':''}"><div class="tl-top"><span class="tl-n">#${i+1}</span>`+
-      `<span class="tl-tool">${esc(e.tool||"?")}</span>${st}${appr}<span class="tl-time">${esc(fmtTime(e.ts))}</span></div>`+
+      `<span class="tl-tool">${esc(e.tool||"?")}</span>${st}${appr}`+
+      `${e.plan_id && typeof planTagHtml==="function" ? planTagHtml(e.plan_id) : ""}<span class="tl-time">${esc(fmtTime(e.ts))}</span></div>`+
       (args?`<div class="tl-args">${args}</div>`:"")+
       (e.result_preview?`<pre class="tl-out">${esc(e.result_preview)}</pre>`:"")+`</div>`;
   }).join("");
@@ -5535,18 +5540,23 @@ function handle(e){
     case "usage": renderUsage(e.summary, e.last); break;
     case "tool_call": {
       if(e.meta){endAssistant(); if(e.tool==="delegate") runDelegateCall(e); break;}
+      if(e.plan_id && typeof planToolEvent==="function") planToolEvent(e);
       // A call the transcript drew still running: its card, not a second one.
       const known=toolCardFor(e, true);
       if(known){
         endAssistant(); cards.lastPlain=known;
         // The transcript does not say a call was gated; its live event does.
         if(e.gated){ known.classList.add("gated"); const b=known.querySelector(".tool-badge"); if(b) b.textContent="gated"; }
+        // A call made under a runtime plan says which one (ADR 0008).
+        if(e.plan_id && !known.querySelector(".plan-tag") && typeof planTagHtml==="function")
+          known.querySelector(".tool-name")?.insertAdjacentHTML("afterend", planTagHtml(e.plan_id));
         break; }
       if(toolReplayed(e)) break;
       addTool(e); break; }
     case "tool_result": {
       // settle_callsite changed an outcome: the ledger is read again.
       if(/settle_callsite$/.test(String(e.tool||"")) && typeof staleLedger==="function") staleLedger();
+      if(e.plan_id && typeof planToolEvent==="function") planToolEvent(e);
       const own=toolCardFor(e, false);
       if(e.meta){ if(e.tool==="delegate") runDelegateResult(e); else if(own) toolFill(own, e); break; }
       if(!own && toolReplayed(e)) break;
@@ -5568,9 +5578,12 @@ function handle(e){
     case "approval_expired": expireApproval(e); break;
     case "mode": if(["auto","static","dynamic"].includes(e.mode)) setMode(e.mode); break;
     case "awaiting_reload": setPendingReload(e, false); break;
-    case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text; b.classList.toggle("busy",!!e.busy); runStatusLine(e); break; }
+    case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text; b.classList.toggle("busy",!!e.busy); runStatusLine(e);
+      // A runtime plan to decide (awaiting_plan), or one that ended (plan_ended), ADR 0008.
+      if(typeof planStatusEvent==="function") planStatusEvent(e);
+      break; }
     case "error": runClose("failed"); runDelegate=null; addMsg("assistant",e.text); setIdle(); break;
-    case "stopped": if(e.turn_cancelled!==false) runClose("stopped"); addNote("Turn stopped.","warn"); decisionsTurnOver(e.turn_cancelled!==false, eventTime(e)); setIdle(); break;
+    case "stopped": if(e.turn_cancelled!==false) runClose("stopped"); addNote("Turn stopped.","warn"); decisionsTurnOver(e.turn_cancelled!==false, eventTime(e)); if(typeof planTurnOver==="function") planTurnOver(); setIdle(); break;
     case "user_message": {
       // A new turn answers the pause the last one ended on, whoever sent it (W3-5).
       clearPendingReload("resumed", eventTime(e));
@@ -5582,7 +5595,7 @@ function handle(e){
       if(replayBefore(e) && replayTake(replaySeen.user, e.text)) break;
       addMsg("user",e.text);
       break; }
-    case "done": if(typeof staleLedger==="function") staleLedger(); endAssistant(); runClose("ended"); decisionsTurnOver(false, eventTime(e)); setIdle(); break;
+    case "done": if(typeof staleLedger==="function") staleLedger(); endAssistant(); runClose("ended"); decisionsTurnOver(false, eventTime(e)); if(typeof planTurnOver==="function") planTurnOver(); setIdle(); break;
   }
 }
 /* A pause has two kinds (W2-12): the process ended and must be reloaded, or the operator must do
@@ -5820,6 +5833,7 @@ function renderApproval(e, opts){
       ${e.reason?`<dt>Why approval is needed</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
     ${e.consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(e.consequence)}</p>`:""}
+    ${!opts.drawer && typeof planOutsideHtml==="function" ? planOutsideHtml() : ""}
     ${expiresMin?`<p class="ap-prov-note">If nobody answers within ${expiresMin} minute${expiresMin===1?"":"s"}, the action is not run.</p>`:""}
     <details class="ap-args">
       <summary>Full arguments (${Object.keys(e.args||{}).length})</summary>
@@ -6159,7 +6173,8 @@ function reconcilePending(pending, busy){
 }
 
 function renderDecisionSignals(){
-  const n=decisions.approvals.size + (decisions.reload ? 1 : 0);
+  const n=decisions.approvals.size + (decisions.reload ? 1 : 0)
+    + (typeof planPendingCount==="function" ? planPendingCount() : 0);   // runtime plans (ADR 0008)
   const pill=$("#decisionPill"), text=$("#decisionPillText"), badge=$("#chatBadge");
   if(text) text.textContent=`Waiting for you · ${n}`;
   if(pill) pill.hidden=!n;
@@ -6184,6 +6199,7 @@ function syncDecisionDrawer(){
     const r=decisions.reload;
     items.push({key:r.key, at:r.at, build:()=>pauseDecisionItem(r.e)});
   }
+  if(typeof planDecisionItems==="function") items.push(...planDecisionItems());
   items.sort((a,b)=>b.at-a.at);
   const keys=new Set(items.map(i=>i.key));
   const active=document.activeElement;
@@ -6225,6 +6241,677 @@ function openDecisionDrawer(){
 $("#decisionPill")?.addEventListener("click", openDecisionDrawer);
 $("#closeDecisions")?.addEventListener("click", ()=>closeModal($("#decisionDrawer")));
 
+/* ---------- runtime plans (ADR 0008, batch 25) ----------
+   In `assisted` mode the model can propose one bounded runtime check of one lead instead of a card
+   per debugger call: which breakpoints, which reads (expression and byte cap), which x64dbg tools
+   and how many runs of the target. One card shows the whole plan (status `awaiting_plan`); the
+   operator approves, denies, or approves with a note, and may narrow it first: uncheck a
+   breakpoint, a read or a tool, or lower the run budget. Nothing on the card can widen it: a drop
+   names only what the plan already holds and the budget select only goes down, so the body sent
+   to POST /api/projects/{pid}/plans/{plan_id} can only remove or lower (`narrow` only when
+   something was narrowed). While a plan runs, the strip under the top bar shows its id, the runs
+   used out of the budget, the time left and Revoke (which asks first); `plan_ended` says why it
+   ended. A reload restores the strip from GET /api/projects/{pid}/plans. Calls made under a plan
+   carry a "plan P-…" tag; a call outside it, and every write, still gets its own per-call card,
+   which says so while a plan is active.
+
+   The hypothesis, the bounds, the file name and every id are text a model wrote or the server
+   relayed: each is shown with the invisible made visible and escaped once, and the hypothesis is
+   framed as the model's, unverified. A checkbox carries the index of its bound, never its text. */
+const PLAN_NOTE_MAX = 500;
+const PLAN_RUNS_MAX = 5;
+/* The owner's wording for a debugger in a VM (ADR 0008, decision 4). */
+const PLAN_NAME_ONLY = "file matched by name only, hash not verified";
+const PLAN_UNISOLATED_FALLBACK = "the target will run unisolated on this machine (no VM), with your privileges";
+/* Why a plan ended, in plain words. `gone` is this tab's own: the server no longer lists it. */
+const PLAN_END_REASONS = {
+  budget: "the run budget was spent",
+  expired: "its time ran out (a plan lasts until the end of the turn or 15 minutes, whichever comes first)",
+  revoked: "it was revoked",
+  target_changed: "the debugger loaded a different file from the one the plan was approved for",
+  no_debuggee: "no program was loaded in the debugger",
+  turn_end: "the turn ended",
+  name_mismatch: "the loaded file's name did not match the plan's file, so the call was refused",
+  gone: "the server no longer lists it (it restarted, or the plan ended while this tab was away)",
+};
+/* outcome -> [class, text] on the card once it is decided. */
+const PLAN_OUTCOMES = {
+  approved: ["yes", "Approved: the plan is active"],
+  denied:   ["no",  "Denied: nothing in this plan was run"],
+  ended:    ["no",  "Ended"],
+  gone:     ["no",  "No longer pending (the turn ended or was stopped)"],
+  closed:   ["no",  "No longer pending: answered from another tab, withdrawn or expired"],
+};
+
+function plansFresh(){
+  // cards: plan_id -> card state (planCardState); active: the running plan, or null; ended: the
+  // last plan that ended {plan, reason}, shown on the strip until dismissed; confirming/revoking:
+  // the strip's two-step revoke; skew: server clock minus this clock, in ms (from the listing).
+  return {cards:new Map(), active:null, ended:null, confirming:false, revoking:false, stripNote:"",
+    skew:0, timer:null, refresh:null, sig:""};
+}
+let plans = plansFresh();
+
+const planArr = (v) => Array.isArray(v) ? v : [];
+const planInt = (v, d) => { const n = Number(v); return Number.isFinite(n) ? Math.trunc(n) : d; };
+/* A plan as the server sent it, reduced to the contract's fields with their types. Nothing here
+   fills in a bound the server did not send: a missing list is empty, a missing budget is 0. */
+function planNormalize(p){
+  if(!p || typeof p!=="object") return null;
+  const id = String(p.plan_id ?? "");
+  if(!id) return null;
+  return {
+    plan_id: id,
+    finding_id: String(p.finding_id ?? ""),
+    hypothesis: String(p.hypothesis ?? ""),
+    target_sha256: p.target_sha256 ? String(p.target_sha256) : "",
+    image_verified: p.image_verified === true,
+    image_name: String(p.image_name ?? ""),
+    // Why the hash could not be checked, in the host's words (shown only when not verified).
+    image_note: p.image_note ? String(p.image_note) : "",
+    breakpoints: planArr(p.breakpoints).map(b => String(b ?? "")),
+    reads: planArr(p.reads).map(r => r && typeof r==="object"
+      ? {expr: String(r.expr ?? ""), max_bytes: planInt(r.max_bytes, 0)} : {expr: String(r ?? ""), max_bytes: 0}),
+    tools: planArr(p.tools).map(t => String(t ?? "")),
+    max_runs: Math.max(0, planInt(p.max_runs, 0)),
+    runs_used: Math.max(0, planInt(p.runs_used, 0)),
+    // `expires_in_s` when the server sent no time: counted from when this tab received it.
+    expires_at: p.expires_at ? String(p.expires_at)
+      : (Number.isFinite(Number(p.expires_in_s)) && p.expires_in_s !== null && p.expires_in_s !== ""
+         ? new Date(Date.now() + Number(p.expires_in_s)*1000).toISOString() : ""),
+    state: String(p.state ?? ""),
+    end_reason: p.end_reason ? String(p.end_reason) : "",
+    decision: p.decision && typeof p.decision==="object" ? p.decision : null,
+    plan_sha256: p.plan_sha256 ? String(p.plan_sha256) : "",
+  };
+}
+/* A short, visible, escaped-at-render form of an id the server or a model wrote. */
+function planIdText(id){ return capText(visibleText(String(id ?? "")), 40); }
+
+/* One card's state: what the operator kept and the budget they chose. Every drop set holds
+   indexes into the plan's own lists, so a drop can only name something the plan holds. */
+function planCardState(e, restored){
+  const plan = planNormalize(e && e.plan ? e.plan : e);
+  if(!plan) return null;
+  const reason = String((e && (e.unisolated_reason || e.reason)) || (e && e.plan && (e.plan.unisolated_reason || e.plan.reason)) || "");
+  return {plan, reason, restored: !!restored, role: e && e.role ? String(e.role) : null, at: Number((e && (e.requested_at || e.ts)) || Date.now()/1000),
+    drop: {breakpoints: new Set(), reads: new Set(), tools: new Set()},
+    max_runs: plan.max_runs, note: "", sending: false, errors: [], status: "", outcome: null, outcomeText: ""};
+}
+/* Uncheck (drop=true) or check again one entry. An index outside the plan's list changes nothing. */
+function planSetDrop(st, kind, index, drop){
+  if(!st || st.outcome || !st.drop[kind]) return false;
+  const i = Number(index);
+  if(!Number.isInteger(i) || i<0 || i>=st.plan[kind].length) return false;
+  if(drop) st.drop[kind].add(i); else st.drop[kind].delete(i);
+  return true;
+}
+/* The run budget: only a whole number from 1 to what the plan asked. Anything else is refused. */
+function planSetMaxRuns(st, value){
+  if(!st || st.outcome) return false;
+  const n = Number(value);
+  if(!Number.isInteger(n) || n<1 || n>st.plan.max_runs) return false;
+  st.max_runs = n;
+  return true;
+}
+function planSetNote(st, text){ if(st) st.note = String(text ?? "").slice(0, PLAN_NOTE_MAX); }
+/* What the operator narrowed, as the contract's `narrow`, or null when nothing was. The values
+   come from the plan's own lists (a breakpoint or tool by its text, a read by its index). */
+function planNarrow(st){
+  const p = st.plan, n = {};
+  const pick = (kind) => [...st.drop[kind]].filter(i => i>=0 && i<p[kind].length).sort((a,b)=>a-b);
+  const bps = [...new Set(pick("breakpoints").map(i => p.breakpoints[i]))];
+  if(bps.length) n.drop_breakpoints = bps;
+  const reads = pick("reads");
+  if(reads.length) n.drop_reads = reads;
+  const tools = [...new Set(pick("tools").map(i => p.tools[i]))];
+  if(tools.length) n.drop_tools = tools;
+  const mr = Number(st.max_runs);
+  if(Number.isInteger(mr) && mr>=1 && mr<p.max_runs) n.max_runs = mr;
+  return Object.keys(n).length ? n : null;
+}
+/* The body of the decision: the note when there is one, `narrow` only on approve and only when
+   something was narrowed. */
+function planDecisionBody(st, decision){
+  const body = {decision: decision==="approve" ? "approve" : "deny"};
+  const note = String(st.note || "").trim().slice(0, PLAN_NOTE_MAX);
+  if(note) body.note = note;
+  if(body.decision==="approve"){ const n = planNarrow(st); if(n) body.narrow = n; }
+  return body;
+}
+/* Approving with every tool unchecked would approve nothing that can run. */
+function planApproveBlocked(st){
+  return st.plan.tools.length>0 && st.drop.tools.size>=st.plan.tools.length;
+}
+/* "1 breakpoint and 1 tool dropped, runs 3 → 2", or "" when nothing was narrowed. */
+function planNarrowSummary(st){
+  const n = planNarrow(st); if(!n) return "";
+  const parts = [];
+  const count = (k, one, many) => { const c = (n[k]||[]).length; if(c) parts.push(`${c} ${c===1?one:many}`); };
+  count("drop_breakpoints", "breakpoint", "breakpoints");
+  count("drop_reads", "read", "reads");
+  count("drop_tools", "tool", "tools");
+  const dropped = parts.length ? parts.join(", ")+" dropped" : "";
+  const runs = n.max_runs ? `runs lowered from ${st.plan.max_runs} to ${n.max_runs}` : "";
+  return "Narrowed: "+[dropped, runs].filter(Boolean).join("; ")+".";
+}
+/* The parts of the card that change after it is drawn: one place, so a repaint and a test read
+   the same thing. */
+function planCardDyn(st){
+  const note = String(st.note || "").trim();
+  const narrowed = planNarrowSummary(st);
+  const blocked = planApproveBlocked(st);
+  const approveLabel = narrowed ? (note ? "Approve narrowed plan with note" : "Approve narrowed plan")
+    : (note ? "Approve plan with note" : "Approve plan");
+  const resolved = st.outcome ? {cls: PLAN_OUTCOMES[st.outcome][0], text: st.outcomeText || PLAN_OUTCOMES[st.outcome][1]} : null;
+  return {approveLabel, approveDisabled: st.sending || blocked, denyDisabled: st.sending,
+    blockedText: blocked ? "Every tool is unchecked, so the plan could run nothing: deny it instead." : "",
+    narrowed, status: st.sending ? "Sending decision…" : st.status, errors: st.errors.slice(), resolved};
+}
+
+/* The lead's title as the project holds it, only when exactly one finding has that id. */
+function planLeadTitle(fid){
+  const all = typeof findingsData!=="undefined" && Array.isArray(findingsData) ? findingsData : [];
+  const hits = all.filter(f => f && String(f.id || "")===fid);
+  return hits.length===1 ? String(hits[0].title || "") : "";
+}
+function planPad(n){ return String(n).padStart(2, "0"); }
+function planClock(ms){ const d = new Date(ms); return `${planPad(d.getHours())}:${planPad(d.getMinutes())}`; }
+/* Time left before `expires_at`, as "mm:ss left". `nowMs`: this tab's clock plus the skew. */
+function planTimeLeft(expiresAt, nowMs){
+  const end = Date.parse(String(expiresAt || ""));
+  if(!Number.isFinite(end)) return {ms: null, text: "until the turn ends", soon: false};
+  const ms = end - nowMs;
+  if(ms<=0) return {ms: 0, text: "time is up, ending…", soon: true};
+  const s = Math.ceil(ms/1000);
+  return {ms, text: `${Math.floor(s/60)}:${planPad(s%60)} left`, soon: s<=60};
+}
+function planNow(){ return Date.now() + (Number(plans.skew) || 0); }
+/* "Plan P-… ended: the run budget was spent. 3 of 3 runs used." Raw; escaped where shown. */
+function planEndText(reason, plan){
+  const r = String(reason || "");
+  const base = PLAN_END_REASONS[r] || (r ? `the server gave the reason "${capText(visibleText(r), 40)}"` : "no reason was given");
+  const id = plan && plan.plan_id ? " "+planIdText(plan.plan_id) : "";
+  const runs = plan && plan.max_runs ? ` ${plan.runs_used || 0} of ${plan.max_runs} run${plan.max_runs===1?"":"s"} used.` : "";
+  return `Plan${id} ended: ${base}.${runs}`;
+}
+
+/* One bound as a checkbox that keeps it (checked) or drops it. Its label is the bound itself. */
+function planKeepHtml(kind, i, text, extra, dropped, locked){
+  return `<label class="plan-keep"><input type="checkbox" class="plan-keep-in" data-kind="${kind}" data-i="${i}"`+
+    `${dropped?"":" checked"}${locked?" disabled":""}>`+
+    `<span class="plan-v mono">${esc(visibleText(text))}</span>${extra?`<span class="plan-x">${esc(extra)}</span>`:""}</label>`;
+}
+function planFieldsetHtml(kind, legend, items, st){
+  if(!items.length) return `<fieldset class="plan-set"><legend>${esc(legend)} (0)</legend><p class="plan-none">None requested.</p></fieldset>`;
+  const locked = !!st.outcome || st.sending;
+  return `<fieldset class="plan-set"><legend>${esc(legend)} (${items.length})<span class="plan-hint">uncheck to drop</span></legend>`+
+    items.map((it, i) => planKeepHtml(kind, i, it.text, it.extra, st.drop[kind].has(i), locked)).join("")+`</fieldset>`;
+}
+/* The card's markup. Everything a model or the server wrote goes through visibleText and esc. */
+function planCardHtml(st){
+  const p = st.plan, dyn = planCardDyn(st);
+  const fid = p.finding_id, title = fid ? planLeadTitle(fid) : "";
+  const reason = st.reason || PLAN_UNISOLATED_FALLBACK;
+  const exp = Date.parse(p.expires_at);
+  const expText = Number.isFinite(exp)
+    ? `until ${planClock(exp)} or the end of the turn, whichever comes first`
+    : "until the end of the turn";
+  const file = p.image_name ? `<code class="mono">${esc(visibleText(p.image_name))}</code>` : `<span class="cf-unknown">not named</span>`;
+  const verified = p.image_verified && p.target_sha256;
+  const locked = !!st.outcome || st.sending;
+  const runs = [];
+  for(let n = Math.min(p.max_runs, PLAN_RUNS_MAX); n>=1; n--)
+    runs.push(`<option value="${n}"${n===st.max_runs?" selected":""}>${n}${n===p.max_runs?" (as proposed)":""}</option>`);
+  return `
+    <div class="ap-head">
+      <span class="ap-flag">${icon("alert","ic ic-lg")}</span>
+      <span class="ap-title">Runtime plan requires approval</span>
+      <span class="plan-kind">Plan</span><code class="plan-id mono">${esc(planIdText(p.plan_id))}</code>
+      ${st.restored?`<span class="badge ap-restored">Restored after reload</span>`:""}
+      <span class="ap-risk">Runs the target</span>
+    </div>
+    <p class="plan-lede">One approval for one bounded check of one lead. Approving lets the calls listed below run without a card each, on this file, within the run budget.</p>
+    <dl class="ap-grid plan-grid">
+      <dt>Lead</dt><dd>${fid?`<button class="fd-ref mono" type="button" data-plan-open="${esc(fid)}" title="Open the lead's case file">${esc(planIdText(fid))}</button>`:`<span class="cf-unknown">not named</span>`}${title?` <span class="plan-lead-title">${esc(capText(visibleText(title), 160))}</span>`:""}</dd>
+      <dt>Hypothesis</dt><dd><figure class="plan-hyp"><figcaption>Written by the AI model, not verified</figcaption><blockquote>${esc(visibleText(p.hypothesis || "(none given)"))}</blockquote></figure></dd>
+      <dt>File</dt><dd>${file}${verified?"":`<p class="plan-unverified" role="note">${icon("alert")}<span><strong>Warning: ${esc(PLAN_NAME_ONLY)}.</strong> The debugger did not report the image's SHA-256, so any file with this name matches the plan.${p.image_note?`<br><span class="plan-image-note">${esc(visibleText(p.image_note))}</span>`:""}</span></p>`}</dd>
+      ${verified?`<dt>SHA-256</dt><dd><code class="mono plan-sha">${esc(visibleText(p.target_sha256))}</code></dd>`:""}
+      <dt>Run budget</dt><dd>Up to <strong class="mono">${esc(String(p.max_runs))}</strong> run${p.max_runs===1?"":"s"} of the target, ${esc(expText)}</dd>
+    </dl>
+    <p class="ap-consequence plan-unisolated"><strong>Unisolated:</strong> ${esc(visibleText(reason))}. This one approval covers every run in the plan, up to the budget.</p>
+    <div class="plan-bounds">
+      ${planFieldsetHtml("breakpoints", "Breakpoints", p.breakpoints.map(b => ({text: b})), st)}
+      ${planFieldsetHtml("reads", "Reads", p.reads.map(r => ({text: r.expr, extra: `≤ ${r.max_bytes} bytes`})), st)}
+      ${planFieldsetHtml("tools", "Tools", p.tools.map(t => ({text: t})), st)}
+    </div>
+    <div class="plan-budget">
+      <label class="plan-runs"><span class="ap-note-label">Run budget (can only be lowered)</span>
+        <select class="field-in plan-max-runs"${locked?" disabled":""}>${runs.join("")}</select></label>
+      <p class="plan-narrowed" aria-live="polite">${esc(dyn.narrowed)}</p>
+    </div>
+    <p class="plan-scope">${icon("info")}<span>Outside this plan nothing changes: a call to another tool, address or read size, a run past the budget, and every write, patch, network or spawn call still asks with its own card.</span></p>
+    <div class="plan-errors" role="alert"${dyn.errors.length?"":" hidden"}>${dyn.errors.length?`<strong>The server refused the decision:</strong><ul>${dyn.errors.map(m => `<li>${esc(visibleText(m))}</li>`).join("")}</ul>`:""}</div>
+    <p class="ap-status"${dyn.status?"":" hidden"}>${esc(dyn.status)}</p>`;
+}
+/* The action bar: a labelled note, Deny (focus) and Approve, whose label says what it approves. */
+function planActionsHtml(st){
+  const dyn = planCardDyn(st);
+  return `<label class="ap-note"><span class="ap-note-label">Note to the AI model (optional)</span>`+
+    `<input class="field-in ap-note-input plan-note" type="text" maxlength="${PLAN_NOTE_MAX}" autocomplete="off" spellcheck="true" `+
+    `placeholder="e.g. read the buffer after the call, not before" value="${esc(st.note)}"></label>`+
+    `<button class="ap-btn ap-deny plan-deny" type="button">Deny</button>`+
+    `<button class="ap-btn ap-approve plan-approve" type="button"${dyn.approveDisabled?" disabled":""}>${esc(dyn.approveLabel)}</button>`+
+    `<p class="plan-blocked"${dyn.blockedText?"":" hidden"}>${esc(dyn.blockedText)}</p>`;
+}
+
+/* ---- the strip ---- */
+function planMeterHtml(used, max){
+  const cells = [];
+  for(let i = 0; i<Math.min(max, PLAN_RUNS_MAX); i++) cells.push(`<i${i<used?' class="on"':""}></i>`);
+  return `<span class="plan-meter" aria-hidden="true">${cells.join("")}</span>`;
+}
+/* The strip's markup for the active plan, the revoke question, or the plan that just ended. */
+function planStripHtml(state, nowMs){
+  const a = state.active, ended = state.ended;
+  if(a){
+    const left = planTimeLeft(a.expires_at, nowMs);
+    const lead = a.finding_id ? `<span class="plan-s-lead">lead <button class="fd-ref mono" type="button" data-plan-open="${esc(a.finding_id)}" title="Open the lead's case file">${esc(planIdText(a.finding_id))}</button></span>` : "";
+    const actions = state.confirming
+      ? `<span class="plan-s-q">Revoke plan ${esc(planIdText(a.plan_id))}? Later debugger calls will each ask again.</span>`+
+        `<button class="btn-sm btn-err plan-revoke-yes" type="button"${state.revoking?" disabled":""}>${state.revoking?"Revoking…":"Revoke now"}</button>`+
+        `<button class="btn-sm plan-revoke-no" type="button"${state.revoking?" disabled":""}>Keep plan</button>`
+      : `<button class="btn-sm btn-err plan-revoke" type="button" aria-label="Revoke plan ${esc(planIdText(a.plan_id))}">Revoke</button>`;
+    return `<span class="plan-kind">Plan active</span><code class="plan-id mono">${esc(planIdText(a.plan_id))}</code>${lead}`+
+      `<span class="plan-s-runs">runs <strong class="mono">${a.runs_used}/${a.max_runs}</strong>${planMeterHtml(a.runs_used, a.max_runs)}</span>`+
+      `<span class="plan-left mono" data-soon="${left.soon?1:0}">${esc(left.text)}</span>`+
+      // After the last run the plan stays active for reads only.
+      (a.max_runs && a.runs_used>=a.max_runs ? `<span class="plan-s-reads">run budget spent: reads only</span>` : "")+
+      (a.image_verified ? "" : `<span class="plan-s-name" title="${esc(PLAN_NAME_ONLY)}">${esc(PLAN_NAME_ONLY)}</span>`)+
+      `<span class="plan-s-actions">${actions}</span>`+
+      (state.stripNote ? `<span class="plan-s-note" role="alert">${esc(state.stripNote)}</span>` : "");
+  }
+  if(ended){
+    return `<span class="plan-kind ended">Plan ended</span>`+
+      `<span class="plan-s-end">${esc(planEndText(ended.reason, ended.plan))}</span>`+
+      `<span class="plan-s-actions"><button class="btn-sm plan-dismiss" type="button">Dismiss</button></span>`;
+  }
+  return "";
+}
+/* Draw the strip. It is rebuilt only when what it shows changes; the countdown alone only moves
+   its own text, so a focused button keeps focus between ticks. */
+function planPaintStrip(){
+  const box = $("#planStrip"); if(!box) return;
+  const a = plans.active, ended = plans.ended;
+  box.hidden = !a && !ended;
+  box.dataset.state = a ? "active" : (ended ? "ended" : "");
+  const sig = JSON.stringify([a && [a.plan_id, a.runs_used, a.max_runs, a.expires_at, a.image_verified, a.finding_id],
+    ended && [ended.plan && ended.plan.plan_id, ended.reason], plans.confirming, plans.revoking, plans.stripNote]);
+  if(sig===plans.sig){ planTick(); return; }
+  const focused = document.activeElement && box.contains && box.contains(document.activeElement)
+    ? [...(document.activeElement.classList || [])].find(c => c.startsWith("plan-")) : null;
+  plans.sig = sig;
+  box.innerHTML = planStripHtml(plans, planNow());
+  const want = plans.confirming && !plans.revoking ? ".plan-revoke-yes" : (focused ? "."+focused : null);
+  const el = want && box.querySelector ? (box.querySelector(want) || box.querySelector(".plan-revoke, .plan-dismiss")) : null;
+  if(el && (focused || plans.confirming)) el.focus();
+}
+function planTick(){
+  const a = plans.active;
+  if(!a){ planStopTimer(); return; }
+  const box = $("#planStrip"), el = box && box.querySelector ? box.querySelector(".plan-left") : null;
+  const left = planTimeLeft(a.expires_at, planNow());
+  if(el){ el.textContent = left.text; el.dataset.soon = left.soon ? "1" : "0"; }
+  // Past the end the server ends the plan (plan_ended, `expired`); ask once in case that was missed.
+  if(left.ms===0 && !a._askedAtEnd){ a._askedAtEnd = true; planScheduleRefresh(1500); }
+}
+function planStartTimer(){ if(!plans.timer) plans.timer = setInterval(planTick, 1000); }
+function planStopTimer(){ if(plans.timer){ clearInterval(plans.timer); plans.timer = null; } }
+function planAnnounce(text){ const live = $("#planLive"); if(live) live.textContent = text; }
+
+/* ---- state changes ---- */
+function planCardEl(id){
+  const root = typeof stream!=="undefined" ? stream : null;
+  return root && root.querySelectorAll ? [...root.querySelectorAll(".plan-card")].find(c => c.dataset.planId===id) || null : null;
+}
+function planPendingCount(){ let n = 0; for(const st of plans.cards.values()) if(!st.outcome) n++; return n; }
+function planSignals(){ if(typeof renderDecisionSignals==="function") renderDecisionSignals(); }
+/* A proposed plan: its card, once. A plan already decided here is not brought back. */
+function addPendingPlan(e, restored){
+  const st = planCardState(e, restored);
+  if(!st) return null;
+  const id = st.plan.plan_id;
+  if(plans.cards.has(id)) return plans.cards.get(id);
+  plans.cards.set(id, st);
+  renderPlanCard(id);
+  if(typeof announceDecision==="function") announceDecision("p:"+id, `Decision needed: runtime plan ${planIdText(id)}`);
+  planSignals();
+  return st;
+}
+function settlePlan(id, outcome, text){
+  const st = plans.cards.get(id);
+  if(!st || !PLAN_OUTCOMES[outcome]) return;
+  if(st.outcome && !(st.outcome==="approved" && outcome==="ended")) return;
+  st.outcome = outcome; st.outcomeText = text || ""; st.sending = false;
+  paintPlanCard(id);
+  planSignals();
+}
+/* The server says this plan runs: the strip shows it and its card says so. */
+function planActivate(plan){
+  if(!plan) return;
+  const was = plans.active;
+  plans.active = Object.assign({}, was && was.plan_id===plan.plan_id ? was : {}, plan, {state: "active"});
+  if(!was || was.plan_id!==plan.plan_id){ plans.ended = null; plans.confirming = false; plans.stripNote = ""; }
+  const st = plans.cards.get(plan.plan_id);
+  if(st && !st.outcome){
+    const n = planNarrowSummary(st);
+    settlePlan(plan.plan_id, "approved", n ? `Approved. ${n} The plan is active.` : "");
+  }
+  planStartTimer();
+  planPaintStrip();
+  if(!was || was.plan_id!==plan.plan_id)
+    planAnnounce(`Runtime plan ${planIdText(plan.plan_id)} is active: ${plan.max_runs} run${plan.max_runs===1?"":"s"} allowed.`);
+}
+/* A plan ended (plan_ended, the listing, a revoke here). Its strip says why until dismissed. */
+function planEnd(id, reason, plan){
+  if(!id) return;
+  const a = plans.active && plans.active.plan_id===id ? plans.active : null;
+  const merged = Object.assign({}, a || {}, plan || {}, {plan_id: id, state: "ended"});
+  if(!merged.max_runs && plans.cards.has(id)) merged.max_runs = plans.cards.get(id).plan.max_runs;
+  const text = planEndText(reason, merged);
+  const st = plans.cards.get(id);
+  if(st){
+    if(!st.outcome) settlePlan(id, "gone", text);
+    else if(st.outcome==="approved") settlePlan(id, "ended", text);
+  }
+  if(a){
+    plans.active = null; planStopTimer();
+    plans.ended = {plan: merged, reason: String(reason || "")};
+    plans.confirming = false; plans.revoking = false; plans.stripNote = "";
+    planPaintStrip();
+    planAnnounce(text);
+  }
+}
+/* A plan as the server holds it now, whatever event or answer carried it. */
+function planSync(plan, restored){
+  if(!plan) return;
+  if(plan.state==="active") planActivate(plan);
+  else if(plan.state==="denied") settlePlan(plan.plan_id, "denied");
+  else if(plan.state==="ended") planEnd(plan.plan_id, plan.end_reason, plan);
+  else if(plan.state==="proposed" && restored) addPendingPlan({plan}, true);
+}
+/* The SSE `status` events of this feature. */
+function planStatusEvent(e){
+  const code = String((e && e.code) || "");
+  if(code==="awaiting_plan"){ addPendingPlan(e, false); return; }
+  const plan = planNormalize(e && e.plan);
+  if(code==="plan_ended"){
+    planEnd(String((e && e.plan_id) || (plan && plan.plan_id) || ""), String((e && e.end_reason) || (plan && plan.end_reason) || ""), plan);
+    return;
+  }
+  // plan_active: sent on approval and after each counted run; the strip follows it.
+  if(code==="plan_active" && plan){ planActivate(plan); return; }
+  // plan_decided: answered here or in another tab; every open copy of the card closes.
+  if(code==="plan_decided"){
+    const id = String((e && e.plan_id) || (plan && plan.plan_id) || "");
+    const d = String((e && e.decision) || "");
+    if(d==="approve"){ if(plan && (plan.state==="active" || !plan.state)) planActivate(Object.assign({}, plan, {plan_id: id})); else settlePlan(id, "approved"); }
+    else if(d==="deny") settlePlan(id, "denied");
+    else settlePlan(id, "closed");
+    return;
+  }
+  if(plan) planSync(plan, false);
+}
+/* A call made under the plan: its runs count moves. The event may carry it; else ask the list. */
+function planToolEvent(e){
+  const a = plans.active, id = String((e && e.plan_id) || "");
+  if(!a || !id || a.plan_id!==id) return;
+  const used = Number(e.plan_runs_used ?? e.runs_used);
+  if(Number.isInteger(used) && used>=0){ a.runs_used = used; planPaintStrip(); }
+  else if(e.kind==="tool_result") planScheduleRefresh(400);
+}
+/* The turn ended or was stopped: a plan still waiting for a decision cannot be answered now. */
+function planTurnOver(){
+  for(const [id, st] of plans.cards) if(!st.outcome) settlePlan(id, "gone");
+  if(plans.active) planScheduleRefresh(800);
+}
+function planReset(){
+  planStopTimer();
+  if(plans.refresh) clearTimeout(plans.refresh);
+  plans = plansFresh();
+  const box = $("#planStrip"); if(box){ box.innerHTML = ""; box.hidden = true; }
+}
+/* The listing: `{plans: [...]}`, `{active, recent}` or a bare list; every plan once. */
+function planList(j){
+  const out = [];
+  const push = (p) => { const n = planNormalize(p); if(n && !out.some(o => o.plan_id===n.plan_id)) out.push(n); };
+  if(Array.isArray(j)) j.forEach(push);
+  else if(j && typeof j==="object"){
+    if(j.active) (Array.isArray(j.active) ? j.active : [j.active]).forEach(push);
+    for(const k of ["plans", "recent"]) planArr(j[k]).forEach(push);
+  }
+  return out;
+}
+/* On open, on every reconnect and when this tab may have missed an event: the server's list wins.
+   A plan active here that the list no longer has as active has ended; a proposed card it no
+   longer lists is no longer pending. Plans are not kept across a server restart. */
+async function planRestore(pid){
+  pid = pid || sessionId;
+  if(!pid) return;
+  let j;
+  try{ j = await api(`/api/projects/${encodeURIComponent(pid)}/plans`); }
+  catch(err){ return; }                       // an older server, or no rights: nothing to restore
+  if(sessionId!==pid) return;
+  const now = Number(j && (j.now ?? j.as_of));
+  if(Number.isFinite(now) && now>0) plans.skew = now*1000 - Date.now();
+  const list = planList(j);
+  const byId = new Map(list.map(p => [p.plan_id, p]));
+  for(const p of list) planSync(p, true);
+  if(plans.active && !byId.has(plans.active.plan_id)) planEnd(plans.active.plan_id, "gone", null);
+  for(const [id, st] of plans.cards){
+    const p = byId.get(id);
+    if(!st.outcome && (!p || p.state!=="proposed")) settlePlan(id, "closed");
+  }
+}
+function planScheduleRefresh(ms){
+  if(plans.refresh) clearTimeout(plans.refresh);
+  plans.refresh = setTimeout(() => { plans.refresh = null; planRestore(sessionId); }, ms);
+}
+
+/* ---- deciding and revoking ---- */
+/* The one way to answer a plan: api(), approval:grant, a signed-in session. A 422 lists each of
+   the server's messages on the card; any other refusal says what happened, and the card stays
+   open so the operator can try again or deny. */
+async function decidePlan(id, decision){
+  const st = plans.cards.get(id), pid = sessionId;
+  if(!st || st.sending || st.outcome || !pid) return;
+  if(decision==="approve" && planApproveBlocked(st)) return;
+  const body = planDecisionBody(st, decision);
+  st.sending = true; st.errors = []; st.status = ""; paintPlanCard(id);
+  let j;
+  try{
+    j = await api(`/api/projects/${encodeURIComponent(pid)}/plans/${encodeURIComponent(id)}`, {json: body});
+  }catch(err){
+    if(sessionId!==pid) return;
+    st.sending = false;
+    if(err instanceof ApiError && err.status===404){
+      // plan_not_found: it ended, was withdrawn or the server restarted. Nothing to decide.
+      st.status = ""; paintPlanCard(id); settlePlan(id, "closed", "No longer pending: the server no longer has this plan");
+      return;
+    }
+    if(err instanceof ApiError && err.status===422) st.errors = err.details && err.details.length ? err.details.slice() : [err.message || "invalid decision"];
+    else if(err instanceof ApiError && err.code==="session_required") st.status = typeof DECISION_SIGN_IN!=="undefined" ? DECISION_SIGN_IN : "Not sent: this browser is not signed in.";
+    else if(err instanceof ApiError && err.status>0) st.status = "The decision was not sent: "+apiErrorText(err);
+    else st.status = "Could not send the decision. Check the connection and try again.";
+    paintPlanCard(id);
+    return;
+  }
+  if(sessionId!==pid) return;
+  st.sending = false;
+  if(j && j.ok===false){ settlePlan(id, "closed"); return; }
+  const plan = planNormalize(j && j.plan);
+  if(body.decision==="deny"){ settlePlan(id, "denied"); return; }
+  // The server's copy of what it approved wins; without one, the plan as narrowed here.
+  planActivate(plan && plan.plan_id===id ? plan : planApplyNarrow(st));
+}
+/* The plan as approved, when the server's answer did not carry it: only ever smaller. */
+function planApplyNarrow(st){
+  const p = st.plan, n = planNarrow(st) || {};
+  const keep = (kind) => p[kind].filter((_, i) => !st.drop[kind].has(i));
+  return Object.assign({}, p, {breakpoints: keep("breakpoints"), reads: keep("reads"), tools: keep("tools"),
+    max_runs: n.max_runs || p.max_runs, state: "active"});
+}
+function planAskRevoke(){ if(!plans.active || plans.revoking) return; plans.confirming = true; plans.stripNote = ""; planPaintStrip(); }
+function planCancelRevoke(){
+  if(plans.revoking) return;
+  plans.confirming = false; planPaintStrip();
+  const b = $("#planStrip .plan-revoke"); if(b && b.focus) b.focus();
+}
+/* Revoke, after the strip asked. Asked twice it sends once. */
+async function planRevoke(){
+  const a = plans.active, pid = sessionId;
+  if(!a || !plans.confirming || plans.revoking || !pid) return;
+  plans.revoking = true; plans.stripNote = ""; planPaintStrip();
+  let j;
+  try{
+    j = await api(`/api/projects/${encodeURIComponent(pid)}/plans/${encodeURIComponent(a.plan_id)}/revoke`, {json: {}});
+  }catch(err){
+    if(sessionId!==pid) return;
+    plans.revoking = false; plans.confirming = false;
+    plans.stripNote = "Not revoked: "+(err instanceof ApiError ? apiErrorText(err) : "the API did not answer")+". The plan is still active.";
+    planPaintStrip();
+    return;
+  }
+  if(sessionId!==pid) return;
+  plans.revoking = false;
+  planEnd(a.plan_id, "revoked", planNormalize(j && j.plan));
+}
+function planDismiss(){ plans.ended = null; planPaintStrip(); }
+
+/* ---- the card in the chat ---- */
+function renderPlanCard(id){
+  const st = plans.cards.get(id); if(!st) return null;
+  if(typeof clearEmpty==="function") clearEmpty();
+  if(typeof endAssistant==="function") endAssistant();
+  const card = document.createElement("div");
+  card.className = "approval-card plan-card";
+  card.dataset.planId = id;
+  card.setAttribute("role", "alertdialog");
+  card.setAttribute("aria-label", "Runtime plan requires approval");
+  card.innerHTML = planCardHtml(st);
+  const bar = document.createElement("div");
+  bar.className = "ap-actions";
+  bar.innerHTML = planActionsHtml(st);
+  card.appendChild(bar);
+  card.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if(t.classList.contains("plan-keep-in")) planSetDrop(st, t.dataset.kind, t.dataset.i, !t.checked);
+    else if(t.classList.contains("plan-max-runs") && !planSetMaxRuns(st, t.value)) t.value = String(st.max_runs);
+    paintPlanCard(id);
+  });
+  card.addEventListener("input", (ev) => {
+    if(ev.target.classList.contains("plan-note")){ planSetNote(st, ev.target.value); paintPlanCard(id); }
+  });
+  bar.querySelector(".plan-deny").addEventListener("click", () => decidePlan(id, "deny"));
+  bar.querySelector(".plan-approve").addEventListener("click", () => decidePlan(id, "approve"));
+  (typeof runSinkFor==="function" ? runSinkFor(st.role) : stream).appendChild(card);
+  if(typeof scrollDown==="function") scrollDown();
+  // Deny holds focus, as on every approval card: an accidental Enter never approves.
+  if(!st.restored) bar.querySelector(".plan-deny").focus({preventScroll: true});
+  return card;
+}
+/* Repaint what changed: never the inputs being typed in, so focus and caret stay put. */
+function paintPlanCard(id){
+  const st = plans.cards.get(id), card = planCardEl(id);
+  if(!st || !card) return;
+  const dyn = planCardDyn(st);
+  const q = (s) => card.querySelector(s);
+  const narrowed = q(".plan-narrowed"); if(narrowed) narrowed.textContent = dyn.narrowed;
+  const status = q(".ap-status"); if(status){ status.textContent = dyn.status; status.hidden = !dyn.status; }
+  const errs = q(".plan-errors");
+  if(errs){
+    errs.hidden = !dyn.errors.length;
+    errs.innerHTML = dyn.errors.length ? `<strong>The server refused the decision:</strong><ul>${dyn.errors.map(m => `<li>${esc(visibleText(m))}</li>`).join("")}</ul>` : "";
+  }
+  const locked = st.sending || !!st.outcome;
+  card.querySelectorAll(".plan-keep-in, .plan-max-runs").forEach(i => { i.disabled = locked; });
+  const approve = q(".plan-approve");
+  if(approve){ approve.textContent = dyn.approveLabel; approve.disabled = dyn.approveDisabled; }
+  const deny = q(".plan-deny"); if(deny) deny.disabled = dyn.denyDisabled;
+  const note = q(".plan-note"); if(note) note.disabled = st.sending;
+  const blocked = q(".plan-blocked"); if(blocked){ blocked.textContent = dyn.blockedText; blocked.hidden = !dyn.blockedText; }
+  if(dyn.resolved){
+    q(".ap-actions")?.remove();
+    q(".ap-status")?.remove();
+    let res = q(".ap-resolved");
+    if(!res){ res = document.createElement("div"); card.appendChild(res); }
+    res.className = "ap-resolved "+dyn.resolved.cls;
+    res.innerHTML = icon(dyn.resolved.cls==="yes" ? "check" : "x")+esc(dyn.resolved.text);
+    card.dataset.settled = st.outcome;
+  }
+}
+/* A per-call card raised while a plan runs: say it is outside the plan, so the two never read
+   as the same thing. */
+function planOutsideHtml(){
+  const a = plans.active; if(!a) return "";
+  return `<p class="plan-outside">${icon("info")}<span>Outside plan <code class="mono">${esc(planIdText(a.plan_id))}</code>: `+
+    `this call is a write, or uses a tool, address, read size or run the plan does not cover, so it asks on its own.</span></p>`;
+}
+/* The tag on a call made under a plan, in the run view and the Tool log. */
+function planTagHtml(id){
+  if(!id) return "";
+  const t = planIdText(id);
+  return `<span class="plan-tag" title="${esc(`Run under runtime plan ${t}, without a card of its own`)}">plan ${esc(t)}</span>`;
+}
+/* The decision drawer's entry for a plan: what it is and a way to its card. */
+function planDecisionItems(){
+  const out = [];
+  for(const [id, st] of plans.cards){
+    if(st.outcome) continue;
+    out.push({key: "p:"+id, at: st.at, build: () => {
+      const el = document.createElement("div");
+      el.className = "pause-item plan-item";
+      el.setAttribute("role", "group");
+      el.setAttribute("aria-label", `Runtime plan ${planIdText(id)} waiting for you`);
+      const p = st.plan;
+      el.innerHTML = `<div class="ap-head"><span class="ap-flag">${icon("alert","ic ic-lg")}</span>`+
+        `<span class="ap-title">Runtime plan waiting for you</span><code class="plan-id mono">${esc(planIdText(id))}</code></div>`+
+        `<p class="pause-reason">${esc(`Lead ${planIdText(p.finding_id) || "not named"} · ${p.breakpoints.length} breakpoints, ${p.reads.length} reads, ${p.tools.length} tools · up to ${p.max_runs} runs`)}</p>`+
+        (p.image_verified && p.target_sha256 ? "" : `<p class="plan-unverified">${icon("alert")}<span>${esc(PLAN_NAME_ONLY)}</span></p>`)+
+        `<div class="ap-actions"><button class="ap-btn solid-btn plan-goto" type="button">Review the plan</button></div>`;
+      el.querySelector(".plan-goto").addEventListener("click", () => planGoto(id));
+      return el;
+    }});
+  }
+  return out;
+}
+function planGoto(id){
+  const drawer = $("#decisionDrawer");
+  if(drawer && !drawer.hidden && typeof closeModal==="function") closeModal(drawer);
+  if(typeof switchTab==="function") switchTab("chat");
+  const card = planCardEl(id); if(!card) return;
+  if(card.scrollIntoView) card.scrollIntoView({block: "center"});
+  const deny = card.querySelector(".plan-deny"); if(deny) deny.focus({preventScroll: true});
+}
+/* Runtime plan wiring: the strip's buttons, the lead links and Escape on the revoke question. */
+(function planWire(){
+  const box = $("#planStrip");
+  if(box){
+    box.addEventListener("click", (ev) => {
+      const t = ev.target && ev.target.closest ? ev.target.closest("button") : null; if(!t) return;
+      if(t.classList.contains("plan-revoke")) planAskRevoke();
+      else if(t.classList.contains("plan-revoke-yes")) planRevoke();
+      else if(t.classList.contains("plan-revoke-no")) planCancelRevoke();
+      else if(t.classList.contains("plan-dismiss")) planDismiss();
+    });
+    box.addEventListener("keydown", (ev) => { if(ev.key==="Escape" && plans.confirming){ ev.preventDefault(); planCancelRevoke(); } });
+  }
+  document.addEventListener("click", (ev) => {
+    const b = ev.target && ev.target.closest ? ev.target.closest("[data-plan-open]") : null;
+    if(b && typeof openFindingRef==="function") openFindingRef({id: b.dataset.planOpen}, "");
+  });
+})();
+
 /* ---------- projects ---------- */
 function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null; cards.lastPlain=null; runLive=null; runDelegate=null; }
 /* A project that could not be opened never leaves a mixed state behind (the rail naming one
@@ -6247,6 +6934,7 @@ function deselectProject(err){
   if(evSource){ evSource.close(); evSource=null; }
   enable(false);
   resetChat(); resetFindings(); if(typeof decisionsReset==="function") decisionsReset();
+  if(typeof planReset==="function") planReset();
   evidenceData=[]; toollogData=[]; stringsData=[]; importsData=[]; artifactsData=[];
   setEcount(0); setTcount(0); setCount("#scount",0); setCount("#icount",0); setCount("#acount","");
   for(const r of [()=>renderStrings(""), ()=>renderImports(""), renderArtifacts, ()=>renderToollog(""), ()=>renderUsage({})]){
@@ -6325,6 +7013,7 @@ async function openProject(id){
   // The agent mode the project runs in (W3-8): the project's own, else settings.agent_mode.
   if(typeof applyProjectAgentMode==="function") applyProjectAgentMode(p, false);
   resetChat(); resetFindings(); if(typeof decisionsReset==="function") decisionsReset();
+  if(typeof planReset==="function") planReset();
   const items=p.transcript||[]; if(items.length) clearEmpty();
   // Role events no later than this snapshot are in the blocks drawn below (W3-8).
   if(typeof runSetAsOf==="function") runSetAsOf(p.as_of);
@@ -6345,6 +7034,8 @@ async function openProject(id){
   // What was waiting for the analyst when the page (or the project) was opened: shown again at
   // the end of the chat, labelled "Restored after reload", and in the pill and the drawer.
   if(typeof reconcilePending==="function") reconcilePending(p.pending, !!p.busy);
+  // The runtime plan running, or waiting for a decision, survives a reload (ADR 0008).
+  if(typeof planRestore==="function") planRestore(id);
   leadsData = p.leads||[];
   (p.findings||[]).forEach(f=>addFinding(f,true)); renderFindings();
   if(typeof loadLocated==="function") loadLocated(true);

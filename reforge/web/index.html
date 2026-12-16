@@ -183,6 +183,12 @@
   <!-- An API call that was refused (403), failed (5xx) or got no answer. Filled by api() in app.js;
        401 and 403 session_required have their own sign-in banners. -->
   <div id="apiProblem" class="banner api-problem" role="alert" hidden><svg class="ic ic-sm" aria-hidden="true"><use href="#i-alert"/></svg><span id="apiProblemText" class="api-problem-text"></span><button id="apiProblemClose" class="api-problem-x" type="button" aria-label="Dismiss the API error"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+  <!-- The runtime plan the analyst approved (ADR 0008): its id, the runs used out of the budget,
+       the time left and Revoke, visible from every view while it runs; then why it ended. Filled
+       by app.js (planPaintStrip); hidden while no plan runs. #planLive announces start and end
+       only, never the countdown. -->
+  <section id="planStrip" class="plan-strip" aria-label="Runtime plan" hidden></section>
+  <div id="planLive" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <div class="content">
     <!-- ASSESSMENT (landing) -->
