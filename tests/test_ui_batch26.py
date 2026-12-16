@@ -66,7 +66,7 @@ const apiProblem = (e) => e;
 let sessionId = "P1";
 let routes = {}, sent = [], confirmAnswer = true, confirms = [], switched = [], teamOpened = [];
 function confirm(msg){ confirms.push(msg); return confirmAnswer; }
-function switchTab(v){ switched.push(v); }
+function switchTab(v){ switched.push(v); if(v === "library") loadLibrary(); }   // as the app's
 function openTeamModels(tab){ teamOpened.push(tab); }
 async function fetch(path, init){
   const method = ((init && init.method) || "GET").toUpperCase();
@@ -94,41 +94,59 @@ const document = {activeElement:null, getElementById(id){
 function $(sel){ return sel.startsWith("#") ? (els[sel.slice(1)] || null) : null; }
 
 const SHA = (c) => c.repeat(64);
-const ITEMS = {items:[
+const LIMITS = {classes:["bof", "buffer_overflow", "insecure_ipc", "ioctl_validation", "overflow", "use_after_free"],
+  desc_max:200, body_max_bytes:16384, note_max:200, max_steps_max:40, max_steps_default:25,
+  reserved_role_names:["lead", "*", "single"]};
+const ROWS = [
   {kind:"skill", scope:"install", name:"delphi-strings", description:"Delphi string types and where they fool the decompiler.",
-   version:3, author:"alice", updated_at:"2026-12-15T09:12:44Z", roles:["static"], classes:["buffer_overflow"]},
-  {kind:"skill", scope:"install", name:"ipc-pipes", description:"Named pipe ACLs.", version:1, author:"alice",
-   updated_at:"2026-12-10T16:01:02Z", roles:[], classes:["insecure_ipc"]},
-  {kind:"skill", scope:"project", name:"ipc-pipes", description:"The client's pipe protocol.", version:2, author:"bob",
-   updated_at:"2026-12-16T07:30:00Z", roles:["dynamic"], classes:[]},
-  {kind:"skill", scope:"install", name:"heap-notes", description:"", version:1, author:"carol",
-   updated_at:"2026-12-01T10:00:00Z", roles:[], classes:[]},
-  {kind:"role", scope:"install", name:"protocol", description:"Reverses the client's wire protocol.", version:2, author:"alice",
-   updated_at:"2026-12-14T11:00:00Z", servers:["ghidra"], max_steps:30, skills:["delphi-strings"]},
-]};
-const INSTALL_ITEMS = {items: ITEMS.items.filter(x => x.scope === "install")};
-const USAGE = {items:[{kind:"skill", scope:"install", name:"delphi-strings", count:7},
+   version:3, sha256:SHA("c"), author:"alice", updated_at:"2026-12-15T09:12:44Z", roles:["static"], classes:["buffer_overflow"],
+   shadowed:false, loadable:true},
+  {kind:"skill", scope:"install", name:"ipc-pipes", description:"Named pipe ACLs.", version:1, sha256:SHA("1"), author:"alice",
+   updated_at:"2026-12-10T16:01:02Z", roles:[], classes:["insecure_ipc"], shadowed:true, loadable:true},
+  {kind:"skill", scope:"project", name:"ipc-pipes", description:"The client's pipe protocol.", version:2, sha256:SHA("2"), author:"bob",
+   updated_at:"2026-12-16T07:30:00Z", roles:["dynamic"], classes:[], shadowed:false, loadable:true},
+  {kind:"skill", scope:"install", name:"heap-notes", description:"", version:1, sha256:SHA("3"), author:"carol",
+   updated_at:"2026-12-01T10:00:00Z", roles:[], classes:[], shadowed:false, loadable:true},
+  {kind:"skill", scope:"install", name:"broken-skill", description:"", version:2, sha256:SHA("4"), author:"carol",
+   updated_at:"2026-12-02T10:00:00Z", roles:[], classes:[], shadowed:false, loadable:false},
+  {kind:"role", scope:"install", name:"protocol", description:"Reverses the client's wire protocol.", version:2, sha256:SHA("d"), author:"alice",
+   updated_at:"2026-12-14T11:00:00Z", servers:["ghidra"], max_steps:30, skills:["delphi-strings"], shadowed:false, loadable:true},
+];
+const ERRORS = ["install skill broken-skill: version 2 does not match its recorded SHA-256"];
+const ITEMS = {items:ROWS, errors:ERRORS, project:"P1", limits:LIMITS};
+const INSTALL_ITEMS = {items:ROWS.filter(x => x.scope === "install").map(x => ({...x, shadowed:false})), errors:ERRORS, project:null, limits:LIMITS};
+const DELETED = {items:[
+  {kind:"skill", scope:"install", name:"old-notes", description:"", version:4, sha256:SHA("5"), author:"alice",
+   updated_at:"2026-12-11T12:00:00Z", deleted:true},
+  {kind:"role", scope:"project", name:"gone-role", description:"", version:1, sha256:SHA("6"), author:"bob",
+   updated_at:"2026-12-12T12:00:00Z", deleted:true}]};
+const USAGE = {items:[{kind:"skill", scope:"install", name:"delphi-strings", count:7, withheld_count:3},
                      {kind:"skill", scope:"project", name:"ipc-pipes", count:2}],
                missing:[{name:"com_marshalling", count:3}, {name:"rpc-auth", count:5}]};
 const ROLES = {roles:[
   {name:"recon", origin:"built-in", skills:[]}, {name:"static", origin:"built-in", skills:[]},
   {name:"dynamic", origin:"built-in", skills:["heap-notes"]},
-  {name:"protocol", origin:"analyst library (install)", skills:["delphi-strings"]}]};
+  {name:"protocol", origin:"analyst library (install)", skills:["delphi-strings"], scope:"install", version:2}]};
 const SERVERS = [{name:"ghidra"}, {name:"x64dbg"}, {name:"reach"}];
 const TEXT3 = '---\nname: delphi-strings\ndescription: "Delphi string types and where they fool the decompiler."\nroles: ["static"]\nclasses: ["buffer_overflow"]\n---\n# Delphi strings\nAnsiString has a length prefix.\nCheck the assembly.\n';
 const TEXT1 = '---\nname: delphi-strings\ndescription: "Delphi strings."\n---\n# Delphi strings\nShortString is 255 bytes.\nCheck the assembly.\n';
-const DETAIL = {kind:"skill", scope:"install", name:"delphi-strings", version:3, text:TEXT3, sha256:SHA("c"),
+const DETAIL = {kind:"skill", scope:"install", name:"delphi-strings", version:3, text:TEXT3, sha256:SHA("c"), deleted:false,
+  front:{name:"delphi-strings", description:"Delphi string types and where they fool the decompiler.", roles:["static"], classes:["buffer_overflow"]},
   versions:[
     {version:1, author:"alice", created_at:"2026-12-14T08:00:00Z", note:"first draft", sha256:SHA("a")},
     {version:2, author:"bob", created_at:"2026-12-14T09:30:00Z", note:"", sha256:SHA("b")},
     {version:3, author:"alice", created_at:"2026-12-15T09:12:44Z", note:"AnsiString prefix", sha256:SHA("c")}]};
 const ROLE_TEXT = '---\nname: protocol\ndescription: "Reverses the client\'s wire protocol."\nservers: ["ghidra", "procmon"]\nmax_steps: 30\nskills: ["delphi-strings", "gone-skill"]\n---\nYou reverse the wire protocol.\n';
-const ROLE_DETAIL = {kind:"role", scope:"install", name:"protocol", version:2, text:ROLE_TEXT, sha256:SHA("d"),
+const ROLE_DETAIL = {kind:"role", scope:"install", name:"protocol", version:2, text:ROLE_TEXT, sha256:SHA("d"), deleted:false,
+  front:{name:"protocol", description:"Reverses the client's wire protocol.", servers:["ghidra", "procmon"], max_steps:30,
+         skills:["delphi-strings", "gone-skill"]},
   versions:[{version:1, author:"alice", created_at:"2026-12-13T08:00:00Z", note:"", sha256:SHA("e")},
             {version:2, author:"alice", created_at:"2026-12-14T11:00:00Z", note:"", sha256:SHA("d")}]};
 function serve(project){
   const q = project ? "?project=P1" : "";
   routes["GET /api/library" + q] = {status:200, body: project ? ITEMS : INSTALL_ITEMS};
+  routes["GET /api/library?deleted=1" + (project ? "&project=P1" : "")] = {status:200,
+    body:{items: project ? DELETED.items : DELETED.items.filter(x => x.scope === "install")}};
   routes["GET /api/library/usage" + q] = {status:200, body: USAGE};
   routes["GET /api/roles"] = {status:200, body: ROLES};
   routes["GET /api/servers"] = {status:200, body: SERVERS};
@@ -140,7 +158,10 @@ function serve(project){
 /* A loaded state, without the network. */
 function loaded(project){
   const st = libFresh(project ? "P1" : null, "Sample assessment");
-  st.items = (project ? ITEMS : INSTALL_ITEMS).items; st.usage = USAGE; st.roles = ROLES.roles;
+  const L = project ? ITEMS : INSTALL_ITEMS;
+  st.items = L.items; st.errors = L.errors; st.limits = L.limits;
+  st.deleted = project ? DELETED.items : DELETED.items.filter(x => x.scope === "install");
+  st.usage = USAGE; st.roles = ROLES.roles;
   st.servers = SERVERS.map(s => s.name); st.loading = false;
   _lib = st;
   return st;
@@ -203,21 +224,25 @@ out.toolbar = libToolbarHtml(st);
 out.body = els.libBody.innerHTML;
 function _rows(html){ return [...html.matchAll(/data-lib="open" data-scope="(\w+)" data-kind="(\w+)" data-name="([^"]+)"/g)].map(m => m.slice(1).join("/")); }
 """)
-    assert out["gets"] == ["GET /api/library?project=P1", "GET /api/library/usage?project=P1", "GET /api/roles"]
+    assert out["gets"] == ["GET /api/library?project=P1", "GET /api/library/usage?project=P1", "GET /api/roles",
+                           "GET /api/library?deleted=1&project=P1"]
     html = out["all"]
-    assert _rows(html) == [("install", "skill", "delphi-strings"), ("install", "skill", "heap-notes"),
-                           ("project", "skill", "ipc-pipes"), ("install", "skill", "ipc-pipes")]
+    assert _rows(html) == [("install", "skill", "broken-skill"), ("install", "skill", "delphi-strings"),
+                           ("install", "skill", "heap-notes"), ("project", "skill", "ipc-pipes"),
+                           ("install", "skill", "ipc-pipes")]
     row = html[html.index('data-name="delphi-strings"'):html.index('data-name="heap-notes"')]
     assert '<span class="lib-scope" data-scope="install">install</span>' in row
     assert '<td class="num mono">v3</td>' in row
     assert '<span class="mono">alice</span>' in row and ">2026-12-15 09:12<" in row
     assert 'title="2026-12-15T09:12:44Z"' in row
-    assert '<td class="num mono">7</td></tr>' in row, "the use count from /api/library/usage"
+    assert ('<td class="num mono">7 <span class="lib-withheld" title="3 loads withheld">withheld 3</span></td></tr>'
+            in row), "the use count from /api/library/usage, and withheld_count when present"
     assert "Delphi string types and where they fool the decompiler." in row
     # The pair of ipc-pipes says which one wins here.
     proj = html[html.index('data-scope="project" data-kind="skill" data-name="ipc-pipes"'):]
     assert "wins here" in proj.split("</tr>")[0] and "overridden here" in proj.split("</tr>")[1]
-    assert out["install"] == ["install/skill/delphi-strings", "install/skill/heap-notes", "install/skill/ipc-pipes"]
+    assert out["install"] == ["install/skill/broken-skill", "install/skill/delphi-strings", "install/skill/heap-notes",
+                              "install/skill/ipc-pipes"]
     assert out["project"] == ["project/skill/ipc-pipes"]
     assert out["filtered"] == ["project/skill/ipc-pipes", "install/skill/ipc-pipes"]
     assert out["byDesc"] == ["install/skill/delphi-strings"]
@@ -248,7 +273,7 @@ _lib.detail.form.name = "x-skill"; _lib.detail.form.scope = "project";
 _lib.detail.show = true;
 out.errs = libFieldErrors(_lib, _lib.detail);
 """)
-    assert out["gets"] == ["GET /api/library", "GET /api/library/usage", "GET /api/roles"]
+    assert out["gets"] == ["GET /api/library", "GET /api/library/usage", "GET /api/roles", "GET /api/library?deleted=1"]
     assert re.search(r'id="libScope-project" name="libScope" value="project" disabled', out["toolbar"])
     assert "Project (none open)" in out["toolbar"]
     assert out["prec"] == ""
@@ -344,22 +369,38 @@ out.bare = [libText({kind:"role", name:"r", description:"", servers:[], max_step
 
 
 @needs_node
-def test_the_text_reads_back_into_the_same_form():
+def test_the_form_is_filled_from_the_servers_front_matter_and_written_back_as_yaml():
     out = _node(r"""
-const f = {kind:"skill", scope:"install", name:"a-b", description:'quote " colon: hash # done', roles:["static"],
-  classes:"CWE-79, out_of_bounds", servers:[], max_steps:"", skills:[], body:"line 1\n\n---\nnot front matter\n", note:""};
-out.back = libFormFrom("skill", "install", "a-b", libText(f));
-out.f = f;
-// Block lists, single quotes and plain scalars, as a hand-written file may have them.
-out.hand = libFormFrom("role", "project", "h", "---\nname: h\ndescription: 'it''s plain'\nservers:\n  - ghidra\n  - \"reach\"\nmax_steps: 12\n---\nBody\n");
-out.flow = libFlowList('["a, b", c, \'d\']');
+const st = loaded(true);
+const item = {...DETAIL, text:'---\nname: delphi-strings\ndescription: "x"\n---\nline 1\n\n---\nnot front matter\n',
+  front:{name:"delphi-strings", description:'quote " colon: hash # done', roles:["static"], classes:["CWE-79", "bof"]}};
+out.form = libFormFrom("skill", "install", "delphi-strings", item);
+out.role = libFormFrom("role", "install", "protocol", ROLE_DETAIL);
+out.bare = libFormFrom("role", "project", "r", {...ROLE_DETAIL, front:{name:"r", description:"d"}, text:"---\nname: r\n---\nB"});
+out.empty = libFormFrom("skill", "project", "new-one", null);
+out.text = libText({...out.form, kind:"skill"});
+out.noParser = typeof libParseText;
 """)
-    back, f = out["back"], out["f"]
-    assert back["description"] == f["description"] and back["roles"] == ["static"]
-    assert back["classes"] == "CWE-79, out_of_bounds" and back["body"] == f["body"]
-    assert out["hand"]["description"] == "it's plain" and out["hand"]["servers"] == ["ghidra", "reach"]
-    assert out["hand"]["max_steps"] == "12" and out["hand"]["body"] == "Body\n"
-    assert out["flow"] == ["a, b", "c", "d"]
+    f = out["form"]
+    assert f["description"] == 'quote " colon: hash # done' and f["roles"] == ["static"]
+    assert f["classes"] == "CWE-79, bof"
+    assert f["body"] == "line 1\n\n---\nnot front matter\n", "only the first front matter is cut off"
+    assert out["role"]["servers"] == ["ghidra", "procmon"] and out["role"]["max_steps"] == "30"
+    assert out["bare"]["servers"] == [] and out["bare"]["max_steps"] == "" and out["bare"]["body"] == "B"
+    assert out["empty"]["name"] == "new-one" and out["empty"]["body"] == ""
+    assert out["text"].startswith('---\nname: delphi-strings\ndescription: "quote \\" colon: hash # done"\n'
+                                  'roles: ["static"]\nclasses: ["CWE-79", "bof"]\n---\n')
+    assert out["noParser"] == "undefined", "the front matter is the server's to parse"
+
+
+def test_one_rule_set_the_servers_limits():
+    section = APP[APP.index("/* ---------- library (batch 26)"):APP.index("/* Library wiring:")]
+    for gone in ("LIB_CLASS_RE", "LIB_DESC_MAX", "LIB_BODY_MAX", "LIB_NOTE_MAX", "LIB_STEPS_DEFAULT",
+                 "function libParseText", "function libUnquote", "function libFlowList"):
+        assert gone not in section, gone
+    for read in ("lim.desc_max", "lim.body_max_bytes", "lim.note_max", "lim.max_steps_max",
+                 "st.limits.max_steps_default", "lim.classes.includes(c)", "st.limits.reserved_role_names"):
+        assert read in section, read
 
 
 # =========================================================================== bounds and counters
@@ -367,18 +408,21 @@ out.flow = libFlowList('["a, b", c, \'d\']');
 def test_bounds_and_counters_follow_the_grammar_and_nothing_is_sent_past_them():
     out = _async(r"""
 const st = loaded(true);
+st.roles = [...st.roles, {name:"driver", origin:"analyst-defined", skills:[]}];   // a role file: no version
 const errs = (kind, patch) => {
   const d = {isNew:true, form:{...libFormFrom(kind, "project", "", null), ...patch}};
   return libFieldErrors(st, d);
 };
 out.skillNames = ["ab", "a", "A-b", "a b", "a".repeat(48), "a".repeat(49), "1abc", "ok_name-2", "delphi-strings", "ipc-pipes"]
   .map(n => errs("skill", {name:n}).name || "");
-out.roleNames = ["r", "lead", "static", "a".repeat(32), "a".repeat(33), "Wire", "wire"].map(n => errs("role", {name:n}).name || "");
+out.roleNames = ["r", "lead", "static", "a".repeat(32), "a".repeat(33), "Wire", "wire", "single", "driver", "kernel", "protocol"]
+  .map(n => errs("role", {name:n}).name || "");
 out.desc = [errs("skill", {name:"ok", description:"d".repeat(200)}).description || "", errs("skill", {name:"ok", description:"d".repeat(201)}).description];
 out.body = [errs("skill", {name:"ok", body:"b".repeat(16384)}).body || "", errs("skill", {name:"ok", body:"b".repeat(16384) + "é"}).body,
             errs("skill", {name:"ok", body:"é".repeat(8192)}).body || "", errs("skill", {name:"ok", body:"é".repeat(8193)}).body];
-out.classes = errs("skill", {name:"ok", classes:"buffer_overflow, CWE-787, Bad Class, CWE-0"}).classes;
-out.steps = ["", "1", "40", "0", "-3", "2.5", "abc"].map(v => errs("role", {name:"ok", max_steps:v}).max_steps || "");
+out.classes = errs("skill", {name:"ok", classes:"buffer_overflow, bof, CWE-787, Bad Class, CWE-0, heap_spray"}).classes;
+out.classesOk = errs("skill", {name:"ok", classes:"overflow, CWE-1"}).classes || "";
+out.steps = ["", "1", "40", "41", "0", "-3", "2.5", "abc"].map(v => errs("role", {name:"ok", max_steps:v}).max_steps || "");
 out.servers = errs("role", {name:"ok", servers:["ghidra", "procmon"]}).servers;
 out.note = errs("skill", {name:"ok", note:"n".repeat(201)}).note;
 out.counter = [libCounter("libDescN", 200, 200), libCounter("libDescN", 201, 200), libCounter("libBodyInN", 16385, 16384, "bytes")];
@@ -399,14 +443,19 @@ out.editorAfter = els.libBody.innerHTML;
     assert out["skillNames"][9] == "The project already has a skill named ipc-pipes: open it to save a new version."
     r = out["roleNames"]
     assert r[0] == "" and r[3] == "" and r[6] == ""
-    assert r[1] == "lead is the team's lead, not a role: choose another name."
-    assert r[2] == "static is a built-in role: a library role cannot take its name."
+    assert r[1] == "lead is reserved: choose another name." and r[7] == "single is reserved: choose another name."
+    assert r[2] == "static is already a role (built-in): a library role cannot take its name."
+    assert r[8] == "driver is already a role (analyst-defined): a library role cannot take its name.", "a role file"
+    assert r[9] == "", "a checklist alias is a fine role name"
+    assert r[10] == "", "a library role (it has a version) is not a role file: the install's protocol may have a project twin"
     assert r[4].startswith("1 to 32 characters") and r[5].startswith("1 to 32 characters")
     assert out["desc"] == ["", "At most 200 characters (201 now)."]
     assert out["body"][0] == "" and out["body"][2] == "", "16 KB exactly, in bytes"
     assert out["body"][1] == "At most 16,384 bytes (16,386 now)." and out["body"][3] == "At most 16,384 bytes (16,386 now)."
-    assert out["classes"] == "Not a checklist key or CWE-n: Bad, Class, CWE-0."
+    assert out["classes"] == "Not a checklist key, alias or CWE-n: Bad, Class, CWE-0, heap_spray."
+    assert out["classesOk"] == ""
     assert out["steps"][:3] == ["", "", ""] and all(out["steps"][3:])
+    assert out["steps"][3] == "A whole number from 1 to 40, or empty for the default (25)."
     assert out["servers"] == "Not configured on this install: procmon. Uncheck to save."
     assert out["note"] == "At most 200 characters (201 now)."
     assert out["counter"][0] == '<span id="libDescN" class="lib-count">200 / 200</span>'
@@ -508,7 +557,7 @@ out.html = libDetailHtml(st);
     assert re.findall(r'data-lib-list="libSkills" value="([^"]+)"', skills) == [
         "delphi-strings", "heap-notes", "ipc-pipes", "gone-skill"]
     assert "not in the library" in skills
-    assert 'id="libSteps"' in html and 'type="number" min="1" step="1"' in html
+    assert 'id="libSteps"' in html and 'type="number" min="1" max="40" step="1"' in html and 'placeholder="25"' in html
     assert not re.search(r">\s*Model\s*<", html), "no model field"
     assert not re.search(r'id="lib[^"]*[Mm]odel', html)
     assert "No model here: a role's model is bound in Team &amp; models, never in its text." in html
@@ -541,7 +590,7 @@ out.roleHtml = libDetailHtml(_lib);
     assert re.findall(r'data-lib-list="libRoles" value="([^"]+)"', roles) == ["dynamic", "protocol", "recon", "static"]
     assert re.search(r'value="static" checked', roles)
     assert "None checked: every role sees it." in roles
-    assert 'id="libClasses" class="field-in mono" type="text" value="buffer_overflow"' in html
+    assert 'id="libClasses" class="field-in mono" type="text" list="libClassList" value="buffer_overflow"' in html
     assert 'id="libBodyIn"' in html and "# Delphi strings\nAnsiString has a length prefix." in html
 
 
@@ -654,7 +703,8 @@ serve(true);
 await loadLibrary();
 const st = _lib;
 routes["GET /api/library/project/skill/ipc-pipes?project=P1"] = {status:200, body:{kind:"skill", scope:"project", name:"ipc-pipes",
-  version:2, text:'---\nname: ipc-pipes\ndescription: "x"\n---\nb\n', sha256:SHA("9"),
+  version:2, text:'---\nname: ipc-pipes\ndescription: "x"\n---\nb\n', sha256:SHA("9"), deleted:false,
+  front:{name:"ipc-pipes", description:"x", roles:["dynamic"]},
   versions:[{version:1, author:"bob", created_at:"2026-12-15T07:00:00Z", note:"", sha256:SHA("8")},
             {version:2, author:"bob", created_at:"2026-12-16T07:30:00Z", note:"", sha256:SHA("9")}]}};
 routes["GET /api/library/project/skill/ipc-pipes/versions/1?project=P1"] = {status:200, body:{version:1, text:"old", author:"bob", created_at:"", note:"", sha256:SHA("8")}};
@@ -715,12 +765,121 @@ def test_a_role_that_lists_a_skill_which_also_names_it_is_both():
     out = _node(r"""
 const st = loaded(true);
 st.items = [...st.items, {kind:"role", scope:"project", name:"static-plus", description:"", version:1, author:"a",
-  updated_at:"", servers:[], max_steps:20, skills:["delphi-strings"]}];
+  updated_at:"", servers:[], max_steps:20, skills:["delphi-strings"], shadowed:false, loadable:true}];
 st.items[0] = {...st.items[0], roles:["static", "static-plus"]};
 out.cells = libMatrix(st).cells;
 """)
     assert out["cells"]["static-plus"]["delphi-strings"] == "both"
     assert out["cells"]["static-plus"]["heap-notes"] == "all"
+
+
+# =========================================================================== fix round: errors, deleted
+@needs_node
+def test_listing_errors_are_listed_above_the_rows_and_unloadable_items_are_marked_and_kept_out_of_the_matrix():
+    out = _node(r"""
+const st = loaded(true);
+out.body = libBodyHtml(st);
+out.mx = libMatrix(st);
+out.mxHtml = libMatrixHtml(st);
+// A project item that is not loaded does not win: the install's stays in force.
+st.items = st.items.map(x => x.scope === "project" && x.name === "ipc-pipes" ? {...x, loadable:false} : x);
+out.mx2 = libMatrix(st).cells;
+out.prec = libPrecedence(st, "project", "skill", "ipc-pipes");
+out.list2 = libListHtml(st);
+const clean = loaded(true); clean.errors = [];
+out.clean = libBodyHtml(clean);
+""")
+    body = out["body"]
+    i_prob, i_rows = body.index('id="libProblems"'), body.index('class="data-tbl lib-tbl"')
+    assert i_prob < i_rows, "the problems come above the rows"
+    assert ("<li class=\"mono\">install skill broken-skill: version 2 does not match its recorded SHA-256</li>" in body)
+    assert ">Not loaded: 1 problem</h3>" in body
+    row = body[body.index('data-name="broken-skill"'):]
+    row = row[:row.index("</tr>")]
+    assert ('<span class="lib-tag lib-tag-bad" title="A run cannot use it: see the problems listed above the rows." '
+            'aria-describedby="libProblems">not loaded</span>') in row
+    assert body.count(">not loaded</span>") == 1, "only the item the server could not load"
+    assert "broken-skill" not in out["mx"]["skills"]
+    assert "Items marked not loaded are left out" in out["mxHtml"]
+    assert out["mx2"]["static"]["ipc-pipes"] == "all", "the install's ipc-pipes (no roles) applies again"
+    assert out["prec"].startswith("This project's skill ipc-pipes is not loaded")
+    proj = out["list2"][out["list2"].index('data-scope="project" data-kind="skill" data-name="ipc-pipes"'):]
+    proj = proj[:proj.index("</tr>")]
+    assert ">not loaded</span>" in proj and ">wins here</span>" not in proj
+    assert 'id="libProblems"' not in out["clean"]
+
+
+@needs_node
+def test_shadowed_comes_from_the_listing():
+    out = _node(r"""
+const st = loaded(true);
+out.list = libListHtml(st);
+""")
+    inst = out["list"][out["list"].index('data-scope="install" data-kind="skill" data-name="ipc-pipes"'):]
+    inst = inst[:inst.index("</tr>")]
+    assert ">overridden here</span>" in inst
+    delphi = out["list"][out["list"].index('data-name="delphi-strings"'):]
+    assert ">overridden here</span>" not in delphi[:delphi.index("</tr>")]
+
+
+@needs_node
+def test_deleted_items_are_a_collapsed_section_that_opens_history_and_restore_undeletes():
+    out = _async(r"""
+serve(true);
+await loadLibrary();
+const st = _lib;
+out.list = libListHtml(st);
+st.tab = "role"; out.roles = libListHtml(st); st.tab = "skill";
+st.scope = "project"; out.projOnly = libListHtml(st); st.scope = "all";
+const versions = [{version:3, author:"alice", created_at:"2026-12-09T10:00:00Z", note:"", sha256:SHA("a")},
+                  {version:4, author:"alice", created_at:"2026-12-10T10:00:00Z", note:"x", sha256:SHA("5")}];
+routes["GET /api/library/install/skill/old-notes"] = {status:200, body:{kind:"skill", scope:"install", name:"old-notes",
+  version:4, sha256:SHA("5"), deleted:true, author:"alice", created_at:"", updated_at:"2026-12-11T12:00:00Z", versions,
+  text:'---\nname: old-notes\ndescription: "d"\n---\nbody\n', front:{name:"old-notes", description:"d"}}};
+routes["POST /api/library/install/skill/old-notes/restore"] = {status:200, body:{kind:"skill", scope:"install", name:"old-notes", version:5, sha256:SHA("6"), deleted:false}};
+await libOpen("install", "skill", "old-notes", "history");
+out.detail = libDetailHtml(st);
+confirms = []; sent = [];
+await libRestore(4);
+out.asked = confirms.slice();
+out.posts = sent.filter(s => s.method === "POST").map(s => [s.path, s.body]);
+// A new item whose name a deleted item holds: saving continues it.
+st.detail = {isNew:true, kind:"skill", scope:"install", name:"", form:{...libFormFrom("skill", "install", "old-notes", null)}};
+out.nameNote = libNameNote(st, st.detail);
+""")
+    lst = out["list"]
+    assert '<details class="lib-deleted" id="libDeleted">' in lst, "collapsed by default"
+    assert "<span>Deleted</span> <span class=\"f-tab-n\">1</span>" in lst
+    assert '<caption class="sr-only">Deleted skills</caption>' in lst
+    assert '<th scope="row" class="mono lib-del-name">old-notes</th>' in lst
+    assert ('data-lib="open-deleted" data-scope="install" data-kind="skill" data-name="old-notes" '
+            'aria-label="History of the deleted skill old-notes">History</button>') in lst
+    assert "gone-role" not in lst and "gone-role" in out["roles"]
+    assert 'id="libDeleted"' not in out["projOnly"], "the scope filter applies"
+    d = out["detail"]
+    assert '<span class="lib-tag lib-tag-del">deleted</span>' in d
+    assert 'data-lib="delete"' not in d and 'id="libV-edit"' not in d, "a deleted item is read and restored, not edited"
+    assert ('<button id="libRestoreCur" class="btn-sm" type="button" data-lib="restore" data-n="4">') in d
+    assert d.index('id="libRestoreCur"') < d.index('class="data-tbl lib-hist"'), "the restore comes before the versions"
+    assert 'data-lib="diff" data-n="3"' in d, "an older version can be compared and restored instead"
+    assert out["asked"] == ["Restore version 4 of the deleted install skill old-notes? It is saved as version 5; every "
+                            "earlier version stays in the history. This undeletes it: runs see it again."]
+    assert out["posts"] == [["/api/library/install/skill/old-notes/restore", {"version": 4, "note": "Restored from version 4"}]]
+    assert out["nameNote"] == ("A deleted install skill has this name: saving adds version 5 to its history and brings it back.")
+
+
+@needs_node
+def test_open_library_with_a_new_kind_waits_for_the_limits():
+    out = _async(r"""
+serve(true);
+_lib = null;
+await openLibrary("role");
+out.limits = !!_lib.limits;
+out.isNew = _lib.detail.isNew && _lib.detail.form.kind === "role";
+out.editor = libDetailHtml(_lib);
+""")
+    assert out["limits"] and out["isNew"]
+    assert 'max="40"' in out["editor"] and "Not lead, *, single, and not the name of a role file." in out["editor"]
 
 
 # =========================================================================== escaping
@@ -729,9 +888,16 @@ def test_every_field_is_escaped():
     out = _async(r"""
 const P = %PAYLOAD%;
 const st = loaded(true);
-st.items = [{kind:"skill", scope:"install", name:P, description:P, version:P, author:P, updated_at:P, roles:[P], classes:[P]},
-            {kind:"role", scope:"project", name:P, description:P, version:1, author:P, updated_at:P, servers:[P], max_steps:3, skills:[P]}];
-st.usage = {items:[{kind:"skill", scope:"install", name:P, count:1}], missing:[{name:P, count:2}]};
+st.items = [{kind:"skill", scope:"install", name:P, description:P, version:P, author:P, updated_at:P, roles:[P], classes:[P],
+             shadowed:false, loadable:true},
+            {kind:"skill", scope:"project", name:P + "2", description:P, version:1, author:P, updated_at:P, roles:[P], classes:[P],
+             shadowed:false, loadable:false},
+            {kind:"role", scope:"project", name:P, description:P, version:1, author:P, updated_at:P, servers:[P], max_steps:3, skills:[P],
+             shadowed:false, loadable:true}];
+st.errors = [P];
+st.deleted = [{kind:"skill", scope:"install", name:P, description:P, version:1, author:P, updated_at:P, deleted:true}];
+st.limits = {...st.limits, classes:[P]};
+st.usage = {items:[{kind:"skill", scope:"install", name:P, count:1, withheld_count:1}], missing:[{name:P, count:2}]};
 st.roles = [{name:P, origin:"built-in", skills:[P]}];
 st.servers = [P];
 st.projectName = P;
@@ -744,16 +910,20 @@ out.matrix = libMatrixHtml(st);
 out.body = libBodyHtml(st);
 const text = '---\nname: x\ndescription: ' + JSON.stringify(P) + '\nroles: [' + JSON.stringify(P) + ']\nclasses: [' + JSON.stringify(P) + ']\n---\n' + P;
 st.detail = {scope:"install", kind:"skill", name:P, isNew:false, loading:false, view:"edit", show:true, busy:false,
-  item:{kind:"skill", scope:"install", name:P, version:2, text, versions:[{version:1, author:P, created_at:P, note:P, sha256:P},
+  item:{kind:"skill", scope:"install", name:P, version:2, text, deleted:false, front:{name:P, description:P, roles:[P], classes:[P]}, versions:[{version:1, author:P, created_at:P, note:P, sha256:P},
     {version:2, author:P, created_at:P, note:P, sha256:P}]},
-  form:libFormFrom("skill", "install", P, text), saveError:{head:P, items:[P]}, histError:{head:P, items:[P]},
+  form:null, saveError:{head:P, items:[P]}, histError:{head:P, items:[P]},
   diff:{n:1, text:P + "\nold"}};
+st.detail.form = libFormFrom("skill", "install", P, st.detail.item);
 out.editor = libDetailHtml(st);
 st.detail.view = "history";
 out.history = libDetailHtml(st);
 const roleText = '---\nname: x\ndescription: "d"\nservers: [' + JSON.stringify(P) + ']\nskills: [' + JSON.stringify(P) + ']\n---\n' + P;
-st.detail = {...st.detail, kind:"role", view:"edit", item:{...st.detail.item, kind:"role", text:roleText}, form:libFormFrom("role", "install", P, roleText)};
+const roleItem = {...st.detail.item, kind:"role", text:roleText, front:{name:P, description:P, servers:[P], skills:[P], max_steps:3}};
+st.detail = {...st.detail, kind:"role", view:"edit", item:roleItem, form:libFormFrom("role", "install", P, roleItem)};
 out.roleEditor = libDetailHtml(st);
+st.detail = {...st.detail, item:{...roleItem, deleted:true}};
+out.deletedHistory = libDetailHtml(st);
 st.detail = {scope:"install", kind:"skill", name:P, loading:false, loadError:new ApiError(500, "x", P, "GET", "/x")};
 out.loadError = libDetailHtml(st);
 out.prec = libPrecedence({...st, items:[{kind:"skill", scope:"install", name:P, version:P}]}, "project", "skill", P);
