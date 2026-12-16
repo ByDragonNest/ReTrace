@@ -7,7 +7,7 @@
    category with no matches is simply not shown.
 
    Depends on globals from app.js: $, esc, api, switchTab, sessionId, openFinding, findingsData,
-   tmShowNode, runPlaybook, generateReport, exportRaw, exportGraphArtifact.
+   tmShowNode, runPlaybook, generateReport, exportRaw, exportGraphArtifact, openLibrary.
    ================================================================ */
 
 const PALETTE_MAX_PER_GROUP = 6;
@@ -36,6 +36,11 @@ function paletteCommands() {
     go("imports", "Open imports", "Imported API surface"),
     go("artifacts", "Open artifacts", "Traces, PCAPs, dumps"),
     go("playbooks", "Open playbooks", "Repeatable assessment procedures"),
+    go("library", "Open library", "Skills and roles you write, versioned"),
+    { label: "New skill", hint: "Write guidance the model loads by name",
+      run: () => openLibrary("skill") },
+    { label: "New role", hint: "A team member with its own servers, step limit and skills",
+      run: () => openLibrary("role") },
     go("jobs", "Open jobs", "Long-running background work"),
     go("reports", "Open reports and exports", "Report centre"),
     go("servers", "Open servers and tools", "MCP connectivity"),
