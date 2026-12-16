@@ -569,7 +569,7 @@ def _reject_if_deny_listed(resolved: Path) -> None:
 
 #: Entries of STATE_ROOT that are ReTrace's state, refused even when STATE_ROOT is the source
 #: tree (the default without REFORGE_STATE_DIR), where the rest of the tree may hold samples.
-_STATE_NAMES = {"projects", "sessions", "jobs", "audit", "cache", "roles", "settings.json",
+_STATE_NAMES = {"projects", "sessions", "jobs", "audit", "cache", "roles", "library", "settings.json",
                 "servers_state.json", "mcp.servers.json", ".reforge_secrets.json",
                 ".reforge_harness_token"}
 

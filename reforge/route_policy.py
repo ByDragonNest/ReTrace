@@ -200,6 +200,23 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
     ("GET", "/api/projects/{pid}/model_settings"): Permission.PROJECT_READ.value,
     ("PUT", "/api/projects/{pid}/model_settings"): Permission.SETTINGS_WRITE.value,
     ("POST", "/api/servers/{name}"): Permission.SERVER_MANAGE.value,
+
+    # --- the analyst library (batch 26): skills and custom roles ---------------------------------
+    # Reading is reading projects; a project's items need `?project=<pid>`, checked in the
+    # handler like a path's (404 to a non-member). An install item reaches every project's runs,
+    # so writing one is `settings:write` (administrator-only, session-only); a project item
+    # reaches only its project's runs: `project:write` on that project. Restore and delete take
+    # the permission of the save they stand for.
+    ("GET", "/api/library"): Permission.PROJECT_READ.value,
+    ("GET", "/api/library/usage"): Permission.PROJECT_READ.value,
+    ("GET", "/api/library/{scope}/{kind}/{name}"): Permission.PROJECT_READ.value,
+    ("GET", "/api/library/{scope}/{kind}/{name}/versions/{n}"): Permission.PROJECT_READ.value,
+    ("PUT", "/api/library/install/{kind}/{name}"): Permission.SETTINGS_WRITE.value,
+    ("POST", "/api/library/install/{kind}/{name}/restore"): Permission.SETTINGS_WRITE.value,
+    ("DELETE", "/api/library/install/{kind}/{name}"): Permission.SETTINGS_WRITE.value,
+    ("PUT", "/api/projects/{pid}/library/{kind}/{name}"): Permission.PROJECT_WRITE.value,
+    ("POST", "/api/projects/{pid}/library/{kind}/{name}/restore"): Permission.PROJECT_WRITE.value,
+    ("DELETE", "/api/projects/{pid}/library/{kind}/{name}"): Permission.PROJECT_WRITE.value,
     ("GET", "/api/audit"): Permission.AUDIT_READ.value,
     # Readable by anyone who can read projects, not only an administrator: an analyst must be able
     # to check what their own work sent off the machine.

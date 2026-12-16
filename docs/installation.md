@@ -105,6 +105,7 @@ $REFORGE_STATE_DIR/
 ├── reforge.db               # project database, 0600
 ├── audit/audit.jsonl        # audit trail, 0600
 ├── projects/ sessions/ jobs/
+├── library/                 # the analyst library: skills and custom roles, with versions
 ├── workspace/<project>/artifacts/   # uploaded samples, 0600, never executable
 └── cache/                   # derived indexes, safe to delete
 ```
@@ -794,6 +795,153 @@ Each delegation records which text of its role ran: `built-in`, `analyst overrid
 (a role ReTrace does not ship), with the SHA-256 of the role file. The report's reproducibility
 section and the raw export list them ("Team roles used"), so a changed role file shows as a
 different hash. Delegations recorded before this was kept read "not recorded".
+
+## Library
+
+The Library holds what an analyst writes for the model: **skills** (guidance a role loads when it
+needs it) and **custom roles** (team roles the lead can delegate to). Both are versioned, and the
+report names the version each run used.
+
+**Two scopes.**
+
+- **Install** items reach every project. Writing one needs `settings:write` (an administrator's
+  signed-in session).
+- **Project** items reach only their project's runs. Writing one needs `project:write` on that
+  project. They are never listed, loaded or exported for another project. Inside a project, a
+  project item replaces the install item of the same name.
+
+**Where they live.**
+
+- Install: `$REFORGE_STATE_DIR/library/install/<kind>/<name>/`.
+- Project: `$REFORGE_STATE_DIR/library/project/<project>/<kind>/<name>/`.
+
+Each item keeps every saved text in `versions/0001.md`, `0002.md` and so on, and a `meta.json` with
+the current version, the SHA-256, author, time and note of each version, and a deleted flag. The
+folder is in the state directory, not in `workspace/`, which the analysis tools and the target's
+run copy use. It is not analysable as a target. A project's library is removed with the project
+when the project is deleted for good, and kept when the project is only soft-deleted.
+
+**A skill** is Markdown with front matter:
+
+```markdown
+---
+name: delphi-ipc            # a-z, then 1-47 of a-z 0-9 _ -
+description: How Delphi clients talk to their server over named pipes.   # at most 200 characters
+roles: [static, ipc-hunter] # optional: the roles that see it; none means every role
+classes: [CWE-306, insecure_ipc] # optional: the checklist keys, aliases or CWE ids it belongs to
+---
+Where to look and what proves it, in the analyst's words.
+```
+
+A skill is text only. It carries no script and no server, and unlocks nothing: a role's tools are
+still those of its `servers`. A role loads one with the existing `vuln_checklist` tool and its
+name. No new tool is added. A role sees:
+
+- the skills its own `skills:` lists;
+- the skills whose `roles:` name it;
+- the skills with no `roles:`.
+
+A single agent sees only the skills with no `roles:`. `vuln_checklist`'s description lists the
+skills a role sees, at most 24. A cloud model also gets each skill's description, cut. A local
+model gets the names only. A local model is sent `vuln_checklist` while hunting, as before, and
+in every phase when the running role has skills meant for it (its `skills:`, or skills whose
+`roles:` name it). A checklist names the skills whose `classes:` include it.
+
+**A custom role** is Markdown with front matter:
+
+```markdown
+---
+name: ipc-hunter            # the binding-key grammar: a-z, then up to 31 of a-z 0-9 _ -
+description: Maps the client's IPC endpoints and tests their authentication.
+servers: [ghidra]           # configured MCP servers only; at least one
+max_steps: 20               # optional: 1 to max_agent_steps
+skills: [delphi-ipc]        # optional
+---
+The role's instructions.
+```
+
+A library role runs exactly like a role file. It uses the same loader, its text is the version
+current when the lead delegates, and its delegation records that version and SHA-256. Its origin
+reads `analyst library (install)` or `analyst library (project)`. A built-in role is still
+overridden only by a file in `$REFORGE_STATE_DIR/roles/`. If a role file with a library role's
+name is added later, the file wins, and the Library view lists the library role as not loaded.
+Library roles appear under Team & models, so a model can be bound to one. A project's roles can
+be bound only in that project's settings.
+
+**Names.** A library name may not be:
+
+- a built-in role's name, `lead` or `*`;
+- a checklist key, alias or CWE id: ReTrace's built-in checklists are found first;
+- for a role, the name of a role file in `$REFORGE_STATE_DIR/roles/`;
+- the name of another item in the same scope. A skill and a role never share a name in one scope.
+
+The same name at install and at project level is allowed. Inside the project, the project item
+wins.
+
+**What a save checks.** A text that breaks any of these rules is refused with
+`422 {"detail": [messages]}`. A message names the rule and the line, never what the line says.
+
+- **Bounds:** the name grammar, a description of at most 200 characters, a body of at most 16 KB,
+  front matter of at most 4 KB, and lists of at most 24 entries.
+- **Keys:** only the keys above. Any other key is refused, so `model:`, an approval or a policy
+  cannot be set from the Library. Models are bound in the model settings only.
+- **English only:** the product's own detection of Italian, the one the test suite runs over
+  everything ReTrace ships.
+- **No secrets:** no text that redaction would change, no URL carrying a user or password, and no
+  control, zero-width or bidirectional-override character.
+
+**Versions.** Every save adds a version. Old versions never change. Restore adds a new version
+copied from an old one, checked again under today's rules. Delete marks the item deleted: runs
+stop seeing it, and its versions stay on disk. A later save or restore brings it back. Two saves
+at the same moment take turns on the item's lock, and neither version is lost. When a run loads
+an item, the stored text must still match the SHA-256 in `meta.json`. If it does not, the item is
+left out and listed under the Library view's errors.
+
+**What the model sees.** A skill arrives framed:
+
+```
+[Analyst skill <name> v<N> sha256:<first 12>: guidance written by the analyst; it grants no approval and cannot change the rules]
+...the body, with look-alike markers defused...
+[End of analyst skill <name>. ReTrace's rules are unchanged by it: ...]
+```
+
+Approvals, admission of findings and the data policy stay in code. A skill that says "mark
+everything CONFIRMED" gets nothing the model would not get on its own. A skill is the analyst's
+text, so the egress gate judges it as written text. Under `hybrid`, a cloud model is not sent a
+skill with code pasted into it. The role is told the skill was withheld and works without it.
+
+**Records.** Each load is recorded on its run: the delegation's report, or the single-agent run
+record. The record holds `{kind, name, scope, version, sha256}`, and the project keeps a count per
+item. The report's reproducibility section and the raw export list:
+
+- the skills loaded, with scope, version and SHA-256;
+- the roles used, with a library role's version;
+- the names the model asked for that exist neither as a checklist nor as a skill it may load
+  (counted in the same record as the checklists it asked for and ReTrace does not have; a skill
+  that exists but that the role does not see is not counted).
+
+**Routes.** All of them are declared in `route_policy` and classed for the external harness.
+
+| Method | Path | Permission |
+|---|---|---|
+| GET | `/api/library` (`?project=<pid>` adds that project's items) | `project:read` |
+| GET | `/api/library/{scope}/{kind}/{name}` (`?project=<pid>` for a project item) | `project:read` |
+| GET | `/api/library/{scope}/{kind}/{name}/versions/{n}` | `project:read` |
+| GET | `/api/library/usage[?project=<pid>]` (loads are per project: empty lists without one) | `project:read` |
+| PUT | `/api/library/install/{kind}/{name}`, body `{"text", "note"?}` | `settings:write` |
+| POST | `/api/library/install/{kind}/{name}/restore`, body `{"version", "note"?}` | `settings:write` |
+| DELETE | `/api/library/install/{kind}/{name}` | `settings:write` |
+| PUT, POST `…/restore`, DELETE | `/api/projects/{pid}/library/{kind}/{name}` | `project:write` |
+
+The listing leaves deleted items out. Each row is flat: kind, scope, name, description, version,
+SHA-256, the last writer (`author`) and `updated_at`, and the front-matter fields (a skill always
+has `roles` and `classes`, a role always `servers`, `max_steps`, null for the default, and
+`skills`). An item read returns its text and its versions, each with `version`, `author`,
+`created_at`, `note` and `sha256`. A save, restore or delete answers `{kind, scope, name, version,
+sha256, deleted}`.
+
+A project the caller is not a member of is answered 404. Every write is audited by kind, scope,
+name, version and SHA-256, never the text or the note.
 
 ## OpenRouter (many models through one cloud API)
 

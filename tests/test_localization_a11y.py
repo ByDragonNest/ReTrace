@@ -248,57 +248,11 @@ def test_no_render_time_rewriting_survives():
 
 
 # --------------------------------------------------------------------------- everything shipped
-# Words that are Italian and not also English. Deliberately no "data", "state", "per", "come",
-# "con": a guard that cries wolf gets ignored. Found with this list, then fixed, on 2026-10-13:
-# the whole MCP-server tree (~300 literals), the SPA's playbook/strings/imports copy tables, the
-# graph-diff highlights, five backend modules.
-_IT_WORD = re.compile(
-    r"\b(?:nessun[oa]?|errore|caricamento|progetto|binario|stringhe|stringa|funzione|funzioni|analisi|"
-    r"evidenza|evidenze|sessione|utente|verifica|controlla|catena|catene|trovat[oaie]|disponibile|"
-    r"aggiorna|avvia|imposta|scegli|clicca|carica|attendo|esegui|già|perché|oppure|senza|tramite|"
-    r"sconosciut[oaie]|impossibile|fallit[oa]|valido|validi|elenco|chiamate|chiamata|registrat[oa]|"
-    r"confermat[oa]|rilevat[oa]|percorso|cartella|avviso|attenzione|pericolos[oai]|riepilogo|dettagli|"
-    r"annulla|applica|salva|chiudi|mostra|nascondi|riduci|attiva|disattiva|conferma|genera|analizza|"
-    r"ricostruisce|identifica|classifica|collega|dinamico|statico|rumore|vicini|bloccata|sbloccata|"
-    r"filtri|aperto|risolto|sospetto|respinto|ipotesi|confermato|stimati|totale|chiave|chiavi|dalla|"
-    r"della|delle|degli|nella|nelle|negli|sulla|sulle|pronto|pronta|invio|attesa|elaborazione|"
-    r"ragiona|concluso|interrotto|completato|completata|avviato|avviata|cerco|adatti|caccia|"
-    r"invia|reinvia|messaggio|risposta|turno|"
-    # Added 2026-10-14, when a wider scan found ~120 more literals across the MCP servers, two
-    # package modules and the agent's phase block: words that are Italian and not also English.
-    r"pacchetti|osservat[oi]|raggiungibil[ei]|chiamanti|decodifica|righe|colonne|percorsi|dimensione|"
-    r"importati|simboli|mappatura|probabile|aggiornato|invece|problematica|negativa|prossimo|classi|"
-    r"scrivibil[ei]|altri|altre|tutti|quindi|verdetto|parziale|entrambi|indiretti|diretti|semplice|"
-    r"varietà|maggiore|richiesto|oggetti|troncato|candidati|totali|fuori|letture|scritture|sintesi|"
-    r"eventi|configurazione|condivisa|rilevanti|privilegio|servizio|statico|eliminato|esecuzione|"
-    r"corrispondenti|firmatario|scadenza|generato|dettaglio|vettore|registrato|mancano|esposti|"
-    r"obbligatorio|confidenza|preceduto|seguito|minimizzazione|deduplica|distinti|minimo|scelta|"
-    r"prerequisito|trascurato|classificazione|vuoto|mediana|rimossi|intervallo|scarica|stesso|"
-    r"funzionano|coprono|vulnerabilit[aà]|severità|permessi|deboli|eseguibili|librerie|"
-    r"sovrascrivibili|priorità|massima|analizzati|protetto|esporta|arricchisce|ritorna|costruisce|"
-    r"proietta|persiste|valuta|confronta|esegue|ricarica|fase|nodo|tipo|argomento|genero|relazioni|aggiungi|suggerito|"
-    # Added 2026-11-26, when an AST + comment + morphology scan of the backend found what the list
-    # above did not know: the secret-redaction mask («redatto»), the approval log line, MCP tool
-    # output (fuzz/driver/frida/winsec/sbom/procmon/reach/findings), a prompt citation format, SPA
-    # labels and toasts, and Italian comments across a dozen modules and the graph code in app.js.
-    r"redatto|approvato|negato|applico|oltre|fonte|pagina|documento|ricorre|volte|cercata|"
-    r"appartiene|componenti|rilevati|scritto|caratteri|accesso|registro|nomi|rischio|eventuali|"
-    r"firme|leggi|sono|stato|stati|tipi|niente|ogni|questi|questa|quello|comunque|sempre|dentro|"
-    r"tabelle|tabella|sezione|sezioni|classe|validato|confronto|impostata|filtrati|copiato|deriva|"
-    r"arriva|mitigazione|assente|abilita|risulta|grafo|laterale|globale|principale|azioni|controlli|"
-    r"domande|nascosti|icone|colori|dimensioni|ancore|morbide|repulsione|trascurabile|calcoli|"
-    r"richiamo|integrazione|archi|posizionati|manualmente|piccole|condivise|investigativo|reale|"
-    r"persistente|sostituisce|implementazioni|precedenti|iterazioni|passate|infrastruttura|"
-    r"inserimenti|livello|collegamenti|semantici|proiezione|inventario|riconosciuti|allineati|libere|"
-    r"accettate|usati|relazione|connessione|creerebbe|nuov[oaie]|espliciti|richiesti|categoria|"
-    r"sintetic[oa]|sopra|interna|regol[ae]|aggiustamenti|determinazione|staticamente|dinamica|"
-    r"segnaliamo|esplicita|variazion[ei]|attributi|comuni|restano|aggiunti|ciclo|transizioni|"
-    r"consentite|coerenza|ripreso|sincroni|differita|istanza|processo|minimale|alcuni|potrebbero|"
-    r"essere|mappa|numerica|convenzione|ammette|libreria|terze|normalizzazione|usare|predefiniti|"
-    r"pericoloso|tipico|suggerire|origine|sorgente|esterna|variano|restituiscono|riferimenti|estrae|"
-    r"indirizzi|testuali|eterogenei|preferisci|tipici|altrimenti|identificatore|evitare|ridondanti|"
-    r"interroga|lavora|progetti|indipendenti|fallisce|svuotare|pannello|osserv\w*|argoment\w*|"
-    r"raggiung\w*|nodi)\b", re.I)
+# Words that are Italian and not also English: the product's one detector (`reforge.language`,
+# word list in `reforge/data/italian_words.json`), shared with the analyst library's English-only
+# check (batch 26, owner decision S3). Imported, not copied: the guard over what ships and the
+# check on what the analyst writes are the same pattern.
+from reforge.language import IT_WORD as _IT_WORD  # noqa: E402
 
 #: Sites that READ Italian a user or a model may type and never emit it. Each is named here so
 #: adding one is a visible decision rather than a silent exemption.
@@ -351,10 +305,9 @@ def _literals(path: Path):
             yield n, next((x for x in lit if x), "")
 
 
-def _italian_in(text: str):
-    """`_` is a word character, so `\\b` never fires inside `template_relazione.docx`: a download
-    name shipped Italian under this guard until W3-7. Snake case is split before matching."""
-    return _IT_WORD.search(text) or _IT_WORD.search(text.replace("_", " "))
+# `_` is a word character, so `\\b` never fires inside `template_relazione.docx`: a download name
+# shipped Italian under this guard until W3-7. `italian_in` splits snake case before matching.
+from reforge.language import italian_in as _italian_in  # noqa: E402
 
 
 def test_the_literal_guard_sees_inside_snake_case():

@@ -83,6 +83,9 @@ env/
 /uploads/
 /audit/
 /cache/
+# The analyst library (skills and custom roles, batch 26): the analyst's text, and a project's
+# items may name a client.
+/library/
 .gitkeep
 # The operator's MCP catalogue. The shipped template is reforge/mcp.servers.default.json.
 /mcp.servers.json

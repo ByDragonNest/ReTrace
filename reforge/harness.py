@@ -275,6 +275,23 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/projects/{pid}/source-to-sink"): (DERIVED, False),
     ("GET", "/api/jobs"): (DERIVED, False),
     ("GET", "/api/jobs/{job_id}"): (DERIVED, False),
+    # The analyst library (batch 26): text the analyst wrote, not the target's, but free text
+    # all the same, so its least class is "findings" and its content is judged (a skill with
+    # code pasted in classifies higher). The listing adds each item's description; the usage is
+    # names, versions and counts. Every one may carry a project's items (`?project=`): none is
+    # NO_PROJECT_DATA.
+    ("GET", "/api/library"): (FINDINGS, True),
+    ("GET", "/api/library/usage"): (METADATA, True),
+    ("GET", "/api/library/{scope}/{kind}/{name}"): (FINDINGS, False),
+    ("GET", "/api/library/{scope}/{kind}/{name}/versions/{n}"): (FINDINGS, False),
+    # Writes need settings:write or project:write, which the harness never holds; classed so a
+    # refusal is released like any answer of the item's class.
+    ("PUT", "/api/library/install/{kind}/{name}"): (FINDINGS, True),
+    ("POST", "/api/library/install/{kind}/{name}/restore"): (FINDINGS, True),
+    ("DELETE", "/api/library/install/{kind}/{name}"): (FINDINGS, True),
+    ("PUT", "/api/projects/{pid}/library/{kind}/{name}"): (FINDINGS, True),
+    ("POST", "/api/projects/{pid}/library/{kind}/{name}/restore"): (FINDINGS, True),
+    ("DELETE", "/api/projects/{pid}/library/{kind}/{name}"): (FINDINGS, True),
 }
 
 #: Routes without a project in their path whose answer carries no project's data: ReTrace's own

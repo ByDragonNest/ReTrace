@@ -1011,17 +1011,22 @@ def role_reads_code(role: dict[str, Any] | None) -> bool:
     return isinstance(role, dict) and _rm.code_reading(role)
 
 
-def role_binding_check(bindings: Any, fallbacks: Any, profile: str) -> tuple[list[str], list[str]]:
+def role_binding_check(bindings: Any, fallbacks: Any, profile: str,
+                       project: Any = None) -> tuple[list[str], list[str]]:
     """(errors, warnings) of a binding under `profile`, from `role_models.validate` and
-    `role_models.warnings`. An empty binding holds under every profile. Fails closed: when the
-    check itself fails, a non-empty binding is an error."""
+    `role_models.warnings`; `project`'s analyst library roles are roles it may name. An empty
+    binding holds under every profile. Fails closed: when the check itself fails, a non-empty
+    binding is an error."""
     bindings = bindings if isinstance(bindings, dict) else {}
     fallbacks = fallbacks if isinstance(fallbacks, dict) else {}
     if not bindings and not fallbacks:
         return [], []
     try:
-        errors = [str(e) for e in _rm.validate(dict(bindings), dict(fallbacks), str(profile)) or []]
-        notes = [str(w) for w in _rm.warnings(dict(bindings), dict(fallbacks), str(profile)) or []]
+        with _rm.roles_of(project):
+            errors = [str(e) for e in _rm.validate(dict(bindings), dict(fallbacks),
+                                                   str(profile)) or []]
+            notes = [str(w) for w in _rm.warnings(dict(bindings), dict(fallbacks),
+                                                  str(profile)) or []]
     except Exception as exc:  # noqa: BLE001 - a check that fails must not pass the binding
         log.warning("role binding check failed: %s", type(exc).__name__)
         return [f"the model binding could not be checked ({type(exc).__name__})"], []

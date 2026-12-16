@@ -512,14 +512,19 @@ def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = Fal
     `target_tail`: the last message is a caller's payload (`complete`, `complete_json`:
     strings, a local-assist context, findings for the report), classified as target content
     whole, as it always was."""
-    from .model_gateway import PART_LISTING, PART_TARGET, Part, authored_parts
+    from .model_gateway import (AUTHORED_OUTPUT_TOOLS, PART_LISTING, PART_TARGET, Part,
+                                authored_parts)
 
     names: dict[str, str] = {}
 
-    def result_part(call_id: Any, text: str) -> "Part":
+    def result_parts(call_id: Any, text: str) -> list["Part"]:
         tool = names.get(str(call_id or ""), "")
+        if tool in AUTHORED_OUTPUT_TOOLS:
+            # Written by ReTrace or the analyst, never by the target: judged as authored text,
+            # any frame inside as target content (`authored_parts`).
+            return authored_parts(text, "tool_result:" + tool)
         kind = PART_LISTING if tool in _LISTING_TOOLS else PART_TARGET
-        return Part(kind, text, "tool_result", tool)
+        return [Part(kind, text, "tool_result", tool)]
 
     parts = authored_parts(str(system or ""), "system")
     msgs = list(messages or [])
@@ -535,8 +540,8 @@ def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = Fal
                 seen[cid] = seen.get(cid, 0) + 1
                 names[cid] = name if seen[cid] == 1 else ""
         if role == "tool":
-            parts.append(result_part(message.get("tool_call_id"),
-                                     content if isinstance(content, str) else _block_text(content)))
+            parts.extend(result_parts(message.get("tool_call_id"),
+                                      content if isinstance(content, str) else _block_text(content)))
         elif isinstance(content, str):
             parts.extend(authored_parts(content, role or "message"))
         elif isinstance(content, list):
@@ -544,7 +549,7 @@ def _payload_parts(system: str, messages: list[dict], *, target_tail: bool = Fal
                 if not isinstance(block, dict):
                     parts.extend(authored_parts(str(block), role or "message"))
                 elif block.get("type") == "tool_result":
-                    parts.append(result_part(block.get("tool_use_id"), _block_text(block)))
+                    parts.extend(result_parts(block.get("tool_use_id"), _block_text(block)))
                 elif block.get("type") != "tool_use":
                     parts.extend(authored_parts(_block_text(block), role or "message"))
         for _cid, _name, args in calls:
