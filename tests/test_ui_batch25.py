@@ -735,7 +735,7 @@ out.endText = esc(planEndText(PAY, unver));
     assert "&lt;img src=x onerror=alert(1)&gt;" in out["card"]
     esc_pay = "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"
     assert f"<strong>Unisolated:</strong> {esc_pay}" in out["card"]          # unisolated_reason
-    assert f'plan-reads-note">' in out["card"] and out["card"].count(esc_pay) >= 8  # reads_note and the rest
+    assert 'plan-reads-note">' in out["card"] and out["card"].count(esc_pay) >= 8  # reads_note and the rest
     assert f"<strong>Warning: {esc_pay}" in out["unver"] and esc_pay in out["unverStrip"]  # image_note
     assert "⟨U+202E⟩" in out["card"], "a bidi override in the hypothesis is made visible"
     # an attribute never carries raw model text: indexes only on the checkboxes
