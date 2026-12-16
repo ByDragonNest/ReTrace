@@ -292,3 +292,91 @@ def idle_wait(bare: str, result: Any) -> bool:
     if bare == "x64dbg_wait_for_exit":
         return str(obj.get("state") or "").strip().lower() == "timeout"
     return obj.get("timeout") is True and obj.get("paused") is not True
+
+
+# ---- Binding a runtime plan to the debuggee (ADR 0008, batch 25) -------------------------------
+#: Why a plan cannot be proposed on what the debugger reports, by key. Fixed text.
+PLAN_UNBOUND = {
+    "no_reading": "ReTrace has no reading of x64dbg's state to bind the plan to",
+    "not_alive": "x64dbg has no live debuggee",
+    "missing_file": "the file x64dbg is debugging does not exist on disk",
+    "other_file": "x64dbg is debugging a different file from this project's target",
+    "no_image": "x64dbg did not report which file it is debugging",
+    "no_project_hash": "the project's own SHA-256 is not known",
+    "host_process": ("x64dbg's main image is a host process, not this project's target (a "
+                     "library): a plan cannot bind to it"),
+    "other_name": ("x64dbg did not report the file's SHA-256, and the file it debugs is not "
+                   "named as this project's target"),
+    "no_name": ("x64dbg did not report the file's SHA-256, and this project has no file name to "
+                "match it against"),
+}
+
+
+def plan_image(reading: dict[str, Any] | None, verdict: str, key: str,
+               names: tuple[str, ...] | list[str] = ()) -> tuple[bool, str, str]:
+    """(image_verified, image_name, "") a plan binds to, or (False, "", PLAN_UNBOUND key).
+
+    The gate's own verdict on the reading decides (`decide`): a SHA-256 equal to the project's
+    binds the plan to the hash. With the hash "unverified" (x64dbg in a VM) the plan binds to the
+    file's name, and only when that name is one of the project's file names (owner decision 4,
+    2026-12-16); `image_verified` is then False."""
+    if not isinstance(reading, dict):
+        return False, "", "no_reading"
+    if verdict == REFUSE:
+        return False, "", key if key in ("missing_file", "other_file") else "not_alive"
+    image = reading.get("image") if isinstance(reading.get("image"), dict) else None
+    name = basename((image or {}).get("path"))
+    if verdict == OK:
+        return True, name, ""
+    if key in ("no_image", "no_project_hash", "host_process", "other_name"):
+        return False, "", key
+    if key != "unverified" or image is None:
+        return False, "", "no_reading"
+    known = {name_key(basename(n)) for n in names or ()} - {""}
+    if not known:
+        return False, "", "no_name"
+    if not name or name_key(name) not in known:
+        return False, "", "other_name"
+    return False, name, ""
+
+
+def plan_binding(reading: dict[str, Any] | None, verdict: str, key: str, *,
+                 image_verified: bool, image_name: str, plan_sha256: str | None,
+                 project_sha256: str) -> str:
+    """Whether a debugger call may run under a plan, by what the gate read before it:
+
+    * "ok": the debuggee is the plan's file (its SHA-256 equals the plan's, or, for a plan bound
+      by name, the hash is unverified and the file name equals the plan's `image_name`);
+    * "uncovered": the reading cannot tie the call to the plan (unknown state, no image, a host
+      process): the call asks for its own card, and the plan stays;
+    * an end reason: "no_debuggee", "target_changed" (another file, a missing one, a hash where
+      the plan had a name and the other way round, or a project target changed since), or
+      "name_mismatch" (unverified hash, another file name): the plan ends, and on a name
+      mismatch the call is refused (batch 22 only warns; inside a plan it refuses)."""
+    project = str(project_sha256 or "").strip().lower()
+    if plan_sha256 and project and plan_sha256 != project:
+        return "target_changed"
+    if not isinstance(reading, dict):
+        return "uncovered"
+    if verdict == REFUSE:
+        if key in ("no_debuggee", "terminated"):
+            return "no_debuggee"
+        if key in ("other_file", "missing_file"):
+            return "target_changed"
+        return "uncovered"
+    if key == "host_process":
+        return "uncovered"
+    image = reading.get("image") if isinstance(reading.get("image"), dict) else None
+    if image is None:
+        return "uncovered"
+    sha = image.get("sha256")
+    if sha and sha != UNVERIFIED:
+        if not plan_sha256 or sha != plan_sha256:
+            return "target_changed"
+        return "ok"
+    if image_verified:
+        return "target_changed"
+    name = basename(image.get("path"))
+    if not name:
+        return "uncovered"
+    return "ok" if name_key(name) == name_key(image_name) and name_key(name) else "name_mismatch"

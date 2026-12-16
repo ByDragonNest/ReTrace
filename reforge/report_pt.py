@@ -83,6 +83,7 @@ _STR = {
     "s9": "9. Appendices", "appA": "Appendix A — Tool execution summary",
     "appB": "Appendix B — Collected evidence", "appC": "Appendix C — Limits and validation",
     "appD": "Appendix D — Call-site outcomes",
+    "appE": "Appendix E — Runtime plans",
     "tool_h": "Tool", "calls": "Calls", "errors": "Errors",
     "id": "ID", "source": "Source", "synth": "Summary",
     "end": "End of report", "no_detail": "No finding to detail.",
@@ -1519,6 +1520,8 @@ def _tool_summary(session: Session) -> list[str]:
     calls: Counter[str] = Counter()
     errors: Counter[str] = Counter()
     for e in log:
+        if isinstance(e, dict) and e.get("kind") == "runtime_plan":
+            continue                     # a runtime plan's record, not a call (Appendix E)
         tname = e.get("tool", "?")
         calls[tname] += 1
         if e.get("is_error"):
@@ -2492,6 +2495,8 @@ def _activity_window(session: Session) -> str:
     """First and last recorded tool call, or "" when the log holds no timestamp."""
     stamps = []
     for e in getattr(session, "investigation_log", None) or []:
+        if isinstance(e, dict) and e.get("kind") == "runtime_plan":
+            continue                     # a runtime plan's record, not a call
         try:
             stamps.append(float(e.get("ts")))
         except (AttributeError, TypeError, ValueError):
@@ -3604,7 +3609,135 @@ def _appendices(session: Session, rv: dict[str, Any],
     section = _ledger_section(ledger, project_fp_key(session))
     if section:
         L += [""] + section
+    plans = _plans_section(runtime_plans(session))
+    if plans:
+        L += [""] + plans
     return L + [""]
+
+
+# ---------------------------------------------------------------- runtime plans (ADR 0008)
+#: What every plan in Appendix E is, said once.
+PLANS_INTRO = ("A runtime plan is one approval by the operator for one bounded runtime check of "
+               "one lead: the breakpoints, memory reads and debugger tools it may use and how "
+               "many times it may run the target. ReTrace enforced those bounds on every call; "
+               "anything outside them asked the operator again. Approving a plan confirms "
+               "nothing: a finding is confirmed at runtime only by the runtime records it cites.")
+#: The decision, the binding and the end, in words.
+PLAN_IMAGE_WORDS = {True: "SHA-256 of the debugged file verified against the target",
+                    False: "file matched by name only, hash not verified"}
+PLAN_END_WORDS = {
+    "budget": "its run budget was spent",
+    "expired": "it expired",
+    "revoked": "the operator revoked it",
+    "target_changed": "the debugger held another file than the one it was approved for",
+    "no_debuggee": "the debugger had no live debuggee",
+    "turn_end": "the analysis turn ended",
+    "name_mismatch": "the debugged file was not named as the plan's file (hash not verified)",
+}
+
+
+def runtime_plans(session) -> list[dict[str, Any]]:
+    """Each runtime plan's latest record in the investigation log, oldest first
+    (`runtime_plan.logged_plans`)."""
+    from . import runtime_plan as _rplan
+    try:
+        return _rplan.logged_plans(session)
+    except Exception:  # noqa: BLE001 - a report without the appendix is still the report
+        return []
+
+
+def _count(value: Any) -> int:
+    """A count from a stored record; 0 when it is not a non-negative whole number."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _bp_text(value: Any) -> str:
+    """A plan's breakpoint as printed: only what the plan grammar accepts
+    (`runtime_plan.breakpoint_key`), in a code span; "?" otherwise."""
+    from . import runtime_plan as _rplan
+    return _code(_rplan.breakpoint_key(value)) or "?"
+
+
+def _read_text(value: Any) -> str:
+    """A plan's read expression as printed (`runtime_plan.read_key`), in a code span."""
+    from . import runtime_plan as _rplan
+    return _code(_rplan.read_key(value)) or "?"
+
+
+def plan_decision_text(p: dict[str, Any]) -> str:
+    """"approved by <who> at <when>" (or denied, or not answered), with what was narrowed."""
+    d = p.get("decision") if isinstance(p.get("decision"), dict) else {}
+    if not d:
+        return "not answered"
+    verb = "denied" if d.get("decision") == "deny" or p.get("state") == "denied" else "approved"
+    text = f"{verb} by {_neutral(_one_line(d.get('by') or 'the operator'))} at " \
+           f"{_neutral(_one_line(d.get('at') or '?'))}"
+    narrowed = d.get("narrowed") if isinstance(d.get("narrowed"), dict) else {}
+    bits = []
+    runs = narrowed.get("max_runs") if isinstance(narrowed.get("max_runs"), dict) else None
+    if runs:
+        bits.append(f"runs lowered from {_count(runs.get('from'))} to {_count(runs.get('to'))}")
+    bps = narrowed.get("breakpoints") if isinstance(narrowed.get("breakpoints"), list) else []
+    if bps:
+        bits.append("breakpoints removed: " + ", ".join(_bp_text(v) for v in bps))
+    tools = narrowed.get("tools") if isinstance(narrowed.get("tools"), list) else []
+    if tools:
+        bits.append("tools removed: " + ", ".join(_code(_ident(v, 40)) for v in tools))
+    reads = narrowed.get("reads") if isinstance(narrowed.get("reads"), list) else []
+    if reads:
+        bits.append("reads removed: " + ", ".join(
+            _read_text(r.get("expr")) for r in reads if isinstance(r, dict)))
+    if bits:
+        text += "; narrowed by the operator (" + "; ".join(bits) + ")"
+    return text
+
+
+def _plans_section(plans: list[dict[str, Any]]) -> list[str]:
+    """Appendix E: every runtime plan, what it allowed, who decided and when, the runs it used,
+    how it ended and the calls made under it. [] when no plan was proposed."""
+    if not plans:
+        return []
+    L = [f"### {T['appE']}", "", PLANS_INTRO, ""]
+    for p in plans:
+        pid = _id_text(p.get("plan_id"), 12) or "?"
+        lead = _id_text(p.get("finding_id"), 40) or "?"
+        decision = plan_decision_text(p)
+        L += [f"#### Runtime plan {pid} (lead {lead})", ""]
+        L += ["| Field | Value |", "| --- | --- |"]
+        L.append(_row("Lead checked", lead))
+        L.append(_row("Hypothesis (AI model, unverified)",
+                      _model_text(p.get("hypothesis"), (), clip=300) or "—"))
+        L.append(_row("Bounds hash (SHA-256)", _code(_id_text(p.get("plan_sha256"), 64))))
+        L.append(_row("Decision", decision))
+        L.append(_row("Runs of the target", f"{_count(p.get('runs_used'))} used of "
+                                            f"{_count(p.get('max_runs'))}"))
+        end = str(p.get("end_reason") or "")
+        L.append(_row("Ended", PLAN_END_WORDS.get(end, "not recorded (ReTrace was restarted "
+                                                      "while it was active)")
+                       if p.get("state") != "denied" else "denied, nothing ran under it"))
+        verified = bool(p.get("image_verified"))
+        L.append(_row("Target binding (image_verified: "
+                      f"{'true' if verified else 'false'})", PLAN_IMAGE_WORDS[verified]))
+        L.append(_row("Breakpoints", ", ".join(_bp_text(b) for b in p.get("breakpoints") or [])
+                      or "—"))
+        L.append(_row("Reads", ", ".join(
+            f"{_read_text(r.get('expr'))} up to {_count(r.get('max_bytes'))} bytes"
+            for r in p.get("reads") or [] if isinstance(r, dict)) or "—"))
+        L.append(_row("Tools", ", ".join(_code(_ident(t, 40)) for t in p.get("tools") or [])
+                      or "—"))
+        L.append("")
+        calls = [c for c in p.get("calls") or [] if isinstance(c, dict)]
+        if calls:
+            L += [f"Calls run under plan {pid}, {decision}:", "",
+                  "| Time | Tool | Runs the target | Evidence |", "| --- | --- | --- | --- |"]
+            for c in calls:
+                L.append(_row(_one_line(c.get("at") or "—"), _code(_ident(c.get("tool"), 60)),
+                              "yes" if c.get("run") else "no",
+                              _id_text(c.get("evidence_id"), 40) or "—"))
+            L.append("")
+        elif p.get("state") != "denied":
+            L += [f"No call ran under plan {pid}.", ""]
+    return L
 
 
 #: The tail of a `findings.validate` message that is advice to the analyst, by kind, and what a

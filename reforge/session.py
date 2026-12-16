@@ -310,6 +310,15 @@ class Session:
         #: the pause is accepted, it outlives that turn on purpose: it is what the analyst has to
         #: act on. Cleared when the next turn starts (that turn is the resume) and on Stop.
         self.pending_reload: dict[str, Any] | None = None
+        # --- runtime plans (ADR 0008, `reforge/runtime_plan.py`); in-process, never serialised:
+        # a plan ends with its turn, and a restart ends every one. A finished plan's record goes
+        # to the investigation log, which is what survives.
+        #: plan_id -> plan, the open one and the recent ones of this process.
+        self.runtime_plans: dict[str, dict[str, Any]] = {}
+        #: plan_id -> the future the proposing turn waits on for the operator's decision.
+        self.plan_waiters: dict[str, asyncio.Future] = {}
+        #: `plan_ended` events decided where nothing can be awaited, emitted by the next flush.
+        self.plan_events: list[dict[str, Any]] = []
         #: Transient, set while a role runs (`team.run_role`): the lead's brief, redacted and cut.
         self.role_task: str | None = None
         #: Transient (W3-8): the tool-log length when the running role started.
@@ -562,7 +571,8 @@ class Session:
                  is_error: bool, approved: bool | None,
                  duration_ms: float | None = None, refused: str | None = None,
                  produced_by: str | None = None, pasted: bool = False,
-                 truncated: bool = False, redacted_args: Any = None) -> None:
+                 truncated: bool = False, redacted_args: Any = None,
+                 plan_id: str | None = None) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
         an operator's approval), when the caller measured it. `refused` names the rule that
         stopped the call before anyone was asked (`static_mode`, `denial_limit`): no operator
@@ -576,7 +586,9 @@ class Session:
         `args` is stored redacted (`agent.redacted_args`, as the call's tool card shows it): the
         log is read only to show and export the call (Tool log, palette, raw export). The tool
         ran with the model's own arguments, and the model's history keeps them.
-        `redacted_args`: that copy, when the caller already made it (the agent's gated call)."""
+        `redacted_args`: that copy, when the caller already made it (the agent's gated call).
+        `plan_id`: the runtime plan the call ran under without its own card (ADR 0008); no
+        operator decided this call, so `approved` is None."""
         entry = {
             "ts": time.time(), "tool": tool,
             "args": redacted_args if redacted_args is not None else _logged_args(args, self),
@@ -590,6 +602,8 @@ class Session:
             entry["pasted"] = True
         if truncated:
             entry["truncated"] = True
+        if plan_id:
+            entry["plan_id"] = str(plan_id)
         role = running_role(self)
         if role:
             entry["role"] = role                  # which role ran it, in team mode (W3-8)

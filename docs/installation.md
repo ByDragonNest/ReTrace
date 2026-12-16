@@ -532,6 +532,29 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   shows no hash. If the file, or a path the call names, changes while the card is open, the
   approved call is not run. After eight denials of any kind in one turn ReTrace stops asking
   until the next message.
+- **runtime plans** (ADR 0008, `assisted` mode only): before a runtime check of one open lead
+  in x64dbg, the model can propose one plan (`propose_runtime_plan`) instead of asking call by
+  call. One card shows the lead, the model's hypothesis (unverified), the file and its SHA-256,
+  every breakpoint (at most 8 addresses or `module!api`), every memory read (at most 8, each at
+  most 4096 bytes), the x64dbg tools from a closed list (`BreakAtApiAndInspect`,
+  `BreakAndInspect`, `ReadCallArguments`, `ReadStringSmart`, `MemoryRead`, `DebugRun`,
+  `WaitForBreak`, `GetCallStack`), the run budget (default 3, at most 5) and, once for all its
+  runs, that the target runs unisolated. The operator approves, denies or approves with a note,
+  and can narrow the plan first (lower the runs, drop breakpoints, reads or tools); nothing can
+  widen it (`POST /api/projects/{pid}/plans/{plan_id}`, `approval:grant`; a widening request is
+  a 422). While it is active, an x64dbg call runs without its own card only when its tool,
+  addresses and read sizes are inside the plan, the target gate passes and the debuggee is the
+  plan's file, and, for a run, the budget is not spent; any other call asks as before. Writes
+  (memory, registers, patches), network calls and anything that spawns a file are never in a
+  plan. A plan ends when a run is asked for with the budget spent, after 15 minutes or at the end
+  of the turn (whichever is first), on **Revoke** (`POST .../plans/{plan_id}/revoke`), or when
+  the gate sees another file or no debuggee. With x64dbg in a VM (no hash) a plan binds to the
+  file's name, the card says "file matched by name only, hash not verified", and a call on a
+  file of another name is refused and ends the plan. Plans live in memory only
+  (`GET /api/projects/{pid}/plans`); each finished plan is recorded in the investigation log,
+  the report's Appendix E and the raw export's "Runtime plans", with the calls made under it,
+  and the audit records the decision with the plan's hash, the note's HMAC and what was
+  narrowed. A plan confirms nothing. `safe` and `autonomous` have no plans: nothing changes there.
 - the **approval timeout** (`approval_timeout_minutes`, default 30, 1 to 1440): a card nobody
   answers in that time expires and its call is **not run**. The model is told to record the
   hypothesis with the runtime check that would confirm it (`missing_validation_steps`, shown in
@@ -550,7 +573,7 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
 | project mode | safe | assisted | autonomous, no VM (today) | autonomous, VM |
 |---|---|---|---|---|
 | `static` | refused | refused | refused | refused |
-| `auto` / `dynamic` | asks | asks | asks | runs |
+| `auto` / `dynamic` | asks | asks (or once for an approved runtime plan) | asks | runs |
 
 A shared install (`team` profile, `allow_unisolated_execution=false`) refuses unisolated
 execution outright, before any of this.
