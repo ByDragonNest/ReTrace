@@ -11,7 +11,7 @@
 <meta name="color-scheme" content="dark light">
 <link rel="preload" href="/fonts/IBMPlexSansVar-Roman-Latin1.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/IBMPlexMono-Regular-Latin1.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/styles.css?v=8.3">
+<link rel="stylesheet" href="/styles.css?v=8.4">
 </head>
 <body>
 <!-- Skip link: the first thing a keyboard user reaches. Without it, getting to the content means
@@ -31,6 +31,7 @@
 <symbol id="i-imports" viewBox="0 0 24 24"><path d="M12 3.8v9.4"/><path d="M8.4 9.8 12 13.4l3.6-3.6"/><path d="M4.5 15.5v3a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3"/></symbol>
 <symbol id="i-artifacts" viewBox="0 0 24 24"><path d="M18.6 11.3 12 17.9a4 4 0 0 1-5.7-5.7l6.8-6.8a2.7 2.7 0 0 1 3.8 3.8l-6.7 6.7a1.3 1.3 0 0 1-1.9-1.9l6-6"/></symbol>
 <symbol id="i-playbooks" viewBox="0 0 24 24"><path d="M4.5 5.2A1.7 1.7 0 0 1 6.2 3.5H18a1.5 1.5 0 0 1 1.5 1.5v12H6.2a1.7 1.7 0 0 0-1.7 1.7z"/><path d="M4.5 18.7a1.8 1.8 0 0 0 1.8 1.8h13.2"/><path d="M8.5 7.5h7M8.5 11h4.5"/></symbol>
+<symbol id="i-library" viewBox="0 0 24 24"><rect x="4" y="4.5" width="4" height="15" rx="1"/><rect x="9.5" y="4.5" width="4" height="15" rx="1"/><path d="m14.9 6.4 3.4-.9 3.3 13.2-3.4.9z"/></symbol>
 <symbol id="i-jobs" viewBox="0 0 24 24"><path d="M12 3.5 20.5 8 12 12.5 3.5 8z"/><path d="m3.5 12 8.5 4.5 8.5-4.5"/><path d="m3.5 16 8.5 4.5 8.5-4.5"/></symbol>
 <symbol id="i-reports" viewBox="0 0 24 24"><path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5z"/><path d="M14 3.5v5h5"/><path d="M8.5 13h7M8.5 16.5h4.5"/></symbol>
 <symbol id="i-servers" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="6" rx="1.6"/><rect x="3.5" y="14" width="17" height="6" rx="1.6"/><path d="M7 7h.01M7 17h.01"/></symbol>
@@ -118,6 +119,7 @@
       <div class="nav-group-label" id="navgrp-automation">Automation</div>
       <div role="group" aria-labelledby="navgrp-automation">
         <button class="nav-item" data-view="playbooks"><svg class="ic" aria-hidden="true"><use href="#i-playbooks"/></svg><span>Playbooks</span></button>
+        <button class="nav-item" data-view="library"><svg class="ic" aria-hidden="true"><use href="#i-library"/></svg><span>Library</span></button>
         <button class="nav-item" data-view="jobs"><svg class="ic" aria-hidden="true"><use href="#i-jobs"/></svg><span>Jobs</span><span class="nav-badge" id="jcount" hidden>0</span></button>
       </div>
     </div>
@@ -417,6 +419,19 @@
       <div id="playbooksList" class="pb-list"><div class="findings-empty">Loading…</div></div>
     </section>
 
+    <!-- LIBRARY (batch 26): the analyst's skills and roles, versioned, at install and project
+         scope. Filled by app.js (libRender). -->
+    <section id="view-library" class="view scroll">
+      <div class="view-head">
+        <div><h2>Library</h2><p>Skills and roles you write: a short front matter and a Markdown body, in English, each save a new version. A skill is guidance the model loads by name; a role is a team member with its own servers, step limit and skills. A project's items stay in the project and win there over the install's.</p></div>
+        <div class="lib-head-actions">
+          <button id="libNewSkill" class="btn-sm" type="button" data-lib="new" data-kind="skill"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>New skill</button>
+          <button id="libNewRole" class="btn-sm" type="button" data-lib="new" data-kind="role"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>New role</button>
+        </div>
+      </div>
+      <div id="libBody" class="lib"></div>
+    </section>
+
     <!-- EVIDENCE -->
     <section id="view-evidence" class="view scroll">
       <div class="view-head"><div><h2>Evidence</h2><p>Each evidence item has a stable ID (E-NNNN) and records which tool/source produced it. Findings cite it through <code>evidence_refs</code>.</p></div></div>
@@ -642,6 +657,11 @@
         <button id="openTeamModels" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="teamModelsModal"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Open Team &amp; models</button>
       </div>
       <div class="set-section">
+        <h3>Library</h3>
+        <p>Skills and roles you write, for the install and per project, with their versions, use counts and which role sees which skill.</p>
+        <button id="openLibrary" class="btn-sm" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-library"/></svg>Open the library</button>
+      </div>
+      <div class="set-section">
         <h3>Model behaviour</h3>
         <div class="field"><label for="setPromptProfile">Prompt profile</label><select id="setPromptProfile">
           <option value="auto">Auto (compact for Local, full for cloud)</option>
@@ -701,8 +721,8 @@
   </div>
 </div>
 
-<script src="/app.js?v=8.3"></script>
-<script src="/assessment.js?v=8.3"></script>
-<script src="/palette.js?v=8.3"></script>
+<script src="/app.js?v=8.4"></script>
+<script src="/assessment.js?v=8.4"></script>
+<script src="/palette.js?v=8.4"></script>
 </body>
 </html>

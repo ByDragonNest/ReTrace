@@ -748,6 +748,7 @@ function switchTab(name){
   if(name==="strings") loadStrings();
   if(name==="graph") loadGraph();
   if(name==="playbooks") loadPlaybooks();
+  if(name==="library") loadLibrary();
   if(name==="imports") loadImports();
   if(name==="artifacts") loadArtifacts();
   // Per-module playbook launcher: views whose id matches a playbook module key get a dropdown+Run.
@@ -7052,6 +7053,8 @@ async function openProject(id){
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
   // Keep the landing view current whichever tab is open when the project changes.
   if(typeof loadAssessment==="function") loadAssessment();
+  // The library, when it is the view in front, follows the project: its items and use counts.
+  if($("#view-library").classList.contains("active")) loadLibrary();
   enable(true); loadProjects();
   return true;
 }
@@ -7542,6 +7545,8 @@ function mbFromLoaded(st, settings, roles, ms){
   // Every key the screen shows: the lead, the default, each role, and any key already stored
   // (a role that is gone keeps its row, so a save never drops a binding unseen).
   const keys = ["lead", "*", ...st.roles.map(r => r.name)];
+  // The project's own library roles (batch 26) are only in model_settings' list: rows too.
+  for(const r of st.projRoles) if(!keys.includes(r.name)) keys.push(r.name);
   for(const o of [models, fallbacks, proj && proj.role_models, proj && proj.role_fallbacks]){
     if(o && typeof o === "object") for(const k of Object.keys(o).sort()) if(!keys.includes(k) && k.length <= 64) keys.push(k);
   }
@@ -7685,7 +7690,7 @@ function mbSrcHtml(src){
 }
 /* One table row: the key, whether it reads code, the model, its class, the fallback. */
 function mbRowHtml(st, v, k, i, errs){
-  const r = v.rows[k], role = st.roles.find(x => x.name === k);
+  const r = v.rows[k], role = st.roles.find(x => x.name === k) || st.projRoles.find(x => x.name === k);
   const isProj = st.tab === "project", busy = st.busy || st.loading;
   const prim = mbPrimary(v.rows, k, st.single), fam = mbFamily(prim.provider);
   const c = mbClass(prim.provider, prim.model, mbKnownClass(st, prim.provider, prim.model));
@@ -7706,8 +7711,10 @@ function mbRowHtml(st, v, k, i, errs){
   const dropped = st.dropped[k] ? `<p class="mb-row-note">${esc(st.dropped[k])}</p>` : "";
   const unbindable = bindable ? "" : `<p class="mb-row-note">${esc("This role's name cannot be bound on its own (a lowercase letter, then up to 31 lowercase letters, digits, _ or -): it runs on the * binding. Rename its file to bind it.")}</p>`;
   const desc = role && role.description ? `<span class="mb-desc">${esc(String(role.description).slice(0, 160))}</span>` : "";
+  // Where a role that ReTrace does not ship comes from: an analyst's file or the library.
+  const origin = role && role.origin && role.origin !== "built-in" ? `<span class="mb-origin">${esc(role.origin)}</span>` : "";
   const name = k === "*" ? `<span class="mono">*</span> <span class="mb-desc">default for every role</span>`
-    : `<span class="mono">${esc(k)}</span>${!role && k !== "lead" ? ` <span class="mb-desc">not installed</span>` : ""}${desc}`;
+    : `<span class="mono">${esc(k)}</span>${!role && k !== "lead" ? ` <span class="mb-desc">not installed</span>` : ""}${origin}${desc}`;
   return `<tr data-mb-row="${i}"><th scope="row" class="mb-key">${name}</th>`+
     `<td class="mb-reads-cell">${reads}</td>`+
     `<td class="mb-cell">${isProj ? mbSrcHtml(r.srcModel) : ""}<div class="mb-ed">`+
@@ -8077,6 +8084,784 @@ async function refreshModelChip(pid){
     });
     foot.addEventListener("change", (e) => { if(e.target.id === "mbPersist" && _mb) _mb.install.persist = e.target.checked; });
   }
+}
+
+/* ---------- library (batch 26): the analyst's skills and roles ----------
+   One view for the two kinds of library item, at two scopes: the install's (settings:write) and
+   the open project's (project:write; it never leaves its project and wins there over an install
+   item of the same name). Every save is a new version; restore copies an old one forward; delete
+   hides the item from runs and keeps its versions.
+
+   An item is one text: front matter plus a Markdown body. The editor fills its fields from the
+   front matter the server parsed (`front`), bounds them with the listing's `limits` (one rule set:
+   the server's), writes them back as YAML (each string JSON-quoted, which YAML reads as a
+   double-quoted scalar) and PUTs {"text", "note"?}. The server is the judge: its 422 messages,
+   the English-only refusal among them, are listed as it wrote them. What the listing could not
+   load is listed above the rows, and such an item is marked "not loaded": no run sees it.
+
+   The matrix says which role can load which skill, from both sides: the role's `skills`, the
+   skill's `roles`, and a skill with no `roles` is visible to every role. Reached from the left
+   navigation, the command palette and Settings. */
+const LIB_SKILL_RE = /^[a-z][a-z0-9_-]{1,47}$/;
+const LIB_ROLE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+/* A class is one of the listing's `limits.classes` (checklist keys and aliases) or a CWE id. */
+const LIB_CWE_RE = /^CWE-[1-9][0-9]{0,5}$/;
+const LIB_NAME_MAX = {skill:48, role:32};
+/* The front matter's end, as the server splits it: what follows is the body. */
+const LIB_FRONT_RE = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
+const LIB_NOT_LOADED = "A run cannot use it: see the problems listed above the rows.";
+/* Above this many cells the line diff marks the changed middle as removed and added, unaligned. */
+const LIB_DIFF_CELLS = 2000000;
+const LIB_DIFF_CONTEXT = 3;
+const LIB_TABS = ["skill", "role", "matrix"];
+const LIB_TAB_WORD = {skill:"Skills", role:"Roles", matrix:"Matrix"};
+const LIB_WHY = {
+  both:"the role lists the skill and the skill names the role",
+  role:"the role's skills list names it",
+  skill:"the skill's roles list names this role",
+  all:"the skill names no roles: every role sees it"};
+let _lib = null;
+
+function libFresh(pid, projectName){
+  return {pid:pid || null, projectName:String(projectName || ""), tab:"skill", scope:"all", filter:"",
+    items:[], errors:[], limits:null, deleted:[], usage:{items:[], missing:[]}, roles:[], servers:null,
+    serversError:null, loading:true, loadErrors:[], detail:null, note:"", ready:null};
+}
+function libScopeWord(scope){ return scope === "project" ? "project" : "install"; }
+function libBytes(s){ return new TextEncoder().encode(String(s ?? "")).length; }
+function libNum(n){ return Number(n).toLocaleString("en-US"); }
+/* An ISO time as "YYYY-MM-DD HH:MM" (the full value goes in a title). */
+function libWhen(iso){ return String(iso ?? "").slice(0, 16).replace("T", " "); }
+function libPlural(n, word){ return `${libNum(n)} ${word}${n === 1 ? "" : "s"}`; }
+
+/* ---- where an item lives on the API */
+function libReadPath(st, scope, kind, name){
+  return `/api/library/${scope}/${kind}/${encodeURIComponent(name)}`+
+    (scope === "project" ? `?project=${encodeURIComponent(st.pid)}` : "");
+}
+function libVersionPath(st, scope, kind, name, n){
+  return `/api/library/${scope}/${kind}/${encodeURIComponent(name)}/versions/${Number(n)}`+
+    (scope === "project" ? `?project=${encodeURIComponent(st.pid)}` : "");
+}
+function libWritePath(st, scope, kind, name){
+  return scope === "project"
+    ? `/api/projects/${encodeURIComponent(st.pid)}/library/${kind}/${encodeURIComponent(name)}`
+    : `/api/library/install/${kind}/${encodeURIComponent(name)}`;
+}
+function libQuery(st){ return st.pid ? `?project=${encodeURIComponent(st.pid)}` : ""; }
+
+/* ---- what the list knows */
+function libUsage(st, it){
+  return st.usage.items.find(x => x.kind === it.kind && x.scope === it.scope && x.name === it.name) || null;
+}
+function libUses(st, it){
+  const u = libUsage(st, it);
+  return u ? u.count : 0;
+}
+/* The use count, and "withheld N" when the usage row says some loads were withheld. */
+function libUsesHtml(st, it){
+  const u = libUsage(st, it);
+  return libNum(u ? u.count : 0) + (u && u.withheld_count !== undefined
+    ? ` <span class="lib-withheld" title="${esc(`${libPlural(u.withheld_count, "load")} withheld`)}">withheld ${libNum(u.withheld_count)}</span>` : "");
+}
+function libListed(st, scope, kind, name){
+  return st.items.find(x => x.scope === scope && x.kind === kind && x.name === name) || null;
+}
+/* The same name and kind at the other scope: the pair whose precedence the UI states. */
+function libTwin(st, scope, kind, name){
+  return st.items.find(x => x.kind === kind && x.name === name && x.scope !== scope) || null;
+}
+/* The items a run in the open project sees: the loadable ones, a project item winning over the
+   install's (as the server's `library.active`: a project item that is not loaded leaves the
+   install's in force). */
+function libEffective(st, kind){
+  const out = new Map();
+  for(const scope of ["install", "project"])
+    for(const it of st.items) if(it.kind === kind && it.scope === scope && it.loadable) out.set(it.name, it);
+  return out;
+}
+/* Role names a library role cannot take: every role of GET /api/roles that is not a library
+   role (no `version`): built-in, the analyst's override and the analyst's own role files. */
+function libTakenRoles(st){ return st.roles.filter(r => r.version === undefined); }
+function libRoleNames(st){
+  const names = new Set(st.roles.map(r => r.name));
+  for(const name of libEffective(st, "role").keys()) names.add(name);
+  return [...names].sort();
+}
+function libSkillNames(st){ return [...libEffective(st, "skill").keys()].sort(); }
+function libRows(st){
+  const q = st.filter.trim().toLowerCase();
+  return st.items.filter(it => it.kind === st.tab && (st.scope === "all" || it.scope === st.scope)
+      && (!q || it.name.toLowerCase().includes(q) || String(it.description).toLowerCase().includes(q)))
+    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.scope === "project" ? -1 : 1);
+}
+/* In words: which of two same-named items a run in this project uses. Empty with no twin. A
+   project item that is not loaded does not win: the install's stays in force. */
+function libPrecedence(st, scope, kind, name){
+  const twin = st.pid && name ? libTwin(st, scope, kind, name) : null;
+  if(!twin) return "";
+  const me = libListed(st, scope, kind, name), proj = scope === "project" ? me : twin;
+  if(proj && !proj.loadable) return scope === "project"
+    ? `This project's ${kind} ${name} is not loaded (see the problems above the rows), so runs here use the install's (version ${twin.version}).`
+    : `This project's own ${kind} named ${name} is not loaded (see the problems above the rows): runs here use this install ${kind}.`;
+  return scope === "project"
+    ? `The install also has a ${kind} named ${name} (version ${twin.version}). In this project, this project's ${kind} wins; other projects use the install's.`
+    : `This project has its own ${kind} named ${name} (version ${twin.version}): it wins in this project. Other projects use this install ${kind}.`;
+}
+
+/* The line under an item's title: the precedence, and for a new item whose name a deleted item of
+   the same scope holds, that saving continues that item (the server appends to its history). */
+function libNameNote(st, d){
+  const f = d.form, name = d.isNew ? f.name.trim() : d.name;
+  const gone = d.isNew && st.deleted.find(x => x.kind === f.kind && x.scope === f.scope && x.name === name);
+  return [libPrecedence(st, f.scope, f.kind, name),
+    gone ? `A deleted ${libScopeWord(f.scope)} ${f.kind} has this name: saving adds version ${gone.version + 1} to its history and brings it back.` : ""]
+    .filter(Boolean).join(" ");
+}
+
+/* ---- the matrix: role x skill, from both sides */
+function libMatrix(st){
+  const skills = libEffective(st, "skill"), libRoles = libEffective(st, "role");
+  const roleSkills = new Map(st.roles.map(r => [r.name, r.skills]));
+  for(const [name, it] of libRoles) roleSkills.set(name, it.skills);
+  const roles = libRoleNames(st), names = [...skills.keys()].sort(), cells = {};
+  for(const role of roles){
+    const own = roleSkills.get(role);
+    cells[role] = {};
+    for(const name of names){
+      const listed = skills.get(name).roles, byRole = own.includes(name), bySkill = listed.includes(role);
+      cells[role][name] = byRole && bySkill ? "both" : byRole ? "role" : bySkill ? "skill" : listed.length ? "" : "all";
+    }
+  }
+  return {roles, skills:names, cells};
+}
+
+/* ---- the text: front matter <-> form */
+/* The body: the text after the front matter. The front matter itself is the server's to parse:
+   the item GET carries it as `front`. */
+function libBodyOf(text){
+  const m = LIB_FRONT_RE.exec(text);
+  return m ? text.slice(m[0].length) : text;
+}
+/* The form, from the item GET (`front` and `text`), or empty for a new item. */
+function libFormFrom(kind, scope, name, item){
+  const front = item ? item.front : {};
+  return {kind, scope, name:String(name ?? ""), description:String(front.description ?? ""),
+    roles:[...(front.roles ?? [])], classes:(front.classes ?? []).join(", "), servers:[...(front.servers ?? [])],
+    max_steps:front.max_steps == null ? "" : String(front.max_steps), skills:[...(front.skills ?? [])],
+    body:item ? libBodyOf(item.text) : "", note:""};
+}
+function libClasses(text){ return String(text ?? "").split(/[,\s]+/).map(x => x.trim()).filter(Boolean); }
+function libText(f){
+  const q = (s) => JSON.stringify(String(s));
+  const arr = (a) => `[${a.map(q).join(", ")}]`;
+  const lines = [`name: ${f.name.trim()}`, `description: ${q(f.description.trim())}`];
+  if(f.kind === "skill"){
+    if(f.roles.length) lines.push(`roles: ${arr(f.roles)}`);
+    const cls = libClasses(f.classes);
+    if(cls.length) lines.push(`classes: ${arr(cls)}`);
+  } else {
+    lines.push(`servers: ${arr(f.servers)}`);
+    if(String(f.max_steps).trim() !== "") lines.push(`max_steps: ${Number(f.max_steps)}`);
+    if(f.skills.length) lines.push(`skills: ${arr(f.skills)}`);
+  }
+  return `---\n${lines.join("\n")}\n---\n${f.body}`;
+}
+function libPutBody(f){
+  const note = f.note.trim();
+  return note ? {text:libText(f), note} : {text:libText(f)};
+}
+
+/* ---- bounds, before the server is asked: {field: message} */
+function libFieldErrors(st, d){
+  const f = d.form, e = {}, name = f.name.trim();
+  if(d.isNew){
+    const re = f.kind === "skill" ? LIB_SKILL_RE : LIB_ROLE_RE;
+    if(!name) e.name = "Enter a name.";
+    else if(f.kind === "role" && st.limits.reserved_role_names.includes(name)) e.name = `${name} is reserved: choose another name.`;
+    else if(!re.test(name)) e.name = f.kind === "skill"
+      ? "2 to 48 characters: a lowercase letter, then lowercase letters, digits, _ or -."
+      : "1 to 32 characters: a lowercase letter, then lowercase letters, digits, _ or -.";
+    else if(f.kind === "role" && libTakenRoles(st).some(r => r.name === name))
+      e.name = `${name} is already a role (${libTakenRoles(st).find(r => r.name === name).origin}): a library role cannot take its name.`;
+    else if(st.items.some(x => x.kind === f.kind && x.scope === f.scope && x.name === name))
+      e.name = `The ${libScopeWord(f.scope)} already has a ${f.kind} named ${name}: open it to save a new version.`;
+    if(f.scope === "project" && !st.pid) e.scope = "No project is open: save it for the install, or open a project.";
+  }
+  const lim = st.limits, desc = f.description.trim().length;
+  if(desc > lim.desc_max) e.description = `At most ${lim.desc_max} characters (${desc} now).`;
+  if(f.kind === "skill"){
+    const bad = libClasses(f.classes).filter(c => !lim.classes.includes(c) && !LIB_CWE_RE.test(c));
+    if(bad.length) e.classes = `Not a checklist key, alias or CWE-n: ${bad.join(", ")}.`;
+  } else {
+    const steps = String(f.max_steps).trim();
+    if(steps && (!/^[1-9][0-9]{0,5}$/.test(steps) || Number(steps) > lim.max_steps_max))
+      e.max_steps = `A whole number from 1 to ${lim.max_steps_max}, or empty for the default (${lim.max_steps_default}).`;
+    const off = st.servers ? f.servers.filter(s => !st.servers.includes(s)) : [];
+    if(off.length) e.servers = `Not configured on this install: ${off.join(", ")}. Uncheck to save.`;
+  }
+  const bytes = libBytes(f.body);
+  if(bytes > lim.body_max_bytes) e.body = `At most ${libNum(lim.body_max_bytes)} bytes (${libNum(bytes)} now).`;
+  const note = f.note.trim().length;
+  if(note > lim.note_max) e.note = `At most ${lim.note_max} characters (${note} now).`;
+  return e;
+}
+/* A counter, "used / max", marked over when past the bound. */
+function libCounter(id, used, max, unit){
+  return `<span id="${id}" class="lib-count${used > max ? " over" : ""}">${esc(`${libNum(used)} / ${libNum(max)}${unit ? " " + unit : ""}`)}</span>`;
+}
+function libCounts(st, f){
+  const lim = st.limits;
+  return {name:[f.name.trim().length, LIB_NAME_MAX[f.kind]], description:[f.description.trim().length, lim.desc_max],
+    body:[libBytes(f.body), lim.body_max_bytes, "bytes"], note:[f.note.trim().length, lim.note_max]};
+}
+/* A refused write in words: a 422's messages one each, as the server wrote them. */
+function libWriteError(e, head, scope){
+  if(!(e instanceof ApiError)) return {head, items:[String((e && e.message) || e || "unknown error")]};
+  if(e.status === 422 || e.status === 400)
+    return {head:`${head} The server refused it.`, items:e.details.length ? e.details : [e.message || "the text is not valid."]};
+  if(e.status === 403 && e.code !== "session_required")
+    return {head, items:[scope === "project" ? "Your role cannot write this project's library (project:write)."
+                                             : "Your role cannot write the install's library (settings:write)."]};
+  return {head, items:[apiErrorText(e)]};
+}
+
+/* ---- line diff (LCS), old -> new: [{op:" "|"-"|"+", a, b, text}] */
+function libDiff(oldText, newText){
+  const a = String(oldText ?? "").split("\n"), b = String(newText ?? "").split("\n"), ops = [];
+  let pre = 0, suf = 0;
+  while(pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  while(suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  const A = a.slice(pre, a.length - suf), B = b.slice(pre, b.length - suf), n = A.length, m = B.length;
+  for(let i = 0; i < pre; i++) ops.push({op:" ", a:i + 1, b:i + 1, text:a[i]});
+  const del = (i) => ops.push({op:"-", a:pre + i + 1, b:null, text:A[i]});
+  const add = (j) => ops.push({op:"+", a:null, b:pre + j + 1, text:B[j]});
+  let i = 0, j = 0;
+  if(n * m <= LIB_DIFF_CELLS){
+    const w = m + 1, L = new Uint32Array((n + 1) * w);
+    for(let x = n - 1; x >= 0; x--) for(let y = m - 1; y >= 0; y--)
+      L[x * w + y] = A[x] === B[y] ? L[(x + 1) * w + y + 1] + 1 : Math.max(L[(x + 1) * w + y], L[x * w + y + 1]);
+    while(i < n && j < m){
+      if(A[i] === B[j]){ ops.push({op:" ", a:pre + i + 1, b:pre + j + 1, text:A[i]}); i++; j++; }
+      else if(L[(i + 1) * w + j] >= L[i * w + j + 1]) del(i++);
+      else add(j++);
+    }
+  }
+  while(i < n) del(i++);
+  while(j < m) add(j++);
+  for(let k = 0; k < suf; k++) ops.push({op:" ", a:a.length - suf + k + 1, b:b.length - suf + k + 1, text:a[a.length - suf + k]});
+  return ops;
+}
+/* The diff as a table: changed lines with LIB_DIFF_CONTEXT lines around them, the rest folded. */
+function libDiffHtml(ops, label){
+  const added = ops.filter(o => o.op === "+").length, removed = ops.filter(o => o.op === "-").length;
+  if(!added && !removed) return `<p class="lib-diff-h">${esc(label)}: <span class="faint-note">no difference.</span></p>`;
+  const keep = ops.map(() => false);
+  ops.forEach((o, i) => {
+    if(o.op === " ") return;
+    for(let k = Math.max(0, i - LIB_DIFF_CONTEXT); k <= Math.min(ops.length - 1, i + LIB_DIFF_CONTEXT); k++) keep[k] = true;
+  });
+  const rows = [];
+  let skip = 0;
+  const fold = () => {
+    if(skip) rows.push(`<tr class="lib-d-fold"><td colspan="4">${esc(`${libPlural(skip, "unchanged line")}`)}</td></tr>`);
+    skip = 0;
+  };
+  ops.forEach((o, i) => {
+    if(!keep[i]){ skip++; return; }
+    fold();
+    const cls = o.op === "+" ? "add" : o.op === "-" ? "del" : "ctx";
+    const sign = o.op === "+" ? `+<span class="sr-only"> added</span>` : o.op === "-" ? `-<span class="sr-only"> removed</span>` : "";
+    rows.push(`<tr class="lib-d-${cls}"><td class="lib-d-n">${o.a ?? ""}</td><td class="lib-d-n">${o.b ?? ""}</td>`+
+      `<td class="lib-d-s">${sign}</td><td class="lib-d-t">${esc(o.text)}</td></tr>`);
+  });
+  fold();
+  return `<p class="lib-diff-h">${esc(label)} <span class="lib-d-plus">+${added}</span> <span class="lib-d-minus">-${removed}</span></p>`+
+    `<div class="tbl-wrap lib-diff-wrap"><table class="lib-diff"><caption class="sr-only">${esc(label)}</caption>`+
+    `<thead class="sr-only"><tr><th scope="col">Line before</th><th scope="col">Line now</th><th scope="col">Change</th><th scope="col">Text</th></tr></thead>`+
+    `<tbody>${rows.join("")}</tbody></table></div>`;
+}
+
+/* ---- rendering */
+function libScopeBadge(scope){
+  return `<span class="lib-scope" data-scope="${scope === "project" ? "project" : "install"}">${libScopeWord(scope)}</span>`;
+}
+function libToolbarHtml(st){
+  const tabs = LIB_TABS.map(t => {
+    const n = t === "matrix" ? "" : ` <span class="f-tab-n">${st.items.filter(x => x.kind === t).length}</span>`;
+    return `<button id="libTab-${t}" class="f-tab" type="button" role="tab" aria-selected="${st.tab === t}" aria-controls="libPanel"${st.tab === t ? "" : ' tabindex="-1"'} data-lib="tab" data-tab="${t}">${LIB_TAB_WORD[t]}${n}</button>`;
+  }).join("");
+  const radio = (v, text, dis) => `<label><input type="radio" id="libScope-${v}" name="libScope" value="${v}"${st.scope === v ? " checked" : ""}${dis ? " disabled" : ""}><span>${esc(text)}</span></label>`;
+  const scope = st.tab === "matrix" ? "" :
+    `<div class="lib-scope-f"><span class="lib-l" id="libScopeL">Scope</span><div class="seg mb-seg" role="radiogroup" aria-labelledby="libScopeL">`+
+      radio("all", st.pid ? "Install and project" : "Install", false) + radio("install", "Install only", false)+
+      radio("project", st.pid ? `Project: ${st.projectName || st.pid}` : "Project (none open)", !st.pid)+`</div></div>`+
+    `<div class="lib-filter-f"><label class="sr-only" for="libFilter">Filter by name or description</label>`+
+      `<input id="libFilter" class="field-in mono lib-filter" type="search" placeholder="filter" autocomplete="off" spellcheck="false" value="${esc(st.filter)}"></div>`;
+  return `<div class="lib-bar"><div class="f-tabs lib-tabs" role="tablist" aria-label="Library">${tabs}</div>${scope}`+
+    `<p id="libNote" class="set-msg lib-note" role="status">${esc(st.note)}</p></div>`;
+}
+function libMissingHtml(st){
+  const miss = [...st.usage.missing].sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : 1));
+  if(!miss.length) return "";
+  return `<section class="lib-missing" aria-labelledby="libMissH"><h3 id="libMissH" class="lib-sec-h">Missing <span class="f-tab-n f-tab-attn">${miss.length}</span></h3>`+
+    `<p class="lib-help">Names the model asked for${st.pid ? " in this project" : ""} that no skill or checklist has. Writing one is the next skill to add.</p>`+
+    `<ul class="lib-miss-list">${miss.map(m => `<li><span class="mono lib-miss-name">${esc(m.name)}</span>`+
+      `<span class="lib-miss-n" title="${esc(`asked ${libPlural(m.count, "time")}`)}">${esc(`${m.count}×`)}</span>`+
+      `<button class="btn-sm" type="button" data-lib="new" data-kind="skill" data-name="${esc(m.name)}" aria-label="${esc(`Create skill ${m.name}`)}">${icon("plus")}Create skill</button></li>`).join("")}</ul></section>`;
+}
+function libListHtml(st){
+  const rows = libRows(st), kind = st.tab, sel = st.detail && !st.detail.isNew ? st.detail : null;
+  const total = st.items.filter(x => x.kind === kind).length;
+  const body = rows.map(it => {
+    const twin = st.pid ? libTwin(st, it.scope, it.kind, it.name) : null;
+    const prec = esc(libPrecedence(st, it.scope, it.kind, it.name));
+    const tag = (!it.loadable ? libNotLoadedTag() : "")+
+      (it.shadowed ? `<span class="lib-tag lib-tag-shadow" title="${prec}">overridden here</span>`
+        : it.scope === "project" && twin && it.loadable ? `<span class="lib-tag lib-tag-wins" title="${prec}">wins here</span>` : "");
+    const on = sel && sel.scope === it.scope && sel.kind === it.kind && sel.name === it.name;
+    return `<tr class="lib-row${on ? " sel" : ""}"><th scope="row" class="lib-name-cell">`+
+      `<button class="lib-name mono" type="button" data-lib="open" data-scope="${esc(it.scope)}" data-kind="${esc(it.kind)}" data-name="${esc(it.name)}"${on ? ' aria-current="true"' : ""}>${esc(it.name)}</button>`+
+      (it.description ? `<span class="lib-desc">${esc(it.description)}</span>` : "")+`</th>`+
+      `<td>${libScopeBadge(it.scope)}${tag}</td><td class="num mono">v${esc(it.version)}</td>`+
+      `<td class="lib-edit"><span class="mono">${esc(it.author)}</span><span class="lib-when mono" title="${esc(it.updated_at)}">${esc(libWhen(it.updated_at))}</span></td>`+
+      `<td class="num mono">${libUsesHtml(st, it)}</td></tr>`;
+  }).join("");
+  const empty = total ? `No ${kind}s match the filter.` : kind === "skill"
+    ? "No skills yet. A skill is Markdown guidance the model loads by name with vuln_checklist, like a built-in checklist."
+    : "No library roles yet. A role is a team member: its instructions, the servers it may use, its step limit and the skills it sees.";
+  const table = rows.length
+    ? `<div class="tbl-wrap lib-wrap"><table class="data-tbl lib-tbl"><caption class="sr-only">${esc(`${LIB_TAB_WORD[kind]} in the library`)}</caption>`+
+      `<thead><tr><th scope="col">Name</th><th scope="col">Scope</th><th scope="col" class="num"><abbr title="Version">Ver.</abbr></th><th scope="col">Last edited</th><th scope="col" class="num">Uses</th></tr></thead>`+
+      `<tbody>${body}</tbody></table></div>`
+    : `<p class="lib-empty">${esc(empty)}</p>`;
+  return table + libDeletedHtml(st) + (kind === "skill" ? libMissingHtml(st) : "");
+}
+function libNotLoadedTag(){
+  return `<span class="lib-tag lib-tag-bad" title="${esc(LIB_NOT_LOADED)}" aria-describedby="libProblems">not loaded</span>`;
+}
+/* What the listing could not load, as the server wrote it, above the rows. */
+function libProblemsHtml(st){
+  if(!st.errors.length) return "";
+  return `<section id="libProblems" class="lib-problems" aria-labelledby="libProblemsH"><h3 id="libProblemsH" class="lib-sec-h">`+
+    `${esc(`Not loaded: ${libPlural(st.errors.length, "problem")}`)}</h3>`+
+    `<p class="lib-help">Items marked "not loaded" reach no run until the problem is fixed, usually by saving a corrected version.</p>`+
+    `<ul class="lib-problem-list">${st.errors.map(e => `<li class="mono">${esc(e)}</li>`).join("")}</ul></section>`;
+}
+/* Deleted items of the open tab and scope, collapsed: each opens its history, where restoring a
+   version brings it back. */
+function libDeletedHtml(st){
+  const rows = st.deleted.filter(it => it.kind === st.tab && (st.scope === "all" || it.scope === st.scope))
+    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  if(!rows.length) return "";
+  return `<details class="lib-deleted" id="libDeleted"${st.deletedOpen ? " open" : ""}><summary>${icon("chevron-right")}`+
+    `<span>Deleted</span> <span class="f-tab-n">${rows.length}</span></summary>`+
+    `<p class="lib-help">Runs do not see these. Their versions are kept: open the history and restore a version to bring one back.</p>`+
+    `<table class="data-tbl lib-tbl lib-del-tbl"><caption class="sr-only">${esc(`Deleted ${LIB_TAB_WORD[st.tab].toLowerCase()}`)}</caption>`+
+    `<thead><tr><th scope="col">Name</th><th scope="col">Scope</th><th scope="col" class="num"><abbr title="Version">Ver.</abbr></th>`+
+    `<th scope="col">Deleted</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>`+
+    rows.map(it => `<tr><th scope="row" class="mono lib-del-name">${esc(it.name)}</th><td>${libScopeBadge(it.scope)}</td>`+
+      `<td class="num mono">v${esc(it.version)}</td>`+
+      `<td class="lib-edit"><span class="mono">${esc(it.author)}</span><span class="lib-when mono" title="${esc(it.updated_at)}">${esc(libWhen(it.updated_at))}</span></td>`+
+      `<td class="lib-acts"><button class="btn-sm" type="button" data-lib="open-deleted" data-scope="${esc(it.scope)}" data-kind="${esc(it.kind)}" data-name="${esc(it.name)}" aria-label="${esc(`History of the deleted ${it.kind} ${it.name}`)}">History</button></td></tr>`).join("")+
+    `</tbody></table></details>`;
+}
+function libMatrixHtml(st){
+  const mx = libMatrix(st);
+  if(!mx.skills.length) return `<p class="lib-empty">No skills yet: the matrix fills in as skills are written.</p>`;
+  const legend = `<dl class="lib-mx-legend">${Object.entries(LIB_WHY).map(([k, v]) => `<div><dt><span class="lib-mx-tag" data-why="${k}">${k}</span></dt><dd>${esc(v)}</dd></div>`).join("")}`+
+    `<div><dt><span class="lib-mx-no">·</span></dt><dd>not visible</dd></div></dl>`;
+  const head = mx.skills.map(s => `<th scope="col" class="lib-mx-col mono">${esc(s)}</th>`).join("");
+  const rows = mx.roles.map(r => `<tr><th scope="row" class="lib-mx-role mono">${esc(r)}</th>${mx.skills.map(s => {
+    const why = mx.cells[r][s];
+    return why ? `<td class="lib-mx-cell"><span class="lib-mx-tag" data-why="${why}" title="${esc(`${r} sees ${s}: ${LIB_WHY[why]}`)}">${why}</span></td>`
+      : `<td class="lib-mx-cell"><span class="lib-mx-no" aria-hidden="true">·</span><span class="sr-only">not visible</span></td>`;
+  }).join("")}</tr>`).join("");
+  return `<p class="lib-help">Read-only. Which skills each role can load${st.pid ? " in this project (its items win over the install's)" : " across the install"}. Change it from either side: a role's skills, or a skill's roles.`+
+    `${st.items.some(x => !x.loadable) ? " Items marked not loaded are left out: no run sees them." : ""}</p>`+
+    legend + `<div class="tbl-wrap lib-mx-wrap"><table class="data-tbl lib-mx"><caption class="sr-only">Skill visibility per role</caption>`+
+    `<thead><tr><th scope="col">Role</th>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function libField(st, id, label, f, key, control, help, err){
+  const c = libCounts(st, f)[key];
+  return `<div class="lib-f"><div class="lib-lrow"><label class="lib-l" for="${id}">${esc(label)}</label>${c ? libCounter(id + "N", c[0], c[1], c[2]) : ""}</div>`+
+    control + (help ? `<p id="${id}H" class="lib-help">${help}</p>` : "")+
+    `<p id="${id}E" class="lib-err">${esc(err || "")}</p></div>`;
+}
+function libChecks(id, legend, names, chosen, notes, help, err){
+  const all = [...names, ...chosen.filter(n => !names.includes(n))];
+  const boxes = all.length ? all.map((n, i) => `<label class="check lib-check"><input type="checkbox" data-lib-list="${id}" value="${esc(n)}"${chosen.includes(n) ? " checked" : ""}>`+
+      `<span class="mono">${esc(n)}</span>${notes[n] || ""}</label>`).join("")
+    : `<span class="faint-note">None to choose from yet.</span>`;
+  return `<fieldset class="lib-f lib-fs" id="${id}" aria-describedby="${id}H ${id}E"><legend class="lib-l">${esc(legend)}</legend>`+
+    `<div class="lib-checks">${boxes}</div><p id="${id}H" class="lib-help">${help}</p><p id="${id}E" class="lib-err">${esc(err || "")}</p></fieldset>`;
+}
+function libEditorHtml(st, d){
+  // The bounds are the server's (the listing's `limits`): without them there is nothing to check against.
+  if(!st.limits) return `<p class="lib-empty">${esc(st.loading ? "Loading the library's rules…" : "The editor needs the library's rules, which come with the list: reload the view once the list loads.")}</p>`;
+  const f = d.form, errs = d.show ? libFieldErrors(st, d) : {}, isRole = f.kind === "role", busy = d.busy;
+  const inv = (k) => errs[k] ? ' aria-invalid="true"' : "";
+  const ro = d.isNew ? "" : " readonly";
+  const scopePick = !d.isNew ? "" :
+    `<fieldset class="lib-f lib-fs" aria-describedby="libScopePickE"><legend class="lib-l">Scope</legend><div class="seg mb-seg">`+
+      `<label><input type="radio" id="libNewScope-install" name="libNewScope" value="install"${f.scope === "install" ? " checked" : ""}><span>Install</span></label>`+
+      `<label><input type="radio" id="libNewScope-project" name="libNewScope" value="project"${f.scope === "project" ? " checked" : ""}${st.pid ? "" : " disabled"}><span>${esc(st.pid ? `Project: ${st.projectName || st.pid}` : "Project (none open)")}</span></label></div>`+
+      `<p class="lib-help">Install: every project sees it; needs settings:write. Project: only this project, never exported; needs project:write.</p>`+
+      `<p id="libScopePickE" class="lib-err">${esc(errs.scope || "")}</p></fieldset>`;
+  const nameHelp = d.isNew
+    ? esc(isRole ? `1 to 32 characters: a lowercase letter, then lowercase letters, digits, _ or -. Not ${st.limits.reserved_role_names.join(", ")}, and not the name of a role file.`
+                 : "2 to 48 characters: a lowercase letter, then lowercase letters, digits, _ or -. The model loads it by this name.")
+    : esc("The name is the item's identity. To rename, create a new item and delete this one.");
+  const name = libField(st, "libName", "Name", f, "name",
+    `<input id="libName" class="field-in mono" type="text" value="${esc(f.name)}" maxlength="${LIB_NAME_MAX[f.kind]}" autocomplete="off" spellcheck="false" aria-describedby="libNameN libNameH libNameE"${inv("name")}${ro}>`,
+    nameHelp, errs.name);
+  const desc = libField(st, "libDesc", "Description", f, "description",
+    `<input id="libDesc" class="field-in" type="text" value="${esc(f.description)}" maxlength="${st.limits.desc_max}" autocomplete="off" aria-describedby="libDescN libDescE"${inv("description")}>`,
+    "", errs.description);
+  let kindFields;
+  if(!isRole){
+    kindFields = libChecks("libRoles", "Visible to roles", libRoleNames(st), f.roles, {},
+      esc("None checked: every role sees it. A role can also list this skill in its own skills."), errs.roles)+
+      libField(st, "libClasses", "Classes", f, "classes",
+        `<input id="libClasses" class="field-in mono" type="text" list="libClassList" value="${esc(f.classes)}" placeholder="buffer_overflow, CWE-787" autocomplete="off" spellcheck="false" aria-describedby="libClassesH libClassesE"${inv("classes")}>`+
+        `<datalist id="libClassList">${st.limits.classes.map(c => `<option value="${esc(c)}"></option>`).join("")}</datalist>`,
+        esc(`Optional, separated by commas: checklist keys or aliases (${st.limits.classes.length} known; the field suggests them) or CWE-n. The vulnerability classes it helps with.`), errs.classes);
+  } else {
+    const servers = st.serversError ? apiErrorHtml("The configured servers could not be read.", st.serversError)
+      : st.servers === null ? `<p class="faint-note" aria-busy="true">Loading the configured servers…</p>` : "";
+    const offNotes = {};
+    for(const s of f.servers) if(st.servers && !st.servers.includes(s)) offNotes[s] = ` <span class="lib-tag lib-tag-off">not configured</span>`;
+    const known = new Set(libSkillNames(st)), skillNotes = {};
+    for(const s of f.skills) if(!known.has(s))
+      skillNotes[s] = st.items.some(x => x.kind === "skill" && x.name === s) ? ` ${libNotLoadedTag()}` : ` <span class="lib-tag lib-tag-off">not in the library</span>`;
+    kindFields = servers + libChecks("libServers", "Servers", st.servers || [], f.servers, offNotes,
+        esc("The MCP servers whose tools this role may use. Only the servers configured on this install are offered."), errs.servers)+
+      libField(st, "libSteps", "Step limit", f, "max_steps",
+        `<input id="libSteps" class="field-in mono lib-steps" type="number" min="1" max="${st.limits.max_steps_max}" step="1" inputmode="numeric" value="${esc(f.max_steps)}" placeholder="${st.limits.max_steps_default}" aria-describedby="libStepsH libStepsE"${inv("max_steps")}>`,
+        esc(`Model steps for one delegated task, 1 to ${st.limits.max_steps_max}. Empty: ${st.limits.max_steps_default}. The team role limit in Settings replaces it when set.`), errs.max_steps)+
+      libChecks("libSkills", "Skills", libSkillNames(st), f.skills, skillNotes,
+        esc("Skills this role may load, besides those that name it and those that name no role."), errs.skills)+
+      `<p class="lib-models">${icon("info")}<span>No model here: a role's model is bound in Team &amp; models, never in its text.</span>`+
+        `<button class="btn-link" type="button" data-lib="team">Open Team &amp; models</button></p>`;
+  }
+  const body = libField(st, "libBodyIn", isRole ? "Instructions (Markdown)" : "Body (Markdown)", f, "body",
+    `<textarea id="libBodyIn" class="field-in mono lib-body-in" rows="16" aria-describedby="libBodyInN libBodyInH libBodyInE"${inv("body")}>${esc(f.body)}</textarea>`,
+    esc(isRole ? "What the role does and how, before ReTrace's fixed rules. English only; no secrets, keys or credentials in URLs."
+               : "Guidance the model reads when it loads the skill, framed as the analyst's: it grants no approval and cannot change the rules. English only; no secrets, keys or credentials in URLs."),
+    errs.body);
+  const note = libField(st, "libNoteIn", "Save note", f, "note",
+    `<input id="libNoteIn" class="field-in" type="text" value="${esc(f.note)}" maxlength="${st.limits.note_max}" placeholder="What changed and why (optional)" autocomplete="off" aria-describedby="libNoteInN libNoteInE"${inv("note")}>`,
+    "", errs.note);
+  const save = d.saveError ? mbMsgsHtml("err", d.saveError.head, d.saveError.items, "libSaveErr") : "";
+  const label = busy ? "Saving…" : d.isNew ? `Create ${f.kind}` : `Save as version ${d.item.version + 1}`;
+  return `<div class="lib-form" id="libForm">${scopePick}${name}${desc}${kindFields}${body}${note}${save}`+
+    `<div class="lib-actions"><button id="libSave" class="solid-btn" type="button" data-lib="save"${busy ? " disabled" : ""}>${icon("check")}${esc(label)}</button>`+
+    `<button id="libDiscard" class="btn-sm" type="button" data-lib="discard"${busy ? " disabled" : ""}>${d.isNew ? "Cancel" : "Discard changes"}</button>`+
+    `<span class="faint-note"><kbd>Ctrl</kbd>/<kbd>⌘</kbd> <kbd>S</kbd> saves</span></div></div>`;
+}
+function libHistoryHtml(st, d){
+  const it = d.item, vs = [...it.versions].sort((a, b) => b.version - a.version), diff = d.diff;
+  const rows = vs.map(v => {
+    const cur = v.version === it.version, on = diff && diff.n === v.version;
+    return `<tr class="${cur ? "lib-cur" : ""}${on ? " sel" : ""}"><td class="num mono">${esc(v.version)}${cur ? ' <span class="lib-tag lib-tag-cur">current</span>' : ""}</td>`+
+      `<td class="mono">${esc(v.author)}</td><td class="mono lib-when" title="${esc(v.created_at)}">${esc(libWhen(v.created_at))}</td>`+
+      `<td class="lib-vnote">${v.note ? esc(v.note) : '<span class="faint-note">no note</span>'}</td>`+
+      `<td class="mono" title="${esc(v.sha256)}">${esc(String(v.sha256).slice(0, 12))}</td>`+
+      `<td class="lib-acts">${cur ? "" : `<button class="btn-sm" type="button" data-lib="diff" data-n="${esc(v.version)}" aria-pressed="${!!on}" aria-label="${esc(`Compare version ${v.version} with the current one`)}">Compare</button>`}</td></tr>`;
+  }).join("");
+  let pane = "";
+  if(diff){
+    if(diff.loading) pane = `<p class="faint-note" aria-busy="true">Loading version ${esc(diff.n)}…</p>`;
+    else if(diff.error) pane = apiErrorHtml(`Version ${diff.n} could not be read.`, diff.error);
+    else pane = libDiffHtml(libDiff(diff.text, it.text), `Version ${diff.n} → current (version ${it.version})`)+
+      `<div class="lib-actions"><button id="libRestore" class="btn-sm" type="button" data-lib="restore" data-n="${esc(diff.n)}"${d.busy ? " disabled" : ""}>${icon("refresh")}Restore this version</button>`+
+      `<span class="faint-note">${esc(`Saved as version ${it.version + 1}; nothing in the history changes.${it.deleted ? " The item is no longer deleted: runs see it again." : ""}`)}</span></div>`;
+  }
+  const err = d.histError ? mbMsgsHtml("err", d.histError.head, d.histError.items, "libHistErr") : "";
+  return `<div class="tbl-wrap"><table class="data-tbl lib-hist"><caption class="sr-only">${esc(`Versions of ${d.name}`)}</caption>`+
+    `<thead><tr><th scope="col" class="num">Version</th><th scope="col">Author</th><th scope="col">Saved</th><th scope="col">Note</th><th scope="col">SHA-256</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>`+
+    `<tbody>${rows}</tbody></table></div>${err}<div id="libDiff" class="lib-diff-pane">${pane}</div>`;
+}
+function libDetailHtml(st){
+  const d = st.detail;
+  if(!d) return `<div class="lib-none"><p>Select a skill or a role to edit it or read its history.</p>`+
+    `<p class="faint-note">Every save is a new version. A delete hides the item from runs and keeps its versions.</p></div>`;
+  if(d.loading) return `<p class="faint-note" aria-busy="true">${esc(`Loading the ${d.kind} ${d.name}…`)}</p>`;
+  if(d.loadError) return apiErrorHtml(`The ${d.kind} ${d.name} could not be read.`, d.loadError);
+  const f = d.form, it = d.item, name = d.isNew ? f.name.trim() : d.name;
+  const uses = it ? libUses(st, it) : 0, listed = it ? libListed(st, d.scope, d.kind, d.name) : null;
+  const state = !it ? "" : it.deleted ? `<span class="lib-tag lib-tag-del">deleted</span>` : listed && !listed.loadable ? libNotLoadedTag() : "";
+  const head = `<div class="lib-dhead"><div class="lib-dtitle"><span class="lib-kind">${esc(d.isNew ? `new ${f.kind}` : f.kind)}</span>`+
+    `<h3 id="libDTitle" class="mono">${esc(name || "unnamed")}</h3>${libScopeBadge(f.scope)}`+
+    (it ? `<span class="mono lib-ver">v${esc(it.version)}</span>${state}<span class="faint-note">${esc(`${libPlural(uses, "load")}${st.pid ? " in this project" : ""}`)}</span>` : "")+`</div>`+
+    (it && !it.deleted ? `<button id="libDelete" class="btn-sm btn-err" type="button" data-lib="delete"${d.busy ? " disabled" : ""}>${icon("x")}Delete…</button>` : "")+`</div>`;
+  const prec = `<p id="libPrec" class="lib-prec">${esc(libNameNote(st, d))}</p>`;
+  if(d.isNew) return head + prec + libEditorHtml(st, d);
+  const tab = (v, text) => `<button id="libV-${v}" class="f-tab" type="button" role="tab" aria-selected="${d.view === v}" aria-controls="libDPanel"${d.view === v ? "" : ' tabindex="-1"'} data-lib="view" data-view="${v}">${text}</button>`;
+  // A deleted item is read and restored, not edited: its history only.
+  if(it.deleted) return head + `<p class="lib-prec">${esc(`Deleted: runs do not see this ${f.kind}. Restore a version to bring it back; the restored text becomes version ${it.version + 1}. Compare an older version to restore that one instead.`)}</p>`+
+    `<div class="lib-actions"><button id="libRestoreCur" class="btn-sm" type="button" data-lib="restore" data-n="${esc(it.version)}"${d.busy ? " disabled" : ""}>${icon("refresh")}${esc(`Restore version ${it.version}`)}</button></div>`+
+    `<div id="libDPanel">${libHistoryHtml(st, d)}</div>`;
+  return head + prec + `<div class="f-tabs lib-dtabs" role="tablist" aria-label="${esc(`${f.kind} ${name}`)}">`+
+    tab("edit", "Edit") + tab("history", `History <span class="f-tab-n">${it.versions.length}</span>`)+`</div>`+
+    `<div id="libDPanel" role="tabpanel" aria-labelledby="libV-${d.view}">${d.view === "history" ? libHistoryHtml(st, d) : libEditorHtml(st, d)}</div>`;
+}
+function libBodyHtml(st){
+  const loadErr = st.loadErrors.map(x => apiErrorHtml(x.what, x.err)).join("");
+  const busy = st.loading ? `<p class="faint-note" aria-busy="true">Loading the library…</p>` : "";
+  const problems = libProblemsHtml(st);
+  if(st.tab === "matrix")
+    return libToolbarHtml(st) + loadErr + busy + problems + `<div id="libPanel" role="tabpanel" aria-labelledby="libTab-matrix"><div id="libList" class="lib-mx-pane">${libMatrixHtml(st)}</div></div>`;
+  return libToolbarHtml(st) + loadErr + busy + problems + `<div id="libPanel" class="lib-grid" role="tabpanel" aria-labelledby="libTab-${st.tab}">`+
+    `<div id="libList" class="lib-pane">${libListHtml(st)}</div>`+
+    `<section id="libDetail" class="lib-pane lib-detail" aria-label="Library item">${libDetailHtml(st)}</section></div>`;
+}
+
+/* ---- painting: the whole view, one pane, or one field in place (typing never repaints) */
+function libRender(focusId){
+  const body = $("#libBody"); if(!body || !_lib) return;
+  const active = focusId || (document.activeElement && document.activeElement.id) || "";
+  body.innerHTML = libBodyHtml(_lib);
+  const back = active ? document.getElementById(active) : null;
+  if(back && !back.disabled) back.focus();
+}
+function libRenderPart(id, html, focusId){
+  const el = document.getElementById(id); if(!el) return libRender(focusId);
+  const active = focusId || (document.activeElement && document.activeElement.id) || "";
+  el.innerHTML = html;
+  const back = active ? document.getElementById(active) : null;
+  if(back && !back.disabled) back.focus();
+}
+function libRenderList(focusId){ if(_lib) libRenderPart("libList", _lib.tab === "matrix" ? libMatrixHtml(_lib) : libListHtml(_lib), focusId); }
+function libRenderDetail(focusId){ if(_lib) libRenderPart("libDetail", libDetailHtml(_lib), focusId); }
+/* After typing: the field's counter, its error (once a save was tried) and the precedence line. */
+function libPaintField(id, key){
+  const st = _lib, d = st && st.detail; if(!d || !d.form) return;
+  const c = libCounts(st, d.form)[key];
+  const counter = document.getElementById(id + "N");
+  if(c && counter){ counter.textContent = `${libNum(c[0])} / ${libNum(c[1])}${c[2] ? " " + c[2] : ""}`; counter.classList.toggle("over", c[0] > c[1]); }
+  const errs = d.show ? libFieldErrors(st, d) : {};
+  const msg = document.getElementById(id + "E"), el = document.getElementById(id);
+  if(msg) msg.textContent = errs[key] || "";
+  if(el && el.tagName !== "FIELDSET"){ if(errs[key]) el.setAttribute("aria-invalid", "true"); else el.removeAttribute("aria-invalid"); }
+  const prec = document.getElementById("libPrec");
+  if(prec) prec.textContent = libNameNote(st, d);
+  const title = document.getElementById("libDTitle");
+  if(title && d.isNew) title.textContent = d.form.name.trim() || "unnamed";
+}
+
+/* ---- loading and actions */
+async function loadLibrary(){
+  const pid = sessionId || null, name = ($("#activeProj") && $("#activeProj").textContent) || "";
+  if(!_lib || _lib.pid !== pid) _lib = libFresh(pid, name);
+  else _lib.projectName = name;
+  _lib.ready = libReload(_lib);
+  await _lib.ready;
+}
+async function libReload(st){
+  st.loading = true;
+  if(_lib === st) libRender();
+  const q = libQuery(st);
+  const [items, usage, roles, deleted] = await Promise.allSettled([api(`/api/library${q}`), api(`/api/library/usage${q}`),
+    api("/api/roles"), api(`/api/library?deleted=1${st.pid ? `&project=${encodeURIComponent(st.pid)}` : ""}`)]);
+  if(_lib !== st) return;
+  st.loadErrors = [];
+  if(items.status === "fulfilled"){ st.items = items.value.items; st.errors = items.value.errors; st.limits = items.value.limits; }
+  else st.loadErrors.push({what:"The library could not be read.", err:items.reason});
+  if(deleted.status === "fulfilled") st.deleted = deleted.value.items;
+  else st.loadErrors.push({what:"The deleted items could not be read.", err:deleted.reason});
+  if(usage.status === "fulfilled") st.usage = usage.value;
+  else st.loadErrors.push({what:"The use counts could not be read.", err:usage.reason});
+  if(roles.status === "fulfilled") st.roles = roles.value.roles;
+  else st.loadErrors.push({what:"The roles could not be read.", err:roles.reason});
+  st.loading = false;
+  libRender();
+}
+async function libLoadServers(st){
+  if(st.servers !== null) return;
+  try{ const list = await api("/api/servers"); st.servers = list.map(s => s.name); st.serversError = null; }
+  catch(e){ st.serversError = e; }
+}
+/* Leaving an editor with unsaved changes asks first. */
+function libMayLeave(st){
+  const d = st.detail;
+  return !(d && d.dirty) || confirm(`Discard the unsaved changes to the ${d.form.kind} ${d.isNew ? d.form.name.trim() || "being created" : d.name}?`);
+}
+async function libOpen(scope, kind, name, view){
+  const st = _lib; if(!st) return;
+  const d = {scope, kind, name, isNew:false, loading:true, item:null, form:null, view:view || "edit",
+    show:false, busy:false, dirty:false, saveError:null, histError:null, diff:null};
+  st.detail = d; st.tab = kind;
+  libRender();
+  try{
+    const [item] = await Promise.all([api(libReadPath(st, scope, kind, name)), kind === "role" ? libLoadServers(st) : null]);
+    if(st.detail !== d) return;
+    d.item = item; d.form = libFormFrom(kind, scope, name, item);
+  }catch(e){
+    if(st.detail !== d) return;
+    d.loadError = e;
+  }
+  d.loading = false;
+  libRender();
+}
+/* A new item; `name` pre-fills it (the Missing panel's shortcut). */
+async function libNew(kind, name){
+  const st = _lib; if(!st || !libMayLeave(st)) return;
+  const scope = st.pid ? "project" : "install";
+  const d = {scope, kind, name:"", isNew:true, loading:false, item:null, form:libFormFrom(kind, scope, name || "", null),
+    view:"edit", show:false, busy:false, dirty:false, saveError:null, histError:null, diff:null};
+  d.form.name = String(name || "");
+  st.detail = d; st.tab = kind; st.note = "";
+  libRender("libName");
+  if(kind === "role" && st.servers === null){
+    await libLoadServers(st);
+    if(st.detail === d) libRenderDetail();
+  }
+}
+async function libSave(){
+  const st = _lib, d = st && st.detail; if(!d || !d.form || d.busy || d.loading) return;
+  d.show = true; d.saveError = null;
+  const errs = Object.keys(libFieldErrors(st, d));
+  if(errs.length){
+    const first = {name:"libName", description:"libDesc", classes:"libClasses", max_steps:"libSteps", servers:"libServers",
+      body:"libBodyIn", note:"libNoteIn", scope:"libName"}[errs[0]];
+    libRenderDetail(first);
+    return;
+  }
+  const f = d.form, name = d.isNew ? f.name.trim() : d.name;
+  d.busy = true; libRenderDetail("libSave");
+  try{
+    const r = await api(libWritePath(st, f.scope, f.kind, name), {method:"PUT", json:libPutBody(f)});
+    d.busy = false; d.dirty = false;
+    st.note = `Saved the ${libScopeWord(f.scope)} ${f.kind} ${name} as version ${r.version}.`;
+    await libReload(st);
+    await libOpen(f.scope, f.kind, name);
+  }catch(e){
+    d.busy = false;
+    d.saveError = libWriteError(e, "Not saved.", f.scope);
+    libRenderDetail("libSaveErr");
+  }
+}
+async function libShowDiff(n){
+  const st = _lib, d = st && st.detail; if(!d || !d.item) return;
+  if(d.diff && d.diff.n === n && !d.diff.loading){ d.diff = null; libRenderDetail(); return; }
+  const diff = {n, loading:true};
+  d.diff = diff; d.histError = null; libRenderDetail();
+  try{
+    const v = await api(libVersionPath(st, d.scope, d.kind, d.name, n));
+    diff.text = v.text;
+  }catch(e){ diff.error = e; }
+  diff.loading = false;
+  if(d.diff === diff) libRenderDetail();
+}
+async function libRestore(n){
+  const st = _lib, d = st && st.detail; if(!d || !d.item || d.busy) return;
+  if(!confirm(`Restore version ${n} of the ${d.item.deleted ? "deleted " : ""}${libScopeWord(d.scope)} ${d.kind} ${d.name}? It is saved as version ${d.item.version + 1}; every earlier version stays in the history.`+
+    (d.item.deleted ? " This undeletes it: runs see it again." : ""))) return;
+  d.busy = true; d.histError = null; libRenderDetail();
+  try{
+    const r = await api(`${libWritePath(st, d.scope, d.kind, d.name)}/restore`, {json:{version:n, note:`Restored from version ${n}`}});
+    d.busy = false;
+    st.note = `Restored version ${n} of the ${d.kind} ${d.name} as version ${r.version}.`;
+    await libReload(st);
+    await libOpen(d.scope, d.kind, d.name, "history");
+  }catch(e){
+    d.busy = false;
+    d.histError = libWriteError(e, "Not restored.", d.scope);
+    libRenderDetail("libHistErr");
+  }
+}
+async function libDelete(){
+  const st = _lib, d = st && st.detail; if(!d || !d.item || d.busy) return;
+  const n = d.item.versions.length;
+  if(!confirm(`Delete the ${libScopeWord(d.scope)} ${d.kind} ${d.name}? Runs stop seeing it at once. Its ${libPlural(n, "version")} stay on disk.`)) return;
+  d.busy = true; libRenderDetail();
+  try{
+    await api(libWritePath(st, d.scope, d.kind, d.name), {method:"DELETE"});
+    st.detail = null;
+    st.note = `Deleted the ${libScopeWord(d.scope)} ${d.kind} ${d.name}; its versions are kept.`;
+    await libReload(st);
+  }catch(e){
+    d.busy = false;
+    const err = libWriteError(e, "Not deleted.", d.scope);
+    if(d.view === "history") d.histError = err; else d.saveError = err;
+    libRenderDetail(d.view === "history" ? "libHistErr" : "libSaveErr");
+  }
+}
+function libShowTab(tab){
+  const st = _lib; if(!st || !LIB_TABS.includes(tab)) return;
+  st.tab = tab;
+  libRender("libTab-" + tab);
+}
+/* "Cancel" on a new item closes it; "Discard changes" puts the current version back. */
+function libDiscard(){
+  const st = _lib, d = st && st.detail; if(!d || !libMayLeave(st)) return;
+  if(d.isNew){ st.detail = null; libRenderDetail(); return; }
+  d.form = libFormFrom(d.kind, d.scope, d.name, d.item);
+  d.dirty = false; d.show = false; d.saveError = null;
+  libRenderDetail("libSave");
+}
+/* From the palette and Settings: the view, then optionally a new item. */
+async function openLibrary(newKind){
+  switchTab("library");
+  if(!newKind) return;
+  await _lib.ready;   // the editor's bounds come with the list
+  await libNew(newKind);
+}
+
+/* Library wiring: the view's tabs, filters, rows, editor and history, and the Settings link. */
+{
+  const view = $("#view-library");
+  const LIB_FIELDS = {libName:"name", libDesc:"description", libClasses:"classes", libSteps:"max_steps", libBodyIn:"body", libNoteIn:"note"};
+  const LIB_LISTS = {libRoles:"roles", libServers:"servers", libSkills:"skills"};
+  if(view){
+    view.addEventListener("click", (e) => {
+      const t = e.target.closest("[data-lib]"); if(!t || t.disabled || !_lib) return;
+      const st = _lib, a = t.dataset.lib;
+      if(a === "tab") libShowTab(t.dataset.tab);
+      else if(a === "open"){ if(libMayLeave(st)) libOpen(t.dataset.scope, t.dataset.kind, t.dataset.name); }
+      else if(a === "open-deleted"){ if(libMayLeave(st)) libOpen(t.dataset.scope, t.dataset.kind, t.dataset.name, "history"); }
+      else if(a === "new") libNew(t.dataset.kind, t.dataset.name || "");
+      else if(a === "view"){ st.detail.view = t.dataset.view; libRenderDetail("libV-" + t.dataset.view); }
+      else if(a === "save") libSave();
+      else if(a === "discard") libDiscard();
+      else if(a === "diff") libShowDiff(Number(t.dataset.n));
+      else if(a === "restore") libRestore(Number(t.dataset.n));
+      else if(a === "delete") libDelete();
+      else if(a === "team") openTeamModels(sessionId ? "project" : "install");
+    });
+    view.addEventListener("input", (e) => {
+      const st = _lib, t = e.target; if(!st) return;
+      if(t.id === "libFilter"){ st.filter = t.value; libRenderList(); return; }
+      const d = st.detail, key = LIB_FIELDS[t.id];
+      if(!d || !d.form || !key || t.readOnly) return;
+      d.form[key] = t.value; d.dirty = true;
+      libPaintField(t.id, key);
+    });
+    view.addEventListener("change", (e) => {
+      const st = _lib, t = e.target; if(!st) return;
+      if(t.name === "libScope"){ st.scope = t.value; libRenderList(); return; }
+      const d = st.detail; if(!d || !d.form) return;
+      if(t.name === "libNewScope"){ d.form.scope = t.value; d.dirty = true; libRenderDetail(t.id); return; }
+      const list = t.dataset.libList, key = LIB_LISTS[list]; if(!key) return;
+      d.form[key] = t.checked ? [...d.form[key].filter(x => x !== t.value), t.value] : d.form[key].filter(x => x !== t.value);
+      d.dirty = true;
+      libPaintField(list, key);
+    });
+    // The Deleted section stays as the analyst left it across repaints (toggle does not bubble).
+    view.addEventListener("toggle", (e) => { if(e.target.id === "libDeleted" && _lib) _lib.deletedOpen = e.target.open; }, true);
+    view.addEventListener("keydown", (e) => {
+      const t = e.target;
+      if((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S") && t.closest("#libForm")){ e.preventDefault(); libSave(); return; }
+      if(t.getAttribute("role") !== "tab" || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+      e.preventDefault();
+      const tabs = [...t.parentElement.querySelectorAll('[role="tab"]:not([disabled])')];
+      const i = tabs.indexOf(t), n = tabs.length;
+      tabs[e.key === "Home" ? 0 : e.key === "End" ? n - 1 : (i + (e.key === "ArrowRight" ? 1 : n - 1)) % n].click();
+    });
+  }
+  const open = $("#openLibrary");
+  if(open) open.addEventListener("click", () => { $("#settingsModal").hidden = true; openLibrary(); });
 }
 
 /* ---------- settings ---------- */

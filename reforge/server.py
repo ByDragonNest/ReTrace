@@ -1888,11 +1888,18 @@ def _match(request: Request):
     canonical = canonical_api_path(str(scope.get("path") or ""))
     if canonical != scope.get("path"):
         scope = {**scope, "path": canonical}
+    # As the router decides: the first route matching path AND method; only when none does, the
+    # first matching the path alone (the router answers 405 there). Two routes sharing a path
+    # shape with different methods (`GET /api/library/{scope}/...` and `DELETE
+    # /api/library/install/...`) must resolve to the one that will run.
+    partial = None
     for route in app.router.routes:
         match, child = route.matches(scope)
-        if match is not Match.NONE:
+        if match is Match.FULL:
             return route, (child or {}).get("path_params", {}) or {}
-    return None, {}
+        if match is Match.PARTIAL and partial is None:
+            partial = (route, (child or {}).get("path_params", {}) or {})
+    return partial if partial is not None else (None, {})
 
 
 #: The uniform-404 route (`_unknown_api_route`), PUBLIC in `route_policy`.
@@ -3147,7 +3154,7 @@ def _project_model_problems(session: Any) -> tuple[list[str], list[str]]:
     eff = _effective_model_settings(session)
     errors, notes = _settings.role_binding_check(eff.get("role_models") or {},
                                                  eff.get("role_fallbacks") or {},
-                                                 str(eff.get("profile") or ""))
+                                                 str(eff.get("profile") or ""), project=session)
     own = (getattr(session, "model_settings", None) or {}).get("operating_profile")
     if own == "frontier" and config.SETTINGS.deployment_profile != "workstation":
         errors.append(_TEAM_FRONTIER)
@@ -3173,7 +3180,7 @@ def _model_settings_view(session: Any) -> dict[str, Any]:
             # mode, `*` in single), for the model chip.
             "lead": _resolved_binding(session, "lead"),
             "runs": _runs_on(session),
-            "roles": [role_entry(r, session) for r in team.load_roles().values()]}
+            "roles": [role_entry(r, session) for r in team.roles_for(session).values()]}
 
 
 def _runs_on(session: Any) -> dict[str, Any] | None:
@@ -3212,11 +3219,15 @@ def role_entry(role: dict[str, Any], session: Any = None) -> dict[str, Any]:
     return {"name": name, "description": role.get("description", ""),
             "servers": list(role.get("servers") or []), "max_steps": role.get("max_steps"),
             "origin": str(role.get("origin") or ""), "sha256": str(role.get("sha256") or ""),
+            "skills": [str(x) for x in role.get("skills") or []],
             "code_reading": _settings.role_reads_code(role),
             # A name outside the key grammar cannot be bound on its own: it runs on `*`.
             "bindable": role_models.is_key(name),
             "binding": _resolved_binding(session if session is not None else _INSTALL_SCOPE,
-                                         name)}
+                                         name),
+            # An analyst library role (batch 26): its scope and the version current now.
+            **({"scope": str(role.get("scope") or ""), "version": role["version"]}
+               if isinstance(role.get("version"), int) else {})}
 
 
 @app.get("/api/projects/{pid}/model_settings")
@@ -3309,7 +3320,8 @@ async def put_model_settings(pid: str, request: Request):
     new_eff = _effective_model_settings(view)
     errors, notes = _settings.role_binding_check(new_eff.get("role_models") or {},
                                                  new_eff.get("role_fallbacks") or {},
-                                                 str(new_eff.get("profile") or ""))
+                                                 str(new_eff.get("profile") or ""),
+                                                 project=session)
     if errors:
         raise refused(errors, "binding_rules")
     install = _install_model_settings()
@@ -3342,6 +3354,202 @@ async def put_model_settings(pid: str, request: Request):
     audit.record("project.model_settings", principal=actor, project_id=pid, outcome="ok",
                  **detail)
     return _model_settings_view(session)
+
+
+# --------------------------------------------------------------------------- analyst library
+# Skills and custom roles (batch 26, `library`): install items are written with settings:write,
+# a project's with project:write, and a project's are never served for another project. Reads
+# name the project in the query (`?project=<pid>`), checked like a path's: a caller who may not
+# read it is told 404. Every write is audited by kind, scope, name, version and SHA-256, never
+# the text or the note.
+def _library_invalid(messages: list[str]) -> APIError:
+    """422 with `{"detail": [messages]}` beside the uniform envelope (contract)."""
+    listed = [str(m)[:500] for m in messages if str(m)][:50] or ["invalid library item"]
+    exc = APIError("invalid_library_item", "; ".join(listed)[:2000], status=422)
+    exc.top_detail = True
+    exc.detail_list = listed
+    return exc
+
+
+def _library_error(exc: Exception) -> APIError:
+    from . import library
+    if isinstance(exc, library.Invalid):
+        return _library_invalid(exc.messages)
+    if isinstance(exc, library.NotFound):
+        return APIError("not_found", str(exc) or "no such library item", status=404)
+    if isinstance(exc, library.UnsafePath):
+        logging.getLogger("reforge.server").error("library: %s", exc)
+        return APIError("conflict", "the library item's storage is not safe to use; see the "
+                                    "server log", status=409)
+    if isinstance(exc, library.Conflict):
+        return APIError("conflict", str(exc), status=409)
+    if isinstance(exc, library.Busy):
+        return APIError("busy", f"{exc}. Try again.", status=503)
+    raise exc
+
+
+def _library_project(request: Request, scope: str, permission) -> tuple[Any, str]:
+    """(principal, project id or "") for a library read: `?project=<pid>` checked as a project
+    route checks its path (404 to a caller who may not read it); required for scope `project`."""
+    pid = request.query_params.get("project") or ""
+    if pid:
+        actor, session = require_project(request, pid, permission)
+        return actor, session.id
+    actor = require(request, permission)
+    if scope == "project":
+        raise APIError("not_found", "no such library item", status=404)
+    return actor, ""
+
+
+async def _library_body(request: Request, allowed: tuple[str, ...]) -> dict[str, Any]:
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001 - not JSON at all
+        data = None
+    if not isinstance(data, dict):
+        raise _library_invalid(["the body must be a JSON object"])
+    unknown = [k for k in data if k not in allowed]
+    if unknown:
+        raise _library_invalid([f"unknown field{'s' if len(unknown) > 1 else ''} (allowed: "
+                                f"{', '.join(allowed)})"])
+    return data
+
+
+def _library_audit(actor, pid: str, action: str, kind: str, scope: str, name: str,
+                   view: dict[str, Any] | None, outcome: str = "ok", **extra: Any) -> None:
+    from . import library
+    audit.record(action, principal=actor, project_id=pid, outcome=outcome, kind=kind,
+                 scope=scope, name=name if library.valid_name(kind, name) else "(invalid)",
+                 version=(view or {}).get("version"), sha256=(view or {}).get("sha256", ""),
+                 **extra)
+
+
+async def _library_write(request: Request, actor, pid: str, scope: str, kind: str, name: str,
+                         op: str) -> dict[str, Any]:
+    from . import library
+    if op == "save":
+        data = await _library_body(request, ("text", "note"))
+    elif op == "restore":
+        data = await _library_body(request, ("version", "note"))
+    else:
+        data = {}
+    action = f"library.{op}"
+    try:
+        if op == "save":
+            view = await asyncio.to_thread(library.save, scope, kind, name, data.get("text"),
+                                           principal=actor, project=pid or None,
+                                           note=data.get("note"))
+        elif op == "restore":
+            view = await asyncio.to_thread(library.restore, scope, kind, name,
+                                           data.get("version"), principal=actor,
+                                           project=pid or None, note=data.get("note"))
+        else:
+            view = await asyncio.to_thread(library.delete, scope, kind, name, principal=actor,
+                                           project=pid or None)
+    except (library.Invalid, library.NotFound, library.Conflict, library.UnsafePath,
+            library.Busy) as exc:
+        _library_audit(actor, pid, action, kind, scope, name, None, outcome="refused",
+                       reason=type(exc).__name__)
+        raise _library_error(exc) from None
+    _library_audit(actor, pid, action, kind, scope, name, view,
+                   **({"restored_from": data.get("version")} if op == "restore" else {}))
+    return view
+
+
+@app.get("/api/library")
+async def library_list(request: Request):
+    """The analyst library: the install's skills and roles and, with `?project=<pid>`, that
+    project's (a project item replaces a same-named install item inside its project:
+    `shadowed`), each with its current version, author and time; the problems found loading it
+    (`errors`) and the rules a save is checked against (`limits`). `?deleted=1`: the deleted
+    items only, each with `deleted: true` (what the analyst can restore)."""
+    from . import library
+    _actor, pid = _library_project(request, "", Permission.PROJECT_READ)
+    deleted = request.query_params.get("deleted") in ("1", "true")
+    return await asyncio.to_thread(lambda: library.listing(pid or None, deleted=deleted))
+
+
+@app.get("/api/library/usage")
+async def library_usage_view(request: Request):
+    """How often each library item was loaded in a project (`?project=<pid>`), and the names the
+    model asked for that are neither a checklist nor a skill it may load. Loads are counted per
+    project: with no project, both lists are empty."""
+    from . import library
+    pid = request.query_params.get("project") or ""
+    if not pid:
+        require(request, Permission.PROJECT_READ)
+        return library.usage(None)
+    _actor, session = require_project(request, pid, Permission.PROJECT_READ)
+    return library.usage(session)
+
+
+@app.get("/api/library/{scope}/{kind}/{name}")
+async def library_read(scope: str, kind: str, name: str, request: Request):
+    """One item: its current text, its record and its version list. A project item needs
+    `?project=<pid>`."""
+    from . import library
+    _actor, pid = _library_project(request, scope, Permission.PROJECT_READ)
+    try:
+        return await asyncio.to_thread(library.read, scope, kind, name, project=pid or None)
+    except (library.NotFound, library.Conflict, library.UnsafePath) as exc:
+        raise _library_error(exc) from None
+
+
+@app.get("/api/library/{scope}/{kind}/{name}/versions/{n}")
+async def library_read_version(scope: str, kind: str, name: str, n: str, request: Request):
+    """One saved version of an item, as it was saved."""
+    from . import library
+    _actor, pid = _library_project(request, scope, Permission.PROJECT_READ)
+    if not n.isdigit() or len(n) > 4:
+        raise APIError("not_found", "no such version", status=404)
+    try:
+        return await asyncio.to_thread(library.read_version, scope, kind, name, int(n),
+                                       project=pid or None)
+    except (library.NotFound, library.Conflict, library.UnsafePath) as exc:
+        raise _library_error(exc) from None
+
+
+@app.put("/api/library/install/{kind}/{name}")
+async def library_put_install(kind: str, name: str, request: Request):
+    """Save an install item's next version. Body `{"text", "note"?}`; 422 `{"detail": [...]}`
+    when the text breaks a rule."""
+    actor = require(request, Permission.SETTINGS_WRITE)
+    return await _library_write(request, actor, "", "install", kind, name, "save")
+
+
+@app.put("/api/projects/{pid}/library/{kind}/{name}")
+async def library_put_project(pid: str, kind: str, name: str, request: Request):
+    """Save a project item's next version. Body `{"text", "note"?}`."""
+    actor, session = require_project(request, pid, Permission.PROJECT_WRITE)
+    return await _library_write(request, actor, session.id, "project", kind, name, "save")
+
+
+@app.post("/api/library/install/{kind}/{name}/restore")
+async def library_restore_install(kind: str, name: str, request: Request):
+    """A new version of an install item copied from an old one. Body `{"version", "note"?}`."""
+    actor = require(request, Permission.SETTINGS_WRITE)
+    return await _library_write(request, actor, "", "install", kind, name, "restore")
+
+
+@app.post("/api/projects/{pid}/library/{kind}/{name}/restore")
+async def library_restore_project(pid: str, kind: str, name: str, request: Request):
+    """A new version of a project item copied from an old one. Body `{"version", "note"?}`."""
+    actor, session = require_project(request, pid, Permission.PROJECT_WRITE)
+    return await _library_write(request, actor, session.id, "project", kind, name, "restore")
+
+
+@app.delete("/api/library/install/{kind}/{name}")
+async def library_delete_install(kind: str, name: str, request: Request):
+    """Mark an install item deleted: runs no longer see it; its versions are kept."""
+    actor = require(request, Permission.SETTINGS_WRITE)
+    return await _library_write(request, actor, "", "install", kind, name, "delete")
+
+
+@app.delete("/api/projects/{pid}/library/{kind}/{name}")
+async def library_delete_project(pid: str, kind: str, name: str, request: Request):
+    """Mark a project item deleted: runs no longer see it; its versions are kept."""
+    actor, session = require_project(request, pid, Permission.PROJECT_WRITE)
+    return await _library_write(request, actor, session.id, "project", kind, name, "delete")
 
 
 @app.get("/api/whoami")

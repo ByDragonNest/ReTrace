@@ -560,6 +560,19 @@ def resolve_class(name: Any) -> str | None:
     return None
 
 
+def exact_class(name: Any) -> str | None:
+    """The checklist key `name` is, as a whole: a key, an alias or a CWE id a checklist lists
+    (no CWE id inside a phrase). What an analyst skill's `classes:` may name (batch 26)."""
+    return _alias_index().get(_norm(name)) if str(name or "").strip() else None
+
+
+def checklist_name_taken(name: Any) -> bool:
+    """Whether `vuln_checklist(name)` already answers with a built-in checklist. An analyst
+    skill may not take such a name (batch 26): built-in checklists are found first, so the skill
+    could never be loaded."""
+    return resolve_class(name) is not None
+
+
 # --------------------------------------------------------------------------- checklists missed
 #: The shape a requested checklist key must have to be recorded as missing: what `_norm` leaves
 #: of a class name, at most MISS_KEY_WORDS words of at most MISS_WORD_CHARS characters each. A

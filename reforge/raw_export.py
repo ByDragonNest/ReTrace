@@ -897,14 +897,16 @@ def build_markdown(session) -> str:
     # ---- Token usage ------------------------------------------------------
     usage = [u for u in getattr(session, "llm_usage", None) or [] if isinstance(u, dict)]
     roles = rp._roles_used(session)
+    skills = rp.skills_loaded(session)
     binding = rp.model_binding(session)
     shown = binding["bound"] or binding["profile_source"] == "project" \
         or binding["fallbacks_fired"]
-    if usage or roles or shown:
+    if usage or roles or skills or shown:
         parts.append(_h(2, "10. LLM usage"))
         if usage:
             parts += _usage_md(usage)
         parts += _roles_md(roles)
+        parts += _skills_md(skills)
         parts += _binding_md(binding)
         parts.append("\n")
 
@@ -1256,8 +1258,21 @@ def _roles_md(roles: list[dict[str, Any]]) -> list[str]:
     return ["\n_Team roles used (origin of each role's text and the SHA-256 of the role file as "
             "it ran; an analyst override replaces the built-in role of the same name)_\n\n",
             _table(["role", "origin", "role text SHA-256", "delegations"],
-                   [[r["role"], r["origin"], r["sha256"] or "not recorded", r["delegations"]]
+                   [[r["role"], rp.role_origin_text(r), r["sha256"] or "not recorded",
+                     r["delegations"]]
                     for r in roles])]
+
+
+def _skills_md(skills: list[dict[str, Any]]) -> list[str]:
+    """The analyst skills the runs loaded (`report_pt.skills_loaded`, batch 26)."""
+    if not skills:
+        return []
+    return ["\n_Analyst skills loaded (guidance from the analyst library a role loaded with "
+            "vuln_checklist; version and SHA-256 of the text as it was loaded; a request the "
+            "data policy kept from the model is counted apart, never as a load)_\n\n",
+            _table(["skill", "scope", "version", "SHA-256", "loads"],
+                   [[r["name"], r["scope"], r["version"], r["sha256"], rp.loads_text(r)]
+                    for r in skills])]
 
 
 def _binding_md(mb: dict[str, Any]) -> list[str]:
@@ -1317,8 +1332,9 @@ def _misses_md(record: Any, key: Any) -> list[str]:
     if not (data["keys"] or data["malformed_requests"] or data["requests_beyond_cap"]):
         return []
     out = [_h(2, "11. Checklists requested but not available"),
-           "_The vulnerability classes the AI model asked vuln_checklist for that have no "
-           "checklist in ReTrace: what to write next. Only a request in a key's shape is "
+           "_The vulnerability classes and analyst skill names the AI model asked vuln_checklist "
+           "for that have neither a checklist in ReTrace nor a skill in the library it may load: "
+           "what to write next. Only a request in a key's shape is "
            f"recorded, at most {knowledge.MISSES_MAX} keys per project._\n\n"]
     if data["keys"]:
         out.append(_table(["requested key", "requests"],

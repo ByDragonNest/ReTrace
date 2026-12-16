@@ -340,6 +340,13 @@ METADATA_OUTPUT_TOOLS = frozenset({
     "retrace_record_dataflow", "retrace_record_evidence", "retrace_source_to_sink",
     "retrace_validate_findings", "retrace_set_phase", "retrace_workflow",
 })
+#: Tools whose output is authored text, never the target's: ReTrace's own checklists and the
+#: analyst's library skills (`agent._handle_vuln_checklist`, batch 26). The text is built from
+#: the shipped checklist files and the skill the analyst saved, never from a tool's output or the
+#: model's argument, so a request carrying it is judged by the rules for written text
+#: (`classify_authored`, as the system prompt is): a skill with decompiled code pasted in is
+#: still code by its shape, and a cloud model under `hybrid` is refused it.
+AUTHORED_OUTPUT_TOOLS = frozenset({"vuln_checklist"})
 #: Tools whose output a model wrote: a team role's report to its lead (`team.run_role`). Framed as
 #: untrusted (the role read the target's output) and counted as target content, but judged by
 #: the rules for written text, like a reply: "I decompiled FUN_00401000; the call to strcpy is

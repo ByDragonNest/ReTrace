@@ -286,7 +286,10 @@ async def call_meta_tool(pid: str, name: str, body: MetaIn, request: Request):
     handler = {
         "record_dataflow": _agent._handle_record_dataflow,
         "exploitability": _agent._handle_exploitability,
-        "vuln_checklist": _agent._handle_vuln_checklist,
+        # The harness is no role and no run: never read or recorded as one running in this
+        # project at the time (its own egress gate judges what it hands over).
+        "vuln_checklist": lambda s, a: _agent._handle_vuln_checklist(s, a, role=None, run=None,
+                                                                      ctx={}),
         "attack_surface": _agent._handle_attack_surface,
         "consult_methodology": _agent._handle_consult,
     }[name]
@@ -494,11 +497,16 @@ async def promote_leads_route(pid: str, request: Request, body: PromoteIn | None
 
 
 async def list_roles(request: Request):
-    """Team-mode roles available on this install (built-in plus the analyst's own)."""
+    """Team-mode roles available on this install (built-in, the analyst's role files and the
+    install's library roles). `?project=<pid>` adds that project's library roles and resolves
+    each binding for the project; a project the caller may not read is answered 404."""
     from . import team
-    from .server import require
+    from .server import require, require_project, role_entry
+    pid = request.query_params.get("project")
+    if pid:
+        _actor, session = require_project(request, pid, Permission.PROJECT_READ)
+        return {"roles": [role_entry(r, session) for r in team.roles_for(session).values()]}
     require(request, Permission.PROJECT_READ)
-    from .server import role_entry
     return {"roles": [role_entry(r) for r in team.load_roles().values()]}
 
 
