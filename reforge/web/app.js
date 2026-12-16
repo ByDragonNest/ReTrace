@@ -6307,13 +6307,18 @@ function planNormalize(p){
     target_sha256: p.target_sha256 ? String(p.target_sha256) : "",
     image_verified: p.image_verified === true,
     image_name: String(p.image_name ?? ""),
+    // Why the hash could not be checked, in the host's words (shown only when not verified).
+    image_note: p.image_note ? String(p.image_note) : "",
     breakpoints: planArr(p.breakpoints).map(b => String(b ?? "")),
     reads: planArr(p.reads).map(r => r && typeof r==="object"
       ? {expr: String(r.expr ?? ""), max_bytes: planInt(r.max_bytes, 0)} : {expr: String(r ?? ""), max_bytes: 0}),
     tools: planArr(p.tools).map(t => String(t ?? "")),
     max_runs: Math.max(0, planInt(p.max_runs, 0)),
     runs_used: Math.max(0, planInt(p.runs_used, 0)),
-    expires_at: p.expires_at ? String(p.expires_at) : "",
+    // `expires_in_s` when the server sent no time: counted from when this tab received it.
+    expires_at: p.expires_at ? String(p.expires_at)
+      : (Number.isFinite(Number(p.expires_in_s)) && p.expires_in_s !== null && p.expires_in_s !== ""
+         ? new Date(Date.now() + Number(p.expires_in_s)*1000).toISOString() : ""),
     state: String(p.state ?? ""),
     end_reason: p.end_reason ? String(p.end_reason) : "",
     decision: p.decision && typeof p.decision==="object" ? p.decision : null,
@@ -6470,7 +6475,7 @@ function planCardHtml(st){
     <dl class="ap-grid plan-grid">
       <dt>Lead</dt><dd>${fid?`<button class="fd-ref mono" type="button" data-plan-open="${esc(fid)}" title="Open the lead's case file">${esc(planIdText(fid))}</button>`:`<span class="cf-unknown">not named</span>`}${title?` <span class="plan-lead-title">${esc(capText(visibleText(title), 160))}</span>`:""}</dd>
       <dt>Hypothesis</dt><dd><figure class="plan-hyp"><figcaption>Written by the AI model, not verified</figcaption><blockquote>${esc(visibleText(p.hypothesis || "(none given)"))}</blockquote></figure></dd>
-      <dt>File</dt><dd>${file}${verified?"":`<p class="plan-unverified" role="note">${icon("alert")}<span><strong>Warning: ${esc(PLAN_NAME_ONLY)}.</strong> The debugger did not report the image's SHA-256, so any file with this name matches the plan.</span></p>`}</dd>
+      <dt>File</dt><dd>${file}${verified?"":`<p class="plan-unverified" role="note">${icon("alert")}<span><strong>Warning: ${esc(PLAN_NAME_ONLY)}.</strong> The debugger did not report the image's SHA-256, so any file with this name matches the plan.${p.image_note?`<br><span class="plan-image-note">${esc(visibleText(p.image_note))}</span>`:""}</span></p>`}</dd>
       ${verified?`<dt>SHA-256</dt><dd><code class="mono plan-sha">${esc(visibleText(p.target_sha256))}</code></dd>`:""}
       <dt>Run budget</dt><dd>Up to <strong class="mono">${esc(String(p.max_runs))}</strong> run${p.max_runs===1?"":"s"} of the target, ${esc(expText)}</dd>
     </dl>
@@ -6520,6 +6525,8 @@ function planStripHtml(state, nowMs){
     return `<span class="plan-kind">Plan active</span><code class="plan-id mono">${esc(planIdText(a.plan_id))}</code>${lead}`+
       `<span class="plan-s-runs">runs <strong class="mono">${a.runs_used}/${a.max_runs}</strong>${planMeterHtml(a.runs_used, a.max_runs)}</span>`+
       `<span class="plan-left mono" data-soon="${left.soon?1:0}">${esc(left.text)}</span>`+
+      // After the last run the plan stays active for reads only.
+      (a.max_runs && a.runs_used>=a.max_runs ? `<span class="plan-s-reads">run budget spent: reads only</span>` : "")+
       (a.image_verified ? "" : `<span class="plan-s-name" title="${esc(PLAN_NAME_ONLY)}">${esc(PLAN_NAME_ONLY)}</span>`)+
       `<span class="plan-s-actions">${actions}</span>`+
       (state.stripNote ? `<span class="plan-s-note" role="alert">${esc(state.stripNote)}</span>` : "");
@@ -6642,6 +6649,17 @@ function planStatusEvent(e){
     planEnd(String((e && e.plan_id) || (plan && plan.plan_id) || ""), String((e && e.end_reason) || (plan && plan.end_reason) || ""), plan);
     return;
   }
+  // plan_active: sent on approval and after each counted run; the strip follows it.
+  if(code==="plan_active" && plan){ planActivate(plan); return; }
+  // plan_decided: answered here or in another tab; every open copy of the card closes.
+  if(code==="plan_decided"){
+    const id = String((e && e.plan_id) || (plan && plan.plan_id) || "");
+    const d = String((e && e.decision) || "");
+    if(d==="approve"){ if(plan && (plan.state==="active" || !plan.state)) planActivate(Object.assign({}, plan, {plan_id: id})); else settlePlan(id, "approved"); }
+    else if(d==="deny") settlePlan(id, "denied");
+    else settlePlan(id, "closed");
+    return;
+  }
   if(plan) planSync(plan, false);
 }
 /* A call made under the plan: its runs count moves. The event may carry it; else ask the list. */
@@ -6716,6 +6734,11 @@ async function decidePlan(id, decision){
   }catch(err){
     if(sessionId!==pid) return;
     st.sending = false;
+    if(err instanceof ApiError && err.status===404){
+      // plan_not_found: it ended, was withdrawn or the server restarted. Nothing to decide.
+      st.status = ""; paintPlanCard(id); settlePlan(id, "closed", "No longer pending: the server no longer has this plan");
+      return;
+    }
     if(err instanceof ApiError && err.status===422) st.errors = err.details && err.details.length ? err.details.slice() : [err.message || "invalid decision"];
     else if(err instanceof ApiError && err.code==="session_required") st.status = typeof DECISION_SIGN_IN!=="undefined" ? DECISION_SIGN_IN : "Not sent: this browser is not signed in.";
     else if(err instanceof ApiError && err.status>0) st.status = "The decision was not sent: "+apiErrorText(err);

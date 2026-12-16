@@ -720,3 +720,92 @@ def test_every_control_is_labelled():
 def test_the_screen_is_english_only():
     from tests.test_localization_a11y import _ITALIAN
     assert not _ITALIAN.search(_PLAN)
+
+
+# =========================================================================== plan25's extra codes
+@needs_node
+def test_plan_active_moves_the_strip_and_keeps_it_for_reads_after_the_last_run():
+    out = _node(r"""
+planStatusEvent(awaiting());
+planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 0})});
+out.card = plans.cards.get("P-1a2b3c4d").outcome;
+planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 2})});
+out.two = els.planStrip.innerHTML;
+planStatusEvent({kind: "status", code: "plan_active", plan: plan({state: "active", runs_used: 3})});
+out.three = els.planStrip.innerHTML;
+out.active = !!plans.active;
+""")
+    assert out["card"] == "approved"
+    assert "<strong class=\"mono\">2/3</strong>" in out["two"] and "reads only" not in out["two"]
+    assert "<strong class=\"mono\">3/3</strong>" in out["three"]
+    assert "run budget spent: reads only" in out["three"] and out["active"] is True
+
+
+@needs_node
+def test_plan_decided_closes_the_card_in_every_tab():
+    out = _node(r"""
+planStatusEvent(awaiting());
+planStatusEvent(awaiting({plan_id: "P-00000002"}));
+planStatusEvent({kind: "status", code: "plan_decided", plan_id: "P-00000002", decision: "deny",
+  plan: plan({plan_id: "P-00000002", state: "denied"})});
+out.denied = plans.cards.get("P-00000002").outcome;
+out.noStrip = plans.active;
+planStatusEvent({kind: "status", code: "plan_decided", plan_id: "P-1a2b3c4d", decision: "approve",
+  plan: plan({state: "active"})});
+out.approved = plans.cards.get("P-1a2b3c4d").outcome;
+out.strip = plans.active && plans.active.plan_id;
+out.pending = planPendingCount();
+""")
+    assert out["denied"] == "denied" and out["noStrip"] is None
+    assert out["approved"] == "approved" and out["strip"] == "P-1a2b3c4d" and out["pending"] == 0
+
+
+@needs_node
+def test_image_note_and_expires_in_s_from_awaiting_plan():
+    out = _node(r"""
+const p = plan({image_verified: false, target_sha256: null, image_note: "x64dbg runs in a VM: " + PAY, expires_in_s: 900});
+delete p.expires_at;
+planStatusEvent({kind: "status", code: "awaiting_plan", plan: p, reason: REASON});
+out.html = cardHtml();
+const left = Date.parse(plans.cards.get("P-1a2b3c4d").plan.expires_at) - Date.now();
+out.left = left > 890000 && left <= 900000;
+// verified: no note
+stream.children.length = 0;
+planStatusEvent({kind: "status", code: "awaiting_plan", plan: plan({plan_id: "P-00000002", image_note: "unused"}), reason: REASON});
+out.verified = cardHtml();
+""".replace("PAY", json.dumps(PAYLOAD)))
+    assert 'class="plan-image-note">x64dbg runs in a VM: &quot;&gt;&lt;img' in out["html"]
+    assert "<img" not in out["html"]
+    assert out["left"] is True
+    assert "unused" not in out["verified"]
+
+
+@needs_node
+def test_plan_widened_and_plan_not_found():
+    out = _async(r"""
+planStatusEvent(awaiting());
+const st = plans.cards.get("P-1a2b3c4d");
+routes["POST /api/projects/P1/plans/P-1a2b3c4d"] = {status: 422, body: {error: {code: "plan_widened",
+  message: "narrow adds a breakpoint the plan does not hold"}}};
+await decidePlan("P-1a2b3c4d", "approve");
+out.widened = [st.errors, st.outcome];
+routes["POST /api/projects/P1/plans/P-1a2b3c4d"] = {status: 404, body: {error: {code: "plan_not_found", message: "no such plan"}}};
+await decidePlan("P-1a2b3c4d", "approve");
+out.gone = [st.outcome, st.outcomeText];
+""")
+    assert out["widened"] == [["narrow adds a breakpoint the plan does not hold"], None]
+    assert out["gone"] == ["closed", "No longer pending: the server no longer has this plan"]
+
+
+@needs_node
+def test_the_listing_shape_plan25_returns_is_read():
+    out = _async(r"""
+routes["GET /api/projects/P1/plans"] = {status: 200, body: {
+  plans: [plan({state: "proposed", plan_id: "P-bbbbbbbb"}), plan({state: "active", runs_used: 1, plan_id: "P-aaaaaaaa"})],
+  active: plan({state: "active", runs_used: 1, plan_id: "P-aaaaaaaa"}),
+  max_runs_cap: 5, plan_minutes: 15, plan_tools: ["DebugRun"]}};
+await planRestore("P1");
+out.active = plans.active && [plans.active.plan_id, plans.active.runs_used];
+out.cards = [...plans.cards.keys()];
+""")
+    assert out["active"] == ["P-aaaaaaaa", 1] and out["cards"] == ["P-bbbbbbbb"]
