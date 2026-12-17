@@ -1,11 +1,11 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "8d547ee",
+  "commit": "cdc92bf",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
-   "dynamic_analysis": "125539da6d0d",
+   "dynamic_analysis": "0e06f2811ec5",
    "local_auto": "cf035cd63744",
    "local_dynamic": "235e6906515b",
    "local_static": "7e2ebd30c332",
@@ -344,7 +344,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -462,7 +462,7 @@
     "context": "role:dynamic",
     "history": "d4188e22afae868c",
     "messages": 1,
-    "system": "7f44ab74276869e9",
+    "system": "46619764dcb36eae",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -480,6 +480,7 @@
      "review_leads",
      "search_tools",
      "settle_callsite",
+     "stage_input_file",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -516,9 +517,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "9db52a2499bc2bb8",
+    "history": "01b0e2a6ada35621",
     "messages": 3,
-    "system": "7f44ab74276869e9",
+    "system": "46619764dcb36eae",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -536,6 +537,7 @@
      "review_leads",
      "search_tools",
      "settle_callsite",
+     "stage_input_file",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -579,9 +581,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "c182356ae406b7b8",
+    "history": "f5411266f61cd475",
     "messages": 5,
-    "system": "7f44ab74276869e9",
+    "system": "46619764dcb36eae",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -599,6 +601,7 @@
      "review_leads",
      "search_tools",
      "settle_callsite",
+     "stage_input_file",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -625,9 +628,9 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "65acbdcf43584c77",
+    "history": "cb7e240ec4b41d09",
     "messages": 7,
-    "system": "7f44ab74276869e9",
+    "system": "46619764dcb36eae",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -645,6 +648,7 @@
      "review_leads",
      "search_tools",
      "settle_callsite",
+     "stage_input_file",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -671,7 +675,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "22bb6ca5cbcb0987",
+    "history": "f70b0b574bad2540",
     "messages": 6,
     "system": "47db86a28c3851e5",
     "tools": [
@@ -697,7 +701,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "1787d2c7b877081f",
+    "history": "7a55d65aac569a56",
     "messages": 8,
     "system": "47db86a28c3851e5",
     "tools": [
