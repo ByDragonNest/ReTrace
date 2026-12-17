@@ -5,6 +5,7 @@ steps:
   - select_hypotheses
   - set_breakpoints
   - dynamic_trace
+  - "if the run ended before it: inputs (argv parser, file opens) -> SetDebuggeeCommandLine / stage_input_file -> rerun"
   - confirm_source_to_sink
   - finding_validation
   - report_generation

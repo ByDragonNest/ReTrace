@@ -397,7 +397,14 @@ def _plugin_request(method: str, endpoint: str, timeout: int, params: dict | Non
                 "point X64DBG_URL at the plugin itself")
     if status >= 400:
         return f"Error {status}: {text.strip()}"
+    if endpoint in _HEX_TEXT:
+        return text.strip()
     return _parse_reply(text, endpoint in _REPAIRED)
+
+
+#: The endpoints whose reply is bare hex text, never JSON: parsed as JSON, bytes such as
+#: `4e00` would read as the number 4.0 and be lost.
+_HEX_TEXT = frozenset({"Memory/Read"})
 
 
 #: The endpoints whose JSON the plugin writes with unescaped text in it (paths, thread and
@@ -425,7 +432,7 @@ def _parse_reply(text: str, repair: bool = False) -> Any:
     starts as a JSON array or object, the same text with every backslash that does not escape a
     quote doubled, then also one before a quote that ends a string (control characters allowed
     in strings, no key twice in an object); else the text. Every backslash, not only those that
-    start an invalid escape: `C:\Users\u22893\...` holds `\u2289`, a valid escape that would
+    start an invalid escape: `C:\Users\u2289a\...` holds `\u2289`, a valid escape that would
     turn the path into other text."""
     try:
         return json.loads(text)
@@ -563,8 +570,8 @@ def _parse_value(reply: Any) -> int | None:
     """The number in a plugin reply that is hex text (`0x1a2c`, or bare hex: Misc/ParseExpression,
     Memory/GetProtect, RemoteGetProcAddress), or None: a failure, an error text, anything else.
     A body of digits only (`20`) reaches here as a JSON number (`safe_get` parses JSON first):
-    its digits are still hex text, so `20` is 0x20, never 20 (the way `_memory_read_hex` turns
-    such a reply back into its text). A float (`1e5`) lost its text: unreadable."""
+    its digits are still hex text, so `20` is 0x20, never 20. A float (`1e5`) lost its text:
+    unreadable."""
     if isinstance(reply, int) and not isinstance(reply, bool):
         return int(str(reply), 16) if reply >= 0 else None
     if not isinstance(reply, str) or _bridge_failure(reply):
@@ -1060,10 +1067,13 @@ _STATE_NEXT = {
 
 @mcp.tool()
 def x64dbg_state(include_threads: Annotated[bool, Field(
-                     description="Also list the debuggee's threads.")] = True,
+                     description="Also list the debuggee's threads.")] = False,
                  include_modules: Annotated[bool, Field(
                      description="Also list the loaded modules (long; only when you need a "
-                                 "module's base address).")] = False) -> dict:
+                                 "module's base address).")] = False,
+                 include_breakpoints: Annotated[bool, Field(
+                     description="Also list the breakpoints x64dbg keeps (breakpoints_kept), "
+                                 "when a debuggee is loaded.")] = True) -> dict:
     """THE single tool for "is there a debuggee, and what is it doing": call it before any other
     x64dbg tool, and before concluding the process has ended. Reads no debuggee memory.
     Returns: JSON with `state` (paused, running, no_debuggee or unknown), `is_alive`, `pid`,
@@ -1071,10 +1081,11 @@ def x64dbg_state(include_threads: Annotated[bool, Field(
     when this machine read the file, unverified otherwise), `confidence`, `evidence` and `next`
     (what to do now); when paused also `cip`, `csp` and `cip_module` (the loaded module cip is
     in, when known); threads and modules when asked. No other register: GetRegisterDump reads
-    them (a sensitive read).
+    them (a sensitive read). With a debuggee, `breakpoints_kept`: breakpoints x64dbg sets at
+    every launch (at most 16, then `breakpoints_kept_more`).
     `paused` needs readable registers; `no_debuggee` needs two probes that agree, and means
     nothing is loaded (never started, or ended); a timeout or empty output is `unknown`, never
-    an exit. Check that `image.sha256` is the project target's before trusting a stop.
+    an exit. ReTrace adds matches_project_target after this answer.
     Next: BreakAndInspect to stop at a sink; ReadCallArguments when paused at a call."""
     verdict = _classify_process_state(confirm_exit=True)
     state = verdict.get("state")
@@ -1096,6 +1107,8 @@ def x64dbg_state(include_threads: Annotated[bool, Field(
         out["cip"] = verdict.get("cip")
         out["csp"] = hex(csp) if csp is not None else None
         out["cip_module"] = _module_at(_vr_hexint(verdict.get("cip")), modules)
+    if include_breakpoints and state in ("paused", "running"):
+        out.update(_kept_fields(_kept_rows(_breakpoint_rows())))
     if include_threads:
         out["threads"] = _thread_list_safe()
     if include_modules:
@@ -1132,16 +1145,17 @@ def RegisterSet(register: str, value: str) -> str:
     return safe_get("Register/Set", {"register": register, "value": value})
 
 
+#: The plugin's Memory/Read reply: two hex digits per byte read, nothing else.
+_HEX_BYTES = re.compile(r"\A(?:[0-9a-fA-F]{2})*\Z")
+
+
 def _memory_read_hex(addr: str, size: str) -> str:
-    """The plugin's Memory/Read reply: hex text, or the failure text. A reply of digits only
-    reads as a JSON number in `safe_get`; it is turned back into its text (a float cannot be,
-    and is reported as unreadable)."""
+    """The plugin's Memory/Read reply: hex text (two digits per byte, never read as JSON:
+    `_HEX_TEXT`), or the failure text; a reply that is anything else is a failure too."""
     raw = safe_get("Memory/Read", {"addr": addr, "size": size})
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return str(raw)
-    if isinstance(raw, str):
+    if isinstance(raw, str) and (_bridge_failure(raw) or _HEX_BYTES.match(raw)):
         return raw
-    return "Request failed: the plugin's Memory/Read reply could not be read as hex"
+    return "Request failed: the plugin's Memory/Read reply is not hex bytes"
 
 
 #: Page-protection bits that allow writes (PAGE_READWRITE, PAGE_WRITECOPY,
@@ -1193,7 +1207,7 @@ def MemoryRead(addr: str, size: str) -> dict:
     region = _region_of(start, modules)
     out = {"debuggee": _debuggee(verdict, modules),
            "address": hex(start) if start is not None else addr, "size": size,
-           "hex": text.strip(), "region": region}
+           "hex": text, "region": region}
     if region in STATIC_REGIONS:
         out["note"] = _REGION_NOTE
     return out
@@ -2301,17 +2315,7 @@ def _vr_is_x64(dump: dict) -> bool:
 
 def _vr_read_bytes(addr: int, size: int) -> bytes | None:
     raw = _memory_read_hex(hex(addr), str(size))
-    if not isinstance(raw, str) or _bridge_failure(raw):
-        return None
-    h = raw.strip().replace(" ", "").replace("\n", "")
-    if h.lower().startswith("0x"):
-        h = h[2:]
-    if len(h) % 2:
-        h = h[:-1]
-    try:
-        return bytes.fromhex(h)
-    except Exception:
-        return None
+    return None if _bridge_failure(raw) else bytes.fromhex(raw)
 
 
 def _vr_read_ptr(addr: int, size: int):
@@ -2760,14 +2764,15 @@ def _breakpoint_rows() -> list[dict[str, Any]] | None:
 
 
 def _startup_plan(modules: list[dict[str, Any]] | str | None,
-                  image: dict[str, Any] | None) -> dict[str, Any]:
+                  image: dict[str, Any] | None, pid: int | None = None) -> dict[str, Any]:
     """What one BreakAndInspect may continue past, read once at its start, before it runs the
     debuggee: the main image's entry and TLS callbacks (`_image_startup`; the entry, else, from
     the module list or the main thread's start), x64dbg's one-shot breakpoints still pending
     (`pending`: its own entry and TLS breakpoints, set as one-shot when the process was created
     and gone once hit), whether the entry's is among them (the entry has not run), and the
     breakpoints set earlier (`kept`). A breakpoint list that cannot be read leaves both empty:
-    nothing is passed and no stop is named as kept."""
+    nothing is passed and no stop is named as kept. With the debuggee's `pid`, an entry
+    breakpoint seen pending is remembered (`_ENTRY_SEEN_PENDING`)."""
     entry, tls = _image_startup(image)
     if not entry:
         main = _main_module(modules) if isinstance(modules, list) else None
@@ -2782,8 +2787,59 @@ def _startup_plan(modules: list[dict[str, Any]] | str | None,
     pending = {_vr_hexint(r.get("addr")) for r in enabled
                if r.get("singleshoot") is True and not r.get("hitCount")}
     kept = {_vr_hexint(r.get("addr")) for r in enabled if r.get("singleshoot") is not True}
+    if pid and entry and entry in pending:
+        _ENTRY_SEEN_PENDING.pop((pid, entry), None)
+        _ENTRY_SEEN_PENDING[(pid, entry)] = None
+        while len(_ENTRY_SEEN_PENDING) > _ENTRY_SEEN_MAX:
+            _ENTRY_SEEN_PENDING.pop(next(iter(_ENTRY_SEEN_PENDING)))
     return {"entry": entry, "tls": tls, "pending": pending, "kept": kept,
-            "entry_pending": entry in pending}
+            "entry_pending": entry in pending, "kept_rows": _kept_rows(rows)}
+
+
+#: The processes (pid, entry) whose entry breakpoint this bridge saw pending: once it is gone,
+#: that entry has run (x64dbg deletes a one-shot breakpoint when it is hit). A fact about the
+#: debugged process, not about a caller, so two callers share it safely; a restarted target is a
+#: new pid. Without it nothing tells "the entry ran" from "x64dbg sets no entry breakpoint".
+_ENTRY_SEEN_PENDING: dict[tuple[int, int], None] = {}
+_ENTRY_SEEN_MAX = 64
+
+
+#: The most rows of `breakpoints_kept` one reply lists; `breakpoints_kept_more` counts the rest.
+KEPT_ROWS_MAX = 16
+#: The breakpoint kinds x64dbg lists at an address that stops the target (a `dll` or
+#: `exception` breakpoint's `addr` is not a code address).
+_AT_ADDRESS = ("normal", "hardware", "memory")
+
+
+def _kept_rows(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    """x64dbg's enabled, not one-shot breakpoints at an address, sorted by address, each kind
+    and address once (the `all` list also holds the hardware ones `_breakpoint_rows` asks for
+    again): `{addr, module, type, hit_count}`, the module name as one line. x64dbg keeps them
+    in its per-module database and sets them again at every launch, so any of them can stop
+    the target before the sink. None when the list could not be read."""
+    if rows is None:
+        return None
+    found: dict[tuple[str, int], dict[str, Any]] = {}
+    for r in rows:
+        addr = _vr_hexint(r.get("addr"))
+        if r.get("enabled") is False or r.get("singleshoot") is True \
+                or r.get("type") not in _AT_ADDRESS:
+            continue
+        found.setdefault((r["type"], addr), {
+            "addr": hex(addr), "module": _one_line(str(r.get("module") or ""), 260),
+            "type": r["type"], "hit_count": r.get("hitCount")})
+    return [found[k] for k in sorted(found, key=lambda k: (k[1], k[0]))]
+
+
+def _kept_fields(kept: list[dict[str, Any]] | None,
+                 leave_out: int | None = None) -> dict[str, Any]:
+    """`breakpoints_kept` (at most KEPT_ROWS_MAX rows of `kept`, without the one at
+    `leave_out`) and `breakpoints_kept_more`; nothing when the list could not be read."""
+    if kept is None:
+        return {}
+    rows = [dict(r) for r in kept if leave_out is None or r["addr"] != hex(leave_out)]
+    return {"breakpoints_kept": rows[:KEPT_ROWS_MAX],
+            "breakpoints_kept_more": max(0, len(rows) - KEPT_ROWS_MAX)}
 
 
 def _stopped_by_breakpoint(cip: int) -> bool:
@@ -2815,16 +2871,25 @@ def _startup_stop(cip: int, plan: dict[str, Any], passed: list[dict[str, str]]) 
     return why if _stopped_by_breakpoint(cip) else ""
 
 
-def _fit_reply(out: dict[str, Any], cap: int = BREAK_REPLY_CAP) -> dict[str, Any]:
-    """`out` cut to fit `cap` characters as the client receives it (FastMCP's JSON of the shown
-    value): the arguments' `as_string` texts are shortened, longest first, each marked
-    `as_string_truncated`; nothing else (the identity, the breakpoint, why it was missed) is
-    ever cut."""
+def _reply_size(out: dict[str, Any]) -> int:
+    """How many characters the client receives of `out` (FastMCP's JSON of the shown value)."""
     import pydantic_core
 
-    def size() -> int:
-        return len(pydantic_core.to_json(_visible_data(out), fallback=str, indent=2))
+    return len(pydantic_core.to_json(_visible_data(out), fallback=str, indent=2))
 
+
+def _fit_reply(out: dict[str, Any], cap: int = BREAK_REPLY_CAP) -> dict[str, Any]:
+    """`out` cut to fit `cap` characters as the client receives it: first the last rows of
+    `breakpoints_kept` go (counted in `breakpoints_kept_more`), then the arguments' `as_string`
+    texts are shortened, longest first, each marked `as_string_truncated`; nothing else (the
+    identity, the breakpoint, why it was missed) is ever cut."""
+    def size() -> int:
+        return _reply_size(out)
+
+    kept = out.get("breakpoints_kept") or []
+    while kept and size() > cap:
+        kept.pop()
+        out["breakpoints_kept_more"] += 1
     args = [a for a in out.get("arguments") or [] if isinstance(a.get("as_string"), str)]
     while args and (excess := size() - cap) > 0:
         longest = max(args, key=lambda a: len(a["as_string"]))
@@ -2897,12 +2962,15 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
     # what may be continued past.
     modules = _module_list()
     image = _image_info(modules)
-    plan = _startup_plan(modules, image)
+    plan = _startup_plan(modules, image, before.get("pid"))
 
     def debuggee(verdict: dict[str, Any]) -> dict[str, Any]:
         live = verdict.get("state") in ("paused", "running")
         return {"state": verdict.get("state"), "pid": verdict.get("pid"),
                 "image": image if live else None}
+
+    # The breakpoints x64dbg keeps, as listed when the call began; its own one left out.
+    kept = _kept_fields(plan["kept_rows"], leave_out=target)
 
     set_res = DebugSetBreakpoint(bp)
     failed = _set_failed(set_res)
@@ -2920,7 +2988,7 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
             DebugRun()
             wait, verdict = _wait_for_break(timeout_seconds, seen_alive=True, deadline=deadline,
                                             stale_cip=before_run)
-            stops = {"passed_stops": passed} if passed else {}
+            stops = {**kept, **({"passed_stops": passed} if passed else {})}
             if not wait.get("paused"):
                 cut = {"deadline_during_resume": True} if passed and wait.get("timeout") else {}
                 return {"debuggee": debuggee(verdict), "breakpoint": bp, "hit": False,
@@ -2944,8 +3012,10 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
                         "error": f"the debuggee stopped at {hex(cip)}, a breakpoint kept from an "
                                  "earlier call (or set with DebugSetBreakpoint), before reaching "
                                  f"{bp}. Arguments not read.",
-                        "hint": f"delete it (DebugDeleteBreakpoint addr={hex(cip)}) if it is "
-                                "not needed, then call again", **stops}
+                        "hint": "if it is not part of your check, disable it (DisableBreakpoints "
+                                f"addrs=[\"{hex(cip)}\"]; it stays in x64dbg's list), or delete "
+                                f"it if you set it (DebugDeleteBreakpoint addr={hex(cip)}); then "
+                                "call again", **stops}
             why = _startup_stop(cip, plan, passed)
             if why and time.time() < deadline:
                 passed.append({"at": hex(cip), "why": why})
@@ -2989,6 +3059,223 @@ def BreakAtApiAndInspect(module: str, api: str, arg_count: int = 4, as_strings: 
     res["api"] = f"{module}!{api}"
     res["api_address"] = hex(resolved)
     return _fit_reply(res)
+
+
+# ============================================================================
+#  RUNTIME INPUTS (batch 30): the debuggee's command line, and the breakpoints x64dbg keeps
+# ============================================================================
+#: The longest x64dbg command SetDebuggeeCommandLine sends, in bytes (x64dbg's command buffer
+#: and the plugin's single `recv`).
+X64DBG_COMMAND_MAX = 1000
+#: The most bytes of the command line read back from the process (1100 UTF-16 characters).
+_READBACK_MAX = 2 * 1100
+#: SetDebuggeeCommandLine's whole call, in seconds: each plugin request is cut to what is left.
+COMMAND_LINE_DEADLINE = 20
+#: The most characters of SetDebuggeeCommandLine's reply (its manifest's max_output_chars).
+COMMAND_LINE_REPLY_CAP = 4000
+#: Where the command line is in the process, by `x64`: ProcessParameters in the PEB, then the
+#: CommandLine UNICODE_STRING in it (Length, a u16 at +0; Buffer, a pointer after the padding).
+_PEB_PARAMETERS = {False: 0x10, True: 0x20}
+_PARAMETERS_COMMAND_LINE = {False: 0x40, True: 0x70}
+_UNICODE_STRING_BUFFER = {False: 4, True: 8}
+#: Why SetDebuggeeCommandLine changed nothing, by code (each reply starts `Not set (<code>): `).
+_NOT_SET = {
+    "not_paused": "the command line can be changed only while the debuggee is paused before its "
+                  "entry point; x64dbg reports it {state}. Load or restart the target in x64dbg "
+                  "so it stops at the system or entry breakpoint, then call again.",
+    "after_entry": "the debuggee is past its entry point, so the program has already read its "
+                   "command line and a new one changes nothing. Ask the operator to restart the "
+                   "target in x64dbg (Debug > Restart, Ctrl+F2) with wait_for_reload "
+                   "kind=\"operator_action\", then call SetDebuggeeCommandLine before you run.",
+    "entry_unknown": "ReTrace cannot tell whether the entry point has run: x64dbg lists no "
+                     "pending entry breakpoint and the debuggee is not stopped at the entry. Ask "
+                     "the operator to turn on Options > Preferences > Events > Entry Breakpoint "
+                     "in x64dbg and restart the target.",
+    "no_image_path": "x64dbg did not report the main module's path, which starts the command "
+                     "line. Call x64dbg_state.",
+    "too_long": "the command would be {n} characters and x64dbg takes at most {max}. Shorten "
+                "the arguments, or put long input in a file the target reads "
+                "(stage_input_file).",
+    "x64dbg_refused": "x64dbg did not accept the command (its log window says why). Nothing "
+                      "changed.",
+}
+#: The note of a reply whose read-back is not the command line asked for.
+_READBACK_NOTE = {
+    False: "x64dbg holds a different command line from the one asked for (see command_line); "
+           "the program will read that one.",
+    None: "the command line could not be read back from the process (PEB unreadable); it was "
+          "sent and x64dbg accepted it.",
+}
+
+
+def _not_set(code: str, **values: Any) -> dict[str, Any]:
+    return _not_ready(f"Not set ({code}): " + _NOT_SET[code].format(**values))
+
+
+def _argv_quoted(arg: str) -> str:
+    """One argument as CommandLineToArgvW reads it back: as it is without a space; else in
+    double quotes, with the backslashes right before the closing quote doubled (an argument
+    holds no double quote, no semicolon and no tab: the schema refuses them; a `;` would end
+    x64dbg's command and start another)."""
+    if " " not in arg:
+        return arg
+    return '"' + arg + "\\" * (len(arg) - len(arg.rstrip("\\"))) + '"'
+
+
+def _read_command_line(x64: bool) -> str | None:
+    """The command line the debuggee holds: its PEB's ProcessParameters.CommandLine, at most
+    _READBACK_MAX bytes decoded as UTF-16LE; None when any of it cannot be read."""
+    ptr = 8 if x64 else 4
+    peb = _parse_value(safe_get("Misc/ParseExpression", {"expression": "peb()"}))
+    params = _vr_read_ptr(peb + _PEB_PARAMETERS[x64], ptr) if peb else None
+    if not params:
+        return None
+    string = params + _PARAMETERS_COMMAND_LINE[x64]
+    length = _vr_read_ptr(string, 2)
+    if length is None:
+        return None
+    if not length:
+        return ""
+    buffer = _vr_read_ptr(string + _UNICODE_STRING_BUFFER[x64], ptr)
+    size = min(length, _READBACK_MAX)
+    data = _vr_read_bytes(buffer, size) if buffer else None
+    if data is None or len(data) < size:
+        return None
+    return data.decode("utf-16le", errors="replace")
+
+
+@mcp.tool()
+def SetDebuggeeCommandLine(args: Annotated[list[Annotated[str, Field(
+                               min_length=1, max_length=900,
+                               pattern=r"^[\x20\x21\x23-\x3a\x3c-\x7e]+$")]], Field(
+                               max_length=32,
+                               description="The program's arguments after its name "
+                                           "(argv[1:]), one per item, in order. Printable ASCII "
+                                           "without double quotes or semicolons; an item with "
+                                           "spaces is quoted for you. [] clears them.")]) -> dict:
+    """Give the program paused in x64dbg the command line it will read when it starts. Use this
+    when static analysis shows the target checks its arguments (argc, a flag, a file name)
+    before the sink, and a run ended early. It works only while the debuggee is paused before
+    its entry point: at x64dbg's system or entry breakpoint, after the target is loaded or
+    restarted. The program name (argv[0]) is kept as x64dbg reports it.
+    Returns: `applied`, `verified` (the command line read back from the process),
+    `command_line`, `input_id`, and `breakpoints_kept`.
+    Next: run to the sink with BreakAndInspect or BreakAtApiAndInspect. After the process ends,
+    the operator restarts it in x64dbg, and you set the command line again."""
+    call_end = _CALL_END.set(time.time() + COMMAND_LINE_DEADLINE)
+    try:
+        return _set_command_line(list(args))
+    finally:
+        _CALL_END.reset(call_end)
+
+
+def _set_command_line(args: list[str]) -> dict[str, Any]:
+    """SetDebuggeeCommandLine's work, under its call deadline: refused unless the debuggee is
+    paused before its entry point (x64dbg's one-shot entry breakpoint still pending, or cip at
+    the entry): `after_entry` only when the entry breakpoint was seen pending in this process
+    and is gone, else `entry_unknown`; argv[0] is the main module's path as x64dbg reports it, never the model's."""
+    verdict = _classify_process_state(confirm_exit=True)
+    state = verdict.get("state")
+    if state != "paused":
+        return _not_set("not_paused", state=state or "unknown")
+    modules = _module_list()
+    image = _image_info(modules)
+    pid = verdict.get("pid")
+    plan = _startup_plan(modules, image, pid)
+    cip = _vr_hexint(verdict.get("cip"))
+    if not plan["entry"]:
+        return _not_set("entry_unknown")
+    if plan["entry_pending"]:
+        basis = "entry_breakpoint_pending"
+    elif cip == plan["entry"]:
+        basis = "at_entry"
+    elif (pid, plan["entry"]) in _ENTRY_SEEN_PENDING:
+        # Seen pending in this process before, gone now: the entry has run.
+        return _not_set("after_entry")
+    else:
+        # No entry breakpoint listed and never seen: x64dbg may set none (its option is off),
+        # so the entry may not have run yet. Restarting alone would not change that.
+        return _not_set("entry_unknown")
+    path = (image or {}).get("path")
+    if not path:
+        return _not_set("no_image_path")
+    command_line = f'"{path}"' + "".join(" " + _argv_quoted(a) for a in args)
+    command = ('setcommandline "' + command_line.replace("\\", "\\\\").replace('"', '\\"')
+               + '"')
+    size = len(command.encode("utf-8"))
+    if size > X64DBG_COMMAND_MAX:
+        return _not_set("too_long", n=size, max=X64DBG_COMMAND_MAX)
+    reply = ExecCommand(command)
+    if _bridge_failure(reply):
+        return reply
+    if not isinstance(reply, dict) or reply.get("success") is not True:
+        return _not_set("x64dbg_refused")
+    read = _read_command_line(_vr_is_x64((verdict.get("raw") or {}).get("registers")))
+    verified = None if read is None else read == command_line
+    out: dict[str, Any] = {
+        "debuggee": {"state": state, "pid": verdict.get("pid"), "image": image},
+        "applied": True, "verified": verified,
+        "command_line": command_line if read is None else read, "args": args,
+        "stopped_at": hex(cip), "before_entry_basis": basis,
+        **_kept_fields(plan["kept_rows"])}
+    if verified is not True:
+        out["note"] = _READBACK_NOTE[verified]
+    out = _fit_reply(out, COMMAND_LINE_REPLY_CAP)
+    while verified is False and (excess := _reply_size(out) - COMMAND_LINE_REPLY_CAP) > 0:
+        # A read-back that differs is the process's text, as long as it holds it: cut, said so.
+        text = out["command_line"]
+        keep = max(0, len(text) - max(excess, len(text) // 4, 16))
+        out["command_line"] = text[:keep]
+        out["command_line_cut"] = True
+    return out
+
+
+#: The x64dbg command that disables a breakpoint of each kind, keeping it in its list.
+#: The kinds DisableBreakpoints disables: `bpd` for a software breakpoint, `bphwd` for a
+#: hardware one (a memory breakpoint is listed by region and left alone).
+_DISABLE = ("normal", "hardware")
+
+
+@mcp.tool()
+def DisableBreakpoints(addrs: Annotated[list[Annotated[str, Field(
+                           pattern=r"^[ \t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$")]], Field(
+                           min_length=1, max_length=16,
+                           description="Addresses from breakpoints_kept to disable.")]) -> dict:
+    """Disable breakpoints that x64dbg kept from earlier sessions so they do not stop the target
+    before the sink (the addresses ReTrace lists as foreign_breakpoints). They stay in x64dbg's
+    breakpoint list, disabled, and the operator can turn them on again. x64dbg's own entry and
+    TLS breakpoints are not touched.
+    Returns: `disabled`, `not_listed`, `failed`, and the remaining `breakpoints_kept`."""
+    kept = _kept_rows(_breakpoint_rows())
+    if kept is None:
+        return _not_ready("x64dbg's breakpoint list could not be read, so nothing was disabled. "
+                          "Call x64dbg_state, then call again.")
+    disabled: list[str] = []
+    not_listed: list[str] = []
+    failed: list[dict[str, str]] = []
+    for addr in dict.fromkeys(hex(_vr_hexint(a)) for a in addrs):
+        rows = [r for r in kept if r["addr"] == addr and r["type"] in _DISABLE]
+        if not rows:
+            # Not listed, one-shot (x64dbg's own), disabled already, or a memory breakpoint,
+            # which x64dbg lists by region: nothing is sent for it.
+            not_listed.append(addr)
+            continue
+        why = ""
+        for row in rows:
+            command = ("bphwd " if row["type"] == "hardware" else "bpd ") + addr
+            reply = ExecCommand(command)
+            failure = _bridge_failure(reply)
+            if failure:
+                why = why or _one_line(failure, 300)
+            elif not isinstance(reply, dict) or reply.get("success") is not True:
+                why = why or f"x64dbg did not accept `{command}` (its log window says why)"
+        if why:
+            failed.append({"addr": addr, "why": why})
+        else:
+            disabled.append(addr)
+    left = [r for r in kept if not (r["addr"] in disabled and r["type"] in _DISABLE)]
+    return {"disabled": disabled, "not_listed": not_listed, "failed": failed,
+            **_kept_fields(left)}
 
 
 if __name__ == "__main__":

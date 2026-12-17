@@ -426,6 +426,7 @@ class _FakeFrida:
     def __init__(self, procs, on_spawn=None, on_attach=None):
         self.procs = list(procs)
         self.log = []
+        self.cwds = []
         self.on_spawn, self.on_attach = on_spawn, on_attach
 
     def _processes(self):
@@ -437,8 +438,11 @@ class _FakeFrida:
         return types.SimpleNamespace(
             enumerate_processes=lambda pids=None, scope=None: self._processes())
 
-    def spawn(self, argv):
+    def spawn(self, argv, envp=None, env=None, cwd=None, stdio=None, **aux):
+        """frida's spawn(program, argv=None, envp=None, env=None, cwd=None, stdio=None, **aux),
+        with the program given as the argv list."""
         self.log.append(("spawn", list(argv)))
+        self.cwds.append(cwd)
         image = self.on_spawn(argv) if self.on_spawn else argv[0]
         if image is not None:
             self.procs.append(types.SimpleNamespace(pid=4242, name="t",
@@ -615,11 +619,16 @@ def test_a_trace_names_the_verified_image_and_its_hash_not_what_was_typed(frida_
     assert header.startswith("instrumented: ")
     ident = json.loads(header.split(": ", 1)[1])
     st = os.stat(target)
+    # Batch 30: a spawned target starts in the folder that holds it; line 1 says so in fixed
+    # words, line 3 names the folder.
     assert ident == {"mode": "spawn", "pid": 4242, "device": st.st_dev, "inode": st.st_ino,
-                     "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+                     "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+                     "started_in": "the folder that holds it (relative file names resolve "
+                                   "there)"}
     assert image.startswith("image: ")
-    assert json.loads(image.split(": ", 1)[1]) == {"path": os.path.realpath(target),
-                                                    "name": "parser"}
+    assert json.loads(image.split(": ", 1)[1]) == {
+        "path": os.path.realpath(target), "name": "parser",
+        "cwd": os.path.dirname(os.path.realpath(target))}
 
 
 def test_an_attach_trace_names_the_process_it_attached_to(frida_env, monkeypatch):

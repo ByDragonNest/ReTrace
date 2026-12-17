@@ -54,7 +54,8 @@ CONTRACTS = {
     "winsec": ("winsec_mcp.py", ("full_deployment_audit",)),
     "sbom": ("sbom_mcp.py", ("detect_components", "cve_lookup")),
     "frida": ("frida_mcp.py", ("trace_sinks",)),
-    "x64dbg": ("x64dbg.py", ("BreakAndInspect", "ReadCallArguments", "x64dbg_state")),
+    "x64dbg": ("x64dbg.py", ("BreakAndInspect", "ReadCallArguments", "x64dbg_state",
+                             "SetDebuggeeCommandLine")),
     "fuzz": ("fuzz_mcp.py", ("triage_crash",)),
 }
 #: Tools that return a list a model may need to page through.

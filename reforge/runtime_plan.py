@@ -293,14 +293,18 @@ def plan_hash(plan: dict[str, Any]) -> str:
 
 
 def build(bounds: dict[str, Any], *, target_sha256: str | None, image_verified: bool,
-          image_name: str, hypothesis: str, turn_deadline: float | None = None,
+          image_name: str, hypothesis: str, inputs: dict[str, Any],
+          turn_deadline: float | None = None,
           image_size: int | None = None, role: str = "", call_id: str = "") -> dict[str, Any]:
     """A proposed plan from validated bounds (`parse_bounds`) and the host's binding.
     `hypothesis` is the caller's redacted copy of the model's line. `turn_deadline`: the
     monotonic time (`mono`) the turn's own limit ends it, when it has one (the plan never
     outlives it). `image_size`: the debugged file's size when x64dbg reported one (a plan bound
     by name binds to it too). `role`, `call_id`: the team role that proposed it and the lead's
-    delegation it runs under ("" for a single agent); the plan ends when that role returns."""
+    delegation it runs under ("" for a single agent); the plan ends when that role returns.
+    `inputs` (batch 30): the input set when it was proposed, {input_id, command_line: {args,
+    verified} | None, staged: [{name, size, sha256}]}. Inputs do not bind the plan (they are not
+    in its hash): each change asks on its own card."""
     created, started = now(), mono()
     left = PLAN_MINUTES * 60.0
     if turn_deadline is not None:
@@ -329,6 +333,7 @@ def build(bounds: dict[str, Any], *, target_sha256: str | None, image_verified: 
         "decision": None,
         "plan_sha256": "",
         "calls": [],
+        "inputs": inputs,
     }
     plan["plan_sha256"] = plan_hash(plan)
     return plan
@@ -572,7 +577,7 @@ def record(plan: dict[str, Any]) -> dict[str, Any]:
     keep = ("plan_id", "finding_id", "hypothesis", "target_sha256", "image_verified",
             "image_name", "image_size", "role", "call_id", "breakpoints", "reads", "tools", "max_runs", "runs_used",
             "created_at", "expires_at", "ended_at", "state", "end_reason", "decision",
-            "plan_sha256", "calls")
+            "plan_sha256", "calls", "inputs")
     return {k: json.loads(json.dumps(plan.get(k))) for k in keep if k in plan}
 
 
@@ -717,15 +722,16 @@ def revoke(session: Any, plan_id: str, by: str = "") -> bool:
 
 
 def note_call(session: Any, plan: dict[str, Any], bare: str, *, executed: bool,
-              evidence_id: str | None, is_error: bool) -> None:
-    """A call made under the plan: kept on the plan, and a run spends the budget."""
+              evidence_id: str | None, is_error: bool, input_id: str) -> None:
+    """A call made under the plan, with the input set it ran with (batch 30): kept on the plan,
+    and a run spends the budget."""
     run = bare in RUN_TOOLS
     if executed and run:
         plan["runs_used"] = int(plan.get("runs_used", 0)) + 1
     plan.setdefault("calls", []).append({
         "at": iso(now()), "tool": f"{PLAN_SERVER}__{bare}", "run": run,
         "evidence_id": evidence_id or None, "is_error": bool(is_error),
-        "executed": bool(executed)})
+        "executed": bool(executed), "input_id": input_id})
 
 
 async def _emit_ended(session: Any, payload: dict[str, Any]) -> None:

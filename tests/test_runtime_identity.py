@@ -557,7 +557,7 @@ class _Frida:
         return types.SimpleNamespace(
             enumerate_processes=lambda pids=None, scope=None: list(self.procs))
 
-    def spawn(self, argv):
+    def spawn(self, argv, cwd=None):
         self.procs.append(types.SimpleNamespace(pid=4242, name="t",
                                                 parameters={"path": argv[0]}))
         return 4242

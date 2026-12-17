@@ -208,8 +208,9 @@ ENTRY = "0x7ff600003000"
 
 
 def _breakpoint(addr: str, *, singleshoot: bool, hits: int) -> dict:
-    """A row of the plugin's Breakpoint/List, its keys as GetBreakpointList documents them."""
-    return {"type": 1, "addr": addr, "enabled": True, "singleshoot": singleshoot, "active": True,
+    """A row of the plugin's Breakpoint/List, its keys as GetBreakpointList documents them and
+    its `type` a word, as the owner's plugin sends it (batch 30)."""
+    return {"type": "normal", "addr": addr, "enabled": True, "singleshoot": singleshoot, "active": True,
             "name": "", "module": "target.exe", "hitCount": hits, "fastResume": False,
             "silent": False, "breakCondition": "", "logText": "", "commandText": ""}
 
@@ -306,7 +307,11 @@ SITUATIONS = {
                      ({"include_modules": True}, dict()),
                      ({"include_threads": False}, dict()),
                      ({"include_threads": False}, dict(running=True)),
-                     ({"include_threads": False}, dict(debugging=False))],
+                     ({"include_threads": False}, dict(debugging=False)),
+                     # Batch 30: threads only when asked; the breakpoints x64dbg keeps.
+                     ({"include_threads": True}, dict()),
+                     ({}, dict(kept=True)),
+                     ({"include_breakpoints": False}, dict(kept=True))],
     "x64dbg_wait_for_exit": [({"timeout_seconds": 2}, dict(debugging=False)),
                              ({"timeout_seconds": 2}, dict()),
                              ({"timeout_seconds": 2}, dict(running=True)),
@@ -389,6 +394,15 @@ def test_the_census_covers_what_the_tools_can_answer(real):
     assert paused["image"]["path"] == "C:\\work\\target.exe"
     # Where it stopped, not the register file (batch 21 fix round: x64dbg_state is a safe_read).
     assert paused["cip_module"] == "target.exe" and "registers" not in paused
+    # Batch 30: no threads unless asked; x64dbg's kept breakpoints (not its one-shot entry one)
+    # unless asked not to.
+    assert "threads" not in paused and paused["breakpoints_kept"] == []
+    assert sum("threads" in v for v in real["x64dbg_state"]) == 1
+    kept = [v["breakpoints_kept"] for v in real["x64dbg_state"] if v.get("breakpoints_kept")]
+    assert kept == [[{"addr": "0x7ff600001000", "module": "target.exe", "type": "normal",
+                      "hit_count": 1}]]
+    assert all("breakpoints_kept" not in v for v in real["x64dbg_state"]
+               if v["state"] not in ("paused", "running"))
     for tool in ("BreakAtApiAndInspect", "BreakAndInspect"):
         answers = real[tool]
         assert {v["hit"] for v in answers} == {True, False}

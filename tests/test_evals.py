@@ -1293,8 +1293,9 @@ def test_the_tool_catalogues_carry_the_manifests_contracts():
                 contracted += 1
                 assert tool["schema"] == schema, \
                     f"{path.name} {tool['name']}: stale schema (python3 -m evals.catalog_sync)"
-    # Of the W4-4 contracted tools the catalogues offer ten: seven Ghidra, two x64dbg, one fuzz.
-    assert contracted == 10
+    # Of the W4-4 contracted tools the catalogues offer eleven: seven Ghidra, three x64dbg (batch
+    # 30: SetDebuggeeCommandLine), one fuzz.
+    assert contracted == 11
 
 
 def test_the_tool_catalogues_are_what_the_servers_advertise():

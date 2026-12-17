@@ -90,6 +90,20 @@ RUNS_A_FIXED_TOOL: dict[tuple[str, str], str] = {
 #: (server, tool) -> why a file write is not a write the operator needs to approve.
 SCRATCH_WRITES: dict[tuple[str, str], str] = {}
 
+#: (server, tool) -> (the x64dbg command words it may send through ExecCommand, each with its
+#: space, why none runs the debuggee). Batch 30. Exempt only while ExecCommand is the tool's one
+#: way to run the target (`_reaches_without`) and every ExecCommand argument in the functions it
+#: reaches begins with one of those literals (`_fixed_command_problems`, an AST check).
+#: The claim depends on the rest of the command never starting another one: x64dbg ends a
+#: command at `;`, so SetDebuggeeCommandLine's schema refuses `;` in an argument (security M2;
+#: owner check 5) and DisableBreakpoints sends only an address it formats itself.
+FIXED_DEBUGGER_COMMANDS: dict[tuple[str, str], tuple[tuple[str, ...], str]] = {
+    ("x64dbg", "SetDebuggeeCommandLine"): (
+        ("setcommandline ",), "writes the paused debuggee's command line (its PEB); runs nothing"),
+    ("x64dbg", "DisableBreakpoints"): (
+        ("bpd ", "bphwd "), "disables breakpoints x64dbg lists; runs nothing"),
+}
+
 #: Server -> (its base URL expression, why its traffic to that base is a loopback bridge and not
 #: egress). Exempt are only the network calls whose URL is built from the base: the base itself,
 #: `f"{base}..."`, `base + ...` or `urljoin(base, ...)`, directly or through a local name. Any
@@ -797,6 +811,76 @@ def scans() -> dict[str, ServerScan]:
 
 
 # --------------------------------------------------------------------------- the rule
+def _reached(s: ServerScan, tool: str, skip: str) -> set[str]:
+    """The functions `tool` reaches without going through the function `skip`."""
+    seen, stack = set(), [tool]
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur == skip:
+            continue
+        seen.add(cur)
+        stack.extend(s.functions[cur].callees)
+    return seen
+
+
+def _begins_with(node: ast.AST, prefixes: tuple[str, ...], fn: ast.AST, depth: int = 0) -> bool:
+    """Whether the string `node` builds begins with one of `prefixes` written as a literal: a
+    constant, an f-string's first part, the leftmost operand of `+`, both arms of `a if c else
+    b`, or a local name every assignment of which does."""
+    if depth > 4:
+        return False
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str) and node.value.startswith(prefixes)
+    if isinstance(node, ast.JoinedStr):
+        return bool(node.values) and _begins_with(node.values[0], prefixes, fn, depth + 1)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _begins_with(node.left, prefixes, fn, depth + 1)
+    if isinstance(node, ast.IfExp):
+        return all(_begins_with(n, prefixes, fn, depth + 1) for n in (node.body, node.orelse))
+    if isinstance(node, ast.Name):
+        values = [a.value for a in ast.walk(fn) if isinstance(a, (ast.Assign, ast.AnnAssign))
+                  and a.value is not None
+                  and any(isinstance(t, ast.Name) and t.id == node.id
+                          for t in (a.targets if isinstance(a, ast.Assign) else [a.target]))]
+        other = [n for n in ast.walk(fn) if isinstance(n, (ast.AugAssign, ast.NamedExpr, ast.For))
+                 and isinstance(n.target, ast.Name) and n.target.id == node.id]
+        return bool(values) and not other and all(
+            _begins_with(v, prefixes, fn, depth + 1) for v in values)
+    return False
+
+
+def _fixed_command_problems(s: ServerScan, tool: str, prefixes: tuple[str, ...]) -> list[str]:
+    """Every ExecCommand call `tool` reaches whose command does not begin with a literal of
+    `prefixes`; one problem too when it reaches none."""
+    problems, calls = [], 0
+    for name in sorted(_reached(s, tool, "ExecCommand")):
+        fn = s.functions[name].node
+        for call in ast.walk(fn):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) \
+                    and call.func.id == "ExecCommand":
+                calls += 1
+                arg = call.args[0] if call.args else next(
+                    (k.value for k in call.keywords if k.arg == "cmd"), None)
+                if arg is None or not _begins_with(arg, prefixes, fn):
+                    problems.append(f"{tool}: {name} sends ExecCommand({ast.unparse(call)[12:-1]})"
+                                    f", not a command that begins with {prefixes}")
+    return problems if calls else [f"{tool}: reaches no ExecCommand call"]
+
+
+def _reaches_without(s: ServerScan, tool: str, skip: str, cap: str) -> bool:
+    """Whether `tool` reaches `cap` by any path that does not go through the function `skip`."""
+    seen, stack = set(), [tool]
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur == skip:
+            continue
+        seen.add(cur)
+        if cap in s.functions[cur].direct:
+            return True
+        stack.extend(s.functions[cur].callees)
+    return False
+
+
 _WRITE_OK = {"write_or_patch", "dynamic_execution"}
 _NETWORK_OK = {"network", "dynamic_execution", "write_or_patch"}
 
@@ -813,6 +897,11 @@ def violations(server: str, s: ServerScan) -> list[str]:
         if tool in s.injections:
             problems.append(f"{server}__{tool}: command injection: {s.injections[tool]}")
         runs_target = RUNS_TARGET in caps or tool in s.argv_from_argument
+        if (server, tool) in FIXED_DEBUGGER_COMMANDS \
+                and not _reaches_without(s, tool, "ExecCommand", RUNS_TARGET) \
+                and not _fixed_command_problems(s, tool,
+                                                FIXED_DEBUGGER_COMMANDS[(server, tool)][0]):
+            runs_target = False
         if runs_target and rc != "dynamic_execution":
             reason = why.get(RUNS_TARGET) or s.argv_from_argument[tool]
             problems.append(f"{server}__{tool}: runs the target or arbitrary code ({reason}) "
@@ -860,6 +949,32 @@ def test_an_allow_listing_manifest_declares_exactly_the_tools_in_its_source(serv
                                 f"only in manifest: {sorted(declared - actual)}")
 
 
+@pytest.mark.parametrize("body,ok", [
+    ('ExecCommand("bpd " + addr)', True),
+    ('ExecCommand(f"bphwd {addr}")', True),
+    ('ExecCommand(("bphwd " if hw else "bpd ") + addr)', True),
+    ('command = "setcommandline " + x\n    ExecCommand(command)', True),
+    ('ExecCommand(cmd)', False),                              # the argument itself
+    ('ExecCommand(f"{verb} {addr}")', False),                 # the verb from a lookup
+    ('ExecCommand(("bpd " if hw else verb) + addr)', False),
+    ('command = "bpd " + addr\n    command = cmd\n    ExecCommand(command)', False),
+    ('command = "bpd " + addr\n    command += cmd\n    ExecCommand(command)', False),
+    ('ExecCommand("run")', False),
+    ('pass', False),                                          # no ExecCommand: stale
+])
+def test_the_fixed_command_check_reads_each_execcommand_argument(tmp_path, body, ok):
+    """Security S6: the exemption holds only for ExecCommand arguments that begin with a
+    literal command word, never for one built from an argument or a lookup."""
+    src = tmp_path / "srv.py"
+    src.write_text("from mcp.server.fastmcp import FastMCP\nmcp = FastMCP('x')\n\n"
+                   "def ExecCommand(cmd):\n    return safe_get('ExecCommand', {'cmd': cmd})\n\n"
+                   "@mcp.tool()\ndef Tool(cmd: str, addr: str, verb: str, hw: bool, x: str):\n"
+                   f"    {body}\n", encoding="utf-8")
+    s = scan(src)
+    problems = _fixed_command_problems(s, "Tool", ("setcommandline ", "bpd ", "bphwd "))
+    assert (problems == []) is ok, problems
+
+
 def test_no_exemption_is_stale():
     """An exemption that no longer matches the code is a blanket pass waiting to be reused."""
     for (server, tool), reason in RUNS_A_FIXED_TOOL.items():
@@ -872,6 +987,13 @@ def test_no_exemption_is_stale():
     for (server, tool), reason in SCRATCH_WRITES.items():
         s = scans()[server]
         assert tool in s.tools and FILE_WRITE in s.reach[tool], f"stale: {server}__{tool}"
+        assert reason.strip()
+    for (server, tool), (commands, reason) in FIXED_DEBUGGER_COMMANDS.items():
+        s = scans()[server]
+        assert tool in s.tools and RUNS_TARGET in s.reach[tool], f"stale: {server}__{tool}"
+        assert not _reaches_without(s, tool, "ExecCommand", RUNS_TARGET), (
+            f"{server}__{tool} runs the target by another way than ExecCommand")
+        assert not _fixed_command_problems(s, tool, commands)
         assert reason.strip()
     for server, (base, reason) in LOOPBACK_BRIDGES.items():
         s = scans()[server]

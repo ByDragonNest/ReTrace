@@ -34,6 +34,8 @@ from reforge.tool_registry import ToolRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = "x64dbg__x64dbg_state"
+#: The input set a plan records when nothing was set (batch 30: `build` takes it).
+NO_INPUTS = {"input_id": "I-00000000", "command_line": None, "staged": []}
 SHA = hashlib.sha256(b"MZ plan target").hexdigest()
 OTHER_SHA = hashlib.sha256(b"MZ another program").hexdigest()
 FID = "F-1a2b3c4d"
@@ -351,7 +353,7 @@ def test_a_tool_dropped_from_a_narrowed_plan_gets_a_card(env):
 ])
 def test_the_plan_cannot_be_widened(request_):
     plan = rp.build(rp.parse_bounds(PLAN), target_sha256=SHA, image_verified=True,
-                    image_name="tool.exe", hypothesis="h")
+                    image_name="tool.exe", hypothesis="h", inputs=NO_INPUTS)
     before = json.dumps(plan, sort_keys=True)
     with pytest.raises(rp.Widening):
         rp.narrow(plan, request_)
@@ -401,7 +403,7 @@ def test_safe_and_autonomous_are_unchanged(env, mode):
     assert "propose_runtime_plan" not in names
     # A plan smuggled into the session (none can be made in this mode) covers nothing.
     planted = rp.build(rp.parse_bounds(PLAN), target_sha256=SHA, image_verified=True,
-                       image_name="tool.exe", hypothesis="h")
+                       image_name="tool.exe", hypothesis="h", inputs=NO_INPUTS)
     planted["state"] = "active"
     rp.add(s, planted)
     _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234"}, 2)
@@ -734,7 +736,7 @@ def _proposed(pid):
     from reforge.server import store
     s = store.get(pid)
     plan = rp.build(rp.parse_bounds(PLAN), target_sha256=SHA, image_verified=False,
-                    image_name="tool.exe", hypothesis="h")
+                    image_name="tool.exe", hypothesis="h", inputs=NO_INPUTS)
     rp.add(s, plan)
     s.plan_waiters[plan["plan_id"]] = asyncio.new_event_loop().create_future()
     return s, plan
@@ -954,7 +956,7 @@ def test_approving_at_15_minutes_and_a_second_decides_nothing(env):
 def test_the_view_says_what_the_card_must(env):
     reads_only = rp.build(rp.parse_bounds({**PLAN, "tools": ["MemoryRead", "GetCallStack"]}),
                           target_sha256=SHA, image_verified=True, image_name="tool.exe",
-                          hypothesis="h")
+                          hypothesis="h", inputs=NO_INPUTS)
     v = rp.view(reads_only)
     assert v["runs_target"] is False and v["unisolated_reason"] is None
     assert "image_note" not in v and v["reads_note"] == rp.READS_NOTE
@@ -962,7 +964,7 @@ def test_the_view_says_what_the_card_must(env):
     assert "ReadCallArguments, BreakAndInspect and BreakAtApiAndInspect read the call's " \
            "arguments and the strings they point to" in v["reads_note"]
     runs = rp.build(rp.parse_bounds(PLAN), target_sha256=None, image_verified=False,
-                    image_name="tool.exe", hypothesis="h")
+                    image_name="tool.exe", hypothesis="h", inputs=NO_INPUTS)
     v = rp.view(runs)
     assert v["runs_target"] is True and v["unisolated_reason"] == policy.UNISOLATED_REASON
     assert v["image_note"] == rp.NAME_ONLY_NOTE and v["expires_in_s"] <= 900
@@ -1041,7 +1043,7 @@ def test_the_tools_own_arguments_stay_covered(env):
 ])
 def test_any_other_key_is_not_covered(bare, args):
     plan = rp.build(rp.parse_bounds(PLAN), target_sha256=SHA, image_verified=True,
-                    image_name="tool.exe", hypothesis="h")
+                    image_name="tool.exe", hypothesis="h", inputs=NO_INPUTS)
     plan["state"] = "active"
     extra = next(k for k in args if k not in rp.ALLOWED_ARGS[bare])
     assert rp.covers(plan, bare, {k: v for k, v in args.items() if k != extra})

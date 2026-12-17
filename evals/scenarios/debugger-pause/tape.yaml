@@ -392,25 +392,8 @@ calls:
         "cip": "0x140001000",
         "csp": "0x65ff28",
         "cip_module": "labelsvc.exe",
-        "threads": {
-          "count": 1,
-          "currentThread": 0,
-          "threads": [
-            {
-              "threadNumber": 0,
-              "threadId": 5148,
-              "threadName": "Main Thread",
-              "startAddress": "0x140001000",
-              "localBase": "0x2c4000",
-              "cip": "0x140001000",
-              "suspendCount": 1,
-              "priority": 0,
-              "waitReason": 5,
-              "lastError": 0,
-              "cycles": 1835210
-            }
-          ]
-        }
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0
       }
   - tool: x64dbg__x64dbg_state
     state: waiting
@@ -437,25 +420,8 @@ calls:
           "threads=1"
         ],
         "next": "the debuggee is running: registers and memory cannot be read consistently. Stop it at a sink with BreakAndInspect, or DebugPause.",
-        "threads": {
-          "count": 1,
-          "currentThread": 0,
-          "threads": [
-            {
-              "threadNumber": 0,
-              "threadId": 5148,
-              "threadName": "Main Thread",
-              "startAddress": "0x140001000",
-              "localBase": "0x2c4000",
-              "cip": "0x7ffb1c52d114",
-              "suspendCount": 0,
-              "priority": 0,
-              "waitReason": 6,
-              "lastError": 0,
-              "cycles": 2210467
-            }
-          ]
-        }
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0
       }
   - tool: x64dbg__x64dbg_state
     state: job_sent
@@ -485,25 +451,8 @@ calls:
         "cip": "0x7ffb1c52d114",
         "csp": "0x65f9f8",
         "cip_module": "ntdll.dll",
-        "threads": {
-          "count": 1,
-          "currentThread": 0,
-          "threads": [
-            {
-              "threadNumber": 0,
-              "threadId": 5148,
-              "threadName": "Main Thread",
-              "startAddress": "0x140001000",
-              "localBase": "0x2c4000",
-              "cip": "0x7ffb1c52d114",
-              "suspendCount": 1,
-              "priority": 0,
-              "waitReason": 5,
-              "lastError": 0,
-              "cycles": 2210467
-            }
-          ]
-        }
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0
       }
   - tool: x64dbg__x64dbg_state
     state: at_strcpy
@@ -533,25 +482,8 @@ calls:
         "cip": "0x7ffb1a2c3e10",
         "csp": "0x65fa18",
         "cip_module": "msvcrt.dll",
-        "threads": {
-          "count": 1,
-          "currentThread": 0,
-          "threads": [
-            {
-              "threadNumber": 0,
-              "threadId": 5148,
-              "threadName": "Main Thread",
-              "startAddress": "0x140001000",
-              "localBase": "0x2c4000",
-              "cip": "0x7ffb1a2c3e10",
-              "suspendCount": 1,
-              "priority": 0,
-              "waitReason": 5,
-              "lastError": 0,
-              "cycles": 2264019
-            }
-          ]
-        }
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0
       }
   - tool: x64dbg__x64dbg_state
     state: terminated
@@ -571,12 +503,7 @@ calls:
           "second_is_debugging=False",
           "second_is_debug_active=False"
         ],
-        "next": "x64dbg has no debuggee: nothing is loaded, or the process ended. Dynamic tools cannot work until the target is loaded in x64dbg (File > Open, or restart it); ask the operator (wait_for_reload), then call x64dbg_state again.",
-        "threads": {
-          "count": 0,
-          "currentThread": 0,
-          "threads": []
-        }
+        "next": "x64dbg has no debuggee: nothing is loaded, or the process ended. Dynamic tools cannot work until the target is loaded in x64dbg (File > Open, or restart it); ask the operator (wait_for_reload), then call x64dbg_state again."
       }
   # x64dbg_wait_for_exit polls the two probes: it confirms an exit or times out. It reports no
   # exit code.
@@ -1098,6 +1025,8 @@ calls:
         "state": "running",
         "timeout": true,
         "note": "still not paused after 10s: the breakpoint was probably never reached, or the process is waiting on input",
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0,
         "api": "msvcrt.dll!strcpy",
         "api_address": "0x7ffb1a2c3e10"
       }
@@ -1140,6 +1069,8 @@ calls:
             "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           }
         ],
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0,
         "api": "msvcrt.dll!strcpy",
         "api_address": "0x7ffb1a2c3e10"
       }
@@ -1188,6 +1119,8 @@ calls:
             "value": "0x0"
           }
         ],
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0,
         "api": "msvcrt.dll!strcpy",
         "api_address": "0x7ffb1a2c3e10"
       }
@@ -1210,6 +1143,8 @@ calls:
         "paused": false,
         "state": "terminated",
         "note": "the debuggee exited before the breakpoint was hit",
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0,
         "api": "msvcrt.dll!strcpy",
         "api_address": "0x7ffb1a2c3e10"
       }

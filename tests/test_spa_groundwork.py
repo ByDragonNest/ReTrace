@@ -367,6 +367,9 @@ function refreshModelChip(pid){ chipRefreshes.push(pid); }
 // The runtime plans (tested in test_ui_batch25): a project switch resets them and reads them again.
 function planReset(){}
 async function planRestore(){}
+// The runtime inputs (tested in test_ui_batch30): the same, a reset and a read.
+function inputsReset(){}
+async function inputsRestore(){}
 const mk = () => ({hidden: false, value: "", textContent: "", innerHTML: "",
                    querySelector: () => null});
 const els = {};

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from reforge import agent, config, debuggee_gate, llm_cost, report_pt, team
+from reforge import agent, config, debuggee_gate, llm_cost, report_pt, runtime_inputs, team
 from reforge.engine import intake, ledger
 from reforge.llm import ToolCall, TurnResult
 from reforge.mcp_host import ToolInfo
@@ -305,8 +305,11 @@ def test_a_break_the_target_never_reached_lets_the_model_settle_blocked(env, ans
     s._sent_tools = ["settle_callsite"]
     out = _dispatch(s, Host(brk=answer), _BREAK_AT)
     assert s.investigation_log[-1][debuggee_gate.MISSED_FIELD] == kind
-    # The answer says what to do instead of the same run, and how to settle the item.
-    assert debuggee_gate.missed_note(kind, True) in out["content"]
+    # The answer says what to do instead of the same run, and how to settle the item; since
+    # batch 30 it also names the input set the run used (none set by ReTrace here).
+    assert debuggee_gate.missed_note(kind, True, *runtime_inputs.current(s, None)) \
+        in out["content"]
+    assert "none set by ReTrace" in out["content"]
     assert "command-line parser" in out["content"] and "settle_callsite" in out["content"]
     e = ledger.record(s, eid, "blocked", reason="The parser needs more than 8 arguments.",
                       evidence_refs=[], origin="llm")
@@ -328,7 +331,8 @@ def test_the_settle_hint_is_said_only_when_settle_callsite_is_offered(env):
     s, _ = _ledger_project(env)
     s._sent_tools = ["search_tools"]
     out = _dispatch(s, Host(brk=ENDED), _BREAK)
-    assert debuggee_gate.missed_note("ended", False) in out["content"]
+    assert debuggee_gate.missed_note("ended", False, *runtime_inputs.current(s, None)) \
+        in out["content"]
     assert "settle_callsite" not in out["content"]
 
 

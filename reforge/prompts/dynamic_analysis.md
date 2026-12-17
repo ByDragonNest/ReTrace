@@ -69,7 +69,10 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
   environment variables). Build the smallest input that passes those checks and run with it
   (Frida spawn `args`, or ask the operator with numbered steps to relaunch with it). Change one
   input per run, so each run tells you what that input did. If the input cannot be supplied now,
-  settle the ledger item `blocked` and name the missing input.
+  settle the ledger item `blocked` and name the missing input. The tools: SetDebuggeeCommandLine
+  for the command line (while x64dbg is paused before the entry), stage_input_file for a file it
+  opens, Frida spawn `args`. ReTrace records every input set you run (I-…) per ledger item; the
+  same set at the same breakpoint is refused after two misses.
 - **If the process has TERMINATED** and you still have observations to make, **STOP** — do not issue
   more debugger commands against a dead process. Call
   `wait_for_reload(kind="process_ended", reason=..., next_plan=...)`, citing the `x64dbg_state`

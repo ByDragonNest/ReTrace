@@ -63,6 +63,10 @@ without its autonomy.
    - `write_or_patch`: patching, setting registers, writing memory;
    - `network`;
    - spawning another binary.
+
+   Inputs do not bind a plan; each change asks on its own card (batch 30: the debuggee's command
+   line, staged input files, disabling breakpoints). The plan records the input set it was
+   approved with, and each call the set it ran with.
 5. **Audit and report.**
    - The approval records the plan's hash, the decision, the note's HMAC (as in batch 21), and
      what the operator narrowed.

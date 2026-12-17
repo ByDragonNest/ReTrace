@@ -20,15 +20,20 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Union
 
 EXCERPT_CAP = 1500
+#: A file ReTrace staged for the target (batch 30, `stage_input_file`): the input a run used,
+#: written by the model. Never tool output about the target.
+RUNTIME_INPUT_SOURCE = "runtime_input"
 VALID_SOURCES = {"ghidra", "x64dbg", "tshark", "procmon",
-                 "static_analysis", "dynamic_analysis", "llm", "user", "mcp"}
+                 "static_analysis", "dynamic_analysis", "llm", "user", "mcp",
+                 RUNTIME_INPUT_SOURCE}
 
 PRODUCED_BY_HOST = "host"
 PRODUCED_BY_BRIDGE = "bridge"
 PRODUCERS = {PRODUCED_BY_HOST, PRODUCED_BY_BRIDGE}
 
-#: Sources that are not a tool observing the target: model text and analyst notes.
-NON_TOOL_SOURCES = {"llm", "user"}
+#: Sources that are not a tool observing the target: model text, analyst notes, and the input
+#: files ReTrace staged for a run (their content is the model's).
+NON_TOOL_SOURCES = {"llm", "user", RUNTIME_INPUT_SOURCE}
 #: Servers whose output only echoes the caller's own arguments. A record from them proves nothing
 #: about the target. `findings` is the findings_mcp server removed in W1-9 (it recorded whatever the
 #: model sent it); it stays listed because projects stored before the removal can still hold

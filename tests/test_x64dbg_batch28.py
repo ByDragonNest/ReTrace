@@ -3,7 +3,7 @@
 The owner's first team run validated nothing at runtime. Three causes were in this bridge:
 
 * the plugin writes Windows paths into its JSON without escaping the backslashes
-  (`"path":"C:\\Users\\u22893\\Desktop\\target.exe"`), so the module list never parsed and every
+  (`"path":"C:\\Users\\u2289a\\Desktop\\target.exe"`), so the module list never parsed and every
   `image` was null;
 * the plugin reads the query without decoding %-escapes, and `requests` sent `$pid` as `%24pid`
   (x64dbg: "Failed to parse expression"; `1%2B1` evaluates to 1), so `pid` was null in every
@@ -40,12 +40,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 #: GetModuleList as the owner's plugin sent it, byte for byte but the names: single backslashes.
 MODULES = (rb'[{"name":"target.exe","base":"0x400000","size":"0x3f000","entry":"0x41102f",'
-           rb'"sectionCount":4,"path":"C:\Users\u22893\Desktop\target.exe"},'
+           rb'"sectionCount":4,"path":"C:\Users\u2289a\Desktop\target.exe"},'
            rb'{"name":"kernel32.dll","base":"0x77760000","size":"0xf0000","entry":"0x7777f8e0",'
            rb'"sectionCount":6,"path":"C:\Windows\SysWOW64\kernel32.dll"},'
            rb'{"name":"ntdll.dll","base":"0x77ab0000","size":"0x1a4000","entry":"0x0",'
            rb'"sectionCount":8,"path":"C:\Windows\SysWOW64\ntdll.dll"}]')
-IMAGE_PATH = "C:\\Users\\u22893\\Desktop\\target.exe"
+IMAGE_PATH = "C:\\Users\\u2289a\\Desktop\\target.exe"
 BASE, ENTRY = 0x400000, 0x41102F
 SYSTEM_BREAK = 0x77B61B53                 # ntdll's LdrpDoDebuggerBreak, where x64dbg first stops
 TLS1, TLS2, TLS3 = 0x401A00, 0x401B00, 0x401C00
@@ -102,17 +102,23 @@ class Plugin:
     `exceptions`: the `ex.code()` of the stop at an address (a breakpoint event by default).
     `stale`: how many state readings after each run still show the stop before it; `moving`: how
     many show it running. `requests`
-    keeps each raw request line and body; `connections` each client connection."""
+    keeps each raw request line and body; `connections` each client connection. Batch 30:
+    `listed`, a raw `Breakpoint/List?type=all` reply in place of the rows made from `pending`
+    and `kept`; `registers`, more RegisterDump members (`r8`: an x64 dump); `commands`, the
+    ExecCommand reply to a raw body (default: success)."""
 
     def __init__(self, *, stops=(SINK,), modules=MODULES, pending=(ENTRY,), kept=(),
                  hardware=(), exceptions=None, stale=0, running_from=None, breakpoints=True,
-                 ex_functions=True, keep_alive=True, moving=0):
+                 ex_functions=True, keep_alive=True, moving=0, listed=None, registers=None,
+                 commands=None):
         self.stops, self.runs = list(stops), 0
         self.pending, self.kept, self.hardware = set(pending), set(kept), set(hardware)
         self.exceptions = dict(exceptions or {})
         self.stale, self.stale_left, self.running_from = stale, 0, running_from
         self.moving, self.moving_left = moving, 0
         self.breakpoints, self.ex_functions = breakpoints, ex_functions
+        self.listed, self.registers = listed, dict(registers or {})
+        self.commands: dict[bytes, bytes] = dict(commands or {})
         self.requests: list[tuple[str, bytes]] = []
         self.connections: set[int] = set()
         self.previous = SYSTEM_BREAK
@@ -178,14 +184,19 @@ class Plugin:
             return 200, json.dumps({"isRunning": moving or self.running()}).encode()
         if path == "/RegisterDump":
             return 200, json.dumps({"cax": "0x0", "ccx": "0x0", "cdx": "0x0",
-                                    "csp": hex(STACK), "cip": hex(self.cip())}).encode()
+                                    "csp": hex(STACK), "cip": hex(self.cip()),
+                                    **self.registers}).encode()
         if path.startswith("/Breakpoint/List?type=") and self.breakpoints:
             kind = path.rsplit("=", 1)[1]
-            rows = ([{"type": 1, "addr": hex(a), "enabled": True, "singleshoot": True,
-                      "hitCount": 0} for a in sorted(self.pending)]
-                    + [{"type": 1, "addr": hex(a), "enabled": True, "singleshoot": False,
-                        "hitCount": 1} for a in sorted(self.kept)]) if kind == "all" else []
-            rows += [{"type": 2, "addr": hex(a), "enabled": True, "singleshoot": False}
+            if kind == "all" and self.listed is not None:
+                return 200, self.listed
+            rows = ([{"type": "normal", "addr": hex(a), "enabled": True, "singleshoot": True,
+                      "module": "target.exe", "hitCount": 0} for a in sorted(self.pending)]
+                    + [{"type": "normal", "addr": hex(a), "enabled": True, "singleshoot": False,
+                        "module": "target.exe", "hitCount": 1} for a in sorted(self.kept)]
+                    ) if kind == "all" else []
+            rows += [{"type": "hardware", "addr": hex(a), "enabled": True, "singleshoot": False,
+                      "module": "target.exe", "hitCount": 0}
                      for a in sorted(self.hardware)] if kind == "hardware" else []
             return 200, json.dumps({"count": len(rows), "breakpoints": rows}).encode()
         here = self.stops[min(self.runs, len(self.stops)) - 1] if self.runs else SYSTEM_BREAK
@@ -194,7 +205,9 @@ class Plugin:
         if path == "/Misc/ParseExpression?expression=ex.addr()" and self.ex_functions:
             return 200, hex(here).encode()
         if path.startswith("/ExecCommand"):
-            return 200, b'{"success":true,"refView":{"rowCount":0,"rows":[]}}'
+            body = self.requests[-1][1]
+            return 200, self.commands.get(body, b'{"success":true,"refView":{"rowCount":0,'
+                                                b'"rows":[]}}')
         if path in self.replies:
             return 200, self.replies[path]
         return 404, b"Not found"

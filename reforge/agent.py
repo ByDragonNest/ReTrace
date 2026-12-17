@@ -3,6 +3,7 @@ deferred tool-retrieval registry, structured findings, and the semi-autonomous g
 Emits UI status events and verbose terminal logs so you can see what the model does.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from . import knowledge as _kb
 from . import llm as _llm_mod
 from . import llm_repeat as _repeat
 from . import redact as _redact_mod
+from . import runtime_inputs as _inputs
 from . import runtime_plan as _plan
 from .engine import intake as _intake
 from .knowledge import get_kb
@@ -1159,16 +1161,19 @@ def _model_local(llm, provider: str) -> bool:
 _RUN_COPY_SERVERS = ("x64dbg", "frida")
 
 
-async def ensure_run_target(session: Session) -> str:
+async def ensure_run_target(session: Session, host=None) -> str:
     """The run copy of the target (`artifacts.run_copy`), made once per turn when the run turns
     to the debugger or Frida (`dynamic_intent`, or their first call): `session.run_target`, ""
-    when there is none. Never in a static project, which never runs the target."""
+    when there is none. Never in a static project, which never runs the target. Staged input
+    files made for another target are dropped first (`ensure_inputs_target`); `host` is for the
+    UI's `runtime_inputs` event then."""
     if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
         return ""
     if getattr(session, "_run_target_checked", False):
         return str(getattr(session, "run_target", "") or "")
     session._run_target_checked = True
     from . import artifacts as _artifacts
+    await ensure_inputs_target(session, host)
     try:
         session.run_target = await asyncio.to_thread(_artifacts.run_copy, session)
     except Exception as exc:  # noqa: BLE001 - the target's own path still serves
@@ -1344,6 +1349,9 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> list
         meta.append(settle_spec(session))
     if registry is not None and plans_offered(session, registry):
         meta.append(PROPOSE_RUNTIME_PLAN)
+    if registry is not None and may_stage(session, registry) \
+            and (_runtime_called(session) or _inputs.ran_short(session)):
+        meta.append(_inputs.STAGE_INPUT_FILE)
     return meta
 
 
@@ -1368,6 +1376,43 @@ def may_pause(session: Session) -> bool:
             or bool(_PAUSE_SERVERS & set(role.get("servers") or []))
             or _team.reads_artifacts(role)
             or "wait_for_reload" in (role.get("meta_tools") or []))
+
+
+#: The servers that run the target from its run folder, where staged input files are read.
+_STAGE_SERVERS = frozenset({"x64dbg", "frida"})
+
+
+def may_stage(session: Session, registry: ToolRegistry | None) -> bool:
+    """Whether this agent may stage input files (stage_input_file, batch 30): the single agent
+    with x64dbg or Frida in scope, a role with `mode: dynamic` or x64dbg or Frida among its
+    servers; never a team lead, never in a static project."""
+    from . import team as _team
+    if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
+        return False
+    role = getattr(session, "active_role", None)
+    if role:
+        return role.get("mode") == "dynamic" or bool(_STAGE_SERVERS & set(role.get("servers")
+                                                                           or []))
+    if getattr(session, "_lead_mode", False):
+        return False
+    try:
+        names = registry.all_qualified() if registry is not None else []
+    except Exception:  # noqa: BLE001 - a registry that cannot list itself offers no debugger
+        return False
+    return any(q.partition("__")[0] in _STAGE_SERVERS and _team.tool_allowed(session, q)
+               for q in names)
+
+
+def _runtime_called(session: Session) -> bool:
+    """Whether this agent (the running role, or the single agent) has called x64dbg or Frida in
+    this project: stage_input_file costs every step its schema, so it comes with the first such
+    call (lead decision, batch 30). A compact-profile model waits for a run that ended early
+    (`runtime_inputs.ran_short`)."""
+    from .session import running_role
+    role = running_role(session) or ""            # as the log tags each call (`log_tool`)
+    return any(str(e.get("tool") or "").partition("__")[0] in _STAGE_SERVERS
+               and str(e.get("role") or "") == role
+               for e in reversed(session.investigation_log))
 
 
 def plans_offered(session: Session, registry: ToolRegistry) -> bool:
@@ -1444,6 +1489,10 @@ def local_meta_names(session: Session, debugger: bool = False) -> set:
     if mode == "dynamic" or debugger:
         # Offered only where plans are (`plans_offered`, through `_full_meta`).
         names.add("propose_runtime_plan")
+        # Once a run ended before its breakpoint (or a file is staged): the moment the prompt's
+        # "Exits or never breaks" applies. `_full_meta` keeps it to who may stage.
+        if _inputs.ran_short(session):
+            names.add("stage_input_file")
     if _skills_for_role(session):
         # The analyst wrote skills for this role (its `skills:`, or skills naming it): the tool
         # that loads them is sent in every phase, not only while hunting. Skills for every role
@@ -1467,7 +1516,8 @@ def _skills_for_role(session: Session) -> bool:
 _META_NAMES = {"search_tools", "add_finding", "consult_methodology", "attack_surface",
                "vuln_checklist", "exploitability", "record_dataflow", "workflow_status",
                "wait_for_reload", "list_artifacts", "read_artifact", "parse_artifact",
-               "review_leads", "read_evidence", "settle_callsite", "propose_runtime_plan"}
+               "review_leads", "read_evidence", "settle_callsite", "propose_runtime_plan",
+               "stage_input_file"}
 
 
 def _phase_meta(session: Session) -> set:
@@ -4351,7 +4401,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             target_name=card_name,
             target_identity=identity or None, payload_keys=payload_keys,
             provenance=approval_provenance(session), timeout=minutes * 60,
-            decision=decision)
+            decision=decision, runtime_input=_runtime_input_card(session, qualified, args))
         op_note = str(decision.get("note") or "")
         if approved is None:
             # Nobody answered in time: NOT RUN, whatever the mode or the risk (W25-4, R2-22a).
@@ -4417,6 +4467,9 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # (never as an argument): the server re-hashes the file before it runs it (W25-4 follow-up).
     call_meta = (await asyncio.to_thread(host_call_meta, session, qualified, args, identity)
                  if _host_scoped(qualified, host) else None)
+    # The input set a call under a plan runs with, read before it runs (batch 30).
+    plan_input = (_inputs.current(session, _inputs.x64dbg_args(session, _reading_pid(session)))[0]
+                  if plan_id else "")
     _meta_token = _mcp_host.CALL_META.set(call_meta)
     _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
     t_tool = time.perf_counter()
@@ -4486,7 +4539,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         # The operator's note with an approval still reaches the model on a repeat (batch 21).
         content += operator_note_line(op_note)
         if plan_id:
-            await _plan_ran(session, plan_id, qualified, seen, is_err)
+            await _plan_ran(session, plan_id, qualified, seen, is_err, plan_input)
         return {"executed": True, "is_error": False, "text": out_text, "evidence_id": seen,
                 "raw": res, "content": content, "cut": True, "duplicate": True,
                 **({"plan_id": plan_id} if plan_id else {})}
@@ -4521,7 +4574,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         content += llm_context.cut_line(eid, cut["at"], cut["total"])
     content += operator_note_line(op_note)
     if plan_id:
-        await _plan_ran(session, plan_id, qualified, eid, is_err)
+        await _plan_ran(session, plan_id, qualified, eid, is_err, plan_input)
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
             "raw": res, "content": content, "cut": bool(cut and eid),
             **({"plan_id": plan_id} if plan_id else {}),
@@ -4529,14 +4582,15 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
 
 
 async def _plan_ran(session: Session, plan_id: str, qualified: str, eid: str | None,
-                    is_err: bool) -> None:
-    """A call ran under a runtime plan: kept on the plan; a run spends its budget, and the
-    active-plan strip is told the runs used."""
+                    is_err: bool, input_id: str) -> None:
+    """A call ran under a runtime plan, with the input set `input_id` (batch 30): kept on the
+    plan; a run spends its budget, and the active-plan strip is told the runs used."""
     plan = _plan.get(session, plan_id)
     if plan is None:
         return
     runs = int(plan.get("runs_used", 0))
-    _plan_note_call(session, plan_id, qualified, executed=True, evidence_id=eid, is_error=is_err)
+    _plan.note_call(session, plan, qualified.partition("__")[2], executed=True, evidence_id=eid,
+                    is_error=is_err, input_id=input_id)
     if int(plan.get("runs_used", 0)) != runs and plan.get("state") == "active":
         await session.emit("status", code="plan_active", plan=_plan.view(plan),
                            text=f"Runtime plan {plan_id}: {plan['runs_used']} of "
@@ -4647,6 +4701,16 @@ def _note_debugger_reading(session: Session, host, qualified: str, res: dict[str
         session._dbg_reading = None          # the debugger did something since: read it again
 
 
+#: What ReTrace's own state reading leaves out when the state tool takes the argument: the
+#: thread list and the breakpoint list (batch 30) are not part of the verdict.
+_PROBE_OFF = ("include_threads", "include_breakpoints")
+
+
+def _probe_args(tools: Any, state_tool: str) -> dict[str, bool]:
+    schema = getattr((tools or {}).get(state_tool), "schema", None) or {}
+    return {k: False for k in _PROBE_OFF if k in (schema.get("properties") or {})}
+
+
 async def probe_debuggee(session: Session, host, registry) -> dict[str, Any]:
     """Is the debuggee alive? {status, reason, source, tool}.
 
@@ -4672,9 +4736,7 @@ async def probe_debuggee(session: Session, host, registry) -> dict[str, Any]:
     if not _team.tool_allowed(session, state_tool):
         return {"status": "unavailable", "source": None, "tool": None,
                 "reason": "the debugger is outside this role's servers"}
-    schema = getattr((tools or {}).get(state_tool), "schema", None) or {}
-    props = schema.get("properties") or {}
-    args = {"include_threads": False} if "include_threads" in props else {}
+    args = _probe_args(tools, state_tool)
     verdict, source = None, PROBE_SOURCE
     try:
         checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
@@ -4772,6 +4834,9 @@ def _note_state_reading(session: Session, state_tool: str, raw: Any,
     verdict, key = _gate.decide(reading, project_sha256(session), project_is_library(session),
                                 names=project_file_names(session))
     epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
+    before = (_gate_store(session, "_target_reading").get(server) or {}).get("reading") or {}
+    if server == _X64DBG and before.get("pid") != (reading or {}).get("pid"):
+        session._inputs_pid_moved = True      # told to the UI after the call (`_dispatch`)
     _gate_store(session, "_target_reading")[server] = {
         "reading": reading, "verdict": verdict, "key": key, "epoch": epoch, "warned": False}
     blocks = _gate_store(session, "_dyn_block")
@@ -4902,9 +4967,7 @@ async def _gate_reading(session: Session, host, registry, state_tool: str) -> di
     rec = _gate_store(session, "_target_reading").get(server)
     if rec and rec.get("epoch") == epoch:
         return rec
-    schema = getattr((getattr(host, "tools", None) or {}).get(state_tool), "schema", None) or {}
-    args = {"include_threads": False} if "include_threads" in (schema.get("properties")
-                                                               or {}) else {}
+    args = _probe_args(getattr(host, "tools", None), state_tool)
     try:
         checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
     except Exception:  # noqa: BLE001 - an unreachable debugger is an unknown state
@@ -5060,6 +5123,7 @@ async def _propose_plan(session: Session, host, registry, args: dict[str, Any]) 
     sha = await asyncio.to_thread(project_sha256, session)
     plan = _plan.build(bounds, target_sha256=sha or None, image_verified=verified,
                        image_name=image_name, image_size=image_size,
+                       inputs=_plan_inputs(session),
                        hypothesis=_evidence_redact(bounds["hypothesis"], session),
                        turn_deadline=turn_deadline, role=_plan_role(session),
                        call_id=str(getattr(session, "_role_call_id", "") or ""))
@@ -5217,12 +5281,17 @@ def _plan_ended_note(session: Session) -> str:
                    for e in list(getattr(session, "plan_events", None) or []))
 
 
-def _plan_note_call(session: Session, plan_id: str, qualified: str, *, executed: bool,
-                    evidence_id: str | None, is_error: bool) -> None:
-    plan = _plan.get(session, plan_id)
-    if plan is not None:
-        _plan.note_call(session, plan, qualified.partition("__")[2], executed=executed,
-                        evidence_id=evidence_id, is_error=is_error)
+def _plan_inputs(session: Session) -> dict[str, Any]:
+    """The input set a plan is proposed with (batch 30): it is shown on the plan's card and kept
+    on its record; it does not bind the plan."""
+    rec = _inputs.state(session)
+    args = _inputs.x64dbg_args(session, _reading_pid(session))
+    iid, _summary = _inputs.current(session, args)
+    return {"input_id": iid,
+            "command_line": ({"args": args, "verified": rec["command_line"]["verified"]}
+                             if args is not None else None),
+            "staged": [{"name": r["name"], "size": r["size"], "sha256": r["sha256"]}
+                       for r in rec["staged"]]}
 
 
 def expected_file_block(session: Session) -> str:
@@ -5640,7 +5709,12 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     call's events carry its id (`tool_call_id`, `session.TOOL_CALL_CONTEXT`)."""
     token = TOOL_CALL_CONTEXT.set(str(tc.id) if getattr(tc, "id", None) else None)
     try:
-        return await _dispatch_call(session, host, registry, tc, offered)
+        out = await _dispatch_call(session, host, registry, tc, offered)
+        if session.__dict__.pop("_inputs_pid_moved", False):
+            # x64dbg debugs another process now (`_note_state_reading`): the Runtime inputs
+            # panel's current set and stored command line read differently.
+            await emit_runtime_inputs(session, host)
+        return out
     finally:
         TOOL_CALL_CONTEXT.reset(token)
 
@@ -5661,6 +5735,13 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if tc.name == "wait_for_reload" and not may_pause(session):
         # Before the generic "not offered" refusal: this one says what to do instead.
         text = PAUSE_NOT_AVAILABLE.format(role=_run_role_name(session))
+        await session.emit("tool_result", tool=tc.name, text=text, is_error=True, meta=True)
+        return _llm_mod.tool_result(tc.id, text, True)
+    if tc.name == "stage_input_file" and not may_stage(session, registry):
+        text = (_inputs.refusal("static_project")
+                if execution.normalise_mode(getattr(session, "mode", None))
+                == execution.STATIC_MODE
+                else _inputs.NOT_AVAILABLE.format(role=_run_role_name(session)))
         await session.emit("tool_result", tool=tc.name, text=text, is_error=True, meta=True)
         return _llm_mod.tool_result(tc.id, text, True)
     refusal = _llm_mod.unoffered_refusal(tc.name, offered)
@@ -6027,6 +6108,19 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
                            is_error=failed, meta=True)
         return {"id": tc.id, "content": text, "is_error": failed}
 
+    if tc.name == "stage_input_file":
+        # The card shows the content; the stream's tool card and the log never do.
+        shown = {k: args[k] for k in ("name", "purpose", "line_endings", "artifact_id", "remove")
+                 if k in args}
+        shown.update({k: f"<{len(str(args[k]))} characters>" for k in ("text", "hex")
+                      if k in args})
+        await session.emit("tool_call", tool="stage_input_file",
+                           args=redacted_args(shown, session), gated=False, meta=True)
+        text, failed = await _handle_stage(session, host, args)
+        await session.emit("tool_result", tool="stage_input_file", text=text, is_error=failed,
+                           meta=True)
+        return {"id": tc.id, "content": text, "is_error": failed}
+
     if tc.name == "exploitability":
         await session.emit("status", text="Assessing exploitability\u2026", busy=True)
         text = await _handle_exploitability(session, args)
@@ -6062,7 +6156,7 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     except (KeyError, AttributeError):
         pass
     if qualified.partition("__")[0] in _RUN_COPY_SERVERS:
-        await ensure_run_target(session)          # the first debugger or Frida call makes it
+        await ensure_run_target(session, host)    # the first debugger or Frida call makes it
     args, placed = await fill_placeholders(session, qualified, args, schema)
     polled = _poll_refusal(session, qualified)
     if polled:
@@ -6080,6 +6174,11 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     # A runtime plan follows its debuggee: another file or none ends it, and a name mismatch
     # under an unverified hash refuses the call (ADR 0008, owner decision 4).
     plan_refusal = _plan_gate(session, host, registry, qualified, bool(refusal), fresh=fresh)
+    # The same break with the same inputs, already missed twice (batch 30): refused before any
+    # card, on the inputs the gate's reading of the debuggee says it would run with.
+    via = _run_via(qualified, args)
+    ran_with = _inputs.current(session, _call_args(session, via, args)) if via else ("", "")
+    same = "" if refusal or plan_refusal else _repeat_refusal(session, qualified, args, ran_with)
     ev_before = len(getattr(session, "evidence", None) or [])
     if refusal:
         out = _refused(refusal, target_gate=blocking)
@@ -6089,9 +6188,18 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         out = _refused(plan_refusal, plan_name_mismatch=True)
         session.log_tool(qualified, args, plan_refusal, True, None, refused="plan_name_mismatch")
         await session.emit("tool_result", tool=qualified, is_error=True, text=plan_refusal)
+    elif same:
+        log.info("[%s] ✋ %s refused: the same inputs missed this breakpoint before", session.id,
+                 qualified)
+        _idle(session, sig)
+        out = _refused(same, same_inputs=True)
+        session.log_tool(qualified, args, same, True, None, refused="same_inputs")
+        await session.emit("tool_result", tool=qualified, is_error=True, text=same)
     else:
         out = await _gated_mcp_call(session, host, registry, qualified, args)
     _note_debugger_call(session, host, registry, qualified, out)
+    _note_breakpoints(session, qualified, args, out)
+    await _note_tried(session, host, qualified, args, out, ran_with)
     _note_change(session, host, registry, qualified, out)
     _note_outcome(session, registry, sig, qualified, out)
     if out.get("duplicate"):
@@ -6099,7 +6207,11 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     poll_note = _note_poll(session, host, registry, qualified, out, sig, ev_before)
     if out.get("break_missed"):
         poll_note += _gate.missed_note(
-            out["break_missed"], "settle_callsite" in (getattr(session, "_sent_tools", None) or ()))
+            out["break_missed"], "settle_callsite" in (getattr(session, "_sent_tools", None) or ()),
+            *ran_with)
+    poll_note += _breakpoint_lines(session, qualified, out)
+    poll_note += _match_line(session, host, qualified, out)
+    poll_note += await _note_command_line(session, host, qualified, out)
     content = out["content"] + poll_note
     if warning and out.get("executed", True):
         content = warning + content
@@ -6116,6 +6228,462 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
             "cut": out.get("cut", False),
             # The transcript's tool item names the plan it ran under (ADR 0008).
             **({"plan_id": out["plan_id"]} if out.get("plan_id") else {})}
+
+
+# ---- Inputs at runtime (batch 30, `runtime_inputs`) -----------------------------------------
+#: The debugger the inputs are set through (and the one runtime plans bind to).
+_X64DBG = _plan.PLAN_SERVER
+
+
+def frida_ready(session: Session, host) -> bool:
+    """A Frida server is connected and this agent may use it: it starts the run copy in the run
+    folder, so a staged file reaches the target."""
+    from . import team as _team
+    tools = getattr(host, "tools", None) if host is not None else None
+    return any(q.partition("__")[0] == "frida" and _team.tool_allowed(session, q)
+               for q in tools or {})
+
+
+def _x64dbg_reading(session: Session) -> dict[str, Any] | None:
+    """The gate's last reading of x64dbg (`_note_state_reading`), or None."""
+    return (_gate_store(session, "_target_reading").get(_X64DBG) or {}).get("reading")
+
+
+def runtime_inputs_view(session: Session, host) -> dict[str, Any]:
+    """The `runtime_inputs` event's payload, the route's answer and `pending`'s entry."""
+    return _inputs.view(session, _x64dbg_reading(session), frida_ready(session, host))
+
+
+async def emit_runtime_inputs(session: Session, host) -> None:
+    await session.emit("runtime_inputs", **runtime_inputs_view(session, host))
+
+
+def _reading_pid(session: Session) -> int | None:
+    return (_x64dbg_reading(session) or {}).get("pid")
+
+
+def _run_via(qualified: str, args: dict[str, Any]) -> str:
+    """"x64dbg" or "frida" for a run-class call (a break that runs the debuggee, a Frida trace
+    that spawns the target), else ""."""
+    server, _sep, bare = qualified.partition("__")
+    if server == _X64DBG and bare in _inputs.X64DBG_RUNS:
+        return "x64dbg"
+    if server == "frida" and bare in _inputs.FRIDA_RUNS and args.get("spawn", True) is not False:
+        return "frida"
+    return ""
+
+
+def _call_args(session: Session, via: str, args: dict[str, Any]) -> list[str] | None:
+    """The arguments a run-class call runs the target with: x64dbg's command line as ReTrace
+    set it, while x64dbg debugs that process; a Frida spawn's own `args`."""
+    if via == "frida":
+        return str(args.get("args") or "").split()
+    return _inputs.x64dbg_args(session, _reading_pid(session))
+
+
+def _breakpoint_of(qualified: str, args: dict[str, Any]) -> str:
+    """The break's canonical breakpoint key (`runtime_plan.call_bounds`), "" for Frida."""
+    named = _plan.call_bounds(qualified.partition("__")[2], args)
+    return named[0][0] if named and named[0] else ""
+
+
+def _visible(text: Any, session: Session) -> str:
+    """Text the target wrote (a module name), for a card: no control or format character, one
+    line of at most 260 characters, redacted."""
+    plain = "".join(ch for ch in str(text or "") if unicodedata.category(ch)[0] != "C")
+    return _evidence_redact(" ".join(plain.split())[:260], session)
+
+
+def _runtime_input_card(session: Session, qualified: str,
+                        args: dict[str, Any]) -> dict[str, Any] | None:
+    """What an approval card for a call that sets the debuggee's inputs shows (batch 30): the
+    arguments of a command line exactly as they will be sent (the operator approves the
+    payload as written, like every executing payload: `APPROVAL_PAYLOAD_KEYS`), the input set a
+    run will use, or each breakpoint to disable with its module and type from the last reply
+    that listed them and whether ReTrace set it."""
+    if qualified == f"{_X64DBG}__SetDebuggeeCommandLine":
+        given = args.get("args")
+        argv = [str(a) for a in given] if isinstance(given, list) else []
+        return {"kind": "command_line", "args": argv, "length": _inputs.args_length(argv)}
+    via = _run_via(qualified, args)
+    if via:
+        # A run: the input set it will run with (security review S7), as the repeat guard reads
+        # it, its arguments exact.
+        argv = _call_args(session, via, args)
+        return {"kind": "run_inputs", "input_id": _inputs.current(session, argv)[0],
+                "args": argv,
+                "staged": [{"name": r["name"], "size": r["size"], "sha256": r["sha256"]}
+                           for r in _inputs.state(session)["staged"]]}
+    if qualified == f"{_X64DBG}__DisableBreakpoints":
+        kept = {_inputs.addr_key(r.get("addr")): r
+                for r in getattr(session, "_breakpoints_kept", None) or []}
+        own = {r["addr"] for r in session.runtime_breakpoints}
+        rows = []
+        for addr in args.get("addrs") or []:
+            key = _inputs.addr_key(addr)
+            row = kept.get(key) or {}
+            rows.append({"addr": key or _visible(addr, session),
+                         "module": _visible(row.get("module"), session),
+                         "type": _visible(row.get("type"), session), "foreign": key not in own})
+        return {"kind": "disable_breakpoints", "rows": rows}
+    return None
+
+
+def _repeat_refusal(session: Session, qualified: str, args: dict[str, Any],
+                    ran_with: tuple[str, str]) -> str:
+    """The repeat guard: an x64dbg break already missed INPUT_REPEAT_LIMIT times with the same
+    input set (`ran_with`: its id and summary), tool and breakpoint is refused before any card.
+    Frida is not guarded."""
+    if _run_via(qualified, args) != "x64dbg":
+        return ""
+    iid, summary = ran_with
+    n = _inputs.misses(session, iid, qualified.partition("__")[2], _breakpoint_of(qualified, args))
+    if n < _inputs.INPUT_REPEAT_LIMIT:
+        return ""
+    return _inputs.REPEAT_REFUSAL.format(n=n, input_id=iid, summary=summary)
+
+
+def _entries_named(session: Session, args: dict[str, Any]) -> list[str]:
+    """The ledger entries a break names by address or function (`ledger.entries_named`, the
+    mapping batch 28's missed break uses). Blocking: off the event loop."""
+    led = llm_context.ledger_module()
+    return led.entries_named(session, args) if led is not None else []
+
+
+async def _note_tried(session: Session, host, qualified: str, args: dict[str, Any],
+                      out: dict[str, Any], ran_with: tuple[str, str]) -> None:
+    """After an executed run-class call: its row in `tried`, with the input set it ran with
+    (`ran_with`, read before the call). A set not tried at that breakpoint is progress on the
+    pause streak (owner Q2): it drops the streak and lifts the block it set, at most
+    NEW_INPUTS_CAP times per role until runtime evidence comes in."""
+    via = _run_via(qualified, args)
+    if not via or not out.get("executed") or out.get("is_error"):
+        return
+    iid, summary = ran_with
+    obj = _gate._as_obj(out.get("raw")) or {}
+    outcome = ("hit" if obj.get("hit") is True else out.get("break_missed") or "other")
+    row = {"input_id": iid, "via": via, "tool": qualified.partition("__")[2],
+           "breakpoint": _breakpoint_of(qualified, args) if via == "x64dbg" else "",
+           "outcome": outcome, "evidence_id": out.get("evidence_id"),
+           "entry_ids": await asyncio.to_thread(_entries_named, session, args),
+           "at": time.time(), "summary": summary}
+    new = _inputs.note_tried(session, row)
+    role = _plan_role(session)
+    used = int(session.input_resets.get(role, 0))
+    if new and session.pause_streak is not None and used < _inputs.NEW_INPUTS_CAP:
+        session.pause_streak = None
+        session.input_resets[role] = used + 1
+    await emit_runtime_inputs(session, host)
+
+
+def _note_breakpoints(session: Session, qualified: str, args: dict[str, Any],
+                      out: dict[str, Any]) -> None:
+    """After an executed x64dbg call: the breakpoints ReTrace set (`runtime_breakpoints`) and
+    the kept breakpoints the reply lists (the disable card's modules)."""
+    server, _sep, bare = qualified.partition("__")
+    if server != _X64DBG or not out.get("executed") or out.get("is_error"):
+        return
+    obj = _gate._as_obj(out.get("raw")) or {}
+    if isinstance(obj.get("breakpoints_kept"), list):
+        session._breakpoints_kept = [r for r in obj["breakpoints_kept"] if isinstance(r, dict)]
+    if bare in ("DebugSetBreakpoint", "SetHardwareBreakpoint"):
+        _inputs.note_breakpoint(session, str(args.get("addr") or ""), bare)
+    elif bare in _inputs.X64DBG_RUNS and args.get("keep_breakpoint") is True \
+            and isinstance(obj.get("breakpoint"), str):
+        _inputs.note_breakpoint(session, obj["breakpoint"], bare)
+    elif bare in ("DebugDeleteBreakpoint", "DeleteHardwareBreakpoint"):
+        _inputs.forget_breakpoint(session, str(args.get("addr") or ""))
+    elif bare == "DisableBreakpoints":
+        for addr in obj.get("disabled") or []:
+            _inputs.forget_breakpoint(session, str(addr))
+
+
+#: A break reply that stopped at a breakpoint x64dbg kept (`servers/x64dbg.py`).
+_KEPT_STOP = "a breakpoint kept from an earlier call"
+
+
+def _breakpoint_lines(session: Session, qualified: str, out: dict[str, Any]) -> str:
+    """ReTrace's lines after an x64dbg reply that lists `breakpoints_kept`: the ones ReTrace did
+    not set in this project (addresses only: module names are target data and stay in the
+    frame), and, for a break stopped at one of them, that it is foreign."""
+    server, _sep, bare = qualified.partition("__")
+    if server != _X64DBG or not out.get("executed") or out.get("is_error"):
+        return ""
+    obj = _gate._as_obj(out.get("raw")) or {}
+    text = ""
+    kept = obj.get("breakpoints_kept")
+    if isinstance(kept, list):
+        addrs = _inputs.foreign(session, kept)
+        if addrs:
+            more = obj.get("breakpoints_kept_more")
+            text += _inputs.foreign_line(addrs, more if isinstance(more, int) else 0)
+    if bare in _inputs.X64DBG_RUNS and _KEPT_STOP in str(obj.get("error") or ""):
+        stop = _inputs.addr_key(obj.get("stopped_at"))
+        if stop and stop in _inputs.foreign(session, [{"addr": stop}]):
+            text += _inputs.FOREIGN_STOP.format(addr=stop)
+    return text
+
+
+def _match_line(session: Session, host, qualified: str, out: dict[str, Any]) -> str:
+    """After the model's own x64dbg_state answer (never ReTrace's probe): whether x64dbg debugs
+    the project target (`debuggee_gate.target_match`), one fixed line."""
+    from . import tool_registry as _tr
+    state_tool = _tr.state_tool_in((getattr(host, "tools", None) if host is not None else None)
+                                   or {})
+    if not state_tool or qualified != state_tool or not out.get("executed") \
+            or out.get("is_error"):
+        return ""
+    rec = _gate_store(session, "_target_reading").get(state_tool.partition("__")[0]) or {}
+    value, basis = _gate.target_match(rec.get("reading"), rec.get("verdict", ""),
+                                      rec.get("key", ""), project_file_names(session))
+    line = "\n" + _gate.match_line(value, basis)
+    if value is False and basis == "name":
+        line += "\n" + expected_file_block(session)
+    return line
+
+
+async def _note_command_line(session: Session, host, qualified: str,
+                             out: dict[str, Any]) -> str:
+    """After SetDebuggeeCommandLine applied a command line: kept with the process it was set in,
+    audited (lengths and a hash, never the text), told to the UI; the model's line names the
+    input set it makes."""
+    from . import audit
+    if qualified != f"{_X64DBG}__SetDebuggeeCommandLine" or not out.get("executed") \
+            or out.get("is_error"):
+        return ""
+    obj = _gate._as_obj(out.get("raw")) or {}
+    pid = (obj.get("debuggee") or {}).get("pid") if isinstance(obj.get("debuggee"), dict) else None
+    if obj.get("applied") is not True or not isinstance(pid, int) \
+            or not isinstance(obj.get("command_line"), str) \
+            or not isinstance(obj.get("args"), list):
+        return ""
+    role = _plan_role(session)
+    line = obj["command_line"]
+    verified = obj.get("verified") if obj.get("verified") in (True, False) else None
+    _inputs.state(session)["command_line"] = {
+        "args": [str(a) for a in obj["args"]], "command_line": line, "pid": pid,
+        "verified": verified, "set_at": time.time(), "role": role}
+    audit.record("runtime_input.command_line", project_id=str(session.id),
+                 arg_count=len(obj["args"]), length=len(line),
+                 sha256=hashlib.sha256(line.encode("utf-8", "surrogatepass")).hexdigest(),
+                 verified=verified, role=role)
+    await emit_runtime_inputs(session, host)
+    iid, summary = _inputs.current(session, _inputs.x64dbg_args(session, pid))
+    return f"\n[ReTrace: input set now {iid} ({summary}){_tried_words(session, iid)}.]"
+
+
+def _tried_words(session: Session, iid: str) -> str:
+    last = _inputs.last_outcome(session, iid)
+    return ", not tried yet" if last is None else f", already tried: {last}"
+
+
+async def ensure_inputs_target(session: Session, host) -> None:
+    """Before the run copy is (re)made. A record about another target is cleared whole: staged
+    files (theirs go with the run folder's clean-up), runs tried, the command line, and the new
+    input sets counted on the pause streak; audited (`runtime_input.target_changed`, and each
+    staged file `removed` by `target_changed`) and told to the UI, staged files or not. A target
+    set by its own path runs from the operator's folder: the run folder's files are gone
+    (`artifacts.run_copy`), so their rows go too (`by: "target_by_path"`)."""
+    from . import audit
+    sha = await asyncio.to_thread(project_sha256, session)
+    rec = _inputs.state(session)
+    if not sha:
+        return
+    if rec["target_sha256"] in ("", sha):
+        rec["target_sha256"] = sha
+        if rec["staged"] and not _artifacts_run_folder(session):
+            gone, rec["staged"] = rec["staged"], []
+            for r in gone:
+                audit.record("runtime_input.removed", project_id=str(session.id),
+                             name=r["name"], sha256=r["sha256"], by="target_by_path")
+            await emit_runtime_inputs(session, host)
+        return
+    session.runtime_inputs = _inputs.empty(sha)
+    session.input_resets = {}
+    for r in rec["staged"]:
+        audit.record("runtime_input.removed", project_id=str(session.id), name=r["name"],
+                     sha256=r["sha256"], by="target_changed")
+    audit.record("runtime_input.target_changed", project_id=str(session.id),
+                 previous_sha256=rec["target_sha256"], sha256=sha, staged=len(rec["staged"]),
+                 tried=len(rec["tried"]), command_line=rec["command_line"] is not None)
+    await emit_runtime_inputs(session, host)
+
+
+def _artifacts_run_folder(session: Session) -> str:
+    """The run folder's full path, "" for a target that runs from the operator's folder."""
+    from . import artifacts as _artifacts
+    return _artifacts.run_paths(session)[0]
+
+
+def _stage_text(session: Session, host, row: dict[str, Any], eid: str,
+                folder) -> str:
+    """What the model is told after a stage: the file, the input set it makes, where it lands."""
+    iid, summary = _inputs.current(session, _inputs.x64dbg_args(session, _reading_pid(session)))
+    lines = [f"Staged {_inputs.quoted([row['name']])}, {row['size']} bytes, SHA-256 "
+             f"{row['sha256'][:16]}…, in the run folder, beside the run copy. Input set now: "
+             f"{iid} ({summary}){_tried_words(session, iid)}. Evidence {eid} holds its content: "
+             "cite it as the input a run used; it is not tool output about the target.",
+             "Reaches the target:"]
+    where = _inputs.reaches(_x64dbg_reading(session), folder, frida_ready(session, host))
+    for key in where:
+        lines.append("  " + _inputs.REACH_LINES[key].format(names=_inputs.quoted([row["name"]])))
+    text = "\n".join(lines)
+    if "no" in where:
+        text += _target_block(session)
+    return text
+
+
+def _shown_preview(prev: dict[str, Any], session: Session) -> dict[str, Any]:
+    """A staged file's preview as the card shows it: redacted like the other cards (a secret
+    the model wrote into the file is masked on screen; the file and its SHA-256 are what was
+    written), `redacted: true` when anything changed. Hex is redacted on its bytes read one to
+    one as characters, so the bytes around a mask stay as they are."""
+    if "preview_text" in prev:
+        text = _evidence_redact(prev["preview_text"], session)
+        return {**prev, "preview_text": text, "redacted": text != prev["preview_text"]}
+    raw = bytes.fromhex(prev["preview_hex"]).decode("latin-1")
+    text = _evidence_redact(raw, session)
+    if text == raw:
+        return {**prev, "redacted": False}
+    return {**prev, "preview_hex": text.encode("latin-1", "replace").hex(), "redacted": True}
+
+
+def _stage_runtime_input(session: Session, host, args: dict[str, Any], data: bytes, source: str,
+                         aid: str, old: dict[str, Any] | None) -> dict[str, Any]:
+    """The staged-file card's `runtime_input`: what will be written, as written."""
+    from . import artifacts as _artifacts
+    card: dict[str, Any] = {
+        "kind": "staged_file", "name": args["name"], "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(), "source": source,
+        "purpose": _evidence_redact(_as_text(args.get("purpose")), session)[:200],
+        **_inputs.paths_and_reach(session, _x64dbg_reading(session), frida_ready(session, host)),
+        **_shown_preview(_inputs.preview(data, source), session)}
+    if aid:
+        card["artifact_id"] = aid
+        card["artifact_name"] = str((_artifacts.get(session, aid) or {}).get("name") or "")
+    if old is not None:
+        card["replaces"] = {"size": old["size"], "sha256": old["sha256"]}
+    return card
+
+
+async def _stage_approval(session: Session, card: dict[str, Any]) -> tuple[str, bool]:
+    """The staged file's card, when the policy asks one (`policy.requires_approval`: the
+    builtin manifest declares stage_input_file `write_or_patch`, so `safe` and `assisted` ask
+    and a manifest override applies). ("" when it may be written, else what the model is told;
+    whether a card was asked)."""
+    requires, rclass, reason = policy.requires_approval(
+        "stage_input_file", getattr(config, "SAFETY_MODE", "assisted"))
+    if not requires:
+        return "", False
+    if getattr(session, "_approval_unanswered", False):
+        return APPROVAL_UNANSWERED_REFUSAL, False
+    if int(getattr(session, "_approval_denials", 0) or 0) >= APPROVAL_DENIAL_LIMIT:
+        return APPROVAL_DENIAL_REFUSAL, False
+    await session.emit("status", code="awaiting_approval", tool="stage_input_file",
+                       risk=rclass, text=f"Awaiting approval: stage_input_file ({rclass})",
+                       busy=True)
+    minutes = approval_timeout_minutes()
+    decision: dict[str, Any] = {}
+    shown = {"name": card["name"], "source": card["source"], "size": card["size"],
+             "purpose": card["purpose"]}
+    approved = await session.request_approval(
+        "stage_input_file", shown, reason, risk_class=rclass, card_args=shown,
+        consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
+        payload_keys=[], provenance=approval_provenance(session), timeout=minutes * 60,
+        decision=decision, runtime_input=card)
+    if approved is None:
+        session._approval_unanswered = True
+        return APPROVAL_TIMEOUT_TEXT.format(minutes=_minutes_text(minutes)), True
+    if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
+        return _inputs.refusal("static_project"), True   # switched to static while it was open
+    if not approved:
+        session._approval_denials = int(getattr(session, "_approval_denials", 0) or 0) + 1
+        return ("DENIED by operator. Action was not executed." + operator_note_line(
+            str(decision.get("note") or ""))), True
+    return "", True
+
+
+async def _handle_stage(session: Session, host, args: dict[str, Any]) -> tuple[str, bool]:
+    """stage_input_file: check the name, the folder and the content, ask the card, write the
+    file atomically beside the run copy, record it (evidence holds the content; the log, the
+    audit and the record never do) and tell the UI. (text for the model, is_error)."""
+    from . import audit
+    name = args.get("name")
+    code = _inputs.name_refusal(name)
+    if code:
+        return _inputs.refusal(code, name=name), True
+    await ensure_run_target(session, host)
+    folder = _inputs.run_folder(session)
+    if folder is None:
+        return _inputs.refusal("no_run_folder"), True
+    role = _plan_role(session)
+    if args.get("remove") is True:
+        if any(args.get(k) not in (None, "") for k in ("text", "hex", "artifact_id")):
+            return _inputs.refusal("one_source"), True
+        row = _inputs.drop_staged(session, name)
+        if row is None:
+            return _inputs.refusal("not_staged", name=name), True
+        await asyncio.to_thread(_inputs.unlink, folder, row["name"])
+        audit.record("runtime_input.removed", project_id=str(session.id), name=row["name"],
+                     sha256=row["sha256"], by="model")
+        session.log_tool("stage_input_file", {
+            "name": row["name"], "size": row["size"], "sha256": row["sha256"],
+            "source": row["source"], "purpose": row["purpose"], "remove": True},
+            f"removed {row['name']}", False, None)
+        await emit_runtime_inputs(session, host)
+        iid, summary = _inputs.current(session, _inputs.x64dbg_args(session,
+                                                                    _reading_pid(session)))
+        return (f"Removed {_inputs.quoted([row['name']])} from the run folder. Input set now: "
+                f"{iid} ({summary}){_tried_words(session, iid)}."), False
+    if await asyncio.to_thread(_inputs.protected, session, name, folder):
+        return _inputs.refusal("protected_name", name=name), True
+    got = await asyncio.to_thread(_inputs.content, session, args)
+    if isinstance(got, str):
+        source = next((k for k in ("text", "hex", "artifact_id") if args.get(k)), "")
+        return _inputs.refusal(got, limit=_inputs.limit_of(
+            "artifact" if source == "artifact_id" else source)), True
+    data, source, aid = got
+    if data.startswith(_inputs.EXEC_MAGIC):
+        return _inputs.refusal("executable_content"), True
+    if _inputs.too_many(session, name, len(data)):
+        return _inputs.refusal("too_many"), True
+    old = _inputs.staged_row(session, name)
+    card = _stage_runtime_input(session, host, args, data, source, aid, old)
+    logged = {"name": name, "size": len(data), "sha256": card["sha256"], "source": source,
+              "purpose": card["purpose"], "remove": False}
+    refused, asked = await _stage_approval(session, card)
+    if refused:
+        session.log_tool("stage_input_file", logged, _cut(refused, 200), True,
+                         False if refused.startswith("DENIED") else None)
+        return refused, True
+    try:
+        await asyncio.to_thread(_inputs.write, folder, name, data)
+    except OSError:
+        return _inputs.refusal("not_written"), True
+    row = {"name": name, "size": len(data), "sha256": card["sha256"], "source": source,
+           "purpose": card["purpose"], "staged_at": time.time(), "role": role}
+    _inputs.put_staged(session, row)
+    raw = (data.decode("utf-8", "replace") if source == "text" else
+           f"artifact {aid} sha256 {card['sha256']}" if source == "artifact" else
+           _inputs.hex_dump(data))
+    # The input a run used, never tool output about the target (`evidence.NON_TOOL_SOURCES`):
+    # citing it grounds no claim, settles no ledger item and keeps no CVSS metric.
+    ev = evidence.make(source=evidence.RUNTIME_INPUT_SOURCE, tool_name="stage_input_file",
+                       summary=f"stage_input_file: {name} ({len(data)} bytes, sha256 "
+                               f"{card['sha256'][:16]})",
+                       raw=_evidence_redact(raw, session),
+                       location={"file": name})
+    ev["kind"] = "runtime_input"
+    eid = session.add_evidence(ev, raw_full=_evidence_redact(raw, session))
+    await session.emit("evidence", evidence={**ev, "id": eid})
+    audit.record("runtime_input.staged", project_id=str(session.id), name=name, size=len(data),
+                 sha256=card["sha256"], source_kind=source, role=role,
+                 decision="approved" if asked else "no_card")
+    session.log_tool("stage_input_file", logged,
+                     f"staged {name} ({len(data)} bytes, sha256 {card['sha256'][:16]})", False,
+                     True if asked else None)
+    await emit_runtime_inputs(session, host)
+    return _stage_text(session, host, row, eid, folder), False
 
 
 def _missed_break(host, qualified: str, args: dict[str, Any], raw: Any) -> str:
@@ -6710,7 +7278,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
         session._settle_grace = min(SETTLE_GRACE_S, minutes * 60 * SETTLE_GRACE_SHARE)
     for step in _steps(max_steps):
         if not getattr(session, "_run_target_checked", True) and dynamic_intent(session):
-            await ensure_run_target(session)      # the run turned to the debugger
+            await ensure_run_target(session, ctx.get("host"))   # the run turned to the debugger
         if getattr(session, "_budget_refusal", None) is not None:
             break                           # a role hit the ceiling: the analyst was told
         if _time_up(session) or getattr(session, "_time_settled", False):
@@ -7159,7 +7727,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     # The operator asked for the debugger in this turn: its core stays in a capped list.
     session._dynamic_intent = det["intent"] == _intent.DYNAMIC_ANALYSIS
     if dynamic_intent(session):
-        await ensure_run_target(session)
+        await ensure_run_target(session, host)
     ordered: list[str] = []
     if not cost_aware and first_turn:
         # Legacy behaviour, opt-in: load the broad PRELOAD_QUERIES set.

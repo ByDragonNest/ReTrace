@@ -306,7 +306,7 @@ METADATA_OUTPUT_TOOLS = frozenset({
     "binary_diff", "add_finding", "attack_surface", "consult_methodology", "exploitability",
     "findings_review", "list_artifacts", "parse_artifact", "project_status", "record_dataflow",
     "review_leads", "search_tools", "settle_callsite", "vuln_checklist", "wait_for_reload",
-    "propose_runtime_plan",
+    "propose_runtime_plan", "stage_input_file",
     "workflow_status",
     "crypto_secrets_scan", "decode_ioctl_code", "device_access_check", "driver_attack_surface",
     "driver_imports_audit", "find_device_names", "find_installed_drivers", "list_ioctls",
@@ -334,6 +334,7 @@ METADATA_OUTPUT_TOOLS = frozenset({
     "miscremotegetprocaddress", "querysymbols", "readcallarguments", "readstringsmart",
     "registerget", "registerset", "sethardwarebreakpoint", "stringgetat", "waitforbreak",
     "xrefget", "x64dbg_state", "x64dbg_wait_for_exit", "delegate",
+    "setdebuggeecommandline", "disablebreakpoints",
     # the ReTrace MCP server's own tools (served to other clients, never to this agent)
     "retrace_add_finding", "retrace_assessment", "retrace_exploitability", "retrace_findings",
     "retrace_graph_gaps", "retrace_list_evidence", "retrace_methodology", "retrace_projects",

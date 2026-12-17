@@ -393,10 +393,12 @@ def _sha256(path: str, key=None) -> str:
     return digest
 
 
-def _identity(mode: str, path: str, key, pid: int, name: str = "") -> tuple[dict[str, Any], str]:
+def _identity(mode: str, path: str, key, pid: int, name: str = "",
+              cwd: str = "") -> tuple[dict[str, Any], str]:
     """What was instrumented, from the file this server verified: ({mode, path, name, pid,
-    sha256, device, inode, signing}, "") or ({}, why). The hash is taken after the checks and the
-    file is re-checked after hashing, so the hash is of the verified file."""
+    sha256, device, inode, signing, cwd}, "") or ({}, why); `cwd`, the folder a spawned target
+    started in. The hash is taken after the checks and the file is re-checked after hashing,
+    so the hash is of the verified file."""
     try:
         digest = _sha256(path, key)
     except OSError as e:
@@ -406,6 +408,8 @@ def _identity(mode: str, path: str, key, pid: int, name: str = "") -> tuple[dict
     ident: dict[str, Any] = {"mode": mode, "path": path, "name": name or os.path.basename(path),
                              "pid": int(pid), "sha256": digest,
                              "device": key[0], "inode": key[1]}
+    if cwd:
+        ident["cwd"] = cwd
     signature = macho_signature(path)
     if signature:
         # Read from the file, not verified: anyone can sign with any identifier and team id
@@ -646,11 +650,14 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
         argv, refused, key = spawn_argv(target, args)
         if refused:
             return None, {}, refused
-        pid = frida.spawn(argv)
+        # It starts in the folder that holds it (inside the roots: argv[0] is the confined,
+        # resolved path), where stage_input_file puts the files it opens by a relative name.
+        cwd = os.path.dirname(argv[0])
+        pid = frida.spawn(argv, cwd=cwd)
         _track(frida, pid)               # first thing: a stop from here on kills it
         try:
             refused = _spawned_is_target(frida, pid, argv[0], key)
-            ident, why = ({}, "") if refused else _identity("spawn", argv[0], key, pid)
+            ident, why = ({}, "") if refused else _identity("spawn", argv[0], key, pid, cwd=cwd)
             if why:
                 refused = (f"refused: {why} The process was killed before it was resumed. "
                            f"{_SWAPPED}")
@@ -861,6 +868,8 @@ def _identity_line(ident: dict[str, Any]) -> str:
             out[key] = value
         elif key == "sha256" and isinstance(value, str) and len(value) == 64:
             out[key] = value
+    if ident.get("cwd"):
+        out["started_in"] = "the folder that holds it (relative file names resolve there)"
     mods = ident.get("modules")
     if isinstance(mods, dict):
         out["modules"] = {"target_sha256": str(mods.get("target_sha256") or "")[:64],
@@ -876,6 +885,8 @@ def _image_line(ident: dict[str, Any]) -> str:
     shown: dict[str, Any] = {
         "name": _one_line(ident.get("name") or "", NAME_CAP),
         "path": _one_line(ident.get("path") or "", _IMAGE_CAP)}
+    if ident.get("cwd"):
+        shown["cwd"] = _one_line(ident["cwd"], _IMAGE_CAP)
     signing = ident.get("signing")
     if isinstance(signing, dict):
         shown["signing"] = {"identifier": _one_line(signing.get("identifier") or "", 120),
@@ -1017,6 +1028,12 @@ TRACE_CATEGORY_NAMES = tuple(sorted(
                          if any(c in SINK_PRESETS for c in classes)}))
 
 
+#: The `args` of a spawned target, in trace_sinks and trace_custom_apis.
+SPAWN_ARGS_DESCRIPTION = ("Command-line arguments for a spawned target, separated by spaces (no "
+                          "shell, no quoting); ignored with spawn=false. The program starts in "
+                          "its own folder, where stage_input_file puts input files.")
+
+
 # The run file and the spawn flag of trace_sinks keep their names and plain `str` / `bool`
 # annotations, the description given as a pydantic Field default: the manifest's `run_file_arg`
 # and `spawn_flag_arg` name them, and the approval card reads this one argument (M3), so the run
@@ -1042,8 +1059,7 @@ def trace_sinks(target: str = Field(
                                       "whose PID is `target`."),
                 args: Annotated[str, Field(
                     max_length=2000,
-                    description="Command-line arguments for a spawned target, separated by "
-                                "spaces (no shell, no quoting); ignored with spawn=false.")] = "",
+                    description=SPAWN_ARGS_DESCRIPTION)] = "",
                 backtrace: Annotated[bool, Field(
                     description="Also record the calling stack of each event (slower).")] = False,
                 max_events: MaxEvents = 3000) -> str:
@@ -1106,7 +1122,9 @@ def trace_sinks(target: str = Field(
 
 @mcp.tool()
 def trace_custom_apis(target: str, apis: str, duration: Duration = 20, spawn: bool = True,
-                      args: str = "", arg_count: int = 4, backtrace: bool = True) -> str:
+                      args: Annotated[str, Field(max_length=2000,
+                                                 description=SPAWN_ARGS_DESCRIPTION)] = "",
+                      arg_count: int = 4, backtrace: bool = True) -> str:
     """Record the arguments of the API the decompiler pointed you at for a hypothesis (a
     comma-separated list of exported functions, the target's own exports included), to confirm
     or refute that hypothesis at runtime. Not for general API tracing.

@@ -98,9 +98,10 @@ SETTLE_BANDS = ("CRITICAL", "HIGH")
 #: `log_tool(refused=...)` of a debugger call the host's target-state gate refused (batch 21,
 #: `agent._target_gate`; `report_pt.TARGET_STATE_REFUSED`).
 TARGET_STATE_REFUSED = "target_state"
-#: Host refusals of a runtime call that block its check: the target-state gate and the polling
-#: guard on debugger waits (loop22, `refused="polling"`).
-BLOCKING_REFUSALS = frozenset({TARGET_STATE_REFUSED, "polling"})
+#: Host refusals of a runtime call that block its check: the target-state gate, the polling
+#: guard on debugger waits (loop22, `refused="polling"`) and the repeat guard on a break already
+#: missed twice with the same inputs (batch 30, `refused="same_inputs"`).
+BLOCKING_REFUSALS = frozenset({TARGET_STATE_REFUSED, "polling", "same_inputs"})
 #: Copy APIs that bound the write by the destination size AND always terminate it. strncpy is
 #: not one (it leaves the destination unterminated when the source fills it), strncat neither
 #: (its count is what is appended, not the room left), memcpy/memmove/CopyMemory take the copy
@@ -818,9 +819,16 @@ def runtime_block(session: Any) -> str:
 
 
 # --------------------------------------------------------------------------- public API
+def _shown(session: Any, e: Mapping[str, Any]) -> dict[str, Any]:
+    """An entry in the contract's shape, with the input sets run for it (batch 30,
+    `runtime_inputs.inputs_tried`: at most 5, newest first)."""
+    from .. import runtime_inputs as _inputs
+    return {**_public(e), "inputs_tried": _inputs.inputs_tried(session, e["id"])}
+
+
 def entries(session: Any) -> list[dict[str, Any]]:
     """The ledger: at most MAX_ENTRIES entries (queued first), each in the contract's shape."""
-    return [_public(e) for e in _ordered(session)[:MAX_ENTRIES]]
+    return [_shown(session, e) for e in _ordered(session)[:MAX_ENTRIES]]
 
 
 def queue_state(session: Any) -> dict[str, Any]:
@@ -829,7 +837,7 @@ def queue_state(session: Any) -> dict[str, Any]:
     or "", "leads": queued items a HIGH/CRITICAL finding covers}."""
     queue = [e for e in _ordered(session) if _queued(e)]
     block = runtime_block(session) if queue else ""
-    items = [{**_public(e), "blocked": block} for e in queue[:MAX_ENTRIES]]
+    items = [{**_shown(session, e), "blocked": block} for e in queue[:MAX_ENTRIES]]
     return {"items": items, "total": len(queue), "blocked": block,
             "leads": sum(1 for e in queue if e["_finding"] is not None
                          and (e["severity"] or "") in SETTLE_BANDS)}
@@ -930,6 +938,19 @@ def _refused_for(session: Any, e: Mapping[str, Any]) -> bool:
     return False
 
 
+def entries_named(session: Any, args: Any) -> list[str]:
+    """The ids of the entries a runtime call's arguments name by their own address or function
+    (batch 30): the mapping `_refused_for` uses for a missed break, which a break on an API
+    settles none of. At most MAX_REFS * 2."""
+    import json
+    try:
+        text = json.dumps(args, ensure_ascii=False, default=str)[:20000]
+    except (TypeError, ValueError):
+        return []
+    return [e["id"] for e in _ordered(session) if _mentions(text, e, by_api=False)
+            ][:MAX_REFS * 2]
+
+
 def record(session: Any, entry_id: str, outcome: str, *, reason: str,
            evidence_refs: list[str], origin: str) -> dict[str, Any]:
     """Record an outcome on an entry (origin "llm" or "human"). Returns the updated entry.
@@ -1009,11 +1030,15 @@ def record(session: Any, entry_id: str, outcome: str, *, reason: str,
     if history:
         row["history"] = history[-MAX_HISTORY:]
     store[eid] = row
-    if (prior or {}).get("outcome") != outcome:
-        # A ledger outcome changed (batch 29): runtime progress, so the pauses asked before it
-        # no longer count, and the block they set lifts now.
+    if origin == "human" and (prior or {}).get("outcome") != outcome:
+        # The analyst changed a ledger outcome (batch 29): progress, so the pauses asked before
+        # it no longer count, and the block they set lifts now. The new input sets counted since
+        # start again (batch 30). A model's outcome change is not: it could flip an item to
+        # reset the streak and the new-input cap at will (security review S3); for the model
+        # only runtime evidence counts (`Session.add_evidence`).
         session.pause_streak = None
-    return next(_public(e) for e in _ordered(session) if e["id"] == eid)
+        session.input_resets = {}
+    return next(_shown(session, e) for e in _ordered(session) if e["id"] == eid)
 
 
 def _make_room(session: Any, store: dict[str, Any]) -> None:

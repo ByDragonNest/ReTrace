@@ -181,6 +181,11 @@ def load_pause_streak(raw: Any) -> dict[str, Any] | None:
             "last_at": last_at, "states": states, "requests": requests}
 
 
+def _runtime_inputs():
+    from . import runtime_inputs
+    return runtime_inputs
+
+
 def runtime_progress(rec: dict[str, Any]) -> bool:
     """Whether an evidence record is runtime progress on a pause (batch 29): ReTrace's own
     verdict that a debugger or Frida call observed the target at runtime (`RUNTIME_FLAG`, a break
@@ -414,6 +419,17 @@ class Session:
         #: None. Persisted: a streak spans turns. Dropped on runtime progress (`add_evidence`,
         #: `ledger.record`), a mode change, and Stop and summarise.
         self.pause_streak: dict[str, Any] | None = None
+        #: The inputs ReTrace gave the target at runtime (batch 30, `runtime_inputs`): the
+        #: command line it set, the files it staged in the run folder and every run-class call
+        #: with the input set it ran with. Persisted; the staged files' content never is.
+        self.runtime_inputs: dict[str, Any] = _runtime_inputs().empty()
+        #: Breakpoints ReTrace set in this project ({addr, tool, at}, batch 30), so one x64dbg
+        #: kept from an earlier session is named as foreign. Persisted.
+        self.runtime_breakpoints: list[dict[str, Any]] = []
+        #: New input sets that reset a role's pause streak since its last runtime progress
+        #: (owner Q2, batch 30): {role ("" for a single agent): count}, at most
+        #: `runtime_inputs.NEW_INPUTS_CAP` each. Persisted: a streak spans turns.
+        self.input_resets: dict[str, int] = {}
         #: Transient, set by POST .../wrap_up from its start until its turn ends: no other turn
         #: starts (`server._start_turn`), and no delegation and no tool runs
         #: (`agent._dispatch_call`).
@@ -538,7 +554,8 @@ class Session:
                                timeout: float | None = None,
                                card_args: Any = None,
                                payload_keys: list[str] | None = None,
-                               decision: dict[str, Any] | None = None) -> bool | None:
+                               decision: dict[str, Any] | None = None,
+                               runtime_input: dict[str, Any] | None = None) -> bool | None:
         """Pause the turn until the operator decides: True approved, False denied, None when
         nobody answered within `timeout` seconds (W25-4). `card_args`: the arguments as the card
         shows them, when the caller made that copy (`agent.approval_card_args`); otherwise it is
@@ -563,6 +580,9 @@ class Session:
         decision (`resolve_approval`, cleaned and bounded), "" when they typed nothing. The
         note comes only from the operator's answer to this card, never from the call's
         arguments or from anything the target or a model wrote.
+
+        `runtime_input` (batch 30): what a call that sets the debuggee's inputs would set (a
+        command line, breakpoints to disable, a staged file), for its card.
         """
         if payload_keys is None:
             try:
@@ -593,6 +613,7 @@ class Session:
                 # SPA gives each its own row, as it does the names it always treats so.
                 **({"payload_keys": [str(k) for k in payload_keys]} if payload_keys else {}),
                 **({"expires_in_s": int(limit)} if limit else {}),
+                **({"runtime_input": runtime_input} if runtime_input else {}),
                 "requested_at": requested_at,
                 **self.requester()}
         self.pending_info[approval_id] = {
@@ -817,13 +838,14 @@ class Session:
             except Exception:
                 pass
         self.evidence.append(rec)
-        if self.pause_streak is not None and runtime_progress(rec) and not any(
+        if runtime_progress(rec) and not any(
                 e.get("hash") == rec.get("hash") and runtime_progress(e)
                 for e in self.evidence[:-1]):
             # Runtime progress (batch 29), an observation no earlier one made: the operator's
             # last step did something, so the pauses asked before it no longer count, and the
-            # block they set lifts now.
+            # block they set lifts now. The new input sets counted since start again (batch 30).
             self.pause_streak = None
+            self.input_resets = {}
         return eid
 
 
@@ -1224,6 +1246,9 @@ class Session:
             "model_settings": load_model_settings(self.model_settings),
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
             "pause_streak": load_pause_streak(self.pause_streak),
+            "runtime_inputs": _runtime_inputs().load(self.runtime_inputs),
+            "runtime_breakpoints": _runtime_inputs().load_breakpoints(self.runtime_breakpoints),
+            "input_resets": _runtime_inputs().load_resets(self.input_resets),
             "agent_runs": self.agent_runs[-AGENT_RUNS_KEPT:],
             "llm_usage": self.llm_usage,
             "artifacts": self.artifacts,
@@ -1349,6 +1374,9 @@ class Session:
                         ][-AGENT_RUNS_KEPT:]
         s.role_threads = dict(d.get("role_threads", {}) or {})
         s.pause_streak = load_pause_streak(d.get("pause_streak"))
+        s.runtime_inputs = _runtime_inputs().load(d.get("runtime_inputs"))
+        s.runtime_breakpoints = _runtime_inputs().load_breakpoints(d.get("runtime_breakpoints"))
+        s.input_resets = _runtime_inputs().load_resets(d.get("input_resets"))
         # Names only: build_tools sends a loaded name only if this agent may use it.
         meta = d.get("meta_loaded")
         s._meta_loaded = ({str(k): {n for n in v if isinstance(n, str)}

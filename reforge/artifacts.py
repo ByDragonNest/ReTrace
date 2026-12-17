@@ -547,7 +547,11 @@ def run_copy(session) -> str:
     an atomic rename, and checked against the target's SHA-256. Nothing is executed.
 
     Returns the target's own path when it already has its name (a path the operator set, not an
-    upload), and "" when there is no target, no usable name, or the copy cannot be made."""
+    upload), and "" when there is no target, no usable name, or the copy cannot be made.
+
+    The files `stage_input_file` put beside the copy (batch 30, `runtime_inputs`) stay when the
+    copy is remade: every other file of the folder goes. The agent takes the staged files of
+    another target off the record first (`agent.ensure_run_target`)."""
     target = str(getattr(session, "target_path", "") or "")
     if not target:
         return ""
@@ -557,7 +561,7 @@ def run_copy(session) -> str:
     name = run_name(getattr(session, "target_name", None) or "")
     pid = str(getattr(session, "id", "") or "")
     if not name or name == src.name:
-        _clear_run_dir(pid)                       # a copy of an earlier target is not kept
+        _clear_run_dir(pid, set())                # a copy of an earlier target is not kept
         return target
     try:
         base = workspace.project_dir(pid)
@@ -578,6 +582,8 @@ def run_copy(session) -> str:
         want = _sha256_file(src)
     cached = getattr(session, "_run_copy_state", None)
     key = (str(dest), _file_key(src), _file_key(dest), want)
+    from . import runtime_inputs
+    keep = {dest.name} | runtime_inputs.kept_names(session)
     if cached == key and dest.is_file():
         return str(dest)
     if _file_key(dest) is not None and _sha256_file(dest) == want:
@@ -599,14 +605,15 @@ def run_copy(session) -> str:
         log.warning("run copy not made (%s)", type(exc).__name__)
         return ""
     session._run_copy_state = (str(dest), _file_key(src), _file_key(dest), want)
-    _clear_run_dir(pid, keep=dest.name)           # the copy of an earlier target goes
+    _clear_run_dir(pid, keep)                     # the copy of an earlier target goes
     logging.getLogger("reforge.content.artifacts").info("run copy of the target: %s", dest)
     return str(dest)
 
 
-def _clear_run_dir(pid: str, keep: str = "") -> None:
-    """Remove the files of the project's run folder but `keep` (and a copy in progress): links
-    are removed, never followed; folders are left alone."""
+def _clear_run_dir(pid: str, keep: set[str]) -> None:
+    """Remove the files of the project's run folder but those named in `keep` (the run copy and
+    the staged input files) and a copy in progress: links are removed, never followed; folders
+    are left alone."""
     import stat as _stat
     try:
         run_dir = workspace.project_dir(pid) / RUN_DIR
@@ -615,8 +622,11 @@ def _clear_run_dir(pid: str, keep: str = "") -> None:
         entries = list(run_dir.iterdir())
     except (OSError, ValueError):
         return
+    from .runtime_inputs import name_key
+    kept = {name_key(k) for k in keep}            # Windows names: case-insensitive
     for entry in entries:
-        if entry.name == keep or (entry.name.startswith(".run-") and entry.name.endswith(".part")):
+        if name_key(entry.name) in kept \
+                or (entry.name.startswith(".run-") and entry.name.endswith(".part")):
             continue
         try:
             mode = entry.lstat().st_mode
@@ -624,6 +634,18 @@ def _clear_run_dir(pid: str, keep: str = "") -> None:
                 entry.unlink()
         except OSError as exc:
             log.warning("run folder: an old file was not removed (%s)", type(exc).__name__)
+
+
+def run_paths(session) -> tuple[str, str]:
+    """(run folder, run copy) as full paths for a target that runs from its run copy, else
+    ("", ""): no target, no usable name, or a target set by path under its own name (it runs from
+    the operator's folder). The copy may not be made yet (`run_copy`)."""
+    target = str(getattr(session, "target_path", "") or "")
+    name = run_name(getattr(session, "target_name", None) or "")
+    if not target or not name or name == Path(target).name:
+        return "", ""
+    folder = workspace.project_dir(str(getattr(session, "id", "") or "")) / RUN_DIR
+    return str(folder), str(folder / name)
 
 
 def _private_temp(directory: Path) -> tuple[int, str]:

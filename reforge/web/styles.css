@@ -133,6 +133,16 @@
   --on-wrap-tone:var(--on-deny);
   --summary-edge:var(--accent);
 
+  /* ── runtime inputs (batch 30). Aliases of tested pairs, no new hue: an
+     input that reaches the program reads as ok; one that does not yet (x64dbg
+     runs another copy, or another machine) is gate, the operator's to act on;
+     a model-written argument sits in a neutral chip with a firm edge, so its
+     first and last character (a space, a quote) are visible. ───────────── */
+  --inp-yes:var(--ok);          --inp-yes-soft:var(--ok-soft);  --inp-yes-line:var(--ok-line);
+  --inp-act:var(--gate);        --inp-act-soft:var(--gate-soft); --inp-act-line:var(--gate-line);
+  --inp-arg-bg:var(--surface-3); --inp-arg-line:var(--line-strong);
+  --inp-panel-bg:var(--surface-2); --inp-panel-line:var(--line);
+
   /* ── chrome metrics ───────────────────────────────────────────────── */
   --rail-w:244px; --topbar-h:58px; --card-pad:clamp(16px,2.2vw,22px);
 }
@@ -3720,3 +3730,142 @@ body:has(.sign-out-btn) .set-bar{padding-right:calc(clamp(16px,2.6vw,30px) + 96p
 .ap-resolved .ap-show-output{flex:none}
 .ap-res-next{margin:0;font-size:var(--fs-label);color:var(--muted);text-align:right}
 .tool-out:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+
+
+/* ==========================================================================
+   RUNTIME INPUTS (batch 30)
+   What the target runs with, read like a debugger's own panes:
+   - the panel folds to one line under the plan strip: the input set id
+     (mono), a summary, whether the inputs reach the program (ok / gate chip)
+     and the run folder path with its copy button, always visible;
+   - unfolded: the command line as argument chips, the staged files as a
+     dense table (name, size, hash, who and when, Download, Remove), the run
+     copy's path when x64dbg runs another copy, the remote note;
+   - the cards: argv as a numbered list of chips, breakpoints as a table,
+     the file's preview as a hex dump or text in a bounded mono pane.
+   Every argument, name, purpose, preview and module is model or target
+   data: mono or behind the foreign edge, never chrome.
+   Tokens: --inp-* (aliases above).
+   ========================================================================== */
+.inputs-panel{flex:none;font-size:var(--fs-sm);color:var(--text);
+  background:var(--inp-panel-bg);border-bottom:1px solid var(--inp-panel-line)}
+.inputs-panel[data-reaches="no"],.inputs-panel[data-reaches="operator"]{border-bottom-color:var(--inp-act-line)}
+.inp-head{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);
+  padding:var(--sp-1) clamp(16px,2.4vw,26px);min-height:36px}
+.inp-toggle{display:inline-flex;align-items:center;gap:var(--sp-2);min-width:0;height:28px;
+  padding:0 var(--sp-2) 0 var(--sp-1);margin-left:calc(-1 * var(--sp-1));border:1px solid transparent;
+  border-radius:var(--r-sm);background:transparent;color:var(--text);font-size:var(--fs-sm)}
+.inp-toggle:hover{background:var(--surface-3)}
+.inp-toggle:focus-visible,.inp-dl:focus-visible,.copy-btn:focus-visible,.inp-rm:focus-visible,
+.inp-rm-yes:focus-visible,.inp-rm-no:focus-visible,.ap-preview:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.inp-toggle .ic{color:var(--muted);flex:none}
+.inp-title{font-size:var(--fs-micro);text-transform:uppercase;letter-spacing:.12em;font-weight:600;color:var(--muted)}
+.inp-id{font-size:var(--fs-mono-sm);font-weight:600;color:var(--text)}
+.inp-sum{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:36ch}
+.inp-chip{font-size:var(--fs-badge);font-weight:600;padding:2px var(--sp-2);border-radius:var(--r-xs);
+  border:1px solid var(--line);background:var(--surface-3);color:var(--muted);white-space:nowrap}
+.inp-chip[data-tone="ok"]{background:var(--inp-yes-soft);color:var(--inp-yes);border-color:var(--inp-yes-line)}
+.inp-chip[data-tone="gate"]{background:var(--inp-act-soft);color:var(--inp-act);border-color:var(--inp-act-line)}
+.inp-folder{margin-left:auto;display:inline-flex;align-items:center;gap:var(--sp-2);min-width:0;max-width:100%}
+.inp-k{font-size:var(--fs-label);color:var(--muted);white-space:nowrap}
+.inp-path-line{display:inline-flex;align-items:center;gap:var(--sp-2);min-width:0;max-width:100%}
+.inp-path{font-size:var(--fs-mono-sm);color:var(--text);overflow-wrap:anywhere;min-width:0}
+.copy-btn{height:24px;padding:0 var(--sp-2);gap:var(--sp-1);font-size:var(--fs-caption);flex:none}
+.copy-btn .ic{width:12px;height:12px}
+.inp-body{display:flex;flex-direction:column;gap:var(--sp-3);
+  padding:var(--sp-2) clamp(16px,2.4vw,26px) var(--sp-3);border-top:1px solid var(--line-soft);
+  max-height:46vh;overflow:auto}
+.inp-grid{display:grid;grid-template-columns:150px 1fr;gap:var(--sp-2) var(--sp-4);margin:0;align-items:baseline}
+.inp-grid dt{color:var(--muted);font-size:var(--fs-label);font-weight:500}
+.inp-grid dd{margin:0;display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-1) var(--sp-3);min-width:0}
+.inp-args{display:inline-flex;flex-wrap:wrap;gap:var(--sp-1);min-width:0}
+.inp-arg{font-size:var(--fs-mono-sm);padding:1px var(--sp-1);border-radius:var(--r-xs);white-space:pre-wrap;
+  overflow-wrap:anywhere;background:var(--inp-arg-bg);border:1px solid var(--inp-arg-line);color:var(--text)}
+.inp-none{color:var(--faint);font-style:italic}
+.inp-note{color:var(--muted)}
+.inp-st{font-size:var(--fs-badge);font-weight:600;padding:1px var(--sp-2);border-radius:var(--r-xs);
+  background:var(--surface-3);color:var(--muted)}
+.inp-st[data-tone="ok"]{background:var(--inp-yes-soft);color:var(--inp-yes)}
+.inp-st[data-tone="gate"]{background:var(--inp-act-soft);color:var(--inp-act)}
+.inp-reach{color:var(--text)}
+.inp-reach[data-tone="ok"]{color:var(--inp-yes);font-weight:600}
+.inp-reach[data-tone="gate"]{color:var(--inp-act);font-weight:600}
+.inp-reach[data-tone="none"]{color:var(--muted)}
+.inp-empty{color:var(--muted)}
+.inp-msg,.inp-err{color:var(--deny);font-size:var(--fs-sm);flex-basis:100%}
+.inp-banner,.inp-open{display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;
+  padding:var(--sp-2) var(--sp-3);font-size:var(--fs-sm);line-height:var(--lh-snug);color:var(--text);
+  background:var(--inp-act-soft);border:1px solid var(--inp-act-line);border-radius:var(--r-md)}
+.inp-banner .ic,.inp-open .ic{color:var(--inp-act);flex:none;margin-top:2px}
+.inp-open-b{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.ap-grid .inp-open{margin-top:var(--sp-2)}
+.ap-grid .inp-path-line{display:flex;margin-top:var(--sp-1)}
+/* the staged files */
+/* as wide as its columns, not the window: the eye stays on one row */
+.inp-tbl-wrap{align-self:flex-start;max-width:100%;border:1px solid var(--line);border-radius:var(--r-md);overflow:auto}
+.inp-tbl{width:auto}
+.inp-tbl caption,.ap-bp-tbl caption{caption-side:top;text-align:left;padding:var(--sp-2) var(--sp-3);
+  font-size:var(--fs-label);font-weight:600;color:var(--text);background:var(--surface);border-bottom:1px solid var(--line)}
+.inp-tbl th,.inp-tbl td,.ap-bp-tbl th,.ap-bp-tbl td{padding:var(--sp-1) var(--sp-3);vertical-align:middle}
+.inp-tbl td code{font-size:var(--fs-mono-sm);overflow-wrap:anywhere}
+.inp-sha{display:inline-flex;align-items:center;gap:var(--sp-2)}
+.inp-dl,.inp-rm{height:26px;padding:0 var(--sp-2);font-size:var(--fs-caption)}
+.inp-dl:hover{text-decoration:none}
+.inp-dl .ic{width:12px;height:12px}
+.inp-tbl tr.inp-asking td{background:var(--surface-3)}
+.inp-confirm-row td{background:var(--surface)}
+.inp-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);
+  padding:var(--sp-2) var(--sp-3);border:1px solid var(--deny-line);border-left:2px solid var(--deny);border-radius:var(--r-md)}
+.inp-q{flex:1 1 auto;font-weight:600}
+/* the plan strip and card */
+.plan-s-inputs{display:inline-flex;align-items:center;gap:var(--sp-1);color:var(--muted)}
+.plan-s-inputs code{font-size:var(--fs-mono-sm);color:var(--text)}
+.plan-inputs{display:flex;flex-direction:column;gap:var(--sp-1)}
+.plan-iid{font-size:var(--fs-mono-sm);font-weight:600;color:var(--text);align-self:flex-start}
+.plan-in-row{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2)}
+.plan-in-k{font-size:var(--fs-label);color:var(--muted);min-width:96px}
+.plan-in-v{color:var(--text)}
+.plan-in-st{font-size:var(--fs-badge);color:var(--muted)}
+.plan-in-file{display:inline-flex;align-items:baseline;gap:var(--sp-2);margin-right:var(--sp-3)}
+.plan-in-file .plan-x{margin-left:0}
+.plan-inputs-note{margin-top:var(--sp-1);font-size:var(--fs-label);color:var(--muted)}
+/* the approval cards */
+.ap-argv{list-style:none;margin:0 0 var(--sp-1);padding:0;display:flex;flex-direction:column;gap:2px;
+  counter-reset:none}
+.ap-argv li{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
+.ap-argn{flex:none;min-width:7ch;font-size:var(--fs-badge);color:var(--muted);font-variant-numeric:tabular-nums}
+.ap-tbl-wrap{border:1px solid var(--line);border-radius:var(--r-md);overflow:auto}
+.ap-bp-tbl td{font-size:var(--fs-sm)}
+.ap-bp-tbl td.mono{font-size:var(--fs-mono-sm);overflow-wrap:anywhere}
+.ap-bp-tbl td.ap-bp-addr,.ap-bp-tbl td:nth-child(3),.ap-bp-tbl td:last-child{white-space:nowrap;overflow-wrap:normal}
+.ap-bp-tbl tr.ap-bp-foreign td:last-child{color:var(--inp-act);font-weight:600}
+.ap-preview-fig{margin:0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.ap-preview-fig figcaption{font-size:var(--fs-label);color:var(--muted)}
+.ap-preview{margin:0;max-height:220px;overflow:auto;padding:var(--sp-2) var(--sp-3);
+  font-size:var(--fs-mono-sm);line-height:var(--lh-snug);white-space:pre;color:var(--text);
+  background:var(--surface-2);border:1px dashed var(--foreign-line);border-radius:var(--r-md)}
+/* the ledger: the inputs each entry ran with */
+.led-tried{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-1) var(--sp-3);margin-top:var(--sp-1)}
+.led-tried-k{font-size:var(--fs-label);color:var(--muted);font-weight:600}
+.led-tried-l{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px;min-width:0}
+.led-tried-l li{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-1) var(--sp-2);font-size:var(--fs-sm)}
+.led-tried-l code{font-size:var(--fs-mono-sm);color:var(--text)}
+.led-tried-sum{color:var(--muted);overflow-wrap:anywhere}
+.led-tried-out{font-size:var(--fs-badge);font-weight:600;color:var(--muted)}
+.led-tried-out[data-outcome="hit"]{color:var(--inp-yes)}
+.led-tried-at{font-size:var(--fs-badge);color:var(--faint)}
+/* fix round: every place a file reaches, one per line; a redacted preview; the inputs of a run-class card */
+.inp-reaches{display:flex;flex-direction:column;gap:2px}
+.inp-redacted{display:flex;align-items:flex-start;gap:var(--sp-2);margin:var(--sp-1) 0;font-size:var(--fs-label);color:var(--muted)}
+.inp-redacted .ic{flex:none;margin-top:1px;color:var(--faint)}
+.inp-err-row td{background:var(--surface);padding-top:0}
+.ap-run-inputs{margin:0;display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);
+  border:1px dashed var(--foreign-line);border-radius:var(--r-md);background:var(--surface-2)}
+.ap-run-inputs figcaption{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-2);
+  font-size:var(--fs-label);font-weight:600;color:var(--text)}
+.ap-run-inputs figcaption code{font-size:var(--fs-mono-sm)}
+.ap-run-inputs figcaption .ap-prov-note{font-weight:400;color:var(--muted)}
+.ap-run-files{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.ap-run-files li{display:flex;align-items:baseline;gap:var(--sp-2)}
+.ap-run-files code{font-size:var(--fs-mono-sm)}
+@media (max-width:760px){.inp-folder{margin-left:0}.inp-grid{grid-template-columns:1fr}}

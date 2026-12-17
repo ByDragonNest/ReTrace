@@ -72,7 +72,9 @@ _BASE = "\n".join(_block(s) for s in (
     "const LEDGER_OUTCOMES", "const LEDGER_LABEL", "const LEDGER_BY", "const LEDGER_REASON_MIN",
     "let _ledger =", "function ledgerOutcomeHtml(", "function ledgerByHtml(", "function ledgerCounts(",
     "function ledgerMatches(", "function ledgerFindingHtml(", "function ledgerSevHtml(",
-    "function ledgerApiHtml(", "function ledgerRowHtml(", "function ledgerQueueRowHtml(",
+    "function ledgerApiHtml(", "function visibleText(", "function clockText(",
+    "const LEDGER_TRIED_OUTCOME", "function ledgerTriedHtml(",  # batch 30: inputs tried
+    "function ledgerRowHtml(", "function ledgerQueueRowHtml(",
     "function ledgerFormHtml(", "function ledgerBody(", "function ledgerHtml(",
     "function ledgerBlock(", "function ledgerModelSettled(",
     "function ledgerEntry(", "async function submitLedgerOutcome(",
