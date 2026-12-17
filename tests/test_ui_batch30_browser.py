@@ -290,9 +290,7 @@ def test_the_panel_lists_the_command_line_and_the_staged_files(app):
     assert cells.nth(2).locator("code").inner_text() == SHA_B[:12] + "…"
     assert cells.nth(2).locator("button.copy-btn").get_attribute("data-copy") == SHA_B
     assert cells.nth(3).inner_text().startswith("Staged by dynamic at ")
-    dl = row.locator("a.inp-dl")
-    assert dl.get_attribute("href") == f"/api/projects/{PID}/staged_inputs/license%E2%80%AEtxt.cfg"
-    assert dl.get_attribute("download") == "license⟨U+202E⟩txt.cfg"
+    dl = row.locator("button.inp-dl")
     assert dl.get_attribute("aria-label") == "Download license⟨U+202E⟩txt.cfg"
     assert row.locator("button.inp-rm").get_attribute("aria-label") == "Remove license⟨U+202E⟩txt.cfg"
     assert "Reaches the target\nYes: x64dbg runs the run copy from this folder." in text
@@ -470,3 +468,88 @@ def test_a_plan_with_no_inputs_says_x64dbgs_own(app):
             "expires_in_s": 300, "role": "dynamic", "ts": 40})
     text = app.page.locator(".plan-card").inner_text()
     assert "x64dbg's own command line, no staged files" in text
+
+
+
+# ============================================================================ fix round (lead, 2026-12-17)
+def test_the_staged_and_disable_cards_say_how_to_undo_them(app):
+    app.ev(staged_card("yes_x64dbg"), disable_card())
+    staged = _card(app, "staged_file").locator(".ap-consequence").inner_text()
+    assert staged == ("What approving this permits: Writes this file into the project's run folder. "
+                      "You can remove it from Runtime inputs.")
+    disable = _card(app, "disable_breakpoints").locator(".ap-consequence").inner_text()
+    assert disable == ("What approving this permits: Disables these breakpoints in x64dbg. You can turn them on "
+                       "again in x64dbg's Breakpoints tab.")
+    for kind in ("staged_file", "disable_breakpoints"):
+        assert "nothing else runs" not in _card(app, kind).inner_text()
+
+
+def test_a_run_class_card_keeps_its_rows_and_shows_the_inputs_of_the_run(app):
+    ri = {"kind": "run_inputs", "input_id": "I-1a2b3c4d", "args": ARGS[:4], "staged": [{"name": BIDI_NAME, "size": 16, "sha256": SHA_B}]}
+    app.ev(approval("run_inputs", ri, "x64dbg__BreakAndInspect", {"address": "0x401a2c", "max_bytes": 64},
+                    aid="ap-run", risk_class="dynamic_execution"))
+    card = app.page.locator('#stream .approval-card[data-approval-id="ap-run"]')
+    text = card.inner_text()
+    assert "Target\n0x401a2c" in text, "the generic rows stay on a run-class card"
+    assert "Approving lets the dynamic role make this one change" in text, "and the server's consequence"
+    block = card.locator("figure.ap-run-inputs")
+    assert "Inputs for this run" in block.locator("figcaption").inner_text()
+    assert "Written by the AI model, not verified" in block.inner_text()
+    assert block.locator(".inp-arg").count() == 4
+    assert block.locator(".ap-run-files li code").inner_text() == "license⟨U+202E⟩txt.cfg"
+    assert card.get_attribute("data-input") is None
+    assert _no_live_markup(app, '#stream .approval-card[data-approval-id="ap-run"]') == 0
+
+
+def test_a_redacted_preview_says_so(app):
+    app.ev(staged_card("yes_x64dbg", aid="ap-red", redacted=True))
+    note = app.page.locator('#stream .approval-card[data-approval-id="ap-red"] .inp-redacted')
+    assert note.get_attribute("role") == "note"
+    assert note.inner_text() == "Secret-like values are hidden in this preview; the file itself is unchanged."
+
+
+def test_reaches_all_on_the_card_shows_each_line(app):
+    app.ev(staged_card("no", aid="ap-both", reaches_all=["no", "yes_frida"]))
+    lines = app.page.locator('#stream .approval-card[data-approval-id="ap-both"] .inp-reaches .inp-reach').all_inner_texts()
+    assert lines == ["No: x64dbg runs the target from another folder on this machine.",
+                     "Yes: Frida starts the run copy in this folder."]
+
+
+def test_download_goes_through_the_session_aware_fetch_and_saves_the_staged_name(app):
+    app.ev(state())
+    _open(app)
+    app.answers[("GET", f"/api/projects/{PID}/staged_inputs/data.cfg")] = {"bytes": "as stubbed"}
+    with app.page.expect_download() as dl:
+        _panel(app).locator("button.inp-dl").first.click()
+    assert dl.value.suggested_filename == "data.cfg"
+    assert _panel(app).locator(".inp-err").count() == 0
+    assert app.js("document.activeElement.dataset.inpFocus") == "dl:0"
+
+
+def test_a_file_changed_on_disk_is_not_downloaded_and_says_so_in_its_row(app):
+    app.ev(state())
+    _open(app)
+    app.answers[("GET", f"/api/projects/{PID}/staged_inputs/data.cfg")] = lambda: (
+        409, {"error": {"code": "changed_on_disk", "message": "changed"}})
+    _panel(app).locator("button.inp-dl").first.click()
+    app.wait("document.querySelector('#inputsPanel .inp-err-row') !== null")
+    err = _panel(app).locator(".inp-err-row .inp-err")
+    assert err.get_attribute("role") == "alert"
+    assert err.inner_text() == "The file changed on disk since it was staged; not downloaded."
+    assert app.js("document.activeElement.dataset.inpFocus") == "dl:0"
+
+
+def test_the_panel_wording_for_the_agent_remote_and_no_run_folder(app):
+    st = state("operator")
+    st["staged"][0]["role"] = ""
+    app.ev(st)
+    _open(app)
+    text = _panel(app).inner_text()
+    assert "Staged by the agent at " in text
+    assert "Reaches the target\nx64dbg runs on another machine: download each file and copy it beside the target there." in text
+    assert "After approving" not in text
+    none = state(files=0, cmd=False)
+    none["run_folder"] = ""
+    app.ev(none)
+    assert _panel(app).locator(".inp-folder").inner_text() == (
+        "Run folder\nNo run folder: the target runs from its own folder, so files cannot be staged.")
