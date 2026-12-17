@@ -25,8 +25,17 @@ from reforge.llm import ToolCall
 from reforge.session import Session
 from reforge.tool_registry import ToolRegistry
 from tests.test_batch28_team import (  # noqa: F401 - the fixture and the fakes
-    ENDED, TIMED_OUT, Host, TeamModel, _as_role, _dispatch, _ledger_project, _nothing, _session,
-    env)
+    ENDED,
+    TIMED_OUT,
+    Host,
+    TeamModel,
+    _as_role,
+    _dispatch,
+    _ledger_project,
+    _nothing,
+    _session,
+    env,
+)
 
 _API_BREAK = ToolCall("b1", "x64dbg__BreakAtApiAndInspect",
                       {"module": "kernel32.dll", "api": "CreateProcessA"})
