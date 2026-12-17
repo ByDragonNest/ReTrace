@@ -1030,10 +1030,12 @@ def record(session: Any, entry_id: str, outcome: str, *, reason: str,
     if history:
         row["history"] = history[-MAX_HISTORY:]
     store[eid] = row
-    if (prior or {}).get("outcome") != outcome:
-        # A ledger outcome changed (batch 29): runtime progress, so the pauses asked before it
-        # no longer count, and the block they set lifts now. The new input sets counted since
-        # start again (batch 30).
+    if origin == "human" and (prior or {}).get("outcome") != outcome:
+        # The analyst changed a ledger outcome (batch 29): progress, so the pauses asked before
+        # it no longer count, and the block they set lifts now. The new input sets counted since
+        # start again (batch 30). A model's outcome change is not: it could flip an item to
+        # reset the streak and the new-input cap at will (security review S3); for the model
+        # only runtime evidence counts (`Session.add_evidence`).
         session.pause_streak = None
         session.input_resets = {}
     return next(_shown(session, e) for e in _ordered(session) if e["id"] == eid)

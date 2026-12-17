@@ -622,8 +622,11 @@ def _clear_run_dir(pid: str, keep: set[str]) -> None:
         entries = list(run_dir.iterdir())
     except (OSError, ValueError):
         return
+    from .runtime_inputs import name_key
+    kept = {name_key(k) for k in keep}            # Windows names: case-insensitive
     for entry in entries:
-        if entry.name in keep or (entry.name.startswith(".run-") and entry.name.endswith(".part")):
+        if name_key(entry.name) in kept \
+                or (entry.name.startswith(".run-") and entry.name.endswith(".part")):
             continue
         try:
             mode = entry.lstat().st_mode

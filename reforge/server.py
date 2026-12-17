@@ -5179,31 +5179,51 @@ def _staged_or_404(session, name: str) -> dict[str, Any]:
     return row
 
 
-def _read_staged(session, name: str) -> bytes | None:
-    """A staged file's bytes from the project's run folder (a link is not followed), None when
-    it is not there."""
+def _read_staged(session, row: dict[str, Any]) -> bytes | str:
+    """A staged file's bytes from the project's run folder, or why not: `not_staged` (not
+    there, or not a plain file: a link or, on Windows, a reparse point is never followed) or
+    `changed_on_disk` (its size or SHA-256 is not the recorded one: something rewrote it after
+    ReTrace staged it, and the operator would copy that instead)."""
+    import hashlib
+    import stat as _stat
     folder, _copy = artifacts_mod.run_paths(session)
     if not folder:
-        return None
+        return "not_staged"
+    path = os.path.join(folder, row["name"])
     try:
-        fd = os.open(os.path.join(folder, name), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st = os.lstat(path)
+        reparse = getattr(st, "st_file_attributes", 0) & getattr(
+            _stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if not _stat.S_ISREG(st.st_mode) or reparse:
+            return "not_staged"
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     except OSError:
-        return None
+        return "not_staged"
     with os.fdopen(fd, "rb") as fh:
-        return fh.read(_inputs.STAGE_COPY_MAX + 1)
+        data = fh.read(_inputs.STAGE_COPY_MAX + 1)
+    if len(data) != row["size"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+        return "changed_on_disk"
+    return data
 
 
 @app.get("/api/projects/{pid}/staged_inputs/{name}")
 async def staged_input(pid: str, name: str, request: Request):
     """Download a staged input file (batch 30), for the operator to copy beside the target on
-    the debugger's machine. Served as an attachment, never rendered."""
+    the debugger's machine. Served as an attachment, never rendered, and only as ReTrace staged
+    it (its recorded size and SHA-256)."""
     _actor, session = require_project(request, pid, Permission.PROJECT_READ)
     row = _staged_or_404(session, name)
-    data = await asyncio.to_thread(_read_staged, session, row["name"])
-    if data is None:
+    data = await asyncio.to_thread(_read_staged, session, row)
+    if data == "not_staged":
         raise APIError("not_staged", "The staged file is no longer in the run folder.", 404)
+    if data == "changed_on_disk":
+        raise APIError("changed_on_disk", "The staged file changed on disk since ReTrace staged "
+                       "it (its size or SHA-256 differs), so it is not served. Stage it again.",
+                       409)
+    stem, dot, ext = row["name"].rpartition(".")
     return Response(content=data, media_type="application/octet-stream",
-                    headers={"Content-Disposition": f'attachment; filename="{row["name"]}"',
+                    headers={**attachment_header(stem if dot else row["name"],
+                                                 ext if dot else "", fallback="input"),
                              "X-Content-Type-Options": "nosniff"})
 
 
