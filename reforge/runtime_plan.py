@@ -582,9 +582,10 @@ def record(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_record(entry: Any) -> bool:
-    """A runtime plan's record in the investigation log, which is not a tool call: every count or
-    scan of tool calls skips it."""
-    return isinstance(entry, dict) and entry.get("kind") == "runtime_plan"
+    """A row of the investigation log that is not a tool call: a runtime plan's record, and since
+    batch 31 a meta-tool row or a control event (`kind` "meta" or "control",
+    `Session.log_meta`, `Session.log_control`). Every count or scan of tool calls skips it."""
+    return isinstance(entry, dict) and bool(entry.get("kind"))
 
 
 def _log(session: Any, plan: dict[str, Any], summary: str, note: str = "") -> None:

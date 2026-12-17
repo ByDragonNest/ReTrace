@@ -264,7 +264,10 @@ def coverage(session, buckets: dict[str, list[dict[str, Any]]],
         phases = workflow.guidance(session)
     done_phases = sum(1 for p in phases["phases"] if p["done"])
 
-    log = getattr(session, "investigation_log", []) or []
+    from . import runtime_plan
+    # Tool calls only: a plan's record, a meta-tool row or a control event is not one.
+    log = [e for e in getattr(session, "investigation_log", []) or []
+           if not runtime_plan.is_record(e)]
     return {
         "findings_total": total,
         "evidence_backed": with_evidence,

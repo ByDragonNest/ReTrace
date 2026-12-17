@@ -657,7 +657,7 @@ def test_three_denials_stop_the_prompts_for_the_rest_of_the_turn(env, monkeypatc
     monkeypatch.setattr(agent, "get_llm", lambda route=None: _Repeater())
     asyncio.run(agent.run_turn(s, host=host, registry=Registry(host), user_text="Run it"))
     assert len(approvals) == agent.EXEC_DENIAL_LIMIT and host.calls == []
-    last = [e for e in s.investigation_log if e["tool"] == "x64dbg__DebugRun"][-1]
+    last = [e for e in s.investigation_log if e.get("tool") == "x64dbg__DebugRun"][-1]
     assert last["refused"] == "denial_limit" and last["approved"] is None
     assert last["result_preview"] == agent.EXEC_DENIAL_REFUSAL[:500]
     # The next message is a new turn: the operator is asked again.

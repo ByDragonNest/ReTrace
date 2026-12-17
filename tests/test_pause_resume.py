@@ -428,7 +428,9 @@ def test_a_claimed_exit_while_the_debuggee_is_alive_does_not_pause(env):
     assert out["content"].startswith("Not paused:") and "paused" in out["content"]
     assert not s.awaiting_reload
     assert host.calls == [(STATE, {"include_threads": False})]       # one read, nothing else
-    assert s.investigation_log == [] and s.evidence == []
+    # Batch 31: the refused pause is one meta row (A3); the probe is no tool call.
+    assert [(e["kind"], e["tool"], e["summary"]) for e in s.investigation_log] == [
+        ("meta", "wait_for_reload", "process_ended: not paused")] and s.evidence == []
 
 
 def test_a_confirmed_exit_pauses(env):
@@ -629,7 +631,8 @@ def test_the_probe_in_a_static_project_is_an_allowed_read(env):
     out = _dispatch(s, host, _pause("c1", reason="process exited")[0])
     assert out["content"].startswith("Not paused:")
     assert host.calls == [(STATE, {"include_threads": False})] and approvals == []
-    assert s.investigation_log == []
+    # Batch 31: the refused pause is one meta row (A3); the probe is no tool call.
+    assert [(e["kind"], e["tool"]) for e in s.investigation_log] == [("meta", "wait_for_reload")]
 
 
 def test_a_state_tool_name_alone_is_not_the_debugger(env, monkeypatch):

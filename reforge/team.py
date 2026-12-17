@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import runtime_plan as _rplan
 from .session import pause_escalated
 from .tool_registry import BOILERPLATE_WORDS, WRITE_QUERY, WRITE_REQUEST
 
@@ -64,6 +65,18 @@ RESTORED_BRIEF_NOTE = ("[ReTrace: the start of this role's conversation was not 
 #: `resume=true` for a role with nothing paused: the lead's text is a new task, not a sequel.
 NOTHING_TO_RESUME_NOTE = "[ReTrace: this role has no paused task to continue; this is a new task.]"
 RESUME_HEAD = "[The operator has acted. Continue your task.]"
+#: Before the functions a re-delegated role's project has already decompiled (batch 31, A4): in
+#: the owner's third run the static role was sent 9 times and decompiled the same functions again.
+ALREADY_READ_HEAD = ("[ReTrace: functions already decompiled in this project, with the evidence "
+                     "id of each (read_evidence reads it; decompile one again only for a part "
+                     "the record does not hold):]")
+ALREADY_READ_MAX = 12
+#: Delegations of one role in a row, each with no new finding, no newly cited evidence and no
+#: ledger outcome change, after which the lead is told to change the approach (batch 31, A4).
+REPEAT_DELEGATIONS = 3
+REPEAT_DELEGATION_LINE = ("[ReTrace: the {role} role ran {n} times without a new finding or "
+                          "outcome. Change the approach (another role, a runtime check, or wrap "
+                          "up) rather than send it again.]")
 #: A delegation made in the same lead step after a role paused the turn (batch 28). In the
 #: owner's run every delegate call of a step ran before the pause was read: each later role
 #: made one step, "paused" with the flag still set, and overwrote the paused role's saved
@@ -530,7 +543,7 @@ def role_read_class(messages: list[dict[str, Any]], log_entries: list[dict[str, 
     from . import model_gateway as _mg
     found = []
     for entry in log_entries:
-        if isinstance(entry, dict):
+        if isinstance(entry, dict) and not _rplan.is_record(entry):     # tool calls only
             cls = _mg.tool_output_class(str(entry.get("tool") or ""))
             if cls is not None:
                 found.append(cls)
@@ -704,6 +717,15 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
                      + (RUNTIME_HANDOFF_DYNAMIC if kind == "dynamic"
                         else RUNTIME_HANDOFF_BLOCKED)
                      + agent.frame_untrusted("runtime_queue", "\n".join(rows), session=session))
+    if not resume and any(isinstance(r, dict) and r.get("role") == role_name
+                          for r in getattr(session, "role_reports", None) or []):
+        # Delegated again: what the project has already decompiled, so the role reads the
+        # records instead of decompiling the same functions again (batch 31, A4).
+        read = already_read(session)
+        if read:
+            brief = (f"{brief}\n\n{ALREADY_READ_HEAD}"
+                     + agent.frame_untrusted("already_read", "already read: " + "; ".join(
+                         f"{name} -> {eid}" for name, eid in read), session=session))
     session.messages = thread + [{"role": "user", "content": brief}]
     registry = ctx["registry"]
     allowed = _allowed_tools(registry, role)
@@ -737,6 +759,10 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
     session._call_failures = {}
     agent.llm_context.reset_floor(session, role_name)     # a new thread: no earlier view cut
     findings_before = len(session.findings)
+    # What counts as progress for the repeated-delegation line (batch 31, A4).
+    marks_before = _progress_marks(session)
+    evidence_before = {str(e.get("id")) for e in getattr(session, "evidence", None) or []
+                       if isinstance(e, dict)}
     # The calls this role logs (W3-8): its report counts them; while it runs, the transcript does.
     log_from = len(getattr(session, "investigation_log", None) or [])
     session._role_log_from = log_from
@@ -803,6 +829,8 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
         session._role_log_from = None
         ROLE_CONTEXT.reset(role_token)
     full = (text or "").strip() or _last_text(role_messages) or "(the role returned no summary)"
+    # Finding ids the role made up or misremembered (batch 31, A2): the lead would plan from them.
+    full, unknown_ids = agent.replace_unknown_finding_ids(full, agent.known_finding_ids(session))
     # Redacted, then cut (never the other way round: a cut can leave a secret too short for its
     # pattern). The stored copy is the host's; the lead's copy is framed below.
     summary = agent._cut(agent._evidence_redact(full, session), _SUMMARY_CAP)
@@ -817,16 +845,19 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
               # W3-8: the lead's delegate call this answers, the role's own findings, the tool
               # calls it logged, and the rules its stored text already follows.
               "call_id": call_id, "role_findings": own,
-              # Tool calls only: a runtime plan's record (ADR 0008) is not a call.
+              # Tool calls only: a runtime plan's record (ADR 0008), a meta-tool row or a
+              # control event (batch 31) is not a call.
               "tool_calls": sum(1 for e in (getattr(session, "investigation_log", None)
                                             or [])[log_from:]
-                                if not (isinstance(e, dict)
-                                        and e.get("kind") == "runtime_plan")),
+                                if not _rplan.is_record(e)),
               "text_rules": REPORT_TEXT_RULES,
               # What the role had to work with (W2-10), for the report's coverage limits.
               "servers": [dict(r) for r in servers],
               # The step limit it ran under (0: none), for the report's reproducibility section.
               "step_limit": step_limit,
+              # A new finding, newly cited evidence or a ledger outcome change (batch 31, A4).
+              "progress": (added > 0 or _progress_marks(session) != marks_before
+                           or _cites_new_evidence(session, full, evidence_before)),
               # Which text of the role ran (built-in, the analyst's file or the analyst library,
               # its hash and, for a library role, its version).
               **role_identity(role),
@@ -861,9 +892,119 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
         report["shaped_for_lead"] = shaped
     if brief_shaped:
         report["shaped_brief"] = brief_shaped
+    if resume:
+        _count_after_resume(session, role_name, report)
     session.role_reports.append(report)
     await session.emit("role_end", **report)
+    if unknown_ids:
+        returned += "\n" + agent.UNKNOWN_FINDING_IDS_NOTE.format(n=unknown_ids)
+    streak = repeat_streak(session, role_name)
+    if streak >= REPEAT_DELEGATIONS:
+        returned += "\n" + REPEAT_DELEGATION_LINE.format(role=role_name, n=streak)
     return returned
+
+
+def _progress_marks(session) -> tuple[frozenset, tuple]:
+    """(every evidence id a finding or a pending dispute cites, every recorded ledger outcome
+    with its time): a delegation that changes neither and adds no finding made no progress."""
+    cited: set[str] = set()
+    for f in getattr(session, "findings", None) or []:
+        if not isinstance(f, dict):
+            continue
+        cited.update(str(r) for r in f.get("evidence_refs") or [])
+        dispute = f.get("model_dispute")
+        if isinstance(dispute, dict):
+            cited.update(str(r) for r in dispute.get("evidence_refs") or [])
+    outcomes = getattr(session, "ledger_outcomes", None)
+    marks = tuple(sorted((str(k), str(v.get("outcome")), str(v.get("updated_at")))
+                         for k, v in (outcomes.items() if isinstance(outcomes, dict) else ())
+                         if isinstance(v, dict)))
+    return frozenset(cited), marks
+
+
+def _cites_new_evidence(session, text: str, before: set[str]) -> bool:
+    """The role's result cites a record stored during its delegation."""
+    new = {str(e.get("id")) for e in getattr(session, "evidence", None) or []
+           if isinstance(e, dict)} - before
+    return bool(new & set(_EVIDENCE_IN_TEXT.findall(text or "")))
+
+
+_EVIDENCE_IN_TEXT = re.compile(r"\bE-\d{1,8}\b")
+
+
+def repeat_streak(session, role_name: str) -> int:
+    """How many of the latest delegations, in a row, went to `role_name` and made no progress
+    (`progress` false on its report; a report from before batch 31 has none and ends the run).
+    Another role's delegation in between ends it too; a brief's step cap is not a change."""
+    n = 0
+    for rep in reversed(getattr(session, "role_reports", None) or []):
+        if not isinstance(rep, dict) or rep.get("role") != role_name \
+                or rep.get("progress") is not False:
+            break
+        n += 1
+    return n
+
+
+def _count_after_resume(session, role_name: str, report: dict[str, Any]) -> None:
+    """A resumed delegation's work counted on the report of the delegation that paused (batch 31,
+    A3): `resumes` (how many resumed runs) and `after_resume` = {"tool_calls", "findings_added",
+    "paused"} over every resumed run of that chain, the last one's `paused`. The report of the
+    resumed run itself is kept too."""
+    origin = None
+    for rep in reversed(getattr(session, "role_reports", None) or []):
+        if rep.get("role") != role_name:
+            continue
+        if not rep.get("paused") or rep.get("closed"):
+            break
+        origin = rep
+        if rep.get("resume") is not True:
+            break
+    if origin is None:
+        return
+    before = origin.get("after_resume") if isinstance(origin.get("after_resume"), dict) else {}
+    origin["resumes"] = int(origin.get("resumes") or 0) + 1
+    origin["after_resume"] = {
+        "tool_calls": int(before.get("tool_calls") or 0) + int(report.get("tool_calls") or 0),
+        "findings_added": (int(before.get("findings_added") or 0)
+                           + int(report.get("findings_added") or 0)),
+        "paused": bool(report.get("paused"))}
+
+
+def already_read(session, limit: int = ALREADY_READ_MAX) -> list[tuple[str, str]]:
+    """[(function, evidence id)]: the latest `limit` distinct functions a decompiler call of this
+    project answered for (the name or address the call gave), oldest first. A failure the bridge
+    reported as text is not a reading."""
+    from . import evidence as _evidence
+    seen: dict[str, str] = {}
+    for rec in reversed(getattr(session, "evidence", None) or []):
+        if not isinstance(rec, dict):
+            continue
+        server, _sep, bare = str(rec.get("tool_name") or "").partition("__")
+        loc = rec.get("location") if isinstance(rec.get("location"), dict) else {}
+        name = " ".join(str(loc.get("function") or loc.get("address") or "").split())[:80]
+        if (not bare.startswith("decompile_function") or not name or name in seen
+                or not rec.get("id")
+                or _evidence.is_failed_reply(server, str(rec.get("raw_excerpt") or ""))):
+            continue
+        seen[name] = str(rec["id"])
+        if len(seen) >= limit:
+            break
+    return list(reversed(list(seen.items())))
+
+
+def delegation_summary(session, role_name: str, resume: bool, call_id: Any) -> str:
+    """The investigation log's line for a `delegate` call (batch 31, A3): the role, and what its
+    report says (finished or paused, tool calls, new findings), or that it did not run. The role
+    is named only when it is one of the project's roles."""
+    name = role_name if role_name in roles_for(session) else "an unknown"
+    report = next((r for r in reversed(getattr(session, "role_reports", None) or [])
+                   if isinstance(r, dict) and call_id and r.get("call_id") == call_id), None)
+    head = f"the {name} role" + (" (resume)" if resume else "")
+    if report is None:
+        return head + ": not run"
+    return (f"{head}: {'paused' if report.get('paused') else 'finished'}, "
+            f"{int(report.get('tool_calls') or 0)} tool call(s), "
+            f"{int(report.get('findings_added') or 0)} new finding(s)")
 
 
 def model_binding(ctx: dict[str, Any]) -> dict[str, Any]:

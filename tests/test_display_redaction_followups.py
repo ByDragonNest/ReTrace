@@ -80,7 +80,7 @@ def test_the_log_keeps_the_call_redacted_and_the_tool_and_the_model_get_it_raw(e
     stored = [tc["input"] for m in s.messages if m.get("role") == "assistant"
               for tc in m.get("tool_calls") or [] if tc.get("id") == "c1"]
     assert stored == [raw]                                     # the model's history keeps it
-    (entry,) = [e for e in s.investigation_log if e["tool"] == ap.READ]
+    (entry,) = [e for e in s.investigation_log if e.get("tool") == ap.READ]
     shown = entry["args"]
     assert SECRET not in _flat(shown) and TOKEN not in _flat(shown)
     assert shown["name"] == "check_login"                      # what is no secret is kept

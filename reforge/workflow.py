@@ -93,8 +93,12 @@ def snapshot(session, rv: dict[str, Any] | None = None,
     # Only calls that ran: a refused call (`refused`, e.g. a static project's) or one the
     # operator denied (`approved is False`) did no work, and a refused x64dbg__DebugRun must not
     # mark the dynamic phase done (W2-16).
+    # Tool calls only (`runtime_plan.is_record`): a meta-tool row or a control event is no work
+    # on the target.
+    from . import runtime_plan as _rplan
     log = [e for e in (getattr(session, "investigation_log", []) or [])
-           if not e.get("refused") and e.get("approved") is not False]
+           if not e.get("refused") and e.get("approved") is not False
+           and not _rplan.is_record(e)]
     tool_names = " ".join((e.get("tool") or "") for e in log).lower()
     dyn_tool_names = " ".join((e.get("tool") or "") for e in log if _observed(e)).lower()
     # "Real work" = the agent actually ran tools or the user investigated, not just the auto static baseline.
