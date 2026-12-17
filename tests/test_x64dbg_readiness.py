@@ -418,7 +418,7 @@ def test_the_bridge_never_follows_a_redirect(monkeypatch):
             x64 = _bridge_module(monkeypatch, "p21_redirect",
                                  url=f"http://127.0.0.1:{plugin.server_address[1]}")
             got = x64.safe_get("IsDebugActive")
-            posted = x64.safe_post("ExecCommand", {"cmd": "x"})
+            posted = x64.safe_post("ExecCommand", "x")
         finally:
             plugin.shutdown()
             plugin.server_close()
@@ -462,7 +462,7 @@ def test_a_remote_plugin_is_refused_without_the_opt_in(monkeypatch):
     x64 = _bridge_module(monkeypatch, "p21_remote", url="http://192.0.2.10:8888/")
     assert x64.allow_remote is False
     sent = []
-    monkeypatch.setattr(x64, "_session", lambda: sent.append(1))
+    monkeypatch.setattr(x64.http.client, "HTTPConnection", lambda *a, **k: sent.append(1))
     answer = x64.safe_get("IsDebugActive")
     assert sent == [], "a request left for the remote plugin"
     assert answer.startswith("Request failed: refused by the bridge: ")

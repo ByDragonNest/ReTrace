@@ -106,10 +106,18 @@ def _cap(s: str, hint: str = "ask for one category with find_sink_imports") -> s
     return _out.cap(s, CAP, hint)
 
 
+def _not_found(path: str) -> str:
+    """The refusal for a path with no file on this machine."""
+    return (f"file not found: {path}. Pass the project target's path, as ReTrace gives it; a "
+            "path x64dbg or a VM reports is on the debugger's machine, not here.")
+
+
 # The tool contracts (W4-4): every argument described and bounded, the analysed file `path`.
 TargetPath = Annotated[str, Field(
     min_length=1, max_length=4096,
-    description="Absolute path of the PE or ELF binary to analyse.")]
+    description="Absolute path of the PE or ELF binary to analyse: the project "
+                "target's path as ReTrace gives it, not a path a debugger reports from "
+                "another machine.")]
 #: Every name `find_sink_imports(category=...)` accepts: the catalogue's classes and the older
 #: group names.
 CATEGORY_NAMES = tuple(sorted(set(_CAT.CLASSES) | set(_CAT.ALIASES)))
@@ -311,7 +319,7 @@ def attack_surface_summary(path: TargetPath) -> str:
     Next: input_vectors for where input enters, then find_sink_imports or the decompiler's xrefs
     on the sinks listed."""
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
+        raise ToolError(_not_found(path))
     kind = _fmt(path)
     lines = [f"# Attack surface: {_name(os.path.basename(path))}",
              f"format: {kind}  |  size: {os.path.getsize(path) / 1024:.1f} KB"]
@@ -436,7 +444,7 @@ def input_vectors(path: TargetPath) -> str:
     Next: trace in the decompiler from those input APIs to the sinks attack_surface_summary
     lists; find_input_to_sink_flow on the reach server narrows the pairs."""
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
+        raise ToolError(_not_found(path))
     kind = _fmt(path)
     if kind == "pe":
         try:
@@ -488,7 +496,7 @@ def list_exports(path: TargetPath,
     last `…(truncated: ...; call again with offset=N)` line when there are more.
     Next: decompile the exports that take caller-supplied buffers or lengths."""
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
+        raise ToolError(_not_found(path))
     kind = _fmt(path)
     if kind == "pe":
         try:
@@ -526,7 +534,7 @@ def find_sink_imports(path: TargetPath,
     Next: decompile_callers or get_function_xrefs in Ghidra on each API name, to reach the call
     sites."""
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
+        raise ToolError(_not_found(path))
     kind = _fmt(path)
     if kind == "pe":
         try:

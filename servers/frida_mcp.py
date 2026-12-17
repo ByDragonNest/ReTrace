@@ -414,11 +414,17 @@ def _identity(mode: str, path: str, key, pid: int, name: str = "") -> tuple[dict
     return ident, ""
 
 
-#: Said when a re-check after spawn or attach fails. Nothing of the target ran under
-#: instrumentation: a spawned process is killed before it is resumed, an attach is detached
-#: before any script is loaded.
+#: Said when a re-check after an attach fails (the process may have restarted, so a new call can
+#: find it). Nothing of the target ran under instrumentation: an attach is detached before any
+#: script is loaded.
 _CHANGED = ("Run the call again; if this repeats, something is replacing files or processes in "
             "the target folder, and the target should be copied somewhere only you can write.")
+#: Said when the file at the spawned path is not the one that was checked (another file, the
+#: same file rewritten, or another hash). The checks compare the file as opened (fstat), so this
+#: is a real swap, not a platform difference: a new call would meet the same swap. The process
+#: is killed before it is resumed.
+_SWAPPED = ("Something replaced or rewrote the target after it was checked; calling again will "
+            "not help. Tell the operator: the target folder should be one only they can write.")
 
 
 def _spawned_is_target(frida, pid: int, real: str, key) -> str:
@@ -440,7 +446,7 @@ def _spawned_is_target(frida, pid: int, real: str, key) -> str:
     device and inode would not; that is future work."""
     if not unchanged(real, key):
         return (f"refused: {real} changed between the check and the spawn; the process was "
-                f"killed before it was resumed. {_CHANGED}")
+                f"killed before it was resumed. {_SWAPPED}")
     _again, refused = confine_binary(real, "frida")
     if refused:
         return (f"refused: {real} no longer passes the target checks after the spawn; the "
@@ -452,7 +458,7 @@ def _spawned_is_target(frida, pid: int, real: str, key) -> str:
                 "was resumed. Update frida (frida-tools 12 or later reports it).")
     if not unchanged(image, key) or _proc_exe_is(pid, key) is False:
         return (f"refused: the spawned process {pid} runs {image}, not the checked target "
-                f"{real}; it was killed before it was resumed. {_CHANGED}")
+                f"{real}; it was killed before it was resumed. {_SWAPPED}")
     return ""
 
 
@@ -646,12 +652,12 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
             ident, why = ({}, "") if refused else _identity("spawn", argv[0], key, pid)
             if why:
                 refused = (f"refused: {why} The process was killed before it was resumed. "
-                           f"{_CHANGED}")
+                           f"{_SWAPPED}")
             expected = expected_sha256()
             if not refused and expected and ident.get("sha256") != expected:
                 refused = (f"refused: {argv[0]} is not the file the operator approved (its "
                            "SHA-256 changed between the check and the spawn); the process was "
-                           f"killed before it was resumed. {_CHANGED}")
+                           f"killed before it was resumed. {_SWAPPED}")
             if refused:
                 return None, {}, refused
             session = frida.attach(pid)

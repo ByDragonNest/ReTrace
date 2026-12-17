@@ -64,8 +64,14 @@ What each taped tool can answer (derived from servers/x64dbg.py; JSON members in
   arguments. Not hit: `breakpoint`, `hit` false, `set_result` (the plugin's reply), then
   WaitForBreak's `paused` false and either `state` terminated with its `note` (the debuggee
   died before the breakpoint), or `state` (`running`, or `unknown` when the probes are
-  inconclusive or disagree) with `timeout` true and its `note`. Stopped elsewhere:
-  `stopped_at`, `error`, `hint`. No debuggee, or a breakpoint the plugin did not set: a tool
+  inconclusive or disagree) with `timeout` true and its `note`. Stopped elsewhere (an
+  exception, another stop, a breakpoint x64dbg lists there: "kept from an earlier call"):
+  `stopped_at`, `error`, `hint`. Batch 28: x64dbg's own entry and TLS-callback stops are
+  continued past (at most 3), and any answer after one adds `passed_stops` (`at`, `why`) last;
+  a world that stops elsewhere then needs `Breakpoint/List?type=all` (not in `PLUGIN` yet: add
+  it, with GetBreakpointList's documented keys, before a tape uses it), the main image's first page
+  (`Memory/Read?addr=<base>&size=4096`) and an `after_run` per Debug/Run. No debuggee, or a
+  breakpoint the plugin did not set: a tool
   error, nothing run. BreakAtApiAndInspect adds `api` (`module!api` as asked) and
   `api_address` (`0x` hex). Nothing names the caller, the frame or the string's length.
 * `GetCallStack` -> the plugin's reply as it is: `total`, `entries` of `addr`, `from`, `to`,
@@ -390,18 +396,18 @@ def generate(server, tool: str, args: dict[str, Any], world: dict[str, Any],
     """(text, is_error) ReTrace's host reads of `tool` (bare name) called with `args`, the plugin
     answering from `world`, the clock at `clock`. Raises WorldError when the server asked the
     plugin for anything the world does not declare. A world with `after_run` answers from that
-    world once the server has called `Debug/Run`."""
+    world once the server has called `Debug/Run` (which may hold an `after_run` of its own, for
+    the next `Debug/Run`)."""
     asked: list[str] = []
     missing: list[str] = []
-    after = world.get(AFTER_RUN)
-    ran = [False]
+    worlds = [world]
 
     def bridge(endpoint: str, params: dict[str, Any] | None = None):
         key = _key(endpoint, params)
         asked.append(key)
-        current = after if (after is not None and ran[0]) else world
-        if endpoint == "Debug/Run":
-            ran[0] = True
+        current = worlds[-1]
+        if endpoint == "Debug/Run" and current.get(AFTER_RUN) is not None:
+            worlds.append(current[AFTER_RUN])
         if key in current and key != AFTER_RUN:
             return copy.deepcopy(current[key])
         if endpoint in current:

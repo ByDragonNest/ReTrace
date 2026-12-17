@@ -15,7 +15,7 @@
       "input_schema": {
         "properties": {
           "path": {
-            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "description": "Absolute path of the PE or ELF binary to analyse: the project target's path as ReTrace gives it, not a path a debugger reports from another machine.",
             "maxLength": 4096,
             "minLength": 1,
             "title": "Path",
@@ -48,7 +48,7 @@
       "input_schema": {
         "properties": {
           "path": {
-            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "description": "Absolute path of the PE or ELF binary to analyse: the project target's path as ReTrace gives it, not a path a debugger reports from another machine.",
             "maxLength": 4096,
             "minLength": 1,
             "title": "Path",
@@ -79,7 +79,7 @@
       "input_schema": {
         "properties": {
           "path": {
-            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "description": "Absolute path of the PE or ELF binary to analyse: the project target's path as ReTrace gives it, not a path a debugger reports from another machine.",
             "maxLength": 4096,
             "minLength": 1,
             "title": "Path",
@@ -112,7 +112,7 @@
       "input_schema": {
         "properties": {
           "path": {
-            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "description": "Absolute path of the PE or ELF binary to analyse: the project target's path as ReTrace gives it, not a path a debugger reports from another machine.",
             "maxLength": 4096,
             "minLength": 1,
             "title": "Path",
