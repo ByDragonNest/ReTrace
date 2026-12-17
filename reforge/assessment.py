@@ -264,7 +264,10 @@ def coverage(session, buckets: dict[str, list[dict[str, Any]]],
         phases = workflow.guidance(session)
     done_phases = sum(1 for p in phases["phases"] if p["done"])
 
-    log = getattr(session, "investigation_log", []) or []
+    # Tool calls only: a runtime plan's record, a meta-tool row and a control row are not calls
+    # (`report_pt.is_tool_call`).
+    from .report_pt import is_tool_call
+    log = [e for e in getattr(session, "investigation_log", []) or [] if is_tool_call(e)]
     return {
         "findings_total": total,
         "evidence_backed": with_evidence,
@@ -436,10 +439,10 @@ def next_actions(session, buckets: dict[str, list[dict[str, Any]]],
 # --------------------------------------------------------------------------------------
 def activity(session, limit: int = 12) -> list[dict[str, Any]]:
     """Most recent investigation events, newest first. Tool calls only — the factual record."""
-    from . import runtime_plan
-    # A runtime plan's record is not a tool call (`runtime_plan.is_record`).
-    log = [e for e in getattr(session, "investigation_log", []) or []
-           if not runtime_plan.is_record(e)]
+    # A runtime plan's record, a meta-tool row and a control row are not tool calls
+    # (`report_pt.is_tool_call`).
+    from .report_pt import is_tool_call
+    log = [e for e in getattr(session, "investigation_log", []) or [] if is_tool_call(e)]
     rows = []
     for entry in reversed(log[-limit:]):
         rows.append({
@@ -489,7 +492,7 @@ def snapshot(session) -> dict[str, Any]:
     # The analysis coverage is read once, for the scope panel and the readiness advice.
     limits = scope_limits(session, rv)
     # The call-site ledger (batch 22), read once for the readiness list and the counts below.
-    from .report_pt import ledger_data
+    from .report_pt import disputed_by, ledger_data
     ledger = ledger_data(session)
     ready = _readiness.compute(session, rv, coverage=limits["analysis_coverage"], ledger=ledger)
     phases = workflow.guidance(session, rv, ready["counts"]["blocking"])
@@ -537,6 +540,11 @@ def snapshot(session) -> dict[str, Any]:
             "observations": rv["counts"]["observations"],
             "engine_disagreements": len(rv["disagreements"]),
             "model_disputes": len(rv["disputes"]),
+            # Of those, the ones another AI role raised on a finding it does not own (A2).
+            "model_disputes_by_role": sum(1 for f in rv["disputes"] if disputed_by(f)),
+            # Leads recorded with no evidence id and no CWE, kept as observations (A2): among
+            # `observations` and `informational`, never in `vulnerabilities` or `severity`.
+            "kept_as_observation": rv["counts"].get("kept_as_observation", 0),
             # Analyzer results waiting for review (`session.leads`): under LLM-first the static
             # pass writes leads, not findings, so "no findings" is not "nothing found".
             "leads": len([x for x in getattr(session, "leads", None) or []
