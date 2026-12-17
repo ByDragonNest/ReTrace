@@ -46,7 +46,6 @@ def server(monkeypatch):
     """A fresh copy of the real x64dbg server, in ReTrace's host (compact frames), whose bridge
     calls a fake plugin (`server.plugin = {endpoint: reply}`) and never sleeps."""
     pytest.importorskip("mcp.server.fastmcp")
-    pytest.importorskip("requests")
     monkeypatch.setenv("RETRACE_HOST_FRAMES", "1")
     monkeypatch.syspath_prepend(str(SERVERS))
     spec = importlib.util.spec_from_file_location(f"b13_x64dbg_{next(_N)}",

@@ -758,20 +758,28 @@ def hash_regular_file(path: str, key=None) -> tuple[str, str]:
     """(sha256, "") of the regular file at `path`, read through one descriptor (no final link
     followed, no FIFO blocking) whose stat equals `key` (when given) before the hash and is
     unchanged after it; else ("", why)."""
+    digest, _st, why = hash_open_file(path, key)
+    return digest, why
+
+
+def hash_open_file(path: str, key=None) -> tuple[str, os.stat_result | None, str]:
+    """`hash_regular_file`, with the stat of the descriptor that was hashed: (sha256, fstat,
+    "") or ("", None, why). A caller that compares the file with another takes its size and
+    identity from here, never from a stat of the path (another call, maybe another file)."""
     try:
         fh = _open_binary(path)
     except OSError as e:
-        return "", f"cannot open {path}: {e}"
+        return "", None, f"cannot open {path}: {e}"
     with fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode):
-            return "", f"{path} is not a regular file."
+            return "", None, f"{path} is not a regular file."
         if key is not None and file_key(st) != tuple(key):
-            return "", f"{path} is not the file that was checked."
+            return "", None, f"{path} is not the file that was checked."
         digest = _hash_open(fh)
         if file_key(os.fstat(fh.fileno())) != file_key(st):
-            return "", f"{path} changed while it was being hashed."
-    return digest, ""
+            return "", None, f"{path} changed while it was being hashed."
+    return digest, st, ""
 
 
 def _open_binary(path: str):
@@ -815,16 +823,22 @@ def _judge_open_binary(binary: str, real: str, fh, point: str
 
 def file_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
     """(device, inode, size, mtime, ctime) of a stat: a replaced file has another inode, a file
-    rewritten in place another size, mtime or ctime (ctime cannot be set back by the writer)."""
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    rewritten in place another size, mtime or ctime (ctime cannot be set back by the writer).
+    On Windows ctime is 0: there `st_ctime` is the creation time (deprecated since Python 3.12,
+    and changing meaning), not a change time, so it adds nothing a writer could not also set."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, 0 if IS_WIN else st.st_ctime_ns)
 
 
 def unchanged(path: str, key: tuple[int, int, int, int, int] | None) -> bool:
-    """Whether `path` is still the file `key` was taken from."""
+    """Whether `path` is still the file `key` was taken from. The path is opened as the checks
+    opened it (`_open_binary`: no final link followed, no FIFO blocking) and its fstat compared,
+    like with like: every key is taken from an fstat, and on Windows `os.stat` by path and
+    `fstat` of a handle disagree, so a path stat refused every spawn there."""
     if key is None or not path:
         return False
     try:
-        return file_key(os.stat(path)) == key
+        with _open_binary(path) as fh:
+            return file_key(os.fstat(fh.fileno())) == tuple(key)
     except (OSError, ValueError):
         return False
 
@@ -834,8 +848,9 @@ def _still_the_checked_binary(binary: str, key) -> None:
     each run: the window between the check and the run shrinks to the exec itself."""
     if not unchanged(binary, key):
         raise ToolError(f"refused: {binary} changed after it was checked (another file, or the "
-                        "same file rewritten); nothing was run. Run the call again; if this "
-                        "repeats, something is replacing files in the target folder.")
+                        "same file rewritten); nothing was run. Calling again will not help: "
+                        "something is replacing files in the target folder. Tell the operator: "
+                        "the target folder should be one only they can write.")
 
 
 # --------------------------------------------------------------------------- code signatures

@@ -709,6 +709,25 @@ def test_not_run_reasons_durations_and_role_names():
     assert out["labels"][2]["name"] == "unknown role" and len(out["labels"][2]["given"]) <= 40
 
 
+@needs_node
+def test_a_delegation_after_a_pause_reads_paused_live_and_after_a_reload():
+    """Batch 28 fix round: the "paused" reason, the same text from the live event and from the
+    transcript item the server names (`server._NOT_RUN`)."""
+    text = team.PAUSED_NOT_RUN.format(role="dynamic")
+    out = _run_spa(f"""
+      handle({{kind:"tool_call", tool:"delegate", meta:true, args:{{role:"static", task:"Trace"}}}});
+      handle({{kind:"tool_result", tool:"delegate", meta:true, text:{json.dumps(text)}}});
+      out.live = blocks(); reset();
+      runRestore({{t:"role", role:"static", status:"not_run", reason:"paused"}});
+      out.restored = blocks();
+      out.reason = runNotRunReason({json.dumps(text)}, "static");
+    """)
+    want = ("not_run", "Not run: the turn is paused for the operator.")
+    assert [(b["status"], b["end"]) for b in out["live"]] == [want]
+    assert [(b["status"], b["end"]) for b in out["restored"]] == [want]
+    assert out["reason"] == "paused"
+
+
 # --------------------------------------------------------------------------- fix round: pairing
 def _roles(s):
     from reforge import server

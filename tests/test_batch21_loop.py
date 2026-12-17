@@ -1096,6 +1096,7 @@ def test_a_resumed_role_does_not_read_an_old_settlement(env):
     _role(s, _ctx(host, model))
     thread = s.role_threads["dynamic"]
     thread.insert(len(thread) - 1, {"role": "user", "content": agent.SETTLE_STEP_TEXT})
+    s.awaiting_reload = False               # the operator's next turn (the lead's loop clears it)
     model2 = Model()
     asyncio.run(team.run_role(s, _ctx(host, model2), "dynamic", "Continue.", resume=True))
     contents = [m.get("content") for m in model2.requests[0]["history"]]

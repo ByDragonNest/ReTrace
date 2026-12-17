@@ -26,7 +26,7 @@ SERVERS: dict[str, tuple[list[str], list[str], str]] = {
     "sbom_mcp":           (["mcp"], [], "needs the reforge package; syft/grype optional"),
     "frida_mcp":          (["mcp", "frida"], [], "on Windows: admin for elevated processes"),
     "procmon_mcp":        (["mcp"], [], ""),
-    "x64dbg":             (["mcp", "requests"], [], "needs the HTTP plugin inside x64dbg"),
+    "x64dbg":             (["mcp"], [], "needs the HTTP plugin inside x64dbg"),
     "bridge_mcp_ghidra":  (["mcp", "requests"], [], "needs Ghidra with the GhidraMCP plugin"),
     "tshark_mcp":         (["mcp"], ["tshark"], "needs the reforge package; only if the target talks on the network"),
     "crypto_mcp":         (["mcp"], [], "needs the reforge package"),

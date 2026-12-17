@@ -63,6 +63,14 @@ RESTORED_BRIEF_NOTE = ("[ReTrace: the start of this role's conversation was not 
 #: `resume=true` for a role with nothing paused: the lead's text is a new task, not a sequel.
 NOTHING_TO_RESUME_NOTE = "[ReTrace: this role has no paused task to continue; this is a new task.]"
 RESUME_HEAD = "[The operator has acted. Continue your task.]"
+#: A delegation made in the same lead step after a role paused the turn (batch 28). In the
+#: owner's run every delegate call of a step ran before the pause was read: each later role
+#: made one step, "paused" with the flag still set, and overwrote the paused role's saved
+#: thread. The SPA names a "paused" not-run block by PAUSED_PREFIX (`server._NOT_RUN`).
+PAUSED_PREFIX = "Not run: the turn is paused for the operator"
+PAUSED_NOT_RUN = PAUSED_PREFIX + " ({role} asked). Delegate again after the operator acts."
+#: Any other call made in that step (a runtime tool, a plan, a settlement, a finding).
+PAUSED_CALL_NOT_RUN = PAUSED_PREFIX + ". Make the call again after the operator acts."
 #: Introduces what the role itself wrote in its `wait_for_reload` call, restated on resume.
 PAUSE_RECALL_LABEL = ("[ReTrace: what you wrote when you paused, before the operator acted. "
                       "Your own words, kept as data in the frame below:]")
@@ -567,6 +575,11 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
         return f"Unknown role {role_name!r}. Available: {', '.join(sorted(roles))}."
     if getattr(session, "active_role", None):
         return "A role cannot delegate to another role."
+    if getattr(session, "awaiting_reload", False):
+        # No role starts while the turn waits for the operator: the paused role's saved thread
+        # stays as it was, and the lead's loop ends the turn after this step.
+        asked = (session.pending_reload or {}).get("role") or "the agent"
+        return PAUSED_NOT_RUN.format(role=asked)
     # Which of the role's servers it actually has (W2-10). A role left with no server tool and no
     # artifact to read would run blind and report "nothing found": it is refused instead, before
     # any session state changes, and the lead is told why.

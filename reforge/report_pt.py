@@ -1535,14 +1535,27 @@ def _tool_summary(session: Session) -> list[str]:
 
 
 # ---------------------------------------------------------------- sections
+#: Beside the time of a report or an export taken while a turn runs (batch 28): in the owner's
+#: run the export and the report were taken a minute apart during the lead's last step, and their
+#: counts differed because a delegation was still running.
+RUNNING_NOTE = "generated while the analysis was running; counts may change"
+
+
+def generated_while_running(session: Any) -> bool:
+    """Whether a turn is running on the project now (`Session.busy`)."""
+    return bool(getattr(session, "busy", False))
+
+
 def _cover(session: Session, app_name: str) -> list[str]:
     today = time.strftime("%Y-%m-%d")
+    running = ([f"> **Draft:** {RUNNING_NOTE}."] if generated_while_running(session) else [])
     return [
         f"# {T['title']}",
         f"## {app_name}",
         "",
         f"> **{T['classif']}**",
         f"> **{T['date']}:** {today} · **{T['tool']}:** ReTrace",
+        *running,
         "",
         f"| | **{T['name']}** | **{T['role']}** |",
         "| --- | --- | --- |",
@@ -1916,6 +1929,7 @@ def reproducibility(session: Session) -> dict[str, Any]:
         "model_use": _model_use(session),
         "model_binding": model_binding(session),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "generated_while_running": generated_while_running(session),
     }
 
 
@@ -2082,20 +2096,30 @@ def _fallback_from_text(value: Any) -> str:
     return "not recorded"
 
 
+def _fallback_reason_text(value: Any) -> str:
+    """Why the call a fallback answered failed (batch 28): an HTTP status or an exception class,
+    never a provider's message; "not recorded" for a row written before it was kept."""
+    from . import llm_cost
+    reason = value.get("reason") if isinstance(value, dict) else None
+    return reason if isinstance(reason, str) and llm_cost.FALLBACK_REASON.match(reason) \
+        else "not recorded"
+
+
 def fallbacks_fired(session: Any) -> list[dict[str, Any]]:
     """Every fallback that fired (D4), from the usage rows that carry `fallback_from`: by role,
-    the model that failed and the model that answered, with the calls. The answer is the
-    fallback's; the report names it."""
+    the model that failed, why (`reason`) and the model that answered, with the calls. The
+    answer is the fallback's; the report names it."""
     from . import llm_cost
-    seen: dict[tuple[str, str, str], int] = {}
+    seen: dict[tuple[str, str, str, str], int] = {}
     for u in getattr(session, "llm_usage", None) or []:
         if not isinstance(u, dict) or not u.get("fallback_from"):
             continue
         key = (_who_text(u.get("role") or "single"), _fallback_from_text(u["fallback_from"]),
+               _fallback_reason_text(u["fallback_from"]),
                llm_cost.model_label(u.get("provider"), u.get("model")))
         seen[key] = seen.get(key, 0) + 1
-    return [{"role": r, "failed": f, "answered_by": a, "calls": n}
-            for (r, f, a), n in seen.items()]
+    return [{"role": r, "failed": f, "reason": why, "answered_by": a, "calls": n}
+            for (r, f, why, a), n in seen.items()]
 
 
 def model_binding(session: Any) -> dict[str, Any]:
@@ -2203,13 +2227,30 @@ def _analysis_config_fingerprint(session: Any = None) -> dict[str, Any]:
     return relevant
 
 
-def _provider_cell(cfg: dict[str, Any]) -> str:
-    """The model in force when the report was generated, or why there is none."""
+def _install_model_text(cfg: dict[str, Any]) -> str:
+    """The install's model in force when the report was generated, or why there is none."""
     if cfg.get("model"):
         return f"{cfg['llm_provider']} / {cfg['model']}"
     if cfg.get("operating_profile") == "offline_deterministic":
         return "none: the operating profile (offline_deterministic) calls no model"
     return "none: no model provider is configured"
+
+
+def _provider_cell(cfg: dict[str, Any], usage: Any = (), bound: bool = False) -> str:
+    """The models the project's calls went to (`usage`: its `llm_usage` rows), each with its
+    calls, and the install's default labelled as such, when any call is recorded or a model per
+    role is `bound`. In the owner's first team run the cell named only the install default, a
+    model that answered two fallback calls out of 299 (batch 28). Otherwise the install's model
+    in force, as before. The fingerprint (`cfg`) is unchanged by this cell."""
+    from . import llm_cost
+    default = _install_model_text(cfg)
+    rows = [u for u in usage or () if isinstance(u, dict)]
+    if not rows and not bound:
+        return default
+    called = "; ".join(
+        f"{llm_cost.model_label(m['provider'], m['model'])} ({_plural(m['calls'], 'call', 'calls')})"
+        for m in llm_cost.totals(rows)["models"]) or "no model call recorded"
+    return f"{called}; install default: {default}"
 
 
 def _reproducibility_section(session: Session) -> list[str]:
@@ -2225,14 +2266,17 @@ def _reproducibility_section(session: Session) -> list[str]:
         L.append(_row("Artifact SHA-256", f"`{_ident(data['artifact_sha256'], 128)}`"))
     cfg = data["analysis_config"]
     L += [f"| Analysis configuration | `{cfg['fingerprint']}` |",
-          _row("LLM provider / model", _provider_cell(cfg)),
+          _row("LLM provider / model", _provider_cell(
+              cfg, getattr(session, "llm_usage", None),
+              bool((data.get("model_binding") or {}).get("bound")))),
           _row("LLM narrative enrichment",
                "off: no model in force" if not cfg["model"]
                else ("on" if cfg["report_use_llm_enrichment"] else "off")),
           _row("Step limit per run", "; ".join(data.get("step_limits") or [])
                or "not recorded"),
           *_binding_rows(data.get("model_binding")),
-          f"| Generated | {data['generated_at']} |", ""]
+          f"| Generated | {data['generated_at']}"
+          f"{'; ' + RUNNING_NOTE if data.get('generated_while_running') else ''} |", ""]
     L += _model_use_table(data.get("model_use") or [])
     L += _binding_table(data.get("model_binding"))
     L += _fallbacks_table(data.get("model_binding"))
@@ -2315,9 +2359,10 @@ def _fallbacks_table(mb: Any) -> list[str]:
                  "it was sent to first.", ""] if configured else [])
     L = ["**Fallbacks that fired** (a call that failed on its model before any answer and was "
          "answered by the role's fallback, of the same class; the answer is the fallback "
-         "model's)", "", "| role | model that failed | model that answered | calls |",
-         "|---|---|---|---|"]
-    L += [_row(_who_text(f.get("role")), f.get("failed"), f.get("answered_by"),
+         "model's)", "",
+         "| role | model that failed | why it failed | model that answered | calls |",
+         "|---|---|---|---|---|"]
+    L += [_row(_who_text(f.get("role")), f.get("failed"), f.get("reason"), f.get("answered_by"),
                f.get("calls") or 0) for f in fired]
     return L + [""]
 

@@ -749,7 +749,8 @@ def test_a_failed_call_is_retried_once_on_the_named_fallback(env):
     assert len(backup.requests) == 1                          # once, for the failed step
     assert primary.requests[0]["who"] == "single" and len(primary.requests) >= 1
     rows = [r for r in s.llm_usage if r.get("model") == "qwen3:4b"]
-    assert rows and rows[0]["fallback_from"] == {"provider": "local", "model": LOCAL}
+    assert rows and rows[0]["fallback_from"] == {"provider": "local", "model": LOCAL,
+                                                 "reason": "ConnectError"}
     assert llm_cost.journal_row({**rows[0], "call_id": "0" * 32}) is not None
     assert any("fallback" in str(e.get("text", "")) for e in _events(s) if e["kind"] == "note")
 

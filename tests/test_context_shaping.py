@@ -503,7 +503,8 @@ def test_a_paused_role_keeps_its_whole_thread_and_resumes_with_its_brief(env):
     its saved thread (the last 60 messages). The thread is saved whole now; the resumed role's
     view starts with the brief and keeps every pair valid."""
     brief = "Confirm the strcpy overflow in FUN_00401200 at runtime (brief-9c1d)."
-    pause = [ToolCall("p1", "wait_for_reload", {"reason": "the process exited"})]
+    pause = [ToolCall("p1", "wait_for_reload", {"kind": "operator_action",
+                                                "reason": "the process exited: reload it"})]
     model = _Model(steps=33, after=[pause])
     host = _Host(size=3000)
     s = Session(name="resume")
@@ -701,7 +702,8 @@ def test_repeated_pause_and_resume_keeps_the_saved_thread_bounded(env, monkeypat
     briefs = [f"Cycle {k}: confirm the overflow (brief-{k})." for k in range(4)]
     for k, brief in enumerate(briefs):
         ctx["llm"] = _Model(steps=12, after=[[ToolCall(f"p{k}", "wait_for_reload",
-                                                       {"reason": "the process exited"})]])
+                                                       {"kind": "operator_action",
+                                                        "reason": "the process exited: reload it"})]])
         s.awaiting_reload = False
         asyncio.run(team.run_role(s, ctx, "dynamic", brief, resume=k > 0))
         thread = s.role_threads["dynamic"]

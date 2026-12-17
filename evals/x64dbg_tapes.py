@@ -64,8 +64,17 @@ What each taped tool can answer (derived from servers/x64dbg.py; JSON members in
   arguments. Not hit: `breakpoint`, `hit` false, `set_result` (the plugin's reply), then
   WaitForBreak's `paused` false and either `state` terminated with its `note` (the debuggee
   died before the breakpoint), or `state` (`running`, or `unknown` when the probes are
-  inconclusive or disagree) with `timeout` true and its `note`. Stopped elsewhere:
-  `stopped_at`, `error`, `hint`. No debuggee, or a breakpoint the plugin did not set: a tool
+  inconclusive or disagree) with `timeout` true and its `note`. Stopped elsewhere (an
+  exception, another stop, a breakpoint x64dbg lists there: "kept from an earlier call"):
+  `stopped_at`, `error`, `hint`. Batch 28: x64dbg's own entry and TLS-callback stops are
+  continued past (at most 3), and any answer after one adds `passed_stops` (`at`, `why`) last.
+  Every call reads, before it runs the debuggee, `Breakpoint/List` (type `all` and `hardware`;
+  a bare key answers both): a stop is passed only at a one-shot breakpoint x64dbg had pending
+  then, and only if `Misc/ParseExpression` of `ex.code()` is a breakpoint code and of
+  `ex.addr()` the stop's address; TLS callbacks come from the image file, which a world's
+  Windows path never is. A passed stop needs an `after_run` per Debug/Run; a deadline that ends
+  during that resume adds `deadline_during_resume` true. No debuggee, or a
+  breakpoint the plugin did not set: a tool
   error, nothing run. BreakAtApiAndInspect adds `api` (`module!api` as asked) and
   `api_address` (`0x` hex). Nothing names the caller, the frame or the string's length.
 * `GetCallStack` -> the plugin's reply as it is: `total`, `entries` of `addr`, `from`, `to`,
@@ -123,6 +132,9 @@ _THREAD = {"threadNumber": int, "threadId": int, "threadName": str, "startAddres
            "waitReason": int, "lastError": int, "cycles": int}
 _FLAGS = {k: bool for k in ("ZF", "OF", "CF", "PF", "SF", "TF", "AF", "DF", "IF")}
 _CODE = {"code": int, "name": str}
+_BREAKPOINT = {"type": int, "addr": str, "enabled": bool, "singleshoot": bool, "active": bool,
+               "name": str, "module": str, "hitCount": int, "fastResume": bool, "silent": bool,
+               "breakCondition": str, "logText": str, "commandText": str}
 REGISTERS_X64 = {**{k: str for k in ("cax", "ccx", "cdx", "cbx", "csp", "cbp", "csi", "cdi",
                                      "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cip",
                                      "eflags", "gs", "fs", "es", "ds", "cs", "ss",
@@ -138,6 +150,7 @@ PLUGIN: dict[str, Any] = {
     "String/GetAt": {"address": str, "found": bool, "string": str},
     "Disasm/GetInstructionRange": [{"address": str, "instruction": str, "size": int}],
     "GetModuleList": [{"name": str, "base": str, "size": str, "entry": str, "path": str}],
+    "Breakpoint/List": {"count": int, "breakpoints": [_BREAKPOINT]},
     "Register/Get": str,
     "Memory/Read": str,
     "Memory/GetProtect": str,
@@ -195,7 +208,8 @@ def documented_plugin(server) -> tuple[dict[str, list[str]], list[str]]:
     `Endpoint` for the reply's keys, `Endpoint.key[]` for a list's elements. A docstring this
     cannot read is a problem, not a guess."""
     doc = {fn: inspect.getdoc(getattr(server, fn)) or "" for fn in
-           ("GetCallStack", "GetThreadList", "StringGetAt", "GetRegisterDump")}
+           ("GetCallStack", "GetThreadList", "StringGetAt", "GetRegisterDump",
+            "GetBreakpointList")}
     out: dict[str, list[str]] = {}
     problems: list[str] = []
     for endpoint, fn, nested in (("GetCallStack", "GetCallStack", "entries"),
@@ -205,14 +219,17 @@ def documented_plugin(server) -> tuple[dict[str, list[str]], list[str]]:
         out[endpoint] = [k for i, k, _t in items if i == top]
         if nested:
             out[f"{endpoint}.{nested}[]"] = [k for i, k, _t in items if i > top]
-    items = _doc_items(doc["GetThreadList"])
-    out["GetThreadList"] = [k for _i, k, _t in items]
-    threads = next((t for _i, k, t in items if k == "threads"), "")
-    m = re.search(r"objects with (.+)$", threads)
-    if m:
-        out["GetThreadList.threads[]"] = [w.strip() for w in m.group(1).split(",") if w.strip()]
-    else:
-        problems.append("GetThreadList: the thread keys are no longer listed as expected")
+    for endpoint, fn, member in (("GetThreadList", "GetThreadList", "threads"),
+                                 ("Breakpoint/List", "GetBreakpointList", "breakpoints")):
+        items = _doc_items(doc[fn])
+        out[endpoint] = [k for _i, k, _t in items]
+        listed = next((t for _i, k, t in items if k == member), "")
+        m = re.search(r"objects with (.+)$", listed)
+        if m:
+            out[f"{endpoint}.{member}[]"] = [w.strip() for w in m.group(1).split(",")
+                                            if w.strip()]
+        else:
+            problems.append(f"{fn}: the {member} keys are no longer listed as expected")
     m = re.search(r"register values \((.+?)\)", " ".join(doc["GetRegisterDump"].split()))
     regs: list[str] = []
     for token in (m.group(1).split(",") if m else []):
@@ -356,7 +373,7 @@ class _Clock:
 
 
 def load_server():
-    """A fresh in-process copy of servers/x64dbg.py (needs the MCP SDK and `requests`)."""
+    """A fresh in-process copy of servers/x64dbg.py (needs the MCP SDK)."""
     if str(SERVERS) not in sys.path:
         sys.path.insert(0, str(SERVERS))
     spec = importlib.util.spec_from_file_location(f"retrace_eval_x64dbg_{next(_N)}", str(SERVER))
@@ -390,18 +407,23 @@ def generate(server, tool: str, args: dict[str, Any], world: dict[str, Any],
     """(text, is_error) ReTrace's host reads of `tool` (bare name) called with `args`, the plugin
     answering from `world`, the clock at `clock`. Raises WorldError when the server asked the
     plugin for anything the world does not declare. A world with `after_run` answers from that
-    world once the server has called `Debug/Run`."""
+    world once the server has called `Debug/Run` (which may hold an `after_run` of its own, for
+    the next `Debug/Run`)."""
     asked: list[str] = []
     missing: list[str] = []
-    after = world.get(AFTER_RUN)
-    ran = [False]
+    worlds = [world]
+
+    def post(endpoint: str, body: str, params: dict[str, Any] | None = None):
+        # The server's safe_post: a world answers a POST by its endpoint and query, as the
+        # plugin does (it reads the body as one value, which no world names).
+        return bridge(endpoint, params)
 
     def bridge(endpoint: str, params: dict[str, Any] | None = None):
         key = _key(endpoint, params)
         asked.append(key)
-        current = after if (after is not None and ran[0]) else world
-        if endpoint == "Debug/Run":
-            ran[0] = True
+        current = worlds[-1]
+        if endpoint == "Debug/Run" and current.get(AFTER_RUN) is not None:
+            worlds.append(current[AFTER_RUN])
         if key in current and key != AFTER_RUN:
             return copy.deepcopy(current[key])
         if endpoint in current:
@@ -414,7 +436,7 @@ def generate(server, tool: str, args: dict[str, Any], world: dict[str, Any],
     os.environ["RETRACE_HOST_FRAMES"] = "1"
     os.environ["RETRACE_TOOL_TIMEOUT"] = HOST_TOOL_TIMEOUT
     server.safe_get = bridge
-    server.safe_post = bridge
+    server.safe_post = post
     server.time = _Clock(clock)
     try:
         out = asyncio.run(_call(server, tool, args))

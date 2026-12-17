@@ -1150,6 +1150,7 @@ const RUN_NOT_RUN = {
   no_servers:"Not run: none of this role's servers is connected. Start one in Servers & tools, or the lead can delegate the task to another role.",
   no_team:"Not run: delegation is only available in team mode.",
   refused:"Not run: ReTrace refused this delegation. The lead's next message says what it does instead.",
+  paused:"Not run: the turn is paused for the operator.",
 };
 const RUN_RESTORED_NOTE = "Tool calls are not shown after a reload: the Tool log keeps them.";
 /* A role name as the role files define them; anything else is shown as an unknown role. */
@@ -1171,6 +1172,7 @@ function runNotRunReason(text, role){
   if(t.startsWith("Unknown role ")) return "unknown_role";
   if(role && t.startsWith(`[${role} NOT RUN:`)) return "no_servers";
   if(t.startsWith("delegate is only available in team mode.")) return "no_team";
+  if(t.startsWith("Not run: the turn is paused for the operator")) return "paused";
   return "refused";
 }
 function runDuration(ms){

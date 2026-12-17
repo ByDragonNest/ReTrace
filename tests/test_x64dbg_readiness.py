@@ -281,7 +281,6 @@ def test_the_bridge_reads_the_same_url(monkeypatch):
     import importlib.util
 
     pytest.importorskip("mcp.server.fastmcp")
-    pytest.importorskip("requests")
 
     def load(tag):
         spec = importlib.util.spec_from_file_location(tag, str(ROOT / "servers" / "x64dbg.py"))
@@ -303,7 +302,6 @@ def test_a_url_as_the_first_argument_serves_instead_of_running_the_cli():
     """It used to go to the operator CLI, which answered "Unknown tool: http://..." and exited:
     the URL form `_resolve_server_url_from_args_env` reads could never serve."""
     pytest.importorskip("mcp.server.fastmcp")
-    pytest.importorskip("requests")
     done = subprocess.run([sys.executable, "-s", str(ROOT / "servers" / "x64dbg.py"),
                            f"http://127.0.0.1:{_closed_port()}/"],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
@@ -383,7 +381,6 @@ def _bridge_module(monkeypatch, tag, url=None, allow=None, argv=None):
     import importlib.util
 
     pytest.importorskip("mcp.server.fastmcp")
-    pytest.importorskip("requests")
     for key, value in (("X64DBG_URL", url), ("X64DBG_ALLOW_REMOTE", allow)):
         if value is None:
             monkeypatch.delenv(key, raising=False)
@@ -418,7 +415,7 @@ def test_the_bridge_never_follows_a_redirect(monkeypatch):
             x64 = _bridge_module(monkeypatch, "p21_redirect",
                                  url=f"http://127.0.0.1:{plugin.server_address[1]}")
             got = x64.safe_get("IsDebugActive")
-            posted = x64.safe_post("ExecCommand", {"cmd": "x"})
+            posted = x64.safe_post("ExecCommand", "x")
         finally:
             plugin.shutdown()
             plugin.server_close()
@@ -462,9 +459,13 @@ def test_a_remote_plugin_is_refused_without_the_opt_in(monkeypatch):
     x64 = _bridge_module(monkeypatch, "p21_remote", url="http://192.0.2.10:8888/")
     assert x64.allow_remote is False
     sent = []
-    monkeypatch.setattr(x64, "_session", lambda: sent.append(1))
+    for kind in ("HTTPConnection", "HTTPSConnection"):
+        monkeypatch.setattr(x64.http.client, kind, lambda *a, **k: sent.append(1))
     answer = x64.safe_get("IsDebugActive")
     assert sent == [], "a request left for the remote plugin"
+    tls = _bridge_module(monkeypatch, "p21_remote_tls", url="https://192.0.2.10:8888/")
+    assert tls.safe_get("IsDebugActive").startswith("Request failed: refused by the bridge: ")
+    assert sent == [], "a request left for the remote plugin over TLS"
     assert answer.startswith("Request failed: refused by the bridge: ")
     assert "X64DBG_ALLOW_REMOTE to 1" in answer and "unauthenticated" in answer
     # A client sees the refusal alone, not the "is x64dbg running" hint of a plugin failure.

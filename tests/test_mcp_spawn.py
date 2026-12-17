@@ -1112,3 +1112,82 @@ def test_a_degraded_ghidra_reads_so_in_the_role_report(no_probe_cache, monkeypat
     assert team.format_server_report(rows) == (
         "ghidra degraded (the GhidraMCP plugin is not answering; open the target in Ghidra "
         "with the plugin enabled)")
+
+
+# --------------------------------------------------------------------------- batch 28: like with like
+def test_a_path_stat_that_disagrees_with_the_handle_does_not_refuse_the_spawn(frida_env,
+                                                                               monkeypatch):
+    """The owner's Windows run: every Frida spawn was refused as "changed between the check and
+    the spawn". The key is an fstat of the open file; the re-check was `os.stat` by path, and on
+    Windows the two disagree (device, file id). The re-check now opens the path and compares its
+    fstat. Here the path stat is made to disagree the way Windows' does."""
+    frida_srv, _root, target = frida_env
+    real = os.path.realpath(target)
+    path_stat = os.stat
+
+    def windows_like_stat(p, *a, **k):
+        st = path_stat(p, *a, **k)
+        if isinstance(p, (str, os.PathLike)) and os.fspath(p) == real:
+            fields = {n: getattr(st, n) for n in dir(st) if n.startswith("st_")}
+            return types.SimpleNamespace(**{**fields, "st_dev": st.st_dev + 1})
+        return st
+
+    monkeypatch.setattr(os, "stat", windows_like_stat)
+    fake = _FakeFrida([])
+    out, why = _trace(frida_srv, fake, monkeypatch, target=str(target), spawn=True)
+    assert why == "" and out
+    assert fake.log[:2] == [("spawn", [real]), ("attach", 4242)]
+
+
+def test_a_swapped_target_is_refused_without_asking_for_another_call(frida_env, monkeypatch,
+                                                                     tmp_path):
+    """With like-for-like checks a refusal is a real swap: a new call would meet it again."""
+    frida_srv, _root, target = frida_env
+    swapped = tmp_path / "swapped"
+    swapped.write_bytes(b"\x7fELF another program")
+    fake = _FakeFrida([], on_spawn=lambda argv: os.replace(swapped, argv[0]) or argv[0])
+    out, why = _trace(frida_srv, fake, monkeypatch, target=str(target), spawn=True)
+    assert out is None and "changed between the check and the spawn" in why
+    assert "Run the call again" not in why and "calling again will not help" in why
+    assert "Tell the operator" in why
+
+
+def test_triage_refusal_after_a_swap_does_not_ask_for_another_call(tmp_path):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    fuzz = _fuzz()
+    f = tmp_path / "t"
+    f.write_bytes(b"\x7fELF one")
+    key = fuzz.file_key(os.stat(f))
+    f.unlink()
+    f.write_bytes(b"\x7fELF two, another inode")
+    with pytest.raises(ToolError) as exc:
+        fuzz._still_the_checked_binary(str(f), key)
+    assert "Run the call again" not in str(exc.value)
+    assert "Calling again will not help" in str(exc.value)
+
+
+def test_the_key_ignores_ctime_on_windows_only(monkeypatch):
+    """On Windows `st_ctime` is the creation time, not a change time."""
+    fuzz = _fuzz()
+    one = types.SimpleNamespace(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4, st_ctime_ns=5)
+    two = types.SimpleNamespace(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4, st_ctime_ns=6)
+    assert fuzz.file_key(one) != fuzz.file_key(two)
+    monkeypatch.setattr(fuzz, "IS_WIN", True)
+    assert fuzz.file_key(one) == fuzz.file_key(two) == (1, 2, 3, 4, 0)
+    other_inode = types.SimpleNamespace(st_dev=1, st_ino=9, st_size=3, st_mtime_ns=4,
+                                        st_ctime_ns=5)
+    assert fuzz.file_key(other_inode) != fuzz.file_key(one), "a swap is still another file"
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="no O_NOFOLLOW on this platform")
+def test_a_link_at_the_checked_path_is_not_the_checked_file(tmp_path):
+    """The re-check opens the path as the checks did: a final link is not followed."""
+    fuzz = _fuzz()
+    f = tmp_path / "t"
+    f.write_bytes(b"\x7fELF one")
+    key = fuzz.file_key(os.stat(f))
+    assert fuzz.unchanged(str(f), key) is True
+    link = tmp_path / "link"
+    link.symlink_to(f)
+    assert fuzz.unchanged(str(link), key) is False

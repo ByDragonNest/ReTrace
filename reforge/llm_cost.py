@@ -339,6 +339,22 @@ def _journal_int(value: Any) -> bool:
             and 0 <= value <= 10 ** 9)
 
 
+#: Why the call a fallback answered failed (`agent.failure_reason`): an HTTP status, or a class
+#: name reduced to ASCII letters, digits and `_` (any such name, so no row is ever dropped for
+#: it). The report reads it with the same pattern.
+FALLBACK_REASON = re.compile(r"\A(?:HTTP [1-5][0-9]{2}|[A-Za-z0-9_]{1,64})\Z")
+
+
+def _journal_fallback(raw: Any) -> bool:
+    """A row's `fallback_from`: {provider, model} and, since batch 28, `reason`."""
+    return (isinstance(raw, dict)
+            and set(raw) in ({"provider", "model"}, {"provider", "model", "reason"})
+            and raw["provider"] in _JOURNAL_PROVIDERS
+            and isinstance(raw["model"], str) and bool(_JOURNAL_MODEL.match(raw["model"]))
+            and ("reason" not in raw
+                 or (isinstance(raw["reason"], str) and bool(FALLBACK_REASON.match(raw["reason"])))))
+
+
 def journal_row(raw: Any) -> dict[str, Any] | None:
     """A usage row from the journal, checked, or None. Fixed keys only; the id, provider, model,
     role, phase and purpose drawn from known shapes or values; the cost through `_cost`; the
@@ -379,12 +395,7 @@ def journal_row(raw: Any) -> dict[str, Any] | None:
             for k in ("ended_by", "usage_error")),
         "transport" not in raw or raw["transport"] == "unobserved",
         "dropped" not in raw or (isinstance(raw["dropped"], str) and len(raw["dropped"]) <= 128),
-        "fallback_from" not in raw or (isinstance(raw["fallback_from"], dict)
-                                       and set(raw["fallback_from"]) == {"provider", "model"}
-                                       and raw["fallback_from"]["provider"] in _JOURNAL_PROVIDERS
-                                       and isinstance(raw["fallback_from"]["model"], str)
-                                       and bool(_JOURNAL_MODEL.match(
-                                           raw["fallback_from"]["model"]))),
+        "fallback_from" not in raw or _journal_fallback(raw["fallback_from"]),
         all(k not in raw or _journal_int(raw[k]) or (k == "step" and raw[k] is None)
             for k in _JOURNAL_INTS),
         isinstance(raw.get("usage", {}), dict),
@@ -488,7 +499,8 @@ class MeteredCall:
             row["profile"] = self.profile
         if isinstance(self.fallback_from, dict):
             row["fallback_from"] = {"provider": str(self.fallback_from.get("provider") or ""),
-                                    "model": str(self.fallback_from.get("model") or "")}
+                                    "model": str(self.fallback_from.get("model") or ""),
+                                    "reason": str(self.fallback_from["reason"])}
         return row
 
     def _bound_row(self, note: str, *, duration_ms: int | None = None) -> dict[str, Any]:

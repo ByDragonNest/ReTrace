@@ -34,6 +34,7 @@ from fuzz_mcp import (  # noqa: E402
     confine_binary_stat,
     expected_sha256,
     file_key,
+    hash_open_file,
     hash_regular_file,
     host_record,
     macho_signature,
@@ -414,11 +415,17 @@ def _identity(mode: str, path: str, key, pid: int, name: str = "") -> tuple[dict
     return ident, ""
 
 
-#: Said when a re-check after spawn or attach fails. Nothing of the target ran under
-#: instrumentation: a spawned process is killed before it is resumed, an attach is detached
-#: before any script is loaded.
+#: Said when a re-check after an attach fails (the process may have restarted, so a new call can
+#: find it). Nothing of the target ran under instrumentation: an attach is detached before any
+#: script is loaded.
 _CHANGED = ("Run the call again; if this repeats, something is replacing files or processes in "
             "the target folder, and the target should be copied somewhere only you can write.")
+#: Said when the file at the spawned path is not the one that was checked (another file, the
+#: same file rewritten, or another hash). The checks compare the file as opened (fstat), so this
+#: is a real swap, not a platform difference: a new call would meet the same swap. The process
+#: is killed before it is resumed.
+_SWAPPED = ("Something replaced or rewrote the target after it was checked; calling again will "
+            "not help. Tell the operator: the target folder should be one only they can write.")
 
 
 def _spawned_is_target(frida, pid: int, real: str, key) -> str:
@@ -440,7 +447,7 @@ def _spawned_is_target(frida, pid: int, real: str, key) -> str:
     device and inode would not; that is future work."""
     if not unchanged(real, key):
         return (f"refused: {real} changed between the check and the spawn; the process was "
-                f"killed before it was resumed. {_CHANGED}")
+                f"killed before it was resumed. {_SWAPPED}")
     _again, refused = confine_binary(real, "frida")
     if refused:
         return (f"refused: {real} no longer passes the target checks after the spawn; the "
@@ -452,7 +459,7 @@ def _spawned_is_target(frida, pid: int, real: str, key) -> str:
                 "was resumed. Update frida (frida-tools 12 or later reports it).")
     if not unchanged(image, key) or _proc_exe_is(pid, key) is False:
         return (f"refused: the spawned process {pid} runs {image}, not the checked target "
-                f"{real}; it was killed before it was resumed. {_CHANGED}")
+                f"{real}; it was killed before it was resumed. {_SWAPPED}")
     return ""
 
 
@@ -646,12 +653,12 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
             ident, why = ({}, "") if refused else _identity("spawn", argv[0], key, pid)
             if why:
                 refused = (f"refused: {why} The process was killed before it was resumed. "
-                           f"{_CHANGED}")
+                           f"{_SWAPPED}")
             expected = expected_sha256()
             if not refused and expected and ident.get("sha256") != expected:
                 refused = (f"refused: {argv[0]} is not the file the operator approved (its "
                            "SHA-256 changed between the check and the spawn); the process was "
-                           f"killed before it was resumed. {_CHANGED}")
+                           f"killed before it was resumed. {_SWAPPED}")
             if refused:
                 return None, {}, refused
             session = frida.attach(pid)
@@ -735,12 +742,13 @@ def _target_modules(paths: list[str] | None, whole: bool = True) -> dict[str, An
     target = record.get("target") if record else None
     if not isinstance(target, str) or not target or local_path_problem(target):
         return {}
+    # The size and the digest of the open handle: a stat of the path is another look at it,
+    # which on some systems keys the same file differently from the handle's fstat.
     try:
-        tst = os.stat(target)
-    except (OSError, ValueError):
+        want, tst, why = hash_open_file(target)
+    except ValueError:
         return {}
-    want, why = hash_regular_file(target, file_key(tst))
-    if why or not want:
+    if why or not want or tst is None:
         return {}
     loaded = 0
     complete = bool(whole)
@@ -767,11 +775,11 @@ def _target_modules(paths: list[str] | None, whole: bool = True) -> dict[str, An
             complete = False
             break
         hashed += 1
-        digest, why = hash_regular_file(real, file_key(st))
-        if why:
+        digest, hst, why = hash_open_file(real)
+        if why or hst is None:
             complete = False
             continue
-        loaded += digest == want
+        loaded += hst.st_size == tst.st_size and digest == want
     return {"modules": {"target_sha256": want, "loaded": loaded, "listed": len(paths),
                         "checked": "all" if complete else "partial"}}
 
