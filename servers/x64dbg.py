@@ -1,9 +1,12 @@
+import contextvars
 import functools
 import http.client
 import json
 import os
 import re
+import select
 import sys
+import threading
 import time
 from collections.abc import Callable
 from typing import Annotated, Any
@@ -293,14 +296,62 @@ def _query(params: dict | None) -> tuple[str, str]:
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
+#: Keep-alive connections to the plugin, one per thread and base URL (`_connection`).
+_LOCAL = threading.local()
+#: When the plugin requests of the call being served must be done by (BreakAndInspect sets it):
+#: each request's timeout is cut to what is left, at least one second. Per context, so two
+#: callers never share it.
+_CALL_END: contextvars.ContextVar[float | None] = contextvars.ContextVar("x64dbg_call_end",
+                                                                       default=None)
+
+
+def _timeout(default: float) -> float:
+    end = _CALL_END.get()
+    return default if end is None else max(1.0, min(default, end - time.time()))
+
+
+def _closed_by_peer(sock) -> bool:
+    """Whether an idle kept-alive socket has something to read: the plugin closed it (or sent
+    what nobody asked for). Either way it is not reused."""
+    try:
+        readable, _w, _x = select.select([sock], [], [], 0)
+    except (OSError, ValueError):
+        return True
+    return bool(readable)
+
+
+def _connection(timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    """(this thread's connection to the plugin at x64dbg_server_url, whether it is an open one
+    being reused). http.client, not requests: requests and urllib3 percent-encode `[` and `]`
+    in a query (`[esp+4]` would reach x64dbg as `%5Besp+4%5D`). No proxy, no redirect followed."""
+    pool = getattr(_LOCAL, "pool", None)
+    if pool is None:
+        pool = _LOCAL.pool = {}
+    conn = pool.get(x64dbg_server_url)
+    if conn is not None and conn.sock is not None and _closed_by_peer(conn.sock):
+        conn.close()
+    if conn is None:
+        parts = urlsplit(x64dbg_server_url)
+        if parts.scheme == "https":
+            conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+        pool[x64dbg_server_url] = conn
+    conn.timeout = timeout
+    if conn.sock is not None:
+        conn.sock.settimeout(timeout)
+    return conn, conn.sock is not None
+
 
 def _plugin_request(method: str, endpoint: str, timeout: int, params: dict | None = None,
                     body: str | None = None) -> Any:
-    """One request to the plugin, one connection: the query built by `_query` (no value
-    encoded), a POST body sent raw, no proxy, no redirects (a 3xx is a failure: following one
-    let a plugin, or whatever listens on its port, answer with another local service's data), at
-    most MAX_REPLY_BYTES read. Returns parsed JSON (`_parse_reply`), else the text; a failure as
-    "Request failed: ..." or "Error NNN: ..." text (the ERROR CONTRACT above)."""
+    """One request to the plugin on this thread's kept-alive connection (reconnected once when
+    the plugin had closed it): the query built by `_query` (no value encoded), a POST body sent
+    raw, no proxy, no redirects (a 3xx is a failure: following one let a plugin, or whatever
+    listens on its port, answer with another local service's data), at most MAX_REPLY_BYTES
+    read, the timeout cut to the call's end (`_CALL_END`). Returns parsed JSON (`_parse_reply`),
+    else the text; a failure as "Request failed: ..." or "Error NNN: ..." text (the ERROR
+    CONTRACT above)."""
     refusal = _remote_refusal()
     if refusal:
         return refusal
@@ -312,62 +363,82 @@ def _plugin_request(method: str, endpoint: str, timeout: int, params: dict | Non
         return (f"Request failed: {_REFUSED}the value holds a control character "
                 f"({_char_name(control.group())}), which x64dbg would cut or misread. Nothing "
                 "was sent. Pass it on one line, without control characters.")
-    parts = urlsplit(x64dbg_server_url)
-    target = f"{parts.path or '/'}{endpoint}" + (f"?{query}" if query else "")
-    try:
-        # http.client, not requests: requests and urllib3 percent-encode `[` and `]` in a query
-        # (`[esp+4]` would reach x64dbg as `%5Besp+4%5D`). No proxy, no redirect followed.
-        if parts.scheme == "https":
-            conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=timeout)
-        else:
-            conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    target = f"{urlsplit(x64dbg_server_url).path or '/'}{endpoint}" + (f"?{query}" if query
+                                                                       else "")
+    payload = body.encode("utf-8") if body is not None else None
+    for attempt in (1, 2):
+        conn, reused = _connection(_timeout(timeout))
         try:
-            conn.request(method, target,
-                         body=body.encode("utf-8") if body is not None else None)
+            conn.request(method, target, body=payload)
             response = conn.getresponse()
             chunks, size = [], 0
             while chunk := response.read(64 * 1024):
                 size += len(chunk)
                 if size > MAX_REPLY_BYTES:
+                    conn.close()
                     return (f"Request failed: the plugin's reply to {endpoint} is larger than "
                             f"{MAX_REPLY_BYTES // (1024 * 1024)} MB and was not read; ask for "
                             "less (a smaller size or count)")
                 chunks.append(chunk)
             status = response.status
-        finally:
+            break
+        except ConnectionError as e:     # http.client's RemoteDisconnected is one too
             conn.close()
-    except Exception as e:
-        return f"Request failed: {str(e) or type(e).__name__}"
+            if reused and attempt == 1:
+                continue                     # the plugin closed the idle connection: once more
+            return f"Request failed: {str(e) or type(e).__name__}"
+        except Exception as e:
+            conn.close()
+            return f"Request failed: {str(e) or type(e).__name__}"
     text = b"".join(chunks).decode("utf-8", errors="replace")
     if 300 <= status < 400:
+        conn.close()
         return (f"Error {status}: the plugin answered with a redirect, which is not followed; "
                 "point X64DBG_URL at the plugin itself")
     if status >= 400:
         return f"Error {status}: {text.strip()}"
-    return _parse_reply(text)
+    return _parse_reply(text, endpoint in _REPAIRED)
 
 
+#: The endpoints whose JSON the plugin writes with unescaped text in it (paths, thread and
+#: string text): their replies may be repaired (`_parse_reply`). Every other reply is strict
+#: JSON or text.
+_REPAIRED = frozenset({"GetModuleList", "GetThreadList", "RegisterDump", "Is_Debugging",
+                       "IsDebugActive", "String/GetAt"})
 #: A backslash that does not escape a quote. The plugin writes Windows paths into its JSON
 #: without escaping them (`"path":"C:\Users\...\Desktop\target.exe"`), which strict JSON refuses.
 _LONE_BACKSLASH = re.compile(r'\\(?!")')
+#: A backslash right before a quote that ends a string (a value ending in `\`: `"C:\dir\"`).
+_END_BACKSLASH = re.compile(r'\\(?="\s*[,}\]])')
 
 
-def _parse_reply(text: str) -> Any:
-    r"""A plugin reply: strict JSON; else, for a reply that starts as a JSON array or object, the
-    same text with every backslash that does not escape a quote doubled (and control characters
-    allowed in strings); else the text. Every backslash, not only those that start an invalid
-    escape: `C:\Users\u22893\...` holds `\u2289`, a valid escape that would turn the path into
-    other text."""
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A repaired object: refused when a key repeats (which of two `path`s would be believed?)."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key repeats in the repaired reply")
+    return out
+
+
+def _parse_reply(text: str, repair: bool = False) -> Any:
+    r"""A plugin reply: strict JSON; else, when `repair` (an endpoint in _REPAIRED) and the reply
+    starts as a JSON array or object, the same text with every backslash that does not escape a
+    quote doubled, then also one before a quote that ends a string (control characters allowed
+    in strings, no key twice in an object); else the text. Every backslash, not only those that
+    start an invalid escape: `C:\Users\u22893\...` holds `\u2289`, a valid escape that would
+    turn the path into other text."""
     try:
         return json.loads(text)
     except ValueError:
         pass
     stripped = text.strip()
-    if stripped[:1] in ("[", "{"):
-        try:
-            return json.loads(_LONE_BACKSLASH.sub(r"\\\\", stripped), strict=False)
-        except ValueError:
-            pass
+    if repair and stripped[:1] in ("[", "{"):
+        doubled = _LONE_BACKSLASH.sub(r"\\\\", stripped)
+        for candidate in (doubled, _END_BACKSLASH.sub(r"\\\\", doubled)):
+            try:
+                return json.loads(candidate, strict=False, object_pairs_hook=_unique_keys)
+            except ValueError:
+                continue
     return stripped
 
 
@@ -1388,8 +1459,9 @@ def MiscParseExpression(expression: str) -> str:
     Parse expression using Script API (numeric / duint result only NO STRINGS).
 
     Parameters:
-        expression: Expression to parse (e.g. "[rsp+8]" or "cip"), without spaces: the plugin
-                    cannot receive a space, `#`, `%`, `&` or `"`
+        expression: Expression to parse (e.g. "[rsp+8]" or "cip"), without spaces. The plugin
+                    cannot receive, and the bridge refuses before sending: a space, a control
+                    character, a non-ASCII character, or any of # % & " < > \\ ^ ` { | }
 
     Returns:
         Parsed value in hex format
@@ -2357,17 +2429,26 @@ _NOT_THERE = {
 }
 
 
+#: How long after Debug/Run a pause at the old place is taken for the old stop (`_wait_for_break`):
+#: the plugin answers Debug/Run before x64dbg has resumed the debuggee.
+STALE_GRACE = 1.0
+
+
 def _wait_for_break(timeout_seconds: int, poll_interval_ms: int = 200,
-                    seen_alive: bool = False,
-                    deadline: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+                    seen_alive: bool = False, deadline: float | None = None,
+                    stale_cip: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """(WaitForBreak's answer, the last state verdict). `seen_alive`: the caller saw the
     debuggee running or paused before the wait (BreakAndInspect), so a debuggee gone in the
     first poll ended, it was not missing. `deadline`: the end of a wait that began
     `timeout_seconds` before it (BreakAndInspect waiting again after a startup stop); by
-    default `timeout_seconds` from now."""
+    default `timeout_seconds` from now. `stale_cip`: where the debuggee was paused when it was
+    told to run; a pause still there in the first STALE_GRACE seconds, before it was seen
+    running, is that old stop read too early, not a new one (after that, a new stop at the
+    same place: a loop back to it)."""
     deadline = deadline or time.time() + max(1, int(timeout_seconds))
     interval = max(0.05, poll_interval_ms / 1000.0)
     last: dict[str, Any] = {}
+    ran, settled = False, time.time() + STALE_GRACE
     while time.time() < deadline:
         last = _classify_process_state(confirm_exit=False)
         if last.get("last_event") == "single_negative_probe":
@@ -2376,11 +2457,15 @@ def _wait_for_break(timeout_seconds: int, poll_interval_ms: int = 200,
             # not after the whole timeout as "never reached". One negative is still not an exit.
             last = _classify_process_state(confirm_exit=True)
         state = last.get("state")
+        if state == "paused" and not ran and stale_cip is not None \
+                and _vr_hexint(last.get("cip")) == stale_cip and time.time() < settled:
+            time.sleep(interval)
+            continue
         if state == "paused":
             return {"paused": True, "state": state, "cip": last.get("cip"),
                     "waited_seconds": round(timeout_seconds - (deadline - time.time()), 2)}, last
         if state == "running":
-            seen_alive = True
+            seen_alive = ran = True
         if state == "no_debuggee":
             if seen_alive:
                 return {"paused": False, "state": "terminated",
@@ -2523,7 +2608,7 @@ def ReadCallArguments(count: Annotated[int, Field(
     res = _read_call_arguments(dump, count, as_strings, at)
     if res.get("error"):
         return res
-    return {"debuggee": _debuggee(verdict), **res}
+    return _fit_reply({"debuggee": _debuggee(verdict), **res})
 
 
 #: Seconds BreakAndInspect keeps for itself after its wait: setting and removing the breakpoint,
@@ -2559,6 +2644,14 @@ def _set_failed(reply: Any) -> str:
 MAX_PASSED_STOPS = 3
 #: The most TLS callbacks read from the main image's TLS directory.
 _TLS_CALLBACKS_MAX = 16
+#: The exception codes of a breakpoint event (EXCEPTION_BREAKPOINT; STATUS_WX86_BREAKPOINT for a
+#: 32-bit program under a 64-bit debugger). x64dbg records the event of every breakpoint it set
+#: as the "last exception" (`cbUserBreakpoint`), which `ex.code()` / `ex.addr()` read.
+_BREAKPOINT_CODES = (0x80000003, 0x4000001F)
+#: The most characters of a reply with call arguments (`_fit_reply`): the manifest's
+#: max_output_chars of BreakAndInspect and ReadCallArguments, and the same for
+#: BreakAtApiAndInspect, which has no manifest cap (it is not a contracted tool).
+BREAK_REPLY_CAP = 12000
 
 
 def _u(data: bytes, at: int, size: int) -> int | None:
@@ -2566,77 +2659,183 @@ def _u(data: bytes, at: int, size: int) -> int | None:
     return int.from_bytes(data[at:at + size], "little") if at + size <= len(data) else None
 
 
-def _tls_callbacks(base: int) -> set[int]:
-    """The TLS callbacks of the PE image mapped at `base`, read from its headers in the
-    debuggee's memory (the loader has relocated them); empty when it has none or the headers
-    cannot be read."""
-    head = _vr_read_bytes(base, 0x1000)
-    if not head or head[:2] != b"MZ":
-        return set()
-    pe = _u(head, 0x3C, 4)
+def _read_at(fd: int, offset: int, size: int) -> bytes:
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, size)
+
+
+def _image_startup(image: dict[str, Any] | None) -> tuple[int | None, set[int]]:
+    """(entry, TLS callbacks) of the main image, read from its file on this machine: the file
+    `image` was hashed from (the same path, the same file version as its `sha256`), relocated
+    to the image's runtime `base`. (None, empty) when the image was not read here (`verified`
+    not local, no hash) or the file is not that version any more. Never from the debuggee's
+    memory, which the target can rewrite."""
+    if not image or image.get("verified") != "local" or not image.get("sha256"):
+        return None, set()
+    path, base = image.get("path"), _vr_hexint(image.get("base"))
+    if not isinstance(path, str) or base is None:
+        return None, set()
+
+    def version(st: os.stat_result) -> tuple:
+        return (st.st_dev, st.st_ino, st.st_size, getattr(st, "st_mtime_ns", st.st_mtime))
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
+    try:
+        st = os.lstat(path)                  # the key `_hash_image` hashed the file under
+        if _IMAGE_HASHES.get((path, *version(st))) != image["sha256"]:
+            return None, set()
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        return None, set()
+    try:
+        if version(os.fstat(fd)) != version(st):
+            return None, set()
+        found = _pe_startup(fd, base)
+        if version(os.fstat(fd)) != version(st):
+            return None, set()
+    except OSError:
+        return None, set()
+    finally:
+        os.close(fd)
+    return found
+
+
+def _pe_startup(fd: int, base: int) -> tuple[int | None, set[int]]:
+    """(entry, TLS callbacks) of the PE file open as `fd`, relocated from its preferred image
+    base to `base`."""
+    head = _read_at(fd, 0, 0x1000)
+    pe = _u(head, 0x3C, 4) if head[:2] == b"MZ" else None
     if pe is None or head[pe:pe + 4] != b"PE\0\0":
-        return set()
-    opt = pe + 24
+        return None, set()
+    nsec, optsize, opt = _u(head, pe + 6, 2), _u(head, pe + 20, 2), pe + 24
     magic = _u(head, opt, 2)
-    if magic not in (0x10B, 0x20B):
-        return set()
-    ptr, dirs = (4, opt + 96) if magic == 0x10B else (8, opt + 112)
+    if magic not in (0x10B, 0x20B) or nsec is None or optsize is None:
+        return None, set()
+    ptr = 4 if magic == 0x10B else 8
+    preferred = _u(head, opt + 28, 4) if ptr == 4 else _u(head, opt + 24, 8)
+    entry_rva = _u(head, opt + 16, 4)
+    entry = base + entry_rva if entry_rva else None
+    dirs = opt + (96 if ptr == 4 else 112)
     count = _u(head, dirs - 4, 4)                      # NumberOfRvaAndSizes
-    rva = _u(head, dirs + 9 * 8, 4) if count and count > 9 else None   # IMAGE_DIRECTORY_ENTRY_TLS
-    if not rva:
-        return set()
-    tls = _vr_read_bytes(base + rva, 4 * ptr)
-    table = _u(tls, 3 * ptr, ptr) if tls else None    # AddressOfCallBacks
-    if not table:
-        return set()
-    raw = _vr_read_bytes(table, _TLS_CALLBACKS_MAX * ptr) or b""
-    out: set[int] = set()
+    tls_rva = _u(head, dirs + 9 * 8, 4) if count and count > 9 else None
+    sections = [(_u(head, at + 12, 4), max(_u(head, at + 8, 4) or 0, _u(head, at + 16, 4) or 0),
+                 _u(head, at + 20, 4), _u(head, at + 16, 4))
+                for at in range(opt + optsize, opt + optsize + 40 * nsec, 40)
+                if at + 40 <= len(head)]
+
+    def offset(rva: int) -> int | None:
+        for va, span, raw, rawsize in sections:
+            if va is not None and va <= rva < va + span and rva - va < (rawsize or 0):
+                return raw + rva - va
+        return None
+
+    if not tls_rva or preferred is None:
+        return entry, set()
+    at = offset(tls_rva)
+    tls = _read_at(fd, at, 4 * ptr) if at is not None else b""
+    table = _u(tls, 3 * ptr, ptr)                      # AddressOfCallBacks (a preferred VA)
+    at = offset(table - preferred) if table and table > preferred else None
+    raw = _read_at(fd, at, _TLS_CALLBACKS_MAX * ptr) if at is not None else b""
+    callbacks: set[int] = set()
     for i in range(0, len(raw) - ptr + 1, ptr):
         callback = _u(raw, i, ptr)
         if not callback:
             break
-        out.add(callback)
-    return out
+        callbacks.add(callback - preferred + base)
+    return entry, callbacks
 
 
-def _startup_points(modules: list[dict[str, Any]] | str | None) -> tuple[int | None, set[int]]:
-    """(the main module's entry, the main image's TLS callbacks): where x64dbg stops on its own
-    while a program starts (its default entry and TLS-callback breakpoints). The entry is the
-    main module's `entry` in the module list, else the start address of the main thread (the
-    thread x64dbg numbers 0, else the first listed)."""
-    main = _main_module(modules) if isinstance(modules, list) else None
-    entry = _vr_hexint(main.get("entry")) if main else None
+def _breakpoint_rows() -> list[dict[str, Any]] | None:
+    """Every breakpoint x64dbg lists (`type=all`, and `type=hardware` in case a plugin build's
+    "all" leaves them out), or None when either list cannot be read."""
+    rows: list[dict[str, Any]] = []
+    for kind in ("all", "hardware"):
+        listed = safe_get("Breakpoint/List", {"type": kind})
+        found = listed.get("breakpoints") if isinstance(listed, dict) else None
+        if not isinstance(found, list):
+            return None
+        rows += [r for r in found if isinstance(r, dict) and _vr_hexint(r.get("addr"))]
+    return rows
+
+
+def _startup_plan(modules: list[dict[str, Any]] | str | None,
+                  image: dict[str, Any] | None) -> dict[str, Any]:
+    """What one BreakAndInspect may continue past, read once at its start, before it runs the
+    debuggee: the main image's entry and TLS callbacks (`_image_startup`; the entry, else, from
+    the module list or the main thread's start), x64dbg's one-shot breakpoints still pending
+    (`pending`: its own entry and TLS breakpoints, set as one-shot when the process was created
+    and gone once hit), whether the entry's is among them (the entry has not run), and the
+    breakpoints set earlier (`kept`). A breakpoint list that cannot be read leaves both empty:
+    nothing is passed and no stop is named as kept."""
+    entry, tls = _image_startup(image)
+    if not entry:
+        main = _main_module(modules) if isinstance(modules, list) else None
+        entry = _vr_hexint(main.get("entry")) if main else None
     if not entry:
         threads = _thread_list_safe().get("threads")
         if isinstance(threads, list) and threads and all(isinstance(t, dict) for t in threads):
             first = next((t for t in threads if t.get("threadNumber") == 0), threads[0])
             entry = _vr_hexint(first.get("startAddress")) or None
-    base = _vr_hexint(main.get("base")) if main else None
-    return entry, (_tls_callbacks(base) if base else set())
+    rows = _breakpoint_rows()
+    enabled = [r for r in rows or () if r.get("enabled") is not False]
+    pending = {_vr_hexint(r.get("addr")) for r in enabled
+               if r.get("singleshoot") is True and not r.get("hitCount")}
+    kept = {_vr_hexint(r.get("addr")) for r in enabled if r.get("singleshoot") is not True}
+    return {"entry": entry, "tls": tls, "pending": pending, "kept": kept,
+            "entry_pending": entry in pending}
 
 
-def _breakpoint_at(addr: int) -> dict[str, Any] | None:
-    """The enabled breakpoint x64dbg lists at `addr` (one set earlier: a kept breakpoint or one
-    set with DebugSetBreakpoint), or None, also when the list cannot be read. x64dbg's own entry
-    and TLS breakpoints are one-shot: gone from the list once hit."""
-    listed = safe_get("Breakpoint/List", {"type": "all"})
-    rows = listed.get("breakpoints") if isinstance(listed, dict) else None
-    for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, dict) and row.get("enabled") is not False \
-                and _vr_hexint(row.get("addr")) == addr:
-            return row
-    return None
+def _stopped_by_breakpoint(cip: int) -> bool:
+    """Whether the stop at `cip` is a breakpoint event there: x64dbg's last exception is a
+    breakpoint at that address. False when it cannot be read (an older x64dbg without the
+    `ex.*` expression functions): the stop is then not passed."""
+    code = _parse_value(safe_get("Misc/ParseExpression", {"expression": "ex.code()"}))
+    if code not in _BREAKPOINT_CODES:
+        return False
+    return _parse_value(safe_get("Misc/ParseExpression", {"expression": "ex.addr()"})) == cip
 
 
-def _startup_stop(cip: int, entry: int | None, tls: set[int], past_entry: bool) -> str:
-    """Why a stop at `cip` is one of x64dbg's own startup stops ("" when it is not): the main
-    module's entry, or a TLS callback of the main image before the entry was passed. Only a stop
-    at exactly that address: an exception is elsewhere and is never passed."""
-    if entry is not None and cip == entry:
-        return "x64dbg's entry breakpoint on the main module"
-    if cip in tls and not past_entry:
-        return "x64dbg's breakpoint on a TLS callback of the main image"
-    return ""
+def _startup_stop(cip: int, plan: dict[str, Any], passed: list[dict[str, str]]) -> str:
+    """Why the stop at `cip` is one of x64dbg's own startup stops and may be continued past
+    ("" when it is not). All of: a one-shot breakpoint x64dbg had pending at `cip` when the call
+    began, never passed before in this call; `cip` the main image's entry, or one of its TLS
+    callbacks (read from the file) while the entry had not run when the call began and has not
+    been passed since; and the stop a breakpoint event at `cip`, not an exception
+    (`_stopped_by_breakpoint`)."""
+    seen = {_vr_hexint(p["at"]) for p in passed}
+    if cip in seen or cip not in plan["pending"] or len(passed) >= MAX_PASSED_STOPS:
+        return ""
+    if cip == plan["entry"]:
+        why = "x64dbg's entry breakpoint on the main module"
+    elif cip in plan["tls"] and plan["entry_pending"] and plan["entry"] not in seen:
+        why = "x64dbg's breakpoint on a TLS callback of the main image"
+    else:
+        return ""
+    return why if _stopped_by_breakpoint(cip) else ""
+
+
+def _fit_reply(out: dict[str, Any], cap: int = BREAK_REPLY_CAP) -> dict[str, Any]:
+    """`out` cut to fit `cap` characters as the client receives it (FastMCP's JSON of the shown
+    value): the arguments' `as_string` texts are shortened, longest first, each marked
+    `as_string_truncated`; nothing else (the identity, the breakpoint, why it was missed) is
+    ever cut."""
+    import pydantic_core
+
+    def size() -> int:
+        return len(pydantic_core.to_json(_visible_data(out), fallback=str, indent=2))
+
+    args = [a for a in out.get("arguments") or [] if isinstance(a.get("as_string"), str)]
+    while args and (excess := size() - cap) > 0:
+        longest = max(args, key=lambda a: len(a["as_string"]))
+        text = longest["as_string"]
+        keep = max(0, len(text) - max(excess, len(text) // 4, 16))
+        longest["as_string"] = text[:keep]
+        longest["as_string_truncated"] = True
+        if not keep:
+            del longest["as_string"]
+            args.remove(longest)
+    return out
 
 
 @mcp.tool()
@@ -2663,7 +2862,8 @@ def BreakAndInspect(addr: Annotated[str, Field(
     breakpoints are continued past within the same wait (at most 3).
     Returns: JSON with `debuggee` (`state`, `pid`, `image`: check `image.sha256` is the
     target's), `breakpoint`, `hit` and, when hit, `stopped_at`, `arch`, `layout` and
-    `arguments`; `passed_stops` (`at`, `why`) when startup stops were passed. `hit` is true only
+    `arguments`; `passed_stops` (`at`, `why`) when startup stops were passed, and
+    `deadline_during_resume` true if the wait ran out after one. `hit` is true only
     with cip at the breakpoint; "unverified" when cip could not be read (no arguments); false
     with why (a timeout, the process ended, an exception or other stop, a breakpoint kept from
     an earlier call) otherwise.
@@ -2674,11 +2874,35 @@ def BreakAndInspect(addr: Annotated[str, Field(
     if target is None:
         return {"error": f"invalid address: {addr}"}
     bp = hex(target)
+    started = time.time()
+    # Every plugin request of this call ends before the host gives up on it: the wait, then at
+    # most BREAK_MARGIN less a reserve for removing the breakpoint and answering.
+    call_end = _CALL_END.set(started + timeout_seconds + BREAK_MARGIN - 5)
+    try:
+        return _fit_reply(_break_and_inspect(target, bp, arg_count, as_strings, timeout_seconds,
+                                             keep_breakpoint, started))
+    finally:
+        _CALL_END.reset(call_end)
 
+
+def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
+                       timeout_seconds: int, keep_breakpoint: bool,
+                       started: float) -> dict[str, Any]:
+    """BreakAndInspect's work, under its call deadline."""
     before = _classify_process_state(confirm_exit=True)
-    if before.get("state") not in ("paused", "running"):
-        state = str(before.get("state") or "unknown")
+    state = str(before.get("state") or "unknown")
+    if state not in ("paused", "running"):
         return _not_ready(_NOT_THERE.get(state, _NOT_THERE["unknown"]), state)
+    # Read once, before anything runs: the main image (reused in every answer of this call) and
+    # what may be continued past.
+    modules = _module_list()
+    image = _image_info(modules)
+    plan = _startup_plan(modules, image)
+
+    def debuggee(verdict: dict[str, Any]) -> dict[str, Any]:
+        live = verdict.get("state") in ("paused", "running")
+        return {"state": verdict.get("state"), "pid": verdict.get("pid"),
+                "image": image if live else None}
 
     set_res = DebugSetBreakpoint(bp)
     failed = _set_failed(set_res)
@@ -2686,58 +2910,57 @@ def BreakAndInspect(addr: Annotated[str, Field(
         return _not_ready(f"x64dbg did not set the breakpoint at {bp} ({_one_line(failed, 300)}): "
                           "nothing was run. Check that the address is code mapped in the "
                           "debuggee (GetModuleList gives the runtime bases).")
-    deadline = time.time() + timeout_seconds
+    deadline = started + timeout_seconds
     passed: list[dict[str, str]] = []
-    startup: tuple[int | None, set[int]] | None = None
-    modules: list[dict[str, Any]] | str | None | bool = False
+    # Where the debuggee was paused before each run: a reading still there right after the run
+    # is the old stop, not a new one.
+    before_run = _vr_hexint(before.get("cip")) if state == "paused" else None
     try:
         while True:
             DebugRun()
-            wait, verdict = _wait_for_break(timeout_seconds, seen_alive=True, deadline=deadline)
+            wait, verdict = _wait_for_break(timeout_seconds, seen_alive=True, deadline=deadline,
+                                            stale_cip=before_run)
             stops = {"passed_stops": passed} if passed else {}
             if not wait.get("paused"):
-                return {"debuggee": _debuggee(verdict, modules), "breakpoint": bp, "hit": False,
-                        "set_result": set_res, **wait, **stops}
+                cut = {"deadline_during_resume": True} if passed and wait.get("timeout") else {}
+                return {"debuggee": debuggee(verdict), "breakpoint": bp, "hit": False,
+                        "set_result": set_res, **wait, **stops, **cut}
 
             dump = GetRegisterDump()
             cip = _cip_of(dump)
             if cip is None:
-                return {"debuggee": _debuggee(verdict, modules), "breakpoint": bp,
-                        "hit": "unverified", "stopped_at": None,
+                return {"debuggee": debuggee(verdict), "breakpoint": bp, "hit": "unverified",
+                        "stopped_at": None,
                         "note": "the debuggee paused, but its instruction pointer could not be "
                                 "read from the register dump, so it is not known where: no "
                                 "arguments were read. Call x64dbg_state.", **stops}
             if cip == target:
                 res = _read_call_arguments(dump, arg_count, as_strings)
-                return {"debuggee": _debuggee(verdict, modules), "breakpoint": bp, "hit": True,
+                return {"debuggee": debuggee(verdict), "breakpoint": bp, "hit": True,
                         "stopped_at": hex(cip), **res, **stops}
-
-            kept = _breakpoint_at(cip)
-            if kept is not None:
-                return {"debuggee": _debuggee(verdict, modules), "breakpoint": bp, "hit": False,
+            if cip in plan["kept"]:
+                return {"debuggee": debuggee(verdict), "breakpoint": bp, "hit": False,
                         "stopped_at": hex(cip),
                         "error": f"the debuggee stopped at {hex(cip)}, a breakpoint kept from an "
                                  "earlier call (or set with DebugSetBreakpoint), before reaching "
                                  f"{bp}. Arguments not read.",
                         "hint": f"delete it (DebugDeleteBreakpoint addr={hex(cip)}) if it is "
                                 "not needed, then call again", **stops}
-            if modules is False:
-                modules = _module_list()
-            if startup is None:
-                startup = _startup_points(modules)
-            past_entry = any(p["at"] == hex(startup[0]) for p in passed) if startup[0] else False
-            why = _startup_stop(cip, startup[0], startup[1], past_entry)
-            if not why or len(passed) >= MAX_PASSED_STOPS or time.time() >= deadline:
-                error = ("the debuggee paused somewhere other than the breakpoint (another "
-                         "breakpoint, or an exception). Arguments not read.")
-                if why:
-                    error = (f"the debuggee stopped at {why} ({hex(cip)}) and was not continued "
-                             f"again ({len(passed)} startup stops passed, or the wait is over). "
-                             "Arguments not read.")
-                return {"debuggee": _debuggee(verdict, modules), "breakpoint": bp, "hit": False,
-                        "stopped_at": hex(cip), "error": error,
-                        "hint": "inspect with x64dbg_state / GetCallStack()", **stops}
-            passed.append({"at": hex(cip), "why": why})
+            why = _startup_stop(cip, plan, passed)
+            if why and time.time() < deadline:
+                passed.append({"at": hex(cip), "why": why})
+                before_run = cip
+                continue
+            out = {"debuggee": debuggee(verdict), "breakpoint": bp, "hit": False,
+                   "stopped_at": hex(cip),
+                   "error": "the debuggee paused somewhere other than the breakpoint (another "
+                            "breakpoint, or an exception). Arguments not read.",
+                   "hint": "inspect with x64dbg_state / GetCallStack()", **stops}
+            if why:
+                out["error"] = (f"the debuggee stopped at {why} ({hex(cip)}) and the wait was "
+                                "over before it could be continued. Arguments not read.")
+                out["deadline_during_resume"] = True
+            return out
     finally:
         if not keep_breakpoint:
             try:
@@ -2765,7 +2988,7 @@ def BreakAtApiAndInspect(module: str, api: str, arg_count: int = 4, as_strings: 
         return res                       # refused before anything ran: its reason as it is
     res["api"] = f"{module}!{api}"
     res["api_address"] = hex(resolved)
-    return res
+    return _fit_reply(res)
 
 
 if __name__ == "__main__":

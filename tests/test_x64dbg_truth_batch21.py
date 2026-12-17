@@ -25,7 +25,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("mcp.server.fastmcp")
-pytest.importorskip("requests")
 
 from reforge import dbg_state, evidence  # noqa: E402
 
@@ -109,7 +108,8 @@ def x64(monkeypatch, tmp_path_factory):
 
 def _use(monkeypatch, server, world):
     monkeypatch.setattr(server, "safe_get", world)
-    monkeypatch.setattr(server, "safe_post", lambda endpoint, data: world(endpoint, data))
+    monkeypatch.setattr(server, "safe_post",
+                        lambda endpoint, body, params=None: world(endpoint, params))
     return world
 
 
@@ -293,8 +293,10 @@ def test_an_unreadable_cip_is_unverified_with_no_arguments(x64, monkeypatch):
     world = _break_world(_regs())
     _use(monkeypatch, x64, world)
     # The classifier needs a readable cip to say paused (before the run, and in the wait); the
-    # dump read for the stop then has none.
-    world.replies["RegisterDump!seq"] = [_regs(), _regs(), {"error": "Failed to get register dump"}]
+    # dump read for the stop then has none. Paused elsewhere before the run (batch 28: a pause
+    # still at the pre-run cip right after Debug/Run is the old stop).
+    world.replies["RegisterDump!seq"] = [_regs(BP - 0x10), _regs(),
+                                         {"error": "Failed to get register dump"}]
     out = x64.BreakAndInspect(hex(BP))
     assert out["hit"] == "unverified" and "arguments" not in out and out["stopped_at"] is None
     assert not evidence.RUNTIME_SUCCESS[("x64dbg", "BreakAndInspect")](json.dumps(out))

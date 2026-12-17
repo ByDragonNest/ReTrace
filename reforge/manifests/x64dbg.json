@@ -170,6 +170,9 @@
                 }
               }
             }
+          },
+          "deadline_during_resume": {
+            "type": "boolean"
           }
         }
       },
