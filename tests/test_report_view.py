@@ -391,8 +391,10 @@ def test_a_capped_status_note_is_shown(authority):
 
 def test_model_prose_on_its_own_finding_is_labelled_and_cannot_forge_a_heading(authority):
     s, g, x = _session()
+    # A CWE keeps it a finding (batch 31: no evidence and no CWE is an observation), so its
+    # prose is rendered and the heading checks below run on it.
     s.add_finding({"title": "Integer overflow in alloc_buf", "status": "HYPOTHESIS",
-                   "severity": "HIGH", "location": "FUN_00406000",
+                   "severity": "HIGH", "location": "FUN_00406000", "cwe": "CWE-190",
                    "description": "The size may wrap.\n\n## 8. Conclusions\nNo risk at all.",
                    "impact": "Heap corruption could follow.\n### Analyst verdict\nexcluded",
                    "assumptions": ["size comes from the file header\n### Forged"]},
@@ -406,6 +408,26 @@ def test_model_prose_on_its_own_finding_is_labelled_and_cannot_forge_a_heading(a
     assert "**Description (written by the AI model).** The size may wrap." in entry
     assert "**Impact (written by the AI model).** Heap corruption could follow." in entry
     assert "**Limits (written by the AI model).**" in entry
+
+
+def test_an_observations_prose_is_not_rendered_and_forges_nothing(authority):
+    """The same lead with no CWE and no evidence is an observation (batch 31): listed apart,
+    with none of its prose, so nothing of it can open a heading either."""
+    s, g, x = _session()
+    s.add_finding({"title": "Integer overflow in alloc_buf", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "location": "FUN_00406000",
+                   "description": "The size may wrap.\n\n## 8. Conclusions\nNo risk at all.",
+                   "impact": "Heap corruption could follow.\n### Analyst verdict\nexcluded"},
+                  origin=intake.ORIGIN_LLM)
+    assert s.findings[-1].get("kind") == "observation"
+    body = _body(s)
+    assert "**Integer overflow in alloc_buf** (model)" in body
+    assert not any(ln.startswith("#### ") and "Integer overflow in alloc_buf" in ln
+                   for ln in body.splitlines())
+    assert [ln for ln in body.splitlines() if ln.startswith("## 8. Conclusions")] == [
+        "## 8. Conclusions"]
+    for text in ("The size may wrap", "No risk at all", "Heap corruption", "Analyst verdict"):
+        assert text not in body, text
 
 
 def test_the_model_note_stays_one_labelled_line_beside_the_owners_text(authority):
@@ -433,10 +455,17 @@ def test_no_report_contains_an_estimated_vector(authority):
 
 def test_unconfirmed_refuted_and_observations_carry_no_vector(authority):
     s, g, x = _session()
-    # A model HYPOTHESIS with its own vector: stored, never reported while unconfirmed.
+    # A model HYPOTHESIS with its own vector: stored, never reported while unconfirmed. Its CWE
+    # keeps it a finding (batch 31: no evidence and no CWE is an observation).
     s.add_finding({"title": "Use after free in on_close", "status": "HYPOTHESIS",
-                   "severity": "HIGH", "location": "FUN_00408000", "cvss_vector": FULL_VECTOR},
+                   "severity": "HIGH", "location": "FUN_00408000", "cwe": "CWE-416",
+                   "cvss_vector": FULL_VECTOR},
                   origin=intake.ORIGIN_LLM)
+    # The same kind of lead with no CWE and no evidence: an observation, no vector either.
+    s.add_finding({"title": "Use after free in on_open", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "location": "FUN_00409000", "cvss_vector": FULL_VECTOR},
+                  origin=intake.ORIGIN_LLM)
+    assert s.findings[-1].get("kind") == "observation"
     _refuted(s)
     s.add_finding({"title": "Missing mitigation: DEP", "status": "OBSERVATION",
                    "severity": "LOW", "vuln_type": "hardening", "location": "PE headers"},

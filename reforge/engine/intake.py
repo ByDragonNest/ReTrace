@@ -101,9 +101,9 @@ _PROOF_FIELDS = ("runtime_observed", "fingerprints")
 #: ledger's entry ids) is the same on a replay. Never taken from a candidate.
 FIRST_ID = "first_id"
 #: Which of the model's agents created a finding (batch 31, A2): "llm:<role>" for a team role
-#: or the lead, "llm:single" for a single agent. A finding stored before batch 31, or written by
-#: a model with no role (the bridge), has none and keeps the rules from before: every model
-#: writer is the one owner "llm". Set by admission only, on the finding's first write.
+#: or the lead, "llm:single" for a single agent, "llm:bridge" for the external bridge. A finding
+#: stored before batch 31 has none and keeps the rules from before: every model writer is the
+#: one owner "llm". Set by admission only, on the finding's first write.
 MODEL_OWNER = "model_owner"
 #: The finding a competing hypothesis was recorded beside (`competes`): "F-..." (batch 31, A2).
 RELATED_TO = "related_to"
@@ -113,9 +113,19 @@ KIND = "kind"
 OBSERVATION = "observation"
 #: The role whose write decides a role's dispute on a model's finding, like an analyst's.
 LEAD_ROLE = "lead"
+#: The writer ("llm:<role>") whose status another role's finding now has (batch 31): set when a
+#: role's write raised it with new evidence of the kind the status needs (`_raises`); cleared by
+#: the next write that states the finding's status as its owner (the author, the lead, an analyst).
+STATUS_BY = "status_by"
+#: Disputes by further roles while one is pending (batch 31): the first `model_dispute` is never
+#: replaced by another role's; theirs are kept here, same shape, newest last.
+OTHER_DISPUTES = "other_disputes"
+OTHER_DISPUTES_MAX = 3
+#: The reason kept in the history entry of a closed dispute.
+CLOSED_REASON_MAX = 200
 _BOOKKEEPING_FIELDS = ("merged_verdicts", "related", "merged_from", "model_enrichment",
                        FILTERED_FIELD, "id", "analyst_review", "analyst_uncited", FIRST_ID,
-                       MODEL_OWNER, RELATED_TO, KIND)
+                       MODEL_OWNER, RELATED_TO, KIND, STATUS_BY)
 #: A CWE id and any slash-joined siblings ("CWE-120/121/122", "CWE-78/CWE-88").
 _CWE_RX = re.compile(r"CWE-(\d{1,5})(?!\d)((?:\s*/\s*(?:CWE-)?\d{1,5}(?!\d))*)", re.I)
 
@@ -300,7 +310,7 @@ def _one_line(text: Any) -> str:
 _ADMISSION_FIELDS = (
     "status_authority", "llm_cvss_vector", "deterministic_review", "declared_status",
     "status_ceiling", "status_capped", "status_capped_note", "status_reasons", "origin",
-    "origin_history", "model_dispute", "schema_version", "admitted_at", "updated_at",
+    "origin_history", "model_dispute", OTHER_DISPUTES, "schema_version", "admitted_at", "updated_at",
     "produced_by_tool", "produced_by_tool_version", "blocked_enrichment",
     "unresolved_evidence_refs", "migrated_from_legacy", "admission_error",
     "cvss_justified", "cvss_score", "cvss_error", _rejection.FIELD, _dedup.CWE_IDENTITY,
@@ -311,7 +321,7 @@ _ADMISSION_FIELDS = (
 #: planted value never stands; it is recorded so the attempt is visible. A verified runtime
 #: quote reads as ReTrace's own check of the model's words (batch 22).
 _AUTHORITY_FIELDS = {"status_authority", "llm_cvss_vector", "deterministic_review",
-                     "model_dispute", "cvss_justified", "cvss_score", "cvss_error",
+                     "model_dispute", OTHER_DISPUTES, "cvss_justified", "cvss_score", "cvss_error",
                      "runtime_quotes_verified"}
 
 # --------------------------------------------------------------------------- runtime quotes
@@ -595,6 +605,21 @@ class NotAFinding(FindingRejected):
         super().__init__(NOT_A_FINDING.format(severity=severity), "location")
 
 
+class SameKeyCompeting(FindingRejected):
+    """Another role's competing hypothesis (another CWE family, `competes`) written under the
+    same title and location as the finding it competes with (batch 31): two findings with one
+    (title, location) are one finding to every reader, so it is refused with a fixed line that
+    asks for its own title. Only the other finding's id is quoted."""
+
+    def __init__(self, other_id: str):
+        super().__init__(SAME_KEY_COMPETING.format(id=other_id), "title")
+
+
+SAME_KEY_COMPETING = ("Not recorded: this names another CWE than {id} under the same title and "
+                      "location. Give your finding its own title, or cite the CWE of {id} to "
+                      "dispute it.")
+
+
 #: What the model is told when `NotAFinding` refuses its finding.
 NOT_A_FINDING = (
     "Not recorded: a {severity} finding needs a location (the function or address of the "
@@ -854,7 +879,7 @@ def cross_role(prior: Mapping[str, Any], origin: str, writer: str) -> bool:
     """A model write by another role on a finding a role created (batch 31, A2): in the owner's
     third run one finding was rewritten 9 times by 3 roles, each overwrite replacing the last.
     Not the lead's write (it decides, like an analyst), and not a finding with no role-tagged
-    owner (stored before batch 31, or by the bridge)."""
+    owner (stored before batch 31)."""
     owner = prior.get(MODEL_OWNER)
     return (origin == ORIGIN_LLM and bool(writer) and writer != model_writer(LEAD_ROLE)
             and _origin_of(prior) == ORIGIN_LLM and isinstance(owner, str)
@@ -867,8 +892,9 @@ _PLACE_ADDR = re.compile(r"(?:0x|\b(?:FUN|sub|LAB|DAT)_)([0-9a-f]{4,16})\b", re.
 
 def _location_differs(stored: Any, written: Any) -> bool:
     """Whether a write names another place than the record: both name addresses and share none,
-    or, without addresses on both sides, neither text contains the other. A write that names no
-    location names no other place."""
+    or, with no address on either side, neither text contains the other. An address on one side
+    only ("parse_packet" against "parse_packet @ 0x140001240"), or a write that names no
+    location, names no other place: it is the same finding, disputed, not a new one."""
     old = " ".join(str(stored or "").lower().split())
     new = " ".join(str(written or "").lower().split())
     if not new or not old:
@@ -877,6 +903,8 @@ def _location_differs(stored: Any, written: Any) -> bool:
     b = {int(h, 16) for h in _PLACE_ADDR.findall(new)}
     if a and b:
         return not a & b
+    if a or b:
+        return False
     return old not in new and new not in old
 
 
@@ -895,13 +923,13 @@ def competes(prior: Mapping[str, Any], candidate: Mapping[str, Any]) -> bool:
 
 
 def _model_dispute(prior: Mapping[str, Any], candidate: Mapping[str, Any], tool: str,
-                   refs: list[str], *, by_role: str = "", cross: bool = False,
+                   refs: list[str], *, by_role: str = "",
                    text: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """The status/severity change a model proposed on a finding it does not own, or None.
-    `by_role`: the writing role (batch 31), None on the dispute when there is none. `cross`: a
-    write by another role on a role's finding, a dispute even without a status or severity
-    change, carrying the writer's `text` (its prose, filtered) instead of changing the
-    record's."""
+    `by_role` (batch 31): the role of another role's write on a role's finding (`cross_role`);
+    only such a dispute carries it, with the writer's `text` (its prose, filtered) and its
+    `cvss_vector` when it states another one. A write that changes nothing and says nothing is
+    no dispute."""
     changes: dict[str, Any] = {}
     want_status = candidate.get("status")
     if want_status not in (None, "") and st.normalize(want_status) != st.normalize(prior.get("status")):
@@ -909,7 +937,12 @@ def _model_dispute(prior: Mapping[str, Any], candidate: Mapping[str, Any], tool:
     want_sev = str(candidate.get("severity") or "").strip().upper()
     if want_sev and want_sev != str(prior.get("severity") or "").strip().upper():
         changes["severity"] = want_sev
-    if not changes and not cross:
+    want_cvss = str(candidate.get("cvss_vector") or "").strip()
+    if by_role and want_cvss and want_cvss not in (
+            str(prior.get(k) or "").strip() for k in ("llm_cvss_vector", "cvss_vector",
+                                                      STATED_VECTOR)):
+        changes["cvss_vector"] = want_cvss[:200]
+    if not changes and not text:
         return None
     # Only the model's stated reason. Falling back to its `description` put attacker-shaped text
     # (a "note to reviewer" planted in the target) into the analyst's dispute view.
@@ -918,11 +951,57 @@ def _model_dispute(prior: Mapping[str, Any], candidate: Mapping[str, Any], tool:
            "from_status": st.normalize(prior.get("status")),
            "from_severity": str(prior.get("severity") or "").upper() or None,
            "reason": reason[:1000], "evidence_refs": list(refs),
-           "tool": tool or "llm", "ts": time.time(),
-           "applies_with": "finding:review", "by_role": by_role or None}
+           "tool": tool or "llm", "ts": time.time(), "applies_with": "finding:review"}
+    if by_role:
+        out["by_role"] = by_role
     if text:
         out["text"] = dict(text)
     return out
+
+
+def _raises(prior: Mapping[str, Any], status: str | None, cited: list[str],
+            known: Mapping[str, Mapping[str, Any]] | None, grounding: Any | None) -> bool:
+    """Whether another role's write may set `status` on a role's finding (batch 31): it ranks
+    above the stored status, and the write cites an evidence id the finding did not cite of the
+    kind that status needs (a runtime record ReTrace's host made for CONFIRMED_DYNAMIC, a tool
+    record otherwise). Anything else (a lowering, a rejection, a raise on evidence already
+    cited, a rejected finding) is for the lead or an analyst to decide."""
+    old = st.normalize(prior.get("status"))
+    if status is None or status not in st.ORDER or old not in st.ORDER \
+            or st.rank(status) <= st.rank(old):
+        return False
+    before = {str(r) for r in prior.get("evidence_refs") or []}
+    prov = identity_bound(provenance([r for r in cited if r not in before], known), known,
+                          grounding) or {}
+    return bool(prov.get("host_runtime") if status == st.CONFIRMED_DYNAMIC
+                else prov.get("tool_evidence"))
+
+
+def _closed_entry(closed: Mapping[str, Any], origin: str, tool: str, now: float
+                  ) -> dict[str, Any]:
+    """The history entry of a dispute an analyst's or the lead's write closed (batch 31: with
+    its reason, capped, and the evidence it cited)."""
+    dispute = {k: closed.get(k) for k in ("status", "severity", "tool", "ts")}
+    if closed.get("by_role"):
+        dispute["by_role"] = closed["by_role"]
+    dispute["reason"] = str(closed.get("reason") or "")[:CLOSED_REASON_MAX]
+    dispute["evidence_refs"] = [str(r) for r in closed.get("evidence_refs") or []][:20]
+    return {"origin": origin, "action": "dispute_closed", "ts": now, "tool": tool or "",
+            "dispute": dispute}
+
+
+def _place_dispute(admitted: dict[str, Any], dispute: dict[str, Any]) -> None:
+    """Store a new dispute without erasing one pending from another writer (batch 31): the
+    first stays in `model_dispute`; another role's goes to `other_disputes` (one per role, at
+    most OTHER_DISPUTES_MAX, newest last); a writer's new dispute replaces its own."""
+    pending = admitted.get("model_dispute")
+    who = dispute.get("by_role")
+    if not isinstance(pending, Mapping) or pending.get("by_role") == who:
+        admitted["model_dispute"] = dispute
+        return
+    others = [d for d in admitted.get(OTHER_DISPUTES) or []
+              if isinstance(d, Mapping) and d.get("by_role") != who]
+    admitted[OTHER_DISPUTES] = (others + [dispute])[-OTHER_DISPUTES_MAX:]
 
 
 NO_REASON = "no reason given"
@@ -1058,9 +1137,13 @@ def admit(candidate: dict[str, Any], *, origin: str,
     leaves a pending `model_dispute` open (a write that decides nothing about it).
 
     `writer` (batch 31): which of the model's agents wrote a `llm` candidate (`model_writer`:
-    "llm:<role>", "llm:single"), "" when not known. The first write stores it as the finding's
-    `model_owner`; a write by another role is a dispute (`cross_role`), and the lead's write
-    decides a role's dispute. `related_to`: the id of the finding a competing hypothesis is
+    "llm:<role>", "llm:single", "llm:bridge"), "" when not known. The first write stores it as
+    the finding's `model_owner`. A write by another role (`cross_role`) adds its evidence ids;
+    its status applies only as a raise on new evidence of the kind the status needs (`_raises`,
+    under the model's authority, recorded as `status_by`); everything else it says is its
+    dispute (`_place_dispute`: a pending dispute of another writer is never replaced). The
+    lead's write that states a status or a severity closes every pending dispute, as an
+    analyst's write does. `related_to`: the id of the finding a competing hypothesis is
     recorded beside (`competes`; the caller admits it as a new finding).
 
     A finding an analyst has decided (`decided`) changes verdict only by an analyst's write: a
@@ -1170,7 +1253,7 @@ def admit(candidate: dict[str, Any], *, origin: str,
     claimed = (st.normalize(clean_candidate.get("status"))
                if clean_candidate.get("status") not in (None, "") else None)
     cited_now = [str(r) for r in merged.get("evidence_refs") or []]
-    dispute = (_model_dispute(prior, clean_candidate, tool, cited_now, by_role=role_of(writer))
+    dispute = (_model_dispute(prior, clean_candidate, tool, cited_now)
                if foreign and prior is not None else None)
     if llm_authority:
         # LLM-first: the model's status/severity/CVSS are the finding. The deterministic engine
@@ -1182,18 +1265,27 @@ def admit(candidate: dict[str, Any], *, origin: str,
         # Deterministic authority: the vector is kept as stated, never as the finding's.
         rejected.append("cvss_vector kept only as stated_cvss_vector: a vector the AI model "
                         "supplies is not scored under deterministic authority")
+    status_applied = False
     if cross:
+        # Its evidence ids are added; its status applies only as a raise on new evidence of the
+        # kind the status needs, under the model's authority (`_raises`). Everything else it
+        # says is the dispute's, for the lead or an analyst.
         _kept, blocked, prose = _foreign_write(prior, clean_candidate)
         text, _filtered = _reviewed_enrichment(prose, prior.get("evidence_refs") or [])
-        dispute = _model_dispute(prior, {k: v for k, v in clean_candidate.items()
-                                         if k != "status"}, tool, cited_now,
-                                 by_role=role_of(writer), cross=True, text=text)
+        status_applied = llm_authority and _raises(prior, claimed, cited_now, known, grounding)
+        asked = ({k: v for k, v in clean_candidate.items() if k != "status"}
+                 if status_applied else clean_candidate)
+        dispute = _model_dispute(prior, asked, tool, cited_now, by_role=role_of(writer),
+                                 text=text)
         rejected.extend(b for b in blocked if "'status'" not in b
                         and "'evidence_refs'" not in b)
         merged = {k: v for k, v in merged.items()
-                  if k in ("status", "evidence_refs", "unresolved_evidence_refs")}
+                  if k in ("evidence_refs", "unresolved_evidence_refs")
+                  or (k == "status" and status_applied)}
         merged.update(title=prior.get("title"), location=prior.get("location"))
         stated = ""
+        if not status_applied:
+            claimed = None                # the status asked for is the dispute's, not this write's
 
     prose_only = prior is not None and origin == ORIGIN_LLM and not llm_authority
     takeover = False
@@ -1362,7 +1454,7 @@ def admit(candidate: dict[str, Any], *, origin: str,
     admitted[FIRST_ID] = (first_id(prior) if prior is not None else "") \
         or str(admitted.get("id") or "")
     # Batch 31: the role that created a model's finding, kept across every later write while the
-    # model owns it; a finding stored before (or by the bridge) has none.
+    # model owns it; a finding stored before has none.
     tag = ((prior.get(MODEL_OWNER) if prior is not None else writer)
            if owner == ORIGIN_LLM else "")
     if isinstance(tag, str) and role_of(tag):
@@ -1398,7 +1490,8 @@ def admit(candidate: dict[str, Any], *, origin: str,
     if tool_version and writes_verdict:
         admitted["produced_by_tool_version"] = tool_version
 
-    if prior is not None and not keep_owner and (owner != origin or foreign or held):
+    if prior is not None and not keep_owner and (owner != origin or foreign or held
+                                                 or (cross and not status_applied)):
         # A writer that does not own the finding cannot change its verdict, not even indirectly
         # by re-running the gate. A model's prose already stays out of the record
         # (`_foreign_write`); this also covers an analyzer re-deriving an analyst's finding.
@@ -1453,26 +1546,38 @@ def admit(candidate: dict[str, Any], *, origin: str,
     action = "created" if prior is None else ("disputed" if dispute else
                                               "enriched" if foreign else
                                               "held" if held else "updated")
-    history.append({"origin": origin, "action": action, "ts": now, "tool": tool or ""})
+    entry = {"origin": origin, "action": action, "ts": now, "tool": tool or ""}
+    if cross:
+        entry["writer"] = writer
+        if status_applied:
+            entry["status"] = st.normalize(admitted.get("status"))
+    history.append(entry)
 
-    pending = admitted.get("model_dispute")
+    # Batch 31: whose write the status is when another role's raised it.
+    prior_by = (prior or {}).get(STATUS_BY)
+    if cross and status_applied:
+        admitted[STATUS_BY] = writer
+    elif isinstance(prior_by, str) and prior_by and not takeover and not (
+            (claimed is not None and writes_verdict and not prose_only) or keep_owner):
+        admitted[STATUS_BY] = prior_by
+    else:
+        admitted.pop(STATUS_BY, None)
+
+    pending = [d for d in [admitted.get("model_dispute"), *(admitted.get(OTHER_DISPUTES) or [])]
+               if isinstance(d, Mapping)]
+    states = (claimed is not None
+              or str(clean_candidate.get("severity") or "").strip() != "")
     if dispute:
-        admitted["model_dispute"] = dispute
-    elif origin == ORIGIN_HUMAN and close_dispute and pending:
-        # An analyst's write decides the finding; a pending model dispute is closed by it.
-        closed = admitted.pop("model_dispute")
-        history.append({
-            "origin": ORIGIN_HUMAN, "action": "dispute_closed", "ts": now, "tool": tool or "",
-            "dispute": {k: closed.get(k) for k in ("status", "severity", "tool", "ts")}})
-    elif (writer == model_writer(LEAD_ROLE) and not foreign and isinstance(pending, Mapping)
-          and pending.get("by_role")):
-        # The lead's own write on a role's finding decides another role's dispute on it
-        # (batch 31): what it wrote is the decision, as an analyst's would be.
-        closed = admitted.pop("model_dispute")
-        history.append({
-            "origin": ORIGIN_LLM, "action": "dispute_closed", "ts": now, "tool": tool or "",
-            "dispute": {k: closed.get(k) for k in ("status", "severity", "tool", "ts",
-                                                   "by_role")}})
+        _place_dispute(admitted, dispute)
+    elif pending and ((origin == ORIGIN_HUMAN and close_dispute) or (
+            writer == model_writer(LEAD_ROLE) and not foreign and states
+            and any(d.get("by_role") for d in pending))):
+        # An analyst's write decides the finding, and so does the lead's on a role's finding
+        # when it states a status or a severity (batch 31): every pending dispute is closed.
+        admitted.pop("model_dispute", None)
+        admitted.pop(OTHER_DISPUTES, None)
+        for closed in pending:
+            history.append(_closed_entry(closed, origin, tool, now))
     admitted["origin_history"] = _trim_history(history)
 
     if rejected:

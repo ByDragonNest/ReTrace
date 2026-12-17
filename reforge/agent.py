@@ -425,7 +425,9 @@ def _replace_target_path(session: Any, args: dict[str, Any], schema: dict[str, A
 
 
 def _path_replaced_line(session: Any, given: str) -> str:
-    shown = _evidence_redact(given, session)[:PATH_REPLACED_SHOWN]
+    """The fixed line after a replaced path: the model's value redacted, cut, its frame markers
+    defused (`defuse_markers`), then quoted."""
+    shown = defuse_markers(_evidence_redact(given, session)[:PATH_REPLACED_SHOWN])
     return PATH_REPLACED_NOTE.format(given=json.dumps(shown),
                                      placeholder=llm_context.TARGET_PLACEHOLDER)
 
@@ -2260,8 +2262,9 @@ _FIELD_HINTS = {
 
 
 def _rejection_text(exc: Exception) -> str:
-    if isinstance(exc, _intake.NotAFinding):
-        # Its message is fixed wording that says where a note about the tooling goes (batch 21).
+    if isinstance(exc, (_intake.NotAFinding, _intake.SameKeyCompeting)):
+        # Fixed wordings: where a note about the tooling goes (batch 21); a competing hypothesis
+        # needs its own title (batch 31).
         return str(exc)
     field = str(getattr(exc, "field", "") or "")
     if field in _FIELD_HINTS:
@@ -2337,17 +2340,36 @@ def replace_unknown_finding_ids(text: str, known: set[str]) -> tuple[str, int]:
     return _PROSE_FINDING_ID.sub(sub, text), count
 
 
+#: An unknown finding id in a finding's title or location (batch 31): replacing it would change
+#: the finding's key, so the write is refused instead.
+UNKNOWN_ID_IN_KEY = ("Not recorded: the title or location names a finding id no finding in this "
+                     "project has. Leave finding ids out of the title and the location (put "
+                     "them in the description); findings_review lists the ids.")
+_KEY_FIELDS = ("title", "location")
+
+
+def unknown_id_in_key(session, args: dict[str, Any]) -> bool:
+    """Whether the title or the location names a finding id the project does not hold."""
+    known = known_finding_ids(session)
+    return any(isinstance(args.get(k), str) and replace_unknown_finding_ids(args[k], known)[1]
+               for k in _KEY_FIELDS)
+
+
 def _finding_text_ids(session, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """`args` with the unknown finding ids in its text (strings and lists of strings) replaced,
-    and how many were. `finding_id` is the update's key, checked on its own."""
+    and how many were. `finding_id` is the update's key, checked on its own; the title and the
+    location are the finding's key, refused (`unknown_id_in_key`) rather than changed."""
     known = known_finding_ids(session)
     total = 0
     out: dict[str, Any] = {}
     for key, value in args.items():
-        if key != "finding_id" and isinstance(value, str):
+        if key == "finding_id" or key in _KEY_FIELDS:
+            out[key] = value
+            continue
+        if isinstance(value, str):
             value, n = replace_unknown_finding_ids(value, known)
             total += n
-        elif key != "finding_id" and isinstance(value, list):
+        elif isinstance(value, list):
             items = []
             for item in value:
                 if isinstance(item, str):
@@ -2383,6 +2405,9 @@ async def _handle_finding(session, args) -> dict[str, Any]:
         # Read the cited records for the grounded review off the event loop (W2-9).
         from .engine import grounding as _grounding
         await asyncio.to_thread(_grounding.prewarm, session, _cited_refs(args))
+        if unknown_id_in_key(session, args):
+            return {"is_error": True, "text": UNKNOWN_ID_IN_KEY,
+                    "summary": "not recorded: an unknown finding id in the title or location"}
         # The id names which finding to update (batch 21); it is not a field of the finding.
         args, unknown_ids = _finding_text_ids(session, dict(args))
         raw_fid = args.pop("finding_id", None)
@@ -2402,8 +2427,11 @@ async def _handle_finding(session, args) -> dict[str, Any]:
         # Intake's message quotes the rejected value; only the field is named here.
         field = str(getattr(exc, "field", "") or "")
         return {"is_error": True, "text": _rejection_text(exc),
-                "summary": "not recorded: " + (f"invalid {field}" if field in _FIELD_HINTS
-                                               else "not a well-formed finding")}
+                "summary": "not recorded: " + (
+                    "a competing CWE under another finding's title and location"
+                    if isinstance(exc, _intake.SameKeyCompeting)
+                    else f"invalid {field}" if field in _FIELD_HINTS
+                    else "not a well-formed finding")}
     log.info("[%s] ⚑ finding [%s/%s] (%s)", session.id, args.get("severity"),
              args.get("status"), "new" if added else "updated")
     content_log.info("[%s] finding title: %s", session.id,
@@ -2429,13 +2457,19 @@ async def _handle_finding(session, args) -> dict[str, Any]:
         text += (" The finding_id you gave is not a recorded finding, so the title and location "
                  "decided which finding this is; findings_review lists the ids.")
     history = (stored or {}).get("origin_history") or [{}]
-    # The lead's write that decided a role's dispute (batch 31) ends the history with that
-    # decision; the write itself is the entry before it.
-    decided_now = (history[-1] if history[-1].get("action") == "dispute_closed"
-                   and history[-1].get("origin") == _intake.ORIGIN_LLM else None)
-    last = (history[-2] if decided_now and len(history) > 1 else history[-1]).get("action")
+    # The lead's write that decided roles' disputes (batch 31) ends the history with those
+    # decisions; the write itself is the entry before them.
+    decided_now = []
+    while len(history) > 1 and history[-1].get("action") == "dispute_closed" \
+            and history[-1].get("origin") == _intake.ORIGIN_LLM:
+        decided_now.insert(0, history[-1])
+        history = history[:-1]
+    write = history[-1]
+    last = write.get("action")
+    # Another role's write on a role's finding (batch 31): its entry names the writer.
+    cross = bool(write.get("writer")) and not added
     applied = bool(((stored or {}).get("deterministic_review") or {}).get("applied"))
-    if not added and last == "updated":
+    if not added and last == "updated" and not cross:
         text += (" Only the descriptive text was updated: under deterministic authority the "
                  "status is the engine's." if applied else
                  " The new fields were merged into the existing finding (status/evidence/impact "
@@ -2453,24 +2487,16 @@ async def _handle_finding(session, args) -> dict[str, Any]:
                            if not refs["tool"] else "the cited evidence does not support it"))
             text += f" Stored as {stored.get('status')}: {note}."
         asked = args.get("status")
-        not_applied = (not noted and last in ("created", "updated")
+        not_applied = (not noted and not cross and last in ("created", "updated")
                        and asked not in (None, "") and _st.normalize(asked) != status_now)
         if not_applied:
             text += f" Your status {_st.normalize(asked)} was not applied."
         # An analyst's decision settles a finding even when the model created it (W3-2).
         owner = ("an analyst's decision" if _intake.decided(stored)
                  else f"origin '{stored.get('origin')}'")
-        dispute = stored.get("model_dispute") if isinstance(stored.get("model_dispute"),
-                                                            dict) else {}
-        if last == "disputed" and not _intake.decided(stored) \
-                and _intake.role_of(stored.get(_intake.MODEL_OWNER)) and dispute.get("by_role"):
-            # Another role's write on a role's finding (batch 31).
-            text += (f" This finding belongs to {_role_words(stored.get(_intake.MODEL_OWNER))}: "
-                     "your status and evidence ids were applied as the engine allows; your text, "
-                     "severity and CVSS were stored as a dispute for the lead or an analyst to "
-                     "decide, and the finding's own are unchanged. A different CWE or location "
-                     "is recorded as a new finding instead.")
-            if not str(args.get("dispute_reason") or "").strip():
+        if cross:
+            text += " " + _cross_write_text(stored, args, write)
+            if last == "disputed" and not str(args.get("dispute_reason") or "").strip():
                 text += " Say why in dispute_reason: the lead or the analyst decides on it."
         elif last == "disputed":
             text += (f" This finding belongs to {owner}: your status/"
@@ -2495,8 +2521,10 @@ async def _handle_finding(session, args) -> dict[str, Any]:
             text += (f" Recorded as a new finding related to {related}: its CWE or location "
                      "differs from that finding, which another role recorded.")
         if decided_now:
-            by = str((decided_now.get("dispute") or {}).get("by_role") or "another")
-            text += f" Your write decided the {by} role's pending dispute on this finding."
+            roles = [str((d.get("dispute") or {}).get("by_role") or "another")
+                     for d in decided_now]
+            text += (f" Your write decided the pending dispute(s) of the {', '.join(roles)} "
+                     "role(s) on this finding.")
         if stored.get(_intake.KIND) == _intake.OBSERVATION:
             text += (" Stored as an observation, not a finding: it cites no evidence and names "
                      "no CWE. Cite the evidence ids and a CWE to make it a finding.")
@@ -2509,6 +2537,45 @@ async def _handle_finding(session, args) -> dict[str, Any]:
     if stored and added and _FINDING_ID.fullmatch(str(stored.get(_intake.RELATED_TO) or "")):
         summary += f", related to {stored[_intake.RELATED_TO]}"
     return {"is_error": False, "text": text, "summary": summary}
+
+
+def _cross_write_text(stored: dict[str, Any], args: dict[str, Any],
+                      write: dict[str, Any]) -> str:
+    """What happened to another role's write on a role's finding (batch 31), as it happened:
+    what applied (a status raised on new evidence, the evidence ids added) and what is kept in
+    the writer's dispute for the lead or an analyst."""
+    from .engine import status as _st
+    role = _intake.role_of(write.get("writer"))
+    cited = {str(r) for r in stored.get("evidence_refs") or []}
+    added_ids = [str(r) for r in args.get("evidence_refs") or [] if str(r) in cited]
+    applied = []
+    if write.get("status"):
+        applied.append(f"your status {_st.normalize(write['status'])}")
+    if added_ids:
+        applied.append("your evidence ids")
+    mine = next((d for d in [stored.get("model_dispute"),
+                             *(stored.get(_intake.OTHER_DISPUTES) or [])]
+                 if isinstance(d, dict) and d.get("by_role") == role), None)
+    kept = []
+    if write.get("action") == "disputed" and mine:
+        kept = [f"your {label} {mine[key]}" for key, label in
+                (("status", "status"), ("severity", "severity"), ("cvss_vector", "CVSS vector"))
+                if mine.get(key)]
+        if mine.get("text"):
+            kept.append("your text")
+    out = f"This finding belongs to {_role_words(stored.get(_intake.MODEL_OWNER))}."
+    out += (f" Applied: {', '.join(applied)}." if applied else " Nothing of yours was applied.")
+    if kept:
+        out += (f" Kept as your dispute, for the lead or an analyst to decide: "
+                f"{', '.join(kept)}.")
+    asked = args.get("status")
+    if asked not in (None, "") and not write.get("status") \
+            and _st.normalize(asked) != _st.normalize(stored.get("status")):
+        out += (" Another role's status applies only as a raise backed by an evidence id this "
+                "finding did not cite: a runtime record ReTrace's host made for "
+                "CONFIRMED_DYNAMIC, a tool record otherwise.")
+    return out + (" The finding's own text and severity are unchanged. A different CWE or "
+                  "location is recorded as a new finding instead.")
 
 
 def _quote_feedback(stored: dict[str, Any]) -> str:
@@ -2615,11 +2682,13 @@ def findings_review(session) -> str:
             else:
                 entry.append(f"   engine: {_st.normalize(dr.get('status'))}, agrees")
         dispute = f.get("model_dispute")
-        if isinstance(dispute, dict) and dispute.get("by_role") and not _intake.decided(f) \
-                and _intake.role_of(f.get(_intake.MODEL_OWNER)):
-            entry.append(f"   a dispute by the {dispute['by_role']} role is pending: the lead "
-                         "decides it by recording this finding with the status and severity it "
-                         "judges right, or the analyst does")
+        roles = [str(d["by_role"]) for d in [dispute, *(f.get(_intake.OTHER_DISPUTES) or [])]
+                 if isinstance(d, dict) and d.get("by_role")]
+        if roles and not _intake.decided(f) and _intake.role_of(f.get(_intake.MODEL_OWNER)):
+            who = (f"a dispute by the {roles[0]} role is" if len(roles) == 1
+                   else f"disputes by the {', '.join(roles[:-1])} and {roles[-1]} roles are")
+            entry.append(f"   {who} pending: the lead decides by recording this finding with "
+                         "the status and severity it judges right, or the analyst does")
         elif dispute:
             entry.append("   a model dispute is pending for the analyst")
         if _FINDING_ID.fullmatch(str(f.get(_intake.RELATED_TO) or "")):
@@ -2681,8 +2750,10 @@ async def _handle_settle(session: Session, args: dict[str, Any]) -> tuple[str, b
     outcome = str(args.get("outcome") or "").strip().lower()
     if outcome not in llm_context.SETTLE_OUTCOMES:
         return SETTLE_BAD_OUTCOME, True
-    reason = _cut(_evidence_redact(_as_text(args.get("reason")).strip(), session),
-                  SETTLE_REASON_MAX)
+    reason, unknown_ids = replace_unknown_finding_ids(
+        _evidence_redact(_as_text(args.get("reason")).strip(), session),
+        known_finding_ids(session))
+    reason = _cut(reason, SETTLE_REASON_MAX)
     refs = [r.strip() for r in _cited_refs(args) if _EVIDENCE_REF.fullmatch(r.strip())][:20]
     block, prior = await asyncio.to_thread(_settle_before, session, refs, entry_id)
     if outcome == "blocked" and block:
@@ -2710,7 +2781,8 @@ async def _handle_settle(session: Session, args: dict[str, Any]) -> tuple[str, b
     view = await asyncio.to_thread(llm_context.refresh_ledger, session)
     left = int(view["queued"])
     log.info("[%s] ⚑ ledger %s -> %s (%d in the runtime queue)", session.id, entry_id, shown, left)
-    return (f"Recorded: {entry_id} is {shown}. Runtime queue: {left} item(s) left."), False
+    return (f"Recorded: {entry_id} is {shown}. Runtime queue: {left} item(s) left."
+            + (" " + UNKNOWN_FINDING_IDS_NOTE.format(n=unknown_ids) if unknown_ids else "")), False
 
 
 class DataflowIncomplete(ValueError):
@@ -5535,8 +5607,12 @@ def _as_text(value: Any) -> str:
 
 def _pause_text(value: Any, session: Any = None) -> str:
     """Redacted, then cut (never the other way round: a cut can leave a secret too short for its
-    pattern)."""
-    return _cut(_evidence_redact(_as_text(value).strip(), session), PAUSE_TEXT_MAX)
+    pattern). A finding id no finding in the project has is replaced (batch 31): the operator
+    reads this text."""
+    text = _evidence_redact(_as_text(value).strip(), session)
+    if session is not None:
+        text, _n = replace_unknown_finding_ids(text, known_finding_ids(session))
+    return _cut(text, PAUSE_TEXT_MAX)
 
 
 # ---- The same role asking the operator again (batch 29, owner Q1) ---------------------------
@@ -6045,7 +6121,7 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
                 "is_error": False}
 
     if tc.name == "findings_review":
-        await session.emit("tool_call", tool="findings_review", args={}, gated=False, meta=True)
+        await session.emit("tool_call", tool="findings_review", args={}, gated=False)
         n = len(getattr(session, "findings", None) or [])
         head = (f"{n} finding(s). Engine verdicts are advice; the cited ids are what you can "
                 "check with your tools.\n" if n else "")
@@ -6055,7 +6131,7 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
                                                             max_chars=_REVIEW_FRAME,
                                                             session=session))
         await session.emit("tool_result", tool="findings_review", text=f"{n} finding(s) listed",
-                           is_error=False, meta=True)
+                           is_error=False)
         return {"id": tc.id, "content": head + body, "is_error": False}
 
     if tc.name == "read_evidence":
@@ -6073,6 +6149,7 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         return {"id": tc.id, "content": text, "is_error": is_err}
 
     if tc.name == "review_leads":
+        await session.emit("tool_call", tool="review_leads", args={}, gated=False, meta=True)
         leads = getattr(session, "leads", []) or []
         session.log_meta("review_leads", f"{len(leads)} lead(s) listed")
         if not leads:
@@ -6105,6 +6182,8 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         return {"id": tc.id, "content": content, "is_error": False}
 
     if tc.name == "add_finding":
+        await session.emit("tool_call", tool="add_finding", args=redacted_args(args, session),
+                           gated=False, meta=True)
         res = await _handle_finding(session, args)
         session.log_meta("add_finding", res["summary"])
         return {"id": tc.id, "content": res["text"], "is_error": bool(res["is_error"])}
@@ -6134,9 +6213,9 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if tc.name == "attack_surface":
         await session.emit("status", text="Mapping the attack surface\u2026", busy=True)
         await session.emit("tool_call", tool="attack_surface",
-                           args=redacted_args(args, session), gated=False, meta=True)
+                           args=redacted_args(args, session), gated=False)
         text = await _handle_attack_surface(session, args)
-        await session.emit("tool_result", tool="attack_surface", text=text, is_error=False, meta=True)
+        await session.emit("tool_result", tool="attack_surface", text=text, is_error=False)
         return {"id": tc.id, "content": text, "is_error": False}
 
     if tc.name == "vuln_checklist":
@@ -6303,6 +6382,8 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
                 "cut": out.get("cut", False)}
 
     if tc.name == "wait_for_reload":
+        await session.emit("tool_call", tool="wait_for_reload",
+                           args=redacted_args(args, session), gated=False, meta=True)
         res = await _handle_wait_for_reload(session, host, registry, tc, args)
         session.log_meta("wait_for_reload", f"{reload_kind(args)}: "
                          + ("paused" if getattr(session, "awaiting_reload", False)
@@ -6345,9 +6426,8 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         except DataflowIncomplete as exc:
             text, failed = str(exc), True
         await session.emit("tool_call", tool="record_dataflow",
-                           args=redacted_args(args, session), gated=False, meta=True)
-        await session.emit("tool_result", tool="record_dataflow", text=text, is_error=failed,
-                           meta=True)
+                           args=redacted_args(args, session), gated=False)
+        await session.emit("tool_result", tool="record_dataflow", text=text, is_error=failed)
         return {"id": tc.id, "content": text, "is_error": failed}
 
     qualified = registry.qualified_for(tc.name) if registry is not None else tc.name

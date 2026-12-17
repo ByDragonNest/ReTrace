@@ -44,6 +44,8 @@ from .identity import Permission
 META_TOOLS = ("record_dataflow", "exploitability", "vuln_checklist", "attack_surface",
               "consult_methodology", "workflow_status")
 
+#: The writer tag of the bridge's findings (`intake.model_writer`): "llm:bridge".
+BRIDGE_ROLE = "bridge"
 _MAX_RAW = 400_000          # hard cap on one posted tool output (the excerpt cap still applies)
 #: A posted tool name: what an MCP client reports (`mcp__server__tool`), or `manual:<label>` for
 #: output the analyst pasted. Nothing else, so the name resolves as the gateway reads it.
@@ -219,8 +221,10 @@ async def post_finding(pid: str, body: FindingIn, request: Request):
     await asyncio.to_thread(_grounding.prewarm, session,
                             refs if isinstance(refs, (list, tuple)) else [])
     try:
+        # The bridge is one writer of its own (batch 31): `llm:bridge`, so a team role's write
+        # on its finding, or its write on a role's, is a dispute like any other role's.
         added, stored = session.admit_finding(dict(body.finding), origin=intake.ORIGIN_LLM,
-                                              tool=tool)
+                                              tool=tool, model_role=BRIDGE_ROLE)
     except intake.FindingRejected as exc:
         raise APIError("finding_rejected", str(exc), status=422,
                        fields=[{"loc": [exc.field or "finding"], "msg": exc.reason}]) from exc

@@ -758,14 +758,26 @@ VERSION_FIELDS = ("FileVersion", "ProductVersion", "CompanyName", "ProductName",
                   "OriginalFilename", "PDB")
 
 
-def version_info_lines(prof: dict[str, Any]) -> list[str]:
+def version_info_lines(prof: dict[str, Any], *, local: bool = False) -> list[str]:
     """`Version info: FileVersion=...; PDB=...` from the target profile's `version_info`
     (`static_analysis.version_info`), or nothing: a data line, the target's own text, framed by
-    the caller. Each value was capped when it was read."""
+    the caller. Each value was capped when it was read.
+
+    For a model off the analyst's machine (`local` false) the client's file name
+    (`OriginalFilename`) is left out and the PDB path is cut to its file name: a build path can
+    name a developer's account and the client's source tree."""
     info = prof.get("version_info") if isinstance(prof, dict) else None
     if not isinstance(info, dict):
         return []
-    parts = [f"{k}={_clip(info[k], 120)}" for k in VERSION_FIELDS if info.get(k)]
+    parts = []
+    for key in VERSION_FIELDS:
+        value = str(info.get(key) or "")
+        if not value or (key == "OriginalFilename" and not local):
+            continue
+        if key == "PDB" and not local:
+            value = re.split(r"[\\/]", value)[-1]
+        if value:
+            parts.append(f"{key}={_clip(value, 120)}")
     return ["Version info: " + "; ".join(parts)] if parts else []
 
 
@@ -811,7 +823,8 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
                     f"{_clip(prof.get('arch'), 20)})"
                     + (f" (file name: {_clip(prof.get('file'), 80)})" if prof.get("file") else "")
                     + (f"; missing mitigations: {_clip(', '.join(missing), 160)}" if missing else ""))
-        data.extend(version_info_lines(prof))
+        data.extend(version_info_lines(prof, local=bool(getattr(session, "_model_local",
+                                                                   False))))
     data.extend(target_path_lines(session))
     site_lines = callsite_hint_lines(session)
     if site_lines:

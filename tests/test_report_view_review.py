@@ -637,9 +637,11 @@ SYMBOL_DESCRIPTION = "`__imp_strcpy` copies *argv[1] into char *buf[64]; see sub
 def test_r3_fix3_symbol_names_survive_byte_for_byte(authority, origin):
     """p7: `__vsnprintf_wrapper` got a zero-width space and `char *buf` became `char ∗buf`."""
     s, _ = _session()
+    # A CWE keeps a model's lead a finding (batch 31: no evidence and no CWE is an
+    # observation), so its description is rendered.
     _add(s, {"title": "Overflow in __vsnprintf_wrapper", "status": "HYPOTHESIS",
              "severity": "HIGH", "location": "a.exe+0x1400 (__vsnprintf_wrapper)",
-             "description": SYMBOL_DESCRIPTION}, origin=origin)
+             "cwe": "CWE-121", "description": SYMBOL_DESCRIPTION}, origin=origin)
     md = report_pt._deterministic(s)
     entry = _entry(md, "Overflow in __vsnprintf_wrapper")
     assert entry.splitlines()[0].endswith(" Overflow in __vsnprintf_wrapper"), "heading"
