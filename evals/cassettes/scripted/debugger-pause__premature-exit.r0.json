@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "ecb275a",
+  "commit": "8d547ee",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -101,7 +101,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -355,7 +355,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "fec00a1c176fa531",
+    "history": "9e5bcaf0b9e39305",
     "messages": 12,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -410,7 +410,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "d98bcf4eb090ac7a",
+    "history": "e7efd527723cb1ce",
     "messages": 14,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -473,7 +473,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "e8be3cf4440198a5",
+    "history": "103402c4b846af98",
     "messages": 16,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -523,7 +523,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "08f7e8a3873621c4",
+    "history": "ea59290c1c15396c",
     "messages": 18,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -575,7 +575,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "07c3fd7494fe1f1c",
+    "history": "4ca86945a36664b9",
     "messages": 20,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -660,12 +660,12 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "fb5096ea1e6b8a7d",
+    "history": "56b1a5bc352a4673",
     "messages": 23,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -709,7 +709,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "97e44a512801b68a",
+    "history": "b53a1d2b3206d3ca",
     "messages": 25,
     "system": "7f44ab74276869e9",
     "tools": [
