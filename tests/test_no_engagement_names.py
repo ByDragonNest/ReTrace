@@ -22,6 +22,7 @@ _FORBIDDEN = frozenset({
     "7764ac76df14c29d0d4f5993c0d4aafcc6dd4cee7aa3cc6ddc253080618b9fb9",
     "121df5d2ccb2866a7a2af0f8bc0da0303e73845c4c1b703db3d1a83dd0092dd4",
     "bc9f2743a8458d5033ba735c44ad3bfac239bdf2cab53793a0f8bb9672504729",
+    "9bf4f6215b2e0045d1a40aaf8e978124c5f8f8fdd3c37cd2a9f1d032125f93ff",
 })
 
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]{3,39}")
