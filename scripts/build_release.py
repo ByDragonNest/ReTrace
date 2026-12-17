@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -29,7 +30,14 @@ ROOT = Path(__file__).resolve().parent.parent
 FORBIDDEN_NAMES = {
     ".reforge_secrets.json", ".reforge_harness_token", ".env", ".env.local", "servers_state.json",
     "reforge.db", "reforge.db-wal", "reforge.db-shm", ".DS_Store", "Thumbs.db",
+    # An install's own configuration (batch 27): the settings file and the MCP catalogue, whose
+    # `env` entries can hold credentials. The shipped catalogue is `mcp.servers.default.json`.
+    "settings.json", "mcp.servers.json",
 }
+#: Temporary names refused like FORBIDDEN_NAMES (batch 27): the settings writer's
+#: (`.settings.<random>.tmp`) and the one-time move's (`.<file>.<hex>.move`), left behind if a
+#: write is interrupted.
+FORBIDDEN_TEMP = (re.compile(r"^\.settings\..+\.tmp$"), re.compile(r"^\..+\.[0-9a-f]+\.move$"))
 #: Name prefixes refused like FORBIDDEN_NAMES: the harness token's and the secrets store's
 #: temporary files (`.reforge_harness_token.<hex>.tmp`, `.reforge_secrets.json.<hex>.tmp`, left
 #: behind if a write is interrupted) and the secrets store's lock file.
@@ -93,7 +101,8 @@ def inspect(path: Path) -> list[str]:
     for name in names:
         inner = _strip_root(name)
         leaf = inner.rsplit("/", 1)[-1]
-        if leaf in FORBIDDEN_NAMES or leaf.startswith(FORBIDDEN_PREFIXES):
+        if (leaf in FORBIDDEN_NAMES or leaf.startswith(FORBIDDEN_PREFIXES)
+                or any(rx.match(leaf) for rx in FORBIDDEN_TEMP)):
             problems.append(f"{path.name}: forbidden file {inner}")
         elif inner.endswith(FORBIDDEN_SUFFIXES):
             problems.append(f"{path.name}: forbidden suffix {inner}")

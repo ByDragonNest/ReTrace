@@ -6,7 +6,7 @@ approvals, and read project data past `retrace_mcp`'s egress declaration by call
 directly. Two things changed:
 
 * **The harness token.** ReTrace keeps a second credential, separate from the analyst's access
-  token, in its own file in the state directory (`.reforge_harness_token`, mode 0600).
+  token, in its own file in the config directory (`.reforge_harness_token`, mode 0600).
   `retrace_mcp` sends it; a request bearing it resolves to `identity.HARNESS` (subject `harness`
   in the audit trail), which holds only `identity.HARNESS_PERMISSIONS`, whatever loopback trust
   would otherwise have granted. The harness never needs or sends the analyst's access token.
@@ -41,10 +41,10 @@ from .identity import HARNESS as _HARNESS_ACTOR
 
 log = logging.getLogger("reforge.harness")
 
-#: The file in the state directory that holds the harness token. Git-ignored and excluded from
+#: The file in the config directory that holds the harness token. Git-ignored and excluded from
 #: release archives (`scripts/build_release.py`) like the secrets store.
 TOKEN_FILENAME = ".reforge_harness_token"
-#: Overrides the file (a read-only state directory, a harness on another host).
+#: Overrides the file (a read-only config directory, a harness on another host).
 TOKEN_ENV = "REFORGE_HARNESS_TOKEN"
 #: Sent by `retrace_mcp` on every request. A request that carries it without the harness token
 #: (the analyst's token in RETRACE_TOKEN, or no token at all over loopback) is refused, so a
@@ -56,9 +56,11 @@ _cache: dict[str, Any] = {"key": None, "token": ""}
 
 
 def token_path() -> Path:
+    """In the config directory, beside the secrets store (batch 27; `servers/retrace_mcp.py`
+    finds it there through `state_root.default_config_dir`)."""
     from . import config
 
-    return Path(config.STATE_ROOT) / TOKEN_FILENAME
+    return Path(config.CONFIG_DIR) / TOKEN_FILENAME
 
 
 def location() -> str:

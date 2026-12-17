@@ -66,15 +66,14 @@ def default_state_root(env: str | None, root) -> Path:
     return user_data_dir()
 
 
-#: The files that live in the config directory (`default_config_dir`).
-CONFIG_FILES = ("settings.json", ".reforge_secrets.json")
 CONFIG_ENV = "REFORGE_CONFIG_DIR"
 STATE_ENV = "REFORGE_STATE_DIR"
 
 
 def default_config_dir(env_config: str | None, env_state: str | None) -> Path:
-    """Where `settings.json` and the secrets store live, from REFORGE_CONFIG_DIR (`env_config`)
-    and REFORGE_STATE_DIR (`env_state`); see the module docstring. Never the source tree by
+    """Where `settings.json`, the secrets store and the harness token live, from
+    REFORGE_CONFIG_DIR (`env_config`) and REFORGE_STATE_DIR (`env_state`); see the module
+    docstring. Never the source tree by
     default: a source checkout gets the per-user data folder too."""
     for env in (env_config, env_state):
         if env and env.strip():

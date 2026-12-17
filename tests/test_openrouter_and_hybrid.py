@@ -418,7 +418,7 @@ def test_the_key_never_leaves_through_the_api_and_lands_in_the_secrets_store(
         assert put.json() == {"openrouter_api_key": {"set": True, "source": "store"}}
         r = c.post("/api/settings", json={"provider": "openrouter",
                                           "openrouter_model": "qwen/qwen3-30b-a3b",
-                                          "persist": True})
+                                          "persist": True, "confirm_relaxation": True})
         assert r.status_code == 200, r.text
         got = c.get("/api/settings")
         listed = c.get("/api/secrets")
@@ -602,9 +602,9 @@ def test_step_limit_settings_validate():
 
 
 def test_runtime_minus_one_puts_the_role_limit_back_to_unset(restored):
-    config.apply_runtime(team_role_max_steps=7, max_agent_steps=0)
+    config.change_settings(dict(team_role_max_steps=7, max_agent_steps=0))
     assert config.TEAM_ROLE_MAX_STEPS == 7 and config.MAX_AGENT_STEPS == 0
-    config.apply_runtime(team_role_max_steps=-1)
+    config.change_settings(dict(team_role_max_steps=-1))
     assert config.TEAM_ROLE_MAX_STEPS is None
 
 

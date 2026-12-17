@@ -1,0 +1,45 @@
+#!/bin/sh
+# ReTrace commit guard for a push: every commit about to leave this clone is checked with the
+# rules of the pre-commit hook (guard-lib.sh), each against its first parent (or the empty tree
+# for a root commit), so a key added in one commit and removed in the next is still refused:
+# history is pushed, not only the last tree. Reads git's objects only, never the working tree.
+# Only git's own --no-verify skips it.
+
+. "$(dirname "$0")/guard-lib.sh"
+
+ZERO=$(printf '%040d' 0)
+EMPTY_TREE=$(git hash-object -t tree /dev/null)
+COMMIT=""
+BASE=""
+
+list_paths() {
+	git -c core.quotePath=false diff --name-only --diff-filter=ACMRT --no-renames \
+		"$BASE" "$COMMIT"
+}
+path_readable() { git cat-file -e "$COMMIT:$1" 2>/dev/null; }
+path_is_binary() {
+	git diff --no-textconv --numstat "$BASE" "$COMMIT" -- "$1" | grep -q "^-${TAB}-${TAB}"
+}
+path_diff() {
+	git diff --no-color --no-ext-diff --no-textconv --unified=0 "$BASE" "$COMMIT" -- "$1"
+}
+path_blob() { git cat-file blob "$COMMIT:$1" 2>/dev/null; }
+
+commits=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+	[ -n "$local_sha" ] || continue
+	[ "$local_sha" = "$ZERO" ] && continue                 # a deletion sends no content
+	if [ "$remote_sha" = "$ZERO" ] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+		range=$(git rev-list "$local_sha" --not --remotes) || range=$(git rev-list "$local_sha")
+	else
+		range=$(git rev-list "$remote_sha..$local_sha")
+	fi
+	commits="$commits$NL$range"
+done
+
+for COMMIT in $commits; do
+	BASE=$(git rev-parse -q --verify "$COMMIT^1" 2>/dev/null) || BASE=$EMPTY_TREE
+	check_paths "commit $(printf '%.12s' "$COMMIT"): "
+done
+report "this push"
+exit 0

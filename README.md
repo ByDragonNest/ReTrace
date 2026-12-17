@@ -359,7 +359,7 @@ explaining the one-time link and sets no cookie. If a token leaked (an old bookm
 loopback only after the server proves it holds that token) rotates a running server, signs every browser out and closes open event streams; see [docs/installation.md](docs/installation.md).
 
 **An external harness** (Claude Code through `servers/retrace_mcp.py`) authenticates with its own
-harness token (`<state dir>/.reforge_harness_token`, `retrace harness-token`), as the principal
+harness token (`<config dir>/.reforge_harness_token`, `retrace harness-token`), as the principal
 `harness` with `project:read`, `finding:write`, `evidence:record` and `egress:declare` only; every
 answer it gets is redacted, classified and recorded in the egress ledger by ReTrace itself. See
 `docs/installation.md` → *External agent harness*.
@@ -740,7 +740,7 @@ A random access token protects `/api` (`reforge/auth.py`, enforced by middleware
   which need a signed-in tab (the one-time sign-in link, `retrace login`) or the token. Set it to
   `False` to require a credential even locally.
 - The external harness (`servers/retrace_mcp.py`) uses a separate harness token
-  (`.reforge_harness_token` in the state directory) with four permissions of its own.
+  (`.reforge_harness_token` in the config directory) with four permissions of its own.
 - Remote/tunnel callers must present the token in the `X-Reforge-Token` header, or sign the
   browser in once with a one-time link (`retrace login` on the server, or
   `POST /api/auth/sign-in-code` with the header): the `reforge_token` cookie then holds a

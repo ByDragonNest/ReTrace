@@ -1975,6 +1975,22 @@ def value_relaxes(field: str, value: Any, than: Any) -> bool:
     if field == "llm_provider":
         cloud = {"anthropic", "openrouter", "auto"}
         return value in cloud and than not in cloud
+    if field == "finding_authority":
+        # The model, not the deterministic engine, decides a finding's status and severity.
+        return value == "llm" and than != "llm"
+    if field == "retention_days":
+        # Client data kept longer: 0 keeps it forever.
+        try:
+            new, old = int(value), int(than)
+        except (TypeError, ValueError):
+            return True
+        if old == 0:
+            return False
+        return new == 0 or new > old
+    if field == "log_level":
+        return value == "DEBUG" and than != "DEBUG"
+    if field in ("verbose", "report_use_llm_enrichment"):
+        return bool(value) and not bool(than)
     return False
 
 

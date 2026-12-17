@@ -57,7 +57,7 @@ def rm_spy(monkeypatch):
 
 @pytest.fixture()
 def restored():
-    """Routes and apply_runtime rebind config.SETTINGS and re-export the facade: put both back."""
+    """Routes and change_settings rebind config.SETTINGS and re-export the facade: put both back."""
     saved = config.SETTINGS
     yield
     config.SETTINGS = saved
@@ -225,12 +225,12 @@ def test_validation_follows_the_install_profile(rm_spy, restored, profile, bindi
     _install(operating_profile=profile)
     before = dict(config.SETTINGS.role_models)
     if error is None:
-        config.apply_runtime(role_models=binding, role_fallbacks=fallbacks)
+        config.change_settings(dict(role_models=binding, role_fallbacks=fallbacks))
         assert config.SETTINGS.role_models == binding
         assert config.ROLE_MODELS == binding and config.ROLE_FALLBACKS == fallbacks
     else:
         with pytest.raises(config.RoleBindingRejected) as exc:
-            config.apply_runtime(role_models=binding, role_fallbacks=fallbacks)
+            config.change_settings(dict(role_models=binding, role_fallbacks=fallbacks))
         assert any(error in m for m in exc.value.messages)
         assert config.SETTINGS.role_models == before        # the running settings are kept
     assert rm_spy.calls[-1][3] == profile                  # checked against the install's
@@ -238,8 +238,8 @@ def test_validation_follows_the_install_profile(rm_spy, restored, profile, bindi
 
 def test_hybrid_warns_for_a_code_reading_role_on_the_cloud(rm_spy, restored):
     _install(operating_profile="hybrid")
-    config.apply_runtime(role_models={"static": "anthropic:claude-sonnet-4-5",
-                                      "recon": "local:qwen3:8b"})
+    config.change_settings({"role_models": {"static": "anthropic:claude-sonnet-4-5",
+                                            "recon": "local:qwen3:8b"}})
     cur = config.current_settings()
     assert cur["role_models_errors"] == []
     assert any(D2_WARNING in w and "the static role" in w for w in cur["role_models_warnings"])
@@ -247,7 +247,8 @@ def test_hybrid_warns_for_a_code_reading_role_on_the_cloud(rm_spy, restored):
 
 def test_two_local_models_on_loopback_warn_about_memory(rm_spy, restored):
     _install(operating_profile="local_only")
-    config.apply_runtime(role_models={"lead": "local:qwen3:8b", "static": "local:qwen3:14b"})
+    config.change_settings({"role_models": {"lead": "local:qwen3:8b",
+                                            "static": "local:qwen3:14b"}})
     assert any(MEMORY_WARNING in w for w in config.current_settings()["role_models_warnings"])
 
 
@@ -264,7 +265,8 @@ def test_the_settings_route_sets_reports_and_persists_the_binding(rm_spy, api, t
     _install(operating_profile="hybrid")
     r = api.post("/api/settings", json={
         "role_models": {"lead": "anthropic:claude-sonnet-4-5", "static": "local:qwen3:8b"},
-        "role_fallbacks": {"lead": "openrouter:anthropic/claude-sonnet-4.5"}, "persist": True})
+        "role_fallbacks": {"lead": "openrouter:anthropic/claude-sonnet-4.5"}, "persist": True,
+        "confirm_relaxation": True})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["role_models"] == {"lead": "anthropic:claude-sonnet-4-5",
@@ -292,7 +294,10 @@ def test_a_cloud_binding_on_the_install_is_audited_as_a_relaxation(rm_spy, api):
     _install(operating_profile="frontier")
     binding = {"lead": "anthropic:claude-x", "static": "anthropic:claude-y",
                "*": "anthropic:claude-w"}
-    r = api.post("/api/settings", json={"role_models": binding})
+    unconfirmed = api.post("/api/settings", json={"role_models": binding})
+    assert unconfirmed.status_code == 409 and unconfirmed.json()["relaxed"] == ["role_models"]
+    assert config.SETTINGS.role_models != binding, "an unconfirmed relaxation was applied"
+    r = api.post("/api/settings", json={"role_models": binding, "confirm_relaxation": True})
     assert r.status_code == 200, r.text
     entry = _audits("settings.write")[0]
     blob = json.dumps(entry)

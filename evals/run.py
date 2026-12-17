@@ -96,7 +96,7 @@ def clean_stale_state(root: Path | None = None, *, now: float | None = None) -> 
 def _real_settings() -> dict[str, Any]:
     """The operator's settings file, read only (never written), from the config directory
     ReTrace would use outside the harness. {} when there is none or it cannot be read."""
-    from reforge import state_root     # the standard library only: imports no settings
+    from reforge import state_root  # the standard library only: imports no settings
 
     root = state_root.default_config_dir(os.environ.get(state_root.CONFIG_ENV),
                                          os.environ.get(state_root.STATE_ENV))
