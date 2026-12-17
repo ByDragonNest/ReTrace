@@ -106,12 +106,13 @@ class Plugin:
     `listed`, a raw `Breakpoint/List?type=all` reply in place of the rows made from `pending`
     and `kept`; `registers`, more RegisterDump members (`r8`: an x64 dump); `commands`, the
     ExecCommand reply to a raw body (default: success). Batch 31: `stop_registers`, more
-    RegisterDump members while paused at an address (the stack and EAX at a return)."""
+    RegisterDump members while paused at an address (the stack and EAX at a return);
+    `stop_replies`, replies by path while paused at an address (`tid()`: which thread)."""
 
     def __init__(self, *, stops=(SINK,), modules=MODULES, pending=(ENTRY,), kept=(),
                  hardware=(), exceptions=None, stale=0, running_from=None, breakpoints=True,
                  ex_functions=True, keep_alive=True, moving=0, listed=None, registers=None,
-                 commands=None, stop_registers=None):
+                 commands=None, stop_registers=None, stop_replies=None):
         self.stops, self.runs = list(stops), 0
         self.pending, self.kept, self.hardware = set(pending), set(kept), set(hardware)
         self.exceptions = dict(exceptions or {})
@@ -120,6 +121,7 @@ class Plugin:
         self.breakpoints, self.ex_functions = breakpoints, ex_functions
         self.listed, self.registers = listed, dict(registers or {})
         self.stop_registers: dict[int, dict] = dict(stop_registers or {})
+        self.stop_replies: dict[int, dict[str, bytes]] = dict(stop_replies or {})
         self.commands: dict[bytes, bytes] = dict(commands or {})
         self.requests: list[tuple[str, bytes]] = []
         self.connections: set[int] = set()
@@ -212,6 +214,8 @@ class Plugin:
             body = self.requests[-1][1]
             return 200, self.commands.get(body, b'{"success":true,"refView":{"rowCount":0,'
                                                 b'"rows":[]}}')
+        if path in self.stop_replies.get(here, {}):
+            return 200, self.stop_replies[here][path]
         if path in self.replies:
             return 200, self.replies[path]
         return 404, b"Not found"
