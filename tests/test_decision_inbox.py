@@ -934,6 +934,11 @@ def test_resume_sends_exactly_one_message_with_the_role():
       const a = resumeFromPause(), b = resumeFromPause();
       out.disabledWhileSending = resumeButton.disabled;
       await a; await b;
+      // Accepted: the card waits for the server's echo (batch 29 fix round), still disabled.
+      out.resuming = {pill: signals().pill, note: decisions.reload.note, disabled: resumeButton.disabled};
+      await resumeFromPause();                                 // a third press sends nothing
+      // The server's user_message with resumes: true (handle's user_message case, test_ui_batch29).
+      clearPendingReload("resumed", 7);
       out.sends = sends.slice(); out.after = signals();
       setPendingReload({reason: "Click OK in the dialog", pause_kind: "operator_action",
                         requested_at: 6}, false);
@@ -947,6 +952,7 @@ def test_resume_sends_exactly_one_message_with_the_role():
     assert out["paused"]["pill"] and out["paused"]["live"] == "Decision needed: dynamic is paused"
     assert out["sends"] == ["Reloaded. Continue with the dynamic role."]
     assert out["disabledWhileSending"] is True
+    assert out["resuming"] == {"pill": True, "note": "Resuming…", "disabled": True}
     assert not out["after"]["pill"] and out["after"]["title"] == "ReTrace"
     assert out["failed"] == {"sends": 2, "note": "The message was not sent. Try again.",
                              "sending": False}

@@ -1019,8 +1019,9 @@ const stream=new El("div");
 const cards={};
 let currentAssistant=null, evidenceData=[{id:"E-0001"}], findingsData=[], tcount=0;
 const endAssistant=()=>{ currentAssistant=null; }, clearEmpty=()=>{}, scrollDown=()=>{};
-// Batch 29 (tests/test_ui_batch29.py): following the stream, the pause streak's counters.
-const follow={pinned:true}, pauseSinceTool=()=>{}, pauseSinceCall=()=>{}, pauseResumes=()=>true;
+// Batch 29 (tests/test_ui_batch29.py): following the stream, the pause streak's counters, the
+// pending list read when a turn ends.
+const follow={pinned:true}, pauseSinceTool=()=>{}, pauseSinceCall=()=>{}, pendingAfterTurn=()=>{};
 const icon=()=>"", staleFindingAux=()=>{}, addFinding=()=>{}, decisionToolResult=()=>{};
 const setTcount=(n)=>{ tcount=n; }, loadToollog=()=>{}, decisionsTurnOver=()=>{}, setIdle=()=>{};
 const addNote=()=>{}, addMsg=()=>{}, switchTab=()=>{}, openFindingRef=()=>{};
