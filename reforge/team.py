@@ -72,8 +72,10 @@ PAUSED_PREFIX = "Not run: the turn is paused for the operator"
 PAUSED_NOT_RUN = PAUSED_PREFIX + " ({role} asked). Delegate again after the operator acts."
 #: Any other call made in that step (a runtime tool, a plan, a settlement, a finding).
 PAUSED_CALL_NOT_RUN = PAUSED_PREFIX + ". Make the call again after the operator acts."
-#: `delegate(role, resume=true)` in a turn a typed message started while that role was paused,
-#: when the message was not a confirmation (batch 29, owner Q2).
+#: Any delegation to a role in a turn a typed message started while that role was paused, when
+#: the message was not a confirmation (batch 29, owner Q2), and `delegate(resume=true)` to a role
+#: the operator did not confirm in a turn that answers a pause. `server._NOT_RUN` names it
+#: `unconfirmed`.
 UNCONFIRMED_RESUME = "Not run: the operator has not confirmed the paused step."
 #: A paused delegation the operator ended with Stop and summarise (`close_paused`): its report
 #: carries `closed`, and nothing of it resumes.
@@ -590,10 +592,14 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
         # stays as it was, and the lead's loop ends the turn after this step.
         asked = (session.pending_reload or {}).get("role") or "the agent"
         return PAUSED_NOT_RUN.format(role=asked)
-    if resume and role_name in ((getattr(session, "instruction_paused", None) or {})
-                                .get("roles") or ()):
+    if role_name in ((getattr(session, "instruction_paused", None) or {}).get("roles") or ()):
         # The operator typed something other than a confirmation (batch 29): the step the role
-        # paused for was not done, and its saved thread stays for when it is.
+        # paused for was not done. Nothing of the role runs in this turn, so its saved thread
+        # and its pause stay as they are for when it is.
+        return UNCONFIRMED_RESUME
+    confirmed = getattr(session, "confirmed_role", None)
+    if resume and confirmed and role_name != confirmed:
+        # The operator confirmed one role's step: no other role resumes on it.
         return UNCONFIRMED_RESUME
     # Which of the role's servers it actually has (W2-10). A role left with no server tool and no
     # artifact to read would run blind and report "nothing found": it is refused instead, before
@@ -781,10 +787,6 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
             session.role_threads[role_name] = thread_to_save(session.messages)
         else:
             session.role_threads.pop(role_name, None)
-            if (getattr(session, "pending_reload", None) or {}).get("role") == role_name:
-                # The operator's instruction sent the paused role a new task and it finished
-                # (batch 29): the step it had paused for is no longer asked of the operator.
-                session.pending_reload = None
     finally:
         # A runtime plan the role proposed ends with it (ADR 0008, `role_end`): the lead never
         # inherits a plan it did not propose.
