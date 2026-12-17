@@ -47,6 +47,9 @@ function paletteCommands() {
     go("servers", "Open servers and tools", "MCP connectivity"),
     go("projects", "Open projects", "Create, switch, set target"),
     go("chat", "Open investigation assistant", "Ask the agent"),
+    /* Batch 29: ends the analysis whatever the models want; the popover asks first. */
+    ...(sessionId ? [{ label: "Stop and summarise", hint: "Close paused work; one final summary, no tools",
+      run: () => openWrapUp($("#wrapBtn")) }] : []),
     { label: "Generate report", hint: "Build the deterministic assessment report",
       run: () => { switchTab("reports"); generateReport(); } },
     { label: "Export SARIF 2.1.0", hint: "Findings for code-scanning pipelines",

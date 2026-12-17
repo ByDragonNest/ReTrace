@@ -699,10 +699,16 @@ def test_the_run_block_and_badge_are_wired():
     assert 'provider==="none" ? ""' in model
     assert ':r.provider_resolved==="anthropic"?r.anthropic_model:""' in APP
     assert ".usage-panel{" in CSS and ".run-usage{" in CSS
-    # The note after a priced call names the project's calls that are not priced.
+    # Batch 29: a priced call adds no note to the stream (about 300 of them buried one team run);
+    # its cost, with who answered and how the figure was made, is the usage panel's "Last call:"
+    # line. The only note renderUsage can add is the fallback's, when no role block is live.
+    # tests/test_ui_batch29.py runs this path: no addNote for a priced call, the line in the panel.
     note = _block("function renderUsage(")
-    assert "Project total: ${usageCostText(usageLast)}." in note
-    assert "fmtUsd(usageLast.estimated_cost_usd)" not in note
+    assert "estimated_cost_usd" not in note and "costLabel" not in note and "fmtUsd" not in note
+    assert note.count("addNote(") == 1 and "else if(fbFrom) addNote(`Fallback used:" in note
+    assert "usageLastCallText(last)" in _block("function usagePanelHtml(")
+    last_line = _block("function usageLastCallText(")
+    assert "`Last call: ${" in last_line and "costLabel(last)" in last_line
 
 
 @needs_node
