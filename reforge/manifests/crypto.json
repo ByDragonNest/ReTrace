@@ -10,7 +10,25 @@
     {
       "name": "crypto_secrets_scan",
       "risk_class": "safe_read",
-      "capability": "Scan a binary for weak/broken crypto (MD5/SHA1/DES/RC4/RC2/Blowfish/ECB), insecure RNG,"
+      "capability": "Reads a binary and lists weak crypto, insecure RNG APIs and hardcoded secrets (redacted). Nothing runs.",
+      "max_output_chars": 20000,
+      "path_is_target": true,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "The file to scan: the project target's path (the placeholder ReTrace shows as Target), or another binary of the project.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "crypto_secrets_scanArguments",
+        "type": "object"
+      }
     }
   ]
 }

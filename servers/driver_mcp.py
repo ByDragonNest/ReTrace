@@ -59,7 +59,8 @@ def _require_readable(path: str) -> None:
     (UNC) path is refused before it is touched: checking it sends Windows credentials out."""
     refuse_network_path(path)
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the driver's .sys file.")
+        raise ToolError(f"file not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     try:
         size = os.path.getsize(path)
     except OSError as e:
@@ -380,11 +381,14 @@ def decode_ioctl_code(code: str) -> str:
 
 
 @mcp.tool()
-def driver_imports_audit(path: str) -> str:
-    """Audit the kernel APIs a driver imports, ranked by the risk each one carries in ring 0.
-
-    Also checks for the ProbeForRead/ProbeForWrite pair: their absence in a driver that exposes
-    METHOD_NEITHER IOCTLs is a strong indicator of unvalidated user-mode pointers."""
+def driver_imports_audit(path: DriverPath) -> str:
+    """Use on a kernel driver's .sys file: the kernel APIs it imports, ranked by the risk each
+    carries in ring 0, and whether it imports ProbeForRead/ProbeForWrite (their absence in a
+    driver with METHOD_NEITHER IOCTLs points to unvalidated user-mode pointers). Nothing runs.
+    Returns: the number of imports, the risky ones by severity (critical, high, medium, info)
+    with what each allows, and the ProbeFor* verdict.
+    Next: list_ioctls for the IOCTL codes and their transfer methods; Ghidra on the dispatch
+    routine that uses a risky import."""
     _require_readable(path)
     try:
         import pefile
@@ -439,11 +443,22 @@ def driver_imports_audit(path: str) -> str:
     return _cap("\n".join(lines))
 
 
+#: The most device names find_device_names lists.
+MAX_DEVICE_NAMES = 200
+
+
 @mcp.tool()
-def find_device_names(path: str, limit: int = 40) -> str:
-    """Extract the device and symbolic-link names a driver creates (\\Device\\X, \\DosDevices\\X,
-    \\??\\X). These are what a user-mode process opens with CreateFile, so they are the entry point
-    to the whole IOCTL surface. Feed the result to device_access_check."""
+def find_device_names(path: DriverPath,
+                      limit: Annotated[int, Field(
+                          ge=1, le=MAX_DEVICE_NAMES,
+                          description=f"The most names listed, most frequent first "
+                                      f"(1-{MAX_DEVICE_NAMES}).")] = 40) -> str:
+    """Use on a kernel driver's .sys file to find the device and symbolic-link names it creates
+    (\\Device\\X, \\DosDevices\\X, \\??\\X): what a user-mode process opens with CreateFile, so
+    the entry to the driver's whole IOCTL surface. Nothing runs.
+    Returns: each name found, with the user-mode path that opens it for a symbolic link, or a
+    note that the name is built at runtime.
+    Next: device_access_check on a name, to see whether an unprivileged user can open it."""
     _require_readable(path)
     try:
         with open(path, "rb") as fh:

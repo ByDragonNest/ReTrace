@@ -66,23 +66,67 @@
     {
       "name": "driver_imports_audit",
       "risk_class": "safe_read",
-      "capability": "Audit the kernel APIs a driver imports, ranked by the risk each one carries in ring 0.",
+      "capability": "Reads a .sys file and ranks the kernel APIs it imports by risk. Nothing runs.",
       "tags": [
         "kernel",
         "sink",
         "probe",
         "ring0"
-      ]
+      ],
+      "max_output_chars": 14000,
+      "path_is_target": true,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the driver's .sys file (local drive; a network path is refused).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "driver_imports_auditArguments",
+        "type": "object"
+      }
     },
     {
       "name": "find_device_names",
       "risk_class": "safe_read",
-      "capability": "Extract the device and symbolic-link names a driver creates (\\Device\\X, \\DosDevices\\X,",
+      "capability": "Reads a .sys file and lists the device and symbolic-link names it creates. Nothing runs.",
       "tags": [
         "device",
         "symlink",
         "entry_point"
-      ]
+      ],
+      "max_output_chars": 14000,
+      "path_is_target": true,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the driver's .sys file (local drive; a network path is refused).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "limit": {
+            "default": 40,
+            "description": "The most names listed, most frequent first (1-200).",
+            "maximum": 200,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "find_device_namesArguments",
+        "type": "object"
+      }
     },
     {
       "name": "find_installed_drivers",
