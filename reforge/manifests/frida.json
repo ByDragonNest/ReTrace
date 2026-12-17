@@ -91,7 +91,7 @@
           },
           "args": {
             "default": "",
-            "description": "Command-line arguments for a spawned target, separated by spaces (no shell, no quoting); ignored with spawn=false.",
+            "description": "Command-line arguments for a spawned target, separated by spaces (no shell, no quoting); ignored with spawn=false. The program starts in its own folder, where stage_input_file puts input files.",
             "maxLength": 2000,
             "title": "Args",
             "type": "string"

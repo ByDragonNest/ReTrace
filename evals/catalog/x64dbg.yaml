@@ -21,15 +21,16 @@ tools:
     when this machine read the file, unverified otherwise), `confidence`, `evidence` and `next`
     (what to do now); when paused also `cip`, `csp` and `cip_module` (the loaded module cip is
     in, when known); threads and modules when asked. No other register: GetRegisterDump reads
-    them (a sensitive read).
+    them (a sensitive read). With a debuggee, `breakpoints_kept`: breakpoints x64dbg sets at
+    every launch (at most 16, then `breakpoints_kept_more`).
     `paused` needs readable registers; `no_debuggee` needs two probes that agree, and means
     nothing is loaded (never started, or ended); a timeout or empty output is `unknown`, never
-    an exit. Check that `image.sha256` is the project target's before trusting a stop.
+    an exit. ReTrace adds matches_project_target after this answer.
     Next: BreakAndInspect to stop at a sink; ReadCallArguments when paused at a call.
   schema:
     properties:
       include_threads:
-        default: true
+        default: false
         description: Also list the debuggee's threads.
         title: Include Threads
         type: boolean
@@ -38,6 +39,12 @@ tools:
         description: Also list the loaded modules (long; only when you need a module's base
           address).
         title: Include Modules
+        type: boolean
+      include_breakpoints:
+        default: true
+        description: Also list the breakpoints x64dbg keeps (breakpoints_kept), when a debuggee
+          is loaded.
+        title: Include Breakpoints
         type: boolean
     title: x64dbg_stateArguments
     type: object
@@ -204,4 +211,59 @@ tools:
     type: object
   risk_class: safe_read
   tags: [modules, aslr, base_address]
+  cost: high
+- name: SetDebuggeeCommandLine
+  description: |-
+    Give the program paused in x64dbg the command line it will read when it starts. Use this
+    when static analysis shows the target checks its arguments (argc, a flag, a file name)
+    before the sink, and a run ended early. It works only while the debuggee is paused before
+    its entry point: at x64dbg's system or entry breakpoint, after the target is loaded or
+    restarted. The program name (argv[0]) is kept as x64dbg reports it.
+    Returns: `applied`, `verified` (the command line read back from the process),
+    `command_line`, `input_id`, and `breakpoints_kept`.
+    Next: run to the sink with BreakAndInspect or BreakAtApiAndInspect. After the process ends,
+    the operator restarts it in x64dbg, and you set the command line again.
+  schema:
+    properties:
+      args:
+        description: The program's arguments after its name (argv[1:]), one per item, in order.
+          Printable ASCII without double quotes; an item with spaces is quoted for you. []
+          clears them.
+        items:
+          maxLength: 900
+          minLength: 1
+          pattern: ^[\x20\x21\x23-\x7e]+$
+          type: string
+        maxItems: 32
+        title: Args
+        type: array
+    required: [args]
+    title: SetDebuggeeCommandLineArguments
+    type: object
+  risk_class: write_or_patch
+  tags: [command_line, argv, arguments, input, startup]
+  cost: high
+- name: DisableBreakpoints
+  description: |-
+    Disable breakpoints that x64dbg kept from earlier sessions so they do not stop the target
+    before the sink (the addresses ReTrace lists as foreign_breakpoints). They stay in x64dbg's
+    breakpoint list, disabled, and the operator can turn them on again. x64dbg's own entry and
+    TLS breakpoints are not touched.
+    Returns: `disabled`, `not_listed`, `failed`, and the remaining `breakpoints_kept`.
+  schema:
+    properties:
+      addrs:
+        description: Addresses from breakpoints_kept to disable.
+        items:
+          pattern: ^[ \t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$
+          type: string
+        maxItems: 16
+        minItems: 1
+        title: Addrs
+        type: array
+    required: [addrs]
+    title: DisableBreakpointsArguments
+    type: object
+  risk_class: write_or_patch
+  tags: [cleanup, disable, foreign]
   cost: high

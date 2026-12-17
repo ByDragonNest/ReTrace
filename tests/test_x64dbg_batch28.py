@@ -102,17 +102,23 @@ class Plugin:
     `exceptions`: the `ex.code()` of the stop at an address (a breakpoint event by default).
     `stale`: how many state readings after each run still show the stop before it; `moving`: how
     many show it running. `requests`
-    keeps each raw request line and body; `connections` each client connection."""
+    keeps each raw request line and body; `connections` each client connection. Batch 30:
+    `listed`, a raw `Breakpoint/List?type=all` reply in place of the rows made from `pending`
+    and `kept`; `registers`, more RegisterDump members (`r8`: an x64 dump); `commands`, the
+    ExecCommand reply to a raw body (default: success)."""
 
     def __init__(self, *, stops=(SINK,), modules=MODULES, pending=(ENTRY,), kept=(),
                  hardware=(), exceptions=None, stale=0, running_from=None, breakpoints=True,
-                 ex_functions=True, keep_alive=True, moving=0):
+                 ex_functions=True, keep_alive=True, moving=0, listed=None, registers=None,
+                 commands=None):
         self.stops, self.runs = list(stops), 0
         self.pending, self.kept, self.hardware = set(pending), set(kept), set(hardware)
         self.exceptions = dict(exceptions or {})
         self.stale, self.stale_left, self.running_from = stale, 0, running_from
         self.moving, self.moving_left = moving, 0
         self.breakpoints, self.ex_functions = breakpoints, ex_functions
+        self.listed, self.registers = listed, dict(registers or {})
+        self.commands: dict[bytes, bytes] = dict(commands or {})
         self.requests: list[tuple[str, bytes]] = []
         self.connections: set[int] = set()
         self.previous = SYSTEM_BREAK
@@ -178,14 +184,19 @@ class Plugin:
             return 200, json.dumps({"isRunning": moving or self.running()}).encode()
         if path == "/RegisterDump":
             return 200, json.dumps({"cax": "0x0", "ccx": "0x0", "cdx": "0x0",
-                                    "csp": hex(STACK), "cip": hex(self.cip())}).encode()
+                                    "csp": hex(STACK), "cip": hex(self.cip()),
+                                    **self.registers}).encode()
         if path.startswith("/Breakpoint/List?type=") and self.breakpoints:
             kind = path.rsplit("=", 1)[1]
-            rows = ([{"type": 1, "addr": hex(a), "enabled": True, "singleshoot": True,
-                      "hitCount": 0} for a in sorted(self.pending)]
-                    + [{"type": 1, "addr": hex(a), "enabled": True, "singleshoot": False,
-                        "hitCount": 1} for a in sorted(self.kept)]) if kind == "all" else []
-            rows += [{"type": 2, "addr": hex(a), "enabled": True, "singleshoot": False}
+            if kind == "all" and self.listed is not None:
+                return 200, self.listed
+            rows = ([{"type": "normal", "addr": hex(a), "enabled": True, "singleshoot": True,
+                      "module": "target.exe", "hitCount": 0} for a in sorted(self.pending)]
+                    + [{"type": "normal", "addr": hex(a), "enabled": True, "singleshoot": False,
+                        "module": "target.exe", "hitCount": 1} for a in sorted(self.kept)]
+                    ) if kind == "all" else []
+            rows += [{"type": "hardware", "addr": hex(a), "enabled": True, "singleshoot": False,
+                      "module": "target.exe", "hitCount": 0}
                      for a in sorted(self.hardware)] if kind == "hardware" else []
             return 200, json.dumps({"count": len(rows), "breakpoints": rows}).encode()
         here = self.stops[min(self.runs, len(self.stops)) - 1] if self.runs else SYSTEM_BREAK
@@ -194,7 +205,9 @@ class Plugin:
         if path == "/Misc/ParseExpression?expression=ex.addr()" and self.ex_functions:
             return 200, hex(here).encode()
         if path.startswith("/ExecCommand"):
-            return 200, b'{"success":true,"refView":{"rowCount":0,"rows":[]}}'
+            body = self.requests[-1][1]
+            return 200, self.commands.get(body, b'{"success":true,"refView":{"rowCount":0,'
+                                                b'"rows":[]}}')
         if path in self.replies:
             return 200, self.replies[path]
         return 404, b"Not found"

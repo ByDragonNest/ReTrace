@@ -400,7 +400,7 @@ class FakeFrida:
         enumerate_processes of its own."""
         return SimpleNamespace(enumerate_processes=lambda pids=None, scope=None: self.procs)
 
-    def spawn(self, argv):
+    def spawn(self, argv, cwd=None):
         self.spawned.append(list(argv))
         if self.on_spawn:
             self.on_spawn(argv)

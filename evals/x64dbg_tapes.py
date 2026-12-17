@@ -36,9 +36,12 @@ endpoint. Worlds may share data through YAML anchors and merge keys (`<<: *name`
 What each taped tool can answer (derived from servers/x64dbg.py; JSON members in this order):
 
 * `x64dbg_state` (batch 21) -> `state`, `is_alive`, `pid`, `image`, `confidence`, `evidence`,
-  `next`; when `paused` also `cip` and `registers` (the plugin's RegisterDump); `threads` (the
-  plugin's GetThreadList) unless include_threads is false; `modules` when include_modules is
-  true. No disassembly and no call stack: the tool reads no debuggee memory (a safe_read).
+  `next`; when `paused` also `cip` and `registers` (the plugin's RegisterDump); batch 30: when
+  paused or running, `breakpoints_kept` and `breakpoints_kept_more` (x64dbg's enabled, not
+  one-shot breakpoints from `Breakpoint/List`, type `all` and `hardware`) unless
+  include_breakpoints is false; `threads` (the plugin's GetThreadList) only when
+  include_threads is true (its default is false since batch 30); `modules` when include_modules
+  is true. No disassembly and no call stack: the tool reads no debuggee memory (a safe_read).
   `state` is paused (registers readable) | running | no_debuggee (two negative probes, no
   thread) | unknown; `evidence` is the probe strings (`is_debugging=True`,
   `is_debug_active=False`, `threads=N`, and `second_...` when no debuggee is confirmed). `pid`
@@ -73,7 +76,9 @@ What each taped tool can answer (derived from servers/x64dbg.py; JSON members in
   then, and only if `Misc/ParseExpression` of `ex.code()` is a breakpoint code and of
   `ex.addr()` the stop's address; TLS callbacks come from the image file, which a world's
   Windows path never is. A passed stop needs an `after_run` per Debug/Run; a deadline that ends
-  during that resume adds `deadline_during_resume` true. No debuggee, or a
+  during that resume adds `deadline_during_resume` true. Batch 30: every answer after that
+  read carries `breakpoints_kept` and `breakpoints_kept_more` (the call's own breakpoint left
+  out), before `passed_stops`. No debuggee, or a
   breakpoint the plugin did not set: a tool
   error, nothing run. BreakAtApiAndInspect adds `api` (`module!api` as asked) and
   `api_address` (`0x` hex). Nothing names the caller, the frame or the string's length.
@@ -132,7 +137,7 @@ _THREAD = {"threadNumber": int, "threadId": int, "threadName": str, "startAddres
            "waitReason": int, "lastError": int, "cycles": int}
 _FLAGS = {k: bool for k in ("ZF", "OF", "CF", "PF", "SF", "TF", "AF", "DF", "IF")}
 _CODE = {"code": int, "name": str}
-_BREAKPOINT = {"type": int, "addr": str, "enabled": bool, "singleshoot": bool, "active": bool,
+_BREAKPOINT = {"type": str, "addr": str, "enabled": bool, "singleshoot": bool, "active": bool,
                "name": str, "module": str, "hitCount": int, "fastResume": bool, "silent": bool,
                "breakCondition": str, "logText": str, "commandText": str}
 REGISTERS_X64 = {**{k: str for k in ("cax", "ccx", "cdx", "cbx", "csp", "cbp", "csi", "cdi",
