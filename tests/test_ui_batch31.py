@@ -33,7 +33,7 @@ SHAPES = {
     "control_row": 'log row {"kind": "control", "event": "pause"|"resume"|"operator_message"|"stop"|"wrap_up"|'
                    '"escalation", "role"?, "detail"}; `detail` is a string (an object is shown as compact JSON)',
     "dispute": "finding `model_dispute` as today plus `by_role` (only on a cross-role dispute), `text` (the other "
-               "role's prose: a string, or its fields {description, impact, …} as intake stores it) and `status` "
+               "role's prose fields {description, impact, …}, a dict as intake stores it) and `status` "
                "(the requested status, only when it was not applied); without `by_role` it keeps today's view",
     "other_disputes": "finding `other_disputes`: a list of the same shape, at most 3",
     "status_by": 'finding `status_by: "llm:<role>"` when another role raised the status with new evidence',
@@ -362,10 +362,10 @@ def test_the_timeline_filter_is_labelled_and_the_count_is_calls_only():
 def test_nothing_inline_and_every_model_string_made_visible():
     for name in ("findingSubHtml", "relatedToHtml", "observationsHtml", "renderToollog", "runLinkResume",
                  "runAfterResume", "runCountMeta", "disputeLineText", "disputeByText", "reviewBlockHtml",
-                 "disputeTextHtml", "otherDisputesHtml", "roleDisputeLineHtml", "disputeAsksText"):
+                 "disputeTextHtml", "disputeTextRows", "otherDisputesHtml", "roleDisputeLineHtml", "disputeAsksText"):
         body = _fn(name)
         assert "style=" not in body and not re.search(r"\son[a-z]+=", body), name
-        assert "typeof " not in body or name in ("renderToollog", "disputeTextHtml"), name
+        assert "typeof " not in body or name == "renderToollog", name
     assert "visibleText(String(d.reason" in _fn("disputeLineText")
     assert "visibleText(String(d.reason" in _fn("disputeShown")
     assert "capText(visibleText(r), 40)" in _fn("roleRefText") and "roleRefText(d.by_role)" in _fn("disputeByText")
@@ -394,13 +394,14 @@ def test_the_batch_31_styles_use_the_batch_31_tokens_and_both_themes_inherit_the
 def test_the_case_file_shows_what_the_disputing_role_wrote_framed_as_the_models():
     out = _node(f"""
 const base = {{by_role: "validator", reason: "Bounded", status: "REJECTED", from_status: "PROBABLE", evidence_refs: ["E-0002"]}};
-out.str = reviewBlockHtml({{title: "t", model_dispute: {{...base, text: "The copy is bounded \\u202eby\\u202c 0x40. " + {_js(PAYLOAD)}}}}}, 0);
-out.obj = reviewBlockHtml({{title: "t", model_dispute: {{...base, text: {{description: "Bounded at 0x00415f40.", impact: "None.", evidence_refs: ["E-1"], cvss: 3}}}}}}, 0);
-out.noreason = reviewBlockHtml({{title: "t", model_dispute: {{by_role: "static", reason: "no reason given", text: "It is a different CWE."}}}}, 0);
-out.legacy = reviewBlockHtml({{title: "t", model_dispute: {{reason: "r", status: "REJECTED", from_status: "PROBABLE", text: "old prose"}}}}, 0);
-out.empty = disputeTextHtml({{by_role: "static", text: "  "}}, false);
+out.hostile = reviewBlockHtml({{title: "t", model_dispute: {{...base, text: {{description: "The copy is bounded \\u202eby\\u202c 0x40. " + {_js(PAYLOAD)}}}}}}}, 0);
+out.obj = reviewBlockHtml({{title: "t", model_dispute: {{...base, text: {{description: "Bounded at 0x00415f40.", impact: "None.", evidence_refs: ["E-1"]}}}}}}, 0);
+out.noreason = reviewBlockHtml({{title: "t", model_dispute: {{by_role: "static", reason: "no reason given", text: {{description: "It is a different CWE."}}}}}}, 0);
+out.legacy = reviewBlockHtml({{title: "t", model_dispute: {{reason: "r", status: "REJECTED", from_status: "PROBABLE", text: {{impact: "old prose"}}}}}}, 0);
+out.empty = disputeTextHtml({{by_role: "static", text: {{description: "  "}}}}, false);
+out.none = disputeTextHtml({{by_role: "static"}}, false);
 """)
-    s = out["str"]
+    s = out["hostile"]
     _clean(s)
     assert ('<div class="cf-dispute-wrote"><div class="cf-dispute-text-h">What the validator role wrote '
             '<span class="cf-who">Written by the AI model, not verified.</span></div>') in s
@@ -412,13 +413,13 @@ out.empty = disputeTextHtml({{by_role: "static", text: "  "}}, false);
     assert '<h4 class="cf-h4">Impact</h4><p>None.</p>' in o and "E-1" not in o.split("cf-dispute-text")[1]
     assert "Disputed by the static role:</strong> none given as a separate reason; what it wrote is below." in out["noreason"]
     assert "What the AI model wrote" in out["legacy"] and "The AI model proposes" in out["legacy"]
-    assert out["empty"] == ""
+    assert out["empty"] == "" and out["none"] == ""
 
 
 @needs_node
 def test_other_disputes_are_listed_and_the_row_counts_them():
     out = _node(f"""
-const others = [{{by_role: "dynamic", reason: "Runtime shows the check " + {_js(PAYLOAD)}, status: "CONFIRMED", text: "At 0x00415f40 the length is 0x200."}},
+const others = [{{by_role: "dynamic", reason: "Runtime shows the check " + {_js(PAYLOAD)}, status: "CONFIRMED", text: {{description: "At 0x00415f40 the length is 0x200."}}}},
                 {{by_role: "recon", reason: "Unreachable from input", severity: "LOW", from_severity: "HIGH"}}];
 const f = {{title: "t", model_dispute: {{by_role: "validator", reason: "Bounded", status: "REJECTED"}}, other_disputes: others}};
 out.block = reviewBlockHtml(f, 0);

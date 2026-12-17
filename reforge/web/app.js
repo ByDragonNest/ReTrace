@@ -3483,11 +3483,10 @@ function roleDisputeReason(f, d){
   if((!r || r==="no reason given") && disputeTextRows(d).length) return "none given as a separate reason; what it wrote is below";
   return disputeReason(f, d);
 }
-/* The disputing role's prose (`text`): one string, or its fields (description, impact…). */
+/* The disputing role's prose (`text`, as intake stores it: its fields, description, impact…);
+   absent when it wrote none. */
 function disputeTextRows(d){
-  const t=d.text;
-  if(typeof t==="string") return t.trim() ? [["", t]] : [];
-  return t ? Object.entries(t).filter(([k,v])=>typeof v==="string" && v.trim() && k!=="evidence_refs") : [];
+  return Object.entries(d.text || {}).filter(([k,v])=>k!=="evidence_refs" && String(v).trim());
 }
 /* "What the validator role wrote", framed as the model's, behind the foreign edge. `folded`: in a
    <details>, for the disputes listed under the pending one. */
@@ -3497,7 +3496,7 @@ function disputeTextHtml(d, folded){
   // A dispute from before batch 31 names no role: the AI model wrote it.
   const head=esc(d.by_role ? `What ${disputeByText(d)} wrote` : "What the AI model wrote");
   const body=`<div class="cf-dispute-text" tabindex="0" aria-label="${head}">`+
-    rows.map(([k,v])=>(k ? `<h4 class="cf-h4">${esc(ENRICH_LABEL[k]||k.replace(/_/g," "))}</h4>` : "")+`<p>${esc(visibleText(v))}</p>`).join("")+`</div>`;
+    rows.map(([k,v])=>`<h4 class="cf-h4">${esc(ENRICH_LABEL[k]||k.replace(/_/g," "))}</h4><p>${esc(visibleText(v))}</p>`).join("")+`</div>`;
   const who=`<span class="cf-who">Written by the AI model, not verified.</span>`;
   return folded
     ? `<details class="cf-dispute-more"><summary>${icon("chevron-right")}${head} ${who}</summary>${body}</details>`

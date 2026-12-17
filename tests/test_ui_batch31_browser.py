@@ -31,7 +31,7 @@ def findings():
                                     "impact": "None: the record length never exceeds 0x200."}},
          "other_disputes": [{"by_role": "dynamic", "reason": "BreakAtApiAndInspect read a 0x400-byte length",
                              "status": "CONFIRMED", "from_status": "PROBABLE", "evidence_refs": ["E-0005"],
-                             "text": "At 0x00415f62 the length was 0x400 with a 0x200 buffer."},
+                             "text": {"description": "At 0x00415f62 the length was 0x400 with a 0x200 buffer."}},
                             {"by_role": "recon", "reason": "Not reachable from the command line", "severity": "LOW",
                              "from_severity": "HIGH", "evidence_refs": []}]},
         {"id": F_B, "title": "Integer overflow in the record length", "location": "FUN_00415f18 @ 0x00415f40",
