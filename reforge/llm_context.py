@@ -1158,11 +1158,15 @@ def runtime_queue_lines(session: Any, limit: int = QUEUE_SHOWN, fresh: bool = Fa
     out = [f"Runtime queue: {view['queued']} ledger item(s) that need a runtime outcome:"]
     if view["blocked"]:
         out.append(f"Blocked now: {_clip(view['blocked'], 200)}.")
+    from . import runtime_inputs as _inputs
     for e in queue[:limit]:
         fn = f" in {_clip(e.get('function'), 60)}" if e.get("function") else ""
         reason = _clip(e.get("reason"), 120)
         out.append(f"- {describe(e)}: {_clip(e.get('outcome'), 16)}{fn}"
                    + (f"; {reason}" if reason else ""))
+        tried = _inputs.queue_line(session, str(e["id"]))
+        if tried:
+            out.append(tried)             # the input sets already run for it (batch 30)
     if view["queued"] > limit:
         out.append(f"... {view['queued'] - limit} more")
     return out

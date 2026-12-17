@@ -238,6 +238,8 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     # counts.
     ("POST", "/api/projects/{pid}/wrap_up"): (METADATA, True),
     ("POST", "/api/projects/{pid}/pause/retry"): (METADATA, True),
+    # Batch 30: needs analysis:run, which the harness never holds; the answer is a file name.
+    ("DELETE", "/api/projects/{pid}/staged_inputs/{name}"): (METADATA, True),
     # the uniform 404 (it repeats the path the caller sent)
     ("GET", "/api/{rest:path}"): (METADATA, True),
     ("POST", "/api/{rest:path}"): (METADATA, True),
@@ -273,6 +275,11 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     # Runtime plans (ADR 0008): the model's hypothesis, addresses, API names, read expressions,
     # the target's SHA-256 and, in a VM, the debugged file's name, like the tool log.
     ("GET", "/api/projects/{pid}/plans"): (DERIVED, False),
+    # Inputs at runtime (batch 30): the command line's arguments, staged files' names and
+    # hashes, breakpoints and outcomes, and the run folder's path, like the tool log. A staged
+    # file itself is bytes written for the target (and only JSON is released anyway).
+    ("GET", "/api/projects/{pid}/runtime_inputs"): (DERIVED, False),
+    ("GET", "/api/projects/{pid}/staged_inputs/{name}"): (BYTES, False),
     ("GET", "/api/projects/{pid}/graph"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/graph/summary"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/graph/runtime"): (DERIVED, False),

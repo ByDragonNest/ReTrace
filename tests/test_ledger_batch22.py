@@ -81,8 +81,11 @@ def test_entries_have_the_contract_s_shape_and_the_engine_s_outcomes(authority):
     rows = ledger.entries(s)
     assert len(rows) == 3
     for e in rows:
+        # `inputs_tried` since batch 30: the input sets runs used at the item (none here).
         assert set(e) == {"id", "kind", "api", "address", "function", "finding_id", "severity",
-                          "outcome", "reason", "evidence_refs", "decided_by", "updated_at"}
+                          "outcome", "reason", "evidence_refs", "decided_by", "updated_at",
+                          "inputs_tried"}
+        assert e["inputs_tried"] == []
         assert re.fullmatch(r"C-[0-9a-f]{8}", e["id"]) and e["outcome"] in ledger.OUTCOMES
     lead = _by(s, address="0x401234")
     assert lead["kind"] == "callsite" and lead["api"] == "createprocess"

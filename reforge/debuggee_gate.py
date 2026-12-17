@@ -32,6 +32,9 @@ ALIVE = ("paused", "running")
 _LEGACY = {"terminated_confirmed": "terminated", "timeout": "unknown"}
 #: What the server reports for an image hash it could not compute.
 UNVERIFIED = "unverified"
+#: The server's `image.verified`: `local` when the bridge read the file on its own machine (the
+#: plugin runs there too), else `unverified` (batch 30 reads it for `runtime_inputs.reaches`).
+VERIFIED = ("local", UNVERIFIED)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 #: Reads of the live debuggee (memory, registers, the call stack, a call's arguments, a wait for
@@ -43,6 +46,12 @@ DEBUGGEE_READS = frozenset({
     "GetRegisterDump", "GetCallStack", "PatternFindMem", "WaitForBreak",
     "DisasmGetInstructionRange", "MemoryBase", "MemoryGetProtect", "GetBranchDestination",
 })
+#: Calls that set the debuggee's inputs or change what stops it (batch 30): the command line
+#: (`SetDebuggeeCommandLine`) and disabling breakpoints kept from earlier sessions
+#: (`DisableBreakpoints`). Their risk class is `write_or_patch`, but they act on whatever process
+#: x64dbg holds, so the debuggee must be the project target, as for a run. They do not make the
+#: last reading stale.
+DEBUGGEE_INPUTS = frozenset({"SetDebuggeeCommandLine", "DisableBreakpoints"})
 #: Calls after which an earlier state reading is stale: everything that runs the debuggee, and
 #: the two controls the manifest classes as reads although they change the process's state.
 STATE_CHANGERS = frozenset({"DebugStop", "DebugPause"})
@@ -91,11 +100,13 @@ BREAK_FLOOR_SHARE = 0.8
 MISSED_ENDED, MISSED_NOT_REACHED = "ended", "not_reached"
 _MISSED_WHAT = {MISSED_ENDED: "the target exited before the breakpoint",
                 MISSED_NOT_REACHED: "the breakpoint was not reached in time"}
-MISSED_NOTE = ("\n[ReTrace: {what}. The same run with the same input will do the same. Find what "
-               "the target gave up on or waits for before the sink: its command-line parser, a "
-               "file it opens, a registry value, an environment variable, a GUI action. Build the "
-               "smallest input that gets past it and run with it (Frida spawn args, or the "
-               "operator in numbered steps); change one input per run.{settle}]")
+MISSED_NOTE = ("\n[ReTrace: {what} with inputs {input_id} ({summary}). The same run with the same "
+               "input will do the same. Find what the target gave up on or waits for before the "
+               "sink: its command-line parser, a file it opens, a registry value, an environment "
+               "variable, a GUI action. Build the smallest input that gets past it and run with "
+               "it: SetDebuggeeCommandLine for the command line, stage_input_file for a file it "
+               "opens, Frida spawn args, or the operator in numbered steps; change one input per "
+               "run.{settle}]")
 MISSED_SETTLE = (" If that input cannot be supplied now, a break at the item's own address that "
                  "is not reached either lets you settle_callsite it blocked; name the missing "
                  "input in the reason.")
@@ -173,9 +184,10 @@ def read_target(result: Any) -> dict[str, Any]:
     {state, alive, pid, image}.
 
     `state` is one of STATES (an older server's names are mapped; anything else, a failed call or
-    output that is not the tool's JSON is `unknown`). `image` is {path, exists, sha256, size} as
-    reported, or None when the server reported none; `sha256` is a lower-case hex digest,
-    UNVERIFIED (the server says `verified: "unverified"`, or the digest is not one), or None.
+    output that is not the tool's JSON is `unknown`). `image` is {path, exists, sha256, size,
+    verified} as reported, or None when the server reported none; `sha256` is a lower-case hex
+    digest, UNVERIFIED (the server says `verified: "unverified"`, or the digest is not one), or
+    None; `verified` is one of VERIFIED, or None.
     Only the tool's own top-level fields are read."""
     unknown = {"state": "unknown", "alive": None, "pid": None, "image": None}
     if isinstance(result, dict) and (result.get("is_error") or result.get("timeout")):
@@ -208,7 +220,8 @@ def read_target(result: Any) -> dict[str, Any]:
         image = {"path": str(img["path"]) if isinstance(img.get("path"), str) else None,
                  "exists": img.get("exists") if isinstance(img.get("exists"), bool) else None,
                  "sha256": sha,
-                 "size": size if isinstance(size, int) and not isinstance(size, bool) else None}
+                 "size": size if isinstance(size, int) and not isinstance(size, bool) else None,
+                 "verified": img["verified"] if img.get("verified") in VERIFIED else None}
     return {"state": state, "alive": state in ALIVE, "pid": pid, "image": image}
 
 
@@ -293,7 +306,7 @@ def decide(reading: dict[str, Any], project_sha256: str = "",
 
 def gated(bare: str, risk_class: str) -> bool:
     """Whether a debugger tool needs a fresh, good reading before it runs."""
-    return risk_class == "dynamic_execution" or bare in DEBUGGEE_READS
+    return risk_class == "dynamic_execution" or bare in DEBUGGEE_READS or bare in DEBUGGEE_INPUTS
 
 
 def changes_state(bare: str, risk_class: str) -> bool:
@@ -353,9 +366,11 @@ def missed_break(bare: str, result: Any, waited_enough: bool) -> str:
     return ""
 
 
-def missed_note(kind: str, settle: bool) -> str:
-    """What follows a missed break's answer: what to do instead of the same run again."""
-    return MISSED_NOTE.format(what=_MISSED_WHAT[kind], settle=MISSED_SETTLE if settle else "")
+def missed_note(kind: str, settle: bool, input_id: str, summary: str) -> str:
+    """What follows a missed break's answer: the input set it ran with (`runtime_inputs`), and
+    what to do instead of the same run again."""
+    return MISSED_NOTE.format(what=_MISSED_WHAT[kind], input_id=input_id, summary=summary,
+                              settle=MISSED_SETTLE if settle else "")
 
 
 # ---- Binding a runtime plan to the debuggee (ADR 0008, batch 25) -------------------------------
@@ -469,3 +484,64 @@ def plan_binding(reading: dict[str, Any] | None, verdict: str, key: str, *,
     if image_size and size and size != image_size:
         return "target_changed"
     return "ok"
+
+
+# ---- Whether x64dbg debugs the project target, said after the model's x64dbg_state (batch 30) --
+#: The basis of `target_match` when the debuggee could not be tied to the target either way: a
+#: fixed reason per gate key.
+_MATCH_UNKNOWN = {
+    "no_debuggee": WHY["no_debuggee"], "terminated": WHY["terminated"], "unknown": WHY["unknown"],
+    "no_image": PLAN_UNBOUND["no_image"], "no_project_hash": PLAN_UNBOUND["no_project_hash"],
+    "host_process": ("x64dbg's main image is a host process; the project target is a library it "
+                     "loads"),
+    "no_name": PLAN_UNBOUND["no_name"],
+}
+#: ReTrace's line after the model's own x64dbg_state answer, by (value, basis). The `false/name`
+#: line is followed by the expected file's block (`agent.expected_file_block`).
+MATCH_LINE = {
+    (True, "sha256"): ("[ReTrace: matches_project_target=true (x64dbg's file has the project "
+                       "target's SHA-256).]"),
+    (True, "name"): ("[ReTrace: matches_project_target=true, by file name only (x64dbg reports no "
+                     "SHA-256; owner rule for x64dbg in a VM).]"),
+    (False, "sha256"): ("[ReTrace: matches_project_target=false (x64dbg is debugging a different "
+                        "file: its SHA-256 differs). Ask the operator to load the project target "
+                        "(wait_for_reload, kind=\"operator_action\").]"),
+    (False, "name"): ("[ReTrace: matches_project_target=false (x64dbg reports no SHA-256 and the "
+                      "file is not named as the project target; the expected name is in the "
+                      "block below).]"),
+    (False, "missing_file"): ("[ReTrace: matches_project_target=false (the file x64dbg is "
+                              "debugging is not on disk).]"),
+}
+MATCH_UNKNOWN_LINE = "[ReTrace: matches_project_target=unknown ({why}).]"
+
+
+def target_match(reading: dict[str, Any] | None, verdict: str, key: str,
+                 names: tuple[str, ...] | list[str] = ()) -> tuple[bool | None, str]:
+    """(matches_project_target, basis) for a reading the gate decided (`decide`): true or false
+    with `sha256`, `name` or `missing_file`, or None with the gate's key. Computed by the host,
+    never by the server, which has no project. A hash that matches is true; an unverified hash
+    (x64dbg in a VM) is true by name only when a plan could bind to that name (`plan_image`,
+    ADR 0008 decision 4) and false when the name is another."""
+    if verdict == OK:
+        return True, "sha256"
+    if verdict == REFUSE:
+        if key == "other_file":
+            return False, "sha256"
+        if key == "missing_file":
+            return False, "missing_file"
+        return None, key
+    if key == "other_name":
+        return False, "name"
+    if key == "unverified":
+        _verified, _name, why = plan_image(reading, verdict, key, names)
+        if not why:
+            return True, "name"
+        return (False, "name") if why == "other_name" else (None, why)
+    return None, key
+
+
+def match_line(value: bool | None, basis: str) -> str:
+    """The fixed line for a `target_match` result."""
+    if value is None:
+        return MATCH_UNKNOWN_LINE.format(why=_MATCH_UNKNOWN.get(basis, WHY["unknown"]))
+    return MATCH_LINE[(value, basis)]
