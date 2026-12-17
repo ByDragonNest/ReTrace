@@ -26,10 +26,17 @@ def findings():
          "evidence_refs": ["E-0001"], "confidence": 0.7, "related_to": None,
          "model_dispute": {"by_role": "validator", "status": "REJECTED", "from_status": "PROBABLE",
                            "reason": "The length is bounded at 0x00415f40 before the copy ‮ok‬ " + PAYLOAD,
-                           "evidence_refs": ["E-0002"], "tool": "llm", "ts": 1797512400}},
+                           "evidence_refs": ["E-0002"], "tool": "llm", "ts": 1797512400,
+                           "text": {"description": "The copy at 0x00415f62 is bounded by the check at 0x00415f40. " + PAYLOAD,
+                                    "impact": "None: the record length never exceeds 0x200."}},
+         "other_disputes": [{"by_role": "dynamic", "reason": "BreakAtApiAndInspect read a 0x400-byte length",
+                             "status": "CONFIRMED", "from_status": "PROBABLE", "evidence_refs": ["E-0005"],
+                             "text": {"description": "At 0x00415f62 the length was 0x400 with a 0x200 buffer."}},
+                            {"by_role": "recon", "reason": "Not reachable from the command line", "severity": "LOW",
+                             "from_severity": "HIGH", "evidence_refs": []}]},
         {"id": F_B, "title": "Integer overflow in the record length", "location": "FUN_00415f18 @ 0x00415f40",
          "severity": "MEDIUM", "status": "HYPOTHESIS", "cwe": "CWE-190", "produced_by_tool": "llm:validator",
-         "evidence_refs": ["E-0002"], "related_to": F_A},
+         "evidence_refs": ["E-0002"], "related_to": F_A, "status_by": "llm:dynamic"},
         {"id": F_C, "kind": "observation", "title": "Possible format string in the logger",
          "location": "FUN_00412a00", "severity": "HIGH", "status": "HYPOTHESIS", "produced_by_tool": "llm:recon",
          "evidence_refs": [], "cwe": None},
@@ -105,6 +112,10 @@ def test_the_list_row_shows_the_dispute_and_the_related_finding(app):
     assert "Disputed by the validator role: “The length is bounded at 0x00415f40 before the copy ⟨U+202E⟩ok⟨U+202C⟩" in text
     assert "(written by the AI model, not verified)" in dispute.get_attribute("title")
     assert _no_live_markup(app, "#findingsList") == 0
+    assert row_a.locator(".f-more-disputes").inner_text() == "+2 more disputes"
+    chip = app.page.locator('#findingsList > button.finding[data-fidx="1"] .f-statusby')
+    assert chip.inner_text() == "confirmed by dynamic"
+    assert chip.get_attribute("title") == "Confirmed by the dynamic role: it raised the status with new evidence"
     rel = app.page.locator('#findingsList > button.finding[data-fidx="1"] .f-related')
     assert rel.inner_text() == f"Related to {F_A} Stack buffer overflow in the record parser"
     # One line under the title, across the row: it does not grow a second card.
@@ -123,13 +134,33 @@ def test_the_case_file_states_the_dispute_and_links_the_related_finding_by_keybo
     t = block.inner_text()
     assert "Disputed by the validator role: “The length is bounded at 0x00415f40" in t
     assert "(written by the AI model, not verified)." in t
-    assert "It proposes status PROBABLE → REJECTED." in t
-    assert "Not applied: the author's text, severity and confidence stay until the lead or you decide." in t
+    assert "It proposes REJECTED; not applied." in t
+    assert "The author's text, severity and confidence stay until the lead or you decide." in t
+    # What the validator wrote, behind the foreign edge, labelled as the model's.
+    wrote = block.locator(".cf-dispute-wrote")
+    assert wrote.locator(".cf-dispute-text-h").inner_text() == "What the validator role wrote Written by the AI model, not verified."
+    assert PAYLOAD in wrote.locator(".cf-dispute-text").inner_text()
+    assert app.js("getComputedStyle(document.querySelector('#findingBody .cf-dispute-text')).borderTopStyle") == "dashed"
+    # The other disputes, listed; their prose opens on demand, from the keyboard.
+    other = app.page.locator("#findingBody .cf-disputes-other")
+    assert other.locator(".cf-review-k").text_content() == "Other disputes (2)"
+    items = other.locator("li")
+    assert items.count() == 2
+    assert "Disputed by the dynamic role:" in items.nth(0).inner_text() and "It proposes CONFIRMED; not applied." in items.nth(0).inner_text()
+    assert "It proposes severity HIGH → LOW; not applied." in items.nth(1).inner_text()
+    more = items.nth(0).locator("details.cf-dispute-more")
+    assert not more.locator(".cf-dispute-text").is_visible()
+    more.locator("summary").focus()
+    app.page.keyboard.press("Enter")
+    assert more.locator(".cf-dispute-text").is_visible()
+    assert app.page.locator("#findingBody [data-rv='apply_dispute']").count() == 1
     assert app.page.locator("#findingBody .cf-head .cf-sev").inner_text() == "HIGH", "the author's severity stays"
     assert _no_live_markup(app, "#findingBody") == 0
     # The competing hypothesis links back by id, from the keyboard.
     app.js("openFinding(1)")
     app.wait("document.getElementById('findingBody').dataset.fidx === '1'")
+    assert app.page.locator("#findingBody .cf-statusby").inner_text() == \
+        "Confirmed by the dynamic role: it raised the status with new evidence."
     link = app.page.locator("#findingBody .cf-relto-link")
     assert link.inner_text() == F_A
     assert "A competing hypothesis" in app.page.locator("#findingBody .cf-relto").inner_text()
@@ -178,14 +209,21 @@ def test_the_paused_delegation_counts_the_calls_after_its_resume(app):
                  "tool_call_id": f"a{i}", "ts": 11},
                 {"kind": "tool_result", "tool": "x64dbg__BreakAtApiAndInspect", "text": "hit", "role": "dynamic",
                  "tool_call_id": f"a{i}", "ts": 11}]
-    evs += [{"kind": "tool_call", "tool": "read_evidence", "meta": True, "args": {}, "role": "dynamic", "ts": 12},
+    evs += [{"kind": "tool_call", "tool": "read_evidence", "args": {"id": "E-0001"}, "gated": False, "meta": True, "role": "dynamic", "ts": 12},
+            {"kind": "tool_result", "tool": "read_evidence", "text": "E-0001 …", "is_error": False, "meta": True, "role": "dynamic", "ts": 12},
+            # Meta events outside the meta set: not counted.
+            {"kind": "tool_call", "tool": "findings_review", "args": {}, "gated": False, "meta": True, "role": "dynamic", "ts": 12},
+            {"kind": "tool_result", "tool": "findings_review", "text": "2 findings", "is_error": False, "meta": True, "role": "dynamic", "ts": 12},
             {"kind": "role_end", "role": "dynamic", "call_id": "c1", "paused": True, "tool_calls": 2, "duration_ms": 61000, "ts": 13},
             {"kind": "role_start", "role": "dynamic", "task": "continue", "call_id": "c2", "resume": True, "ts": 20}]
     for i in range(3):
         evs += [{"kind": "tool_call", "tool": "x64dbg__ExecCommand", "args": {"command": "bp 0x41102f"}, "role": "dynamic",
                  "tool_call_id": f"b{i}", "ts": 21},
                 {"kind": "tool_result", "tool": "x64dbg__ExecCommand", "text": "ok", "role": "dynamic", "tool_call_id": f"b{i}", "ts": 21}]
-    evs += [{"kind": "tool_call", "tool": "add_finding", "meta": True, "args": {}, "role": "dynamic", "ts": 22}]
+    evs += [{"kind": "tool_call", "tool": "add_finding", "args": {"title": "x"}, "gated": False, "meta": True, "role": "dynamic", "ts": 22},
+            {"kind": "tool_result", "tool": "add_finding", "text": "Recorded", "is_error": False, "meta": True, "role": "dynamic", "ts": 22},
+            {"kind": "tool_call", "tool": "attack_surface", "args": {}, "gated": False, "meta": True, "role": "dynamic", "ts": 22},
+            {"kind": "tool_result", "tool": "attack_surface", "text": "…", "is_error": False, "meta": True, "role": "dynamic", "ts": 22}]
     app.ev(*evs)
     metas = app.page.locator("#stream .run-block .run-meta")
     assert metas.count() == 2
@@ -236,6 +274,8 @@ def test_the_new_lines_hold_contrast_in_both_themes(browser, theme):  # noqa: F8
         p.js("switchTab('findings')")
         assert _contrast(p, "#findingsList .f-dispute") >= 4.5
         assert _contrast(p, "#findingsList .f-related .mono") >= 4.5
+        assert _contrast(p, "#findingsList .f-more-disputes") >= 4.5
+        assert _contrast(p, "#findingsList .f-statusby") >= 4.5
         p.js("_fGroupOpen.observations = true; renderFindings()")
         assert _contrast(p, "#findingsList .finding.obs .sev-obs") >= 4.5
         p.js("switchTab('toollog')")
