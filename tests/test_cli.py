@@ -24,16 +24,20 @@ def test_no_subcommand_means_serve(monkeypatch):
 
 
 def test_config_show_masks_secrets(capsys, monkeypatch):
-    monkeypatch.setattr(config, "SETTINGS", config.SETTINGS.model_copy(update={"local_api_key": "sk-very-secret"}))
+    """Batch 27: provider keys are secrets in the store, not settings; `config show` says
+    whether each is set and where from, never a value (the local key included)."""
+    monkeypatch.setattr(config, "_secrets", {"local_api_key": "sk-very-secret"})
+    monkeypatch.setattr(config, "LOCAL_API_KEY", "sk-very-secret")
     assert cli.main(["config", "show"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["local_api_key"] == "***"
+    assert "local_api_key" not in out
+    assert out["_secrets"]["local_api_key"] == {"set": True, "source": "store"}
     assert "sk-very-secret" not in json.dumps(out)
     assert out["deployment_profile"] in ("workstation", "team")
 
 
 def test_config_set_persists_a_validated_value(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     assert cli.main(["config", "set", "max_agent_steps", "12"]) == 0
     saved = json.loads((tmp_path / "settings.json").read_text())
     assert saved["max_agent_steps"] == 12
@@ -41,20 +45,20 @@ def test_config_set_persists_a_validated_value(tmp_path, capsys, monkeypatch):
 
 
 def test_config_set_refuses_an_invalid_value(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     assert cli.main(["config", "set", "safety_mode", "yolo"]) == 2
     assert not (tmp_path / "settings.json").exists()
     assert "rejected" in capsys.readouterr().err
 
 
 def test_config_set_refuses_an_unknown_key(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     assert cli.main(["config", "set", "no_such_setting", "1"]) == 2
     assert "unknown setting" in capsys.readouterr().err
 
 
 def test_config_set_never_stores_a_secret(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     assert cli.main(["config", "set", "anthropic_api_key", "sk-x"]) == 2
     assert not (tmp_path / "settings.json").exists()
     assert "secrets store" in capsys.readouterr().err
@@ -67,7 +71,7 @@ def test_switching_to_team_hardens_and_says_so(tmp_path, capsys, monkeypatch):
     too, which then stayed behind when the profile was switched back)."""
     from reforge import settings as settings_mod
 
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     assert cli.main(["config", "set", "deployment_profile", "team"]) == 0
     saved = json.loads((tmp_path / "settings.json").read_text())
     assert saved == {"deployment_profile": "team"}
@@ -84,7 +88,7 @@ def test_switching_back_to_workstation_does_not_keep_the_team_values(tmp_path, m
     execution as if chosen."""
     from reforge import settings as settings_mod
 
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     (tmp_path / "settings.json").write_text(json.dumps({"deployment_profile": "team",
                                                         "local_model": "kept"}))
     monkeypatch.setattr(config, "SETTINGS", settings_mod.load_report(tmp_path)[0])
@@ -97,7 +101,7 @@ def test_switching_back_to_workstation_does_not_keep_the_team_values(tmp_path, m
 
 
 def test_a_value_the_profile_forces_back_is_reported(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     (tmp_path / "settings.json").write_text(json.dumps({"deployment_profile": "team"}))
     assert cli.main(["config", "set", "auth_trust_localhost", "true"]) == 0
     out = capsys.readouterr().out

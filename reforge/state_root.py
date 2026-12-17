@@ -12,6 +12,14 @@ The order:
   3. otherwise (an installed wheel, where ROOT is site-packages) the per-user data folder:
      ~/Library/Application Support/ReTrace on macOS, %LOCALAPPDATA%\\ReTrace on Windows,
      $XDG_DATA_HOME/retrace (or ~/.local/share/retrace) elsewhere.
+
+The CONFIG directory (batch 27, ADR 0001 amendment) holds what the operator configures and the
+credentials ReTrace keeps: `settings.json` and the secrets store. It is never the source tree,
+not even for a source checkout, so a key or a setting can no longer sit in a folder git tracks:
+  1. REFORGE_CONFIG_DIR, when set;
+  2. REFORGE_STATE_DIR, when set (tests and ad-hoc scripts stay isolated in one folder);
+  3. otherwise the per-user data folder above, even for a source checkout.
+The state (database, workspaces, library) stays where the first rule puts it.
 """
 from __future__ import annotations
 
@@ -56,6 +64,31 @@ def default_state_root(env: str | None, root) -> Path:
     if is_source_checkout(root):
         return root
     return user_data_dir()
+
+
+#: The files that live in the config directory (`default_config_dir`).
+CONFIG_FILES = ("settings.json", ".reforge_secrets.json")
+CONFIG_ENV = "REFORGE_CONFIG_DIR"
+STATE_ENV = "REFORGE_STATE_DIR"
+
+
+def default_config_dir(env_config: str | None, env_state: str | None) -> Path:
+    """Where `settings.json` and the secrets store live, from REFORGE_CONFIG_DIR (`env_config`)
+    and REFORGE_STATE_DIR (`env_state`); see the module docstring. Never the source tree by
+    default: a source checkout gets the per-user data folder too."""
+    for env in (env_config, env_state):
+        if env and env.strip():
+            return Path(os.path.expanduser(env.strip())).resolve()
+    return user_data_dir()
+
+
+def is_inside(path, folder) -> bool:
+    """`path` is `folder` or lies under it, links resolved. False when either cannot be
+    resolved."""
+    try:
+        return Path(path).resolve().is_relative_to(Path(folder).resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def legacy_state_at(root, state_root) -> list[Path]:

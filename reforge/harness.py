@@ -336,9 +336,28 @@ STREAMING = frozenset({("GET", "/api/stream/{session_id}")})
 _WRITES = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+#: The provider-key routes (batch 27) and the settings routes beside them. Never served to the
+#: harness, whatever its permissions become: `route_class` answers None for them before looking
+#: at `ROUTE_CLASSES`, so a class added there by mistake cannot open them. (Today the harness
+#: holds neither `settings:read` nor `settings:write`, and is refused at the door first.)
+SECRET_ROUTES = frozenset({
+    ("GET", "/api/secrets"),
+    ("PUT", "/api/secrets/{name}"),
+    ("DELETE", "/api/secrets/{name}"),
+    ("POST", "/api/secrets/{name}/test"),
+    ("GET", "/api/settings"),
+    ("POST", "/api/settings"),
+    ("GET", "/api/settings/schema"),
+    ("POST", "/api/settings/preview"),
+    ("GET", "/api/settings/security"),
+})
+
+
 def route_class(method: str, template: str, query=None) -> tuple[str, bool] | None:
     """(least class, known shape) for an answer on this route, or None: not served."""
     key = (method.upper(), template)
+    if key in SECRET_ROUTES:
+        return None
     if key == ("GET", "/api/projects/{pid}/evidence") and (query or {}).get("view") == "summary":
         return EVIDENCE_SUMMARY
     return ROUTE_CLASSES.get(key)

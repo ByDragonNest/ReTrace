@@ -64,7 +64,7 @@ def test_a_settings_file_with_an_http_jwks_url_drops_only_that_key(tmp_path):
 
 # --------------------------------------------------------------------------- config set
 def test_config_set_refuses_an_http_jwks_url_on_a_team_install(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     monkeypatch.delenv("REFORGE_DEPLOYMENT_PROFILE", raising=False)
     monkeypatch.delenv("REFORGE_OIDC_JWKS_URL", raising=False)
     assert cli.main(["config", "set", "deployment_profile", "team"]) == 0
@@ -81,7 +81,7 @@ def test_config_set_refuses_an_http_jwks_url_on_a_team_install(tmp_path, capsys,
 
 def test_config_set_refuses_switching_to_team_over_an_http_jwks_url(tmp_path, capsys,
                                                                     monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     monkeypatch.delenv("REFORGE_DEPLOYMENT_PROFILE", raising=False)
     monkeypatch.delenv("REFORGE_OIDC_JWKS_URL", raising=False)
     assert cli.main(["config", "set", "oidc_jwks_url", "http://localhost:8080/jwks"]) == 0
@@ -149,7 +149,7 @@ def test_an_unreadable_jwks_lifetime_takes_the_shortest(tmp_path):
 
 
 def test_config_set_validates_the_jwks_lifetime(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     monkeypatch.delenv("REFORGE_OIDC_JWKS_TTL_S", raising=False)
     assert cli.main(["config", "set", "oidc_jwks_ttl_s", "10"]) == 2
     assert "oidc_jwks_ttl_s" in capsys.readouterr().err

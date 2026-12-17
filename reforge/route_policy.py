@@ -192,6 +192,23 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
     # --- administration -------------------------------------------------------------------------
     ("GET", "/api/settings"): Permission.SETTINGS_READ.value,
     ("POST", "/api/settings"): Permission.SETTINGS_WRITE.value,
+    # The Settings view (batch 27). The schema and the security summary say what is configured
+    # and where it is kept (a path on the analyst's own machine, whether the commit guard is
+    # on), never a secret. The preview computes what a change would do and writes nothing, and
+    # puts nothing in force (`config.facade_view`), so reading is enough.
+    ("GET", "/api/settings/schema"): Permission.SETTINGS_READ.value,
+    ("POST", "/api/settings/preview"): Permission.SETTINGS_READ.value,
+    ("GET", "/api/settings/security"): Permission.SETTINGS_READ.value,
+    # Provider keys (batch 27): the closed list of names with `{set, source}` only, never a value
+    # or a fragment of one. Writing, removing and testing a key are `settings:write`
+    # (administrator-only and session-only: loopback trust, the harness and a cookie without
+    # its check value are refused). The test makes one provider call through the egress gateway
+    # (purpose `server_probe`) that carries no target data. The harness reaches none of these
+    # (`harness.SECRET_ROUTES`).
+    ("GET", "/api/secrets"): Permission.SETTINGS_READ.value,
+    ("PUT", "/api/secrets/{name}"): Permission.SETTINGS_WRITE.value,
+    ("DELETE", "/api/secrets/{name}"): Permission.SETTINGS_WRITE.value,
+    ("POST", "/api/secrets/{name}/test"): Permission.SETTINGS_WRITE.value,
     # A project's override of the install's model settings (batch 24, ADR 0009 D3): its
     # operating profile and the model per role. Reading it is reading the project (the UI's model
     # chip shows it to every reader). Writing it decides what may leave the machine for that

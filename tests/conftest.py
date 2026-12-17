@@ -15,6 +15,10 @@ import tempfile
 # Must run at import time, before any test module imports reforge.config.
 _STATE_DIR = tempfile.mkdtemp(prefix="retrace-tests-")
 os.environ.setdefault("REFORGE_STATE_DIR", _STATE_DIR)
+# Settings and the secrets store live in the config directory (batch 27): REFORGE_CONFIG_DIR,
+# else REFORGE_STATE_DIR. A REFORGE_CONFIG_DIR in the developer's shell would point the suite at
+# their real keys and settings, so it is dropped: the sandbox above is the config directory too.
+os.environ.pop("REFORGE_CONFIG_DIR", None)
 # The product default is LLM-first (settings.finding_authority = "llm"). Most of this suite was
 # written to pin the deterministic gate, which is now the fallback path, so it runs in that mode;
 # tests for the LLM-first behaviour switch it on explicitly (tests/test_llm_first_and_team.py).
