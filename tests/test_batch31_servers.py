@@ -71,6 +71,7 @@ def _returning(plugin, *, ret=RET, value="0xffffffff", error=2, x64=False, sp=ST
     plugin.replies[f"/Memory/Read?addr={hex(teb + (0x68 if x64 else 0x34))}&size=4"] = \
         _le(error, 4)
     plugin.stop_registers[ret] = {"cax": value, "csp": hex(sp + ptr)}
+    plugin.replies["/Misc/ParseExpression?expression=tid()"] = b"0x17cc"     # one thread
 
 
 def _set_and_deleted(plugin, at: int) -> tuple[list[str], list[str]]:
@@ -231,6 +232,72 @@ def test_a_breakpoint_x64dbg_keeps_at_the_return_is_neither_set_nor_removed(brid
     assert _set_and_deleted(plugin, RET) == ([], [])
 
 
+def test_another_thread_at_the_return_is_not_read_as_the_calls_return(bridge):
+    """Security S4: the return address is code another thread can run first."""
+    server, start = bridge
+    plugin = start(stops=[SINK, RET])
+    _returning(plugin)
+    plugin.stop_replies[RET] = {"/Misc/ParseExpression?expression=tid()": b"0x2a10"}
+    out = server.BreakAndInspect(hex(SINK), arg_count=1, as_strings=False, timeout_seconds=10,
+                                 read_return=True)
+    assert out["returned"] is False and out["return_note"] == (
+        "a different thread or frame reached the return address first; the inspected call's "
+        "return was not read.")
+    assert "return_value" not in out and "last_error" not in out
+    assert plugin.lines("/Misc/ParseExpression?expression=teb()") == []
+    assert _set_and_deleted(plugin, RET)[1]
+    _valid("BreakAndInspect", out)
+
+
+def test_a_deeper_frame_of_the_same_thread_is_not_the_calls_return(bridge):
+    server, start = bridge
+    plugin = start(stops=[SINK, RET])
+    _returning(plugin)
+    plugin.stop_registers[RET]["csp"] = hex(STACK - 0x40)        # below the hit's stack pointer
+    out = server.BreakAndInspect(hex(SINK), arg_count=1, as_strings=False, timeout_seconds=10,
+                                 read_return=True)
+    assert out["returned"] is False and out["return_note"].startswith(
+        "a different thread or frame reached the return address first")
+    assert _set_and_deleted(plugin, RET)[1]
+
+
+def test_the_entry_breakpoint_goes_before_the_run_on_unless_kept(bridge):
+    """Another thread calling the sink would otherwise stop the run to the return."""
+    server, start = bridge
+    plugin = start(stops=[SINK, RET])
+    _returning(plugin)
+    server.BreakAndInspect(hex(SINK), arg_count=1, as_strings=False, timeout_seconds=10,
+                           read_return=True)
+    lines = [line for line, _ in plugin.requests]
+    delete = f"GET /Debug/DeleteBreakpoint?addr={hex(SINK)} HTTP/1.1"
+    assert lines.count(delete) == 1
+    runs = [i for i, line in enumerate(lines) if line.startswith("GET /Debug/Run")]
+    assert runs[0] < lines.index(delete) < runs[1]
+    kept = start(stops=[SINK, RET])
+    _returning(kept)
+    out = server.BreakAndInspect(hex(SINK), arg_count=1, as_strings=False, timeout_seconds=10,
+                                 read_return=True, keep_breakpoint=True)
+    assert out["returned"] is True
+    assert kept.lines(f"/Debug/DeleteBreakpoint?addr={hex(SINK)}") == []
+
+
+def test_a_breakpoint_x64dbg_keeps_at_the_target_is_not_removed(bridge):
+    server, start = bridge
+    plugin = start(stops=[SINK], kept=[SINK])
+    out = server.BreakAndInspect(hex(SINK), arg_count=1, as_strings=False, timeout_seconds=10)
+    assert out["hit"] is True
+    assert plugin.lines(f"/Debug/DeleteBreakpoint?addr={hex(SINK)}") == []
+    again = start(stops=[SINK, RET], kept=[SINK])
+    _returning(again)
+    assert server.BreakAndInspect(hex(SINK), arg_count=1, as_strings=False, timeout_seconds=10,
+                                  read_return=True)["returned"] is True
+    assert again.lines(f"/Debug/DeleteBreakpoint?addr={hex(SINK)}") == []
+    mine = start(stops=[SINK])
+    server.BreakAndInspect(hex(SINK), arg_count=1, as_strings=False, timeout_seconds=10)
+    assert mine.lines(f"/Debug/DeleteBreakpoint?addr={hex(SINK)}") == [
+        f"GET /Debug/DeleteBreakpoint?addr={hex(SINK)} HTTP/1.1"]
+
+
 def test_without_read_return_nothing_more_is_asked(bridge):
     server, start = bridge
     plugin = start(stops=[SINK, RET])
@@ -319,6 +386,38 @@ def test_max_rows_cuts_and_says_how_to_see_the_rest(bridge):
                                 "protect set, or a higher max_rows, at most 200)")
 
 
+def test_protect_needs_every_letter_in_any_order(bridge):
+    server, start = bridge
+    _map(start(), [_page(0x500000, 0x1000, "ERW", "PRV", ""),
+                   _page(0x600000, 0x1000, "ER-", "PRV", ""),
+                   _page(0x700000, 0x1000, "-RW", "PRV", ""),
+                   _page(0x800000, 0x1000, "---", "PRV", "")])
+    bases = {p: [r.split()[0] for r in server.GetMemoryMap(protect=p)["regions"]]
+             for p in ("RX", "xr", "WX", "EW", "WR", "E", "")}
+    assert bases == {"RX": ["0x500000", "0x600000"], "xr": ["0x500000", "0x600000"],
+                     "WX": ["0x500000"], "EW": ["0x500000"],
+                     "WR": ["0x500000", "0x700000"], "E": ["0x500000", "0x600000"],
+                     "": ["0x500000", "0x600000", "0x700000", "0x800000"]}
+
+
+def test_pages_are_attributed_by_bisecting_the_sorted_modules(bridge):
+    """The module list comes in any order; a page at a module's end, or between two modules,
+    belongs to none."""
+    server, start = bridge
+    plugin = start()
+    plugin.replies["/GetModuleList"] = json.dumps([
+        {"name": "b.dll", "base": "0x20000000", "size": "0x2000"},
+        {"name": "a.dll", "base": "0x10000000", "size": "0x1000"}]).encode()
+    _map(plugin, [_page(0x10000000, 0x1000, "-R-", "IMG", "a.dll"),
+                  _page(0x10001000, 0x1000, "-R-", "PRV", "gap"),
+                  _page(0x20001000, 0x1000, "ER-", "IMG", ' ".text"'),
+                  _page(0x20002000, 0x1000, "-RW", "PRV", "after")])
+    assert server.GetMemoryMap()["regions"] == ["0x10000000 0x1000 -R- a.dll",
+                                                "0x10001000 0x1000 -R- PRV gap",
+                                                "0x20001000 0x1000 ER- b.dll",
+                                                "0x20002000 0x1000 -RW PRV after"]
+
+
 def test_the_full_form_keeps_each_page_with_its_module(bridge):
     server, start = bridge
     _map(start())
@@ -352,7 +451,7 @@ def test_a_pages_info_is_one_capped_line(bridge):
 def test_the_arguments_are_bounded_before_the_call(bridge):
     server, _start = bridge
     for args in ({"max_rows": 201}, {"max_rows": 0}, {"protect": "RWXZ"}, {"protect": "r;w"},
-                 {"module": "m" * 261}):
+                 {"protect": "-RW"}, {"module": "m" * 261}):
         text, err = _call(server, "GetMemoryMap", args)
         assert err, args
 

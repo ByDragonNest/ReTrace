@@ -1,3 +1,4 @@
+import bisect
 import contextvars
 import functools
 import http.client
@@ -1842,15 +1843,26 @@ MEMORY_MAP_ROWS_MAX = 200
 MEMORY_INFO_CAP = 80
 
 
-def _page_label(page: dict[str, Any], modules: list[dict[str, Any]]) -> tuple[str | None, str]:
-    """(the loaded module a page lies in, by the module list's base and size, or None; the
-    row's label: that module's name, else the page's type and info as one capped line)."""
+def _module_spans(modules: list[dict[str, Any]]) -> tuple[list[int], list[tuple[int, str]]]:
+    """(the modules' bases, sorted; each one's end and name, in the same order), for
+    `_page_label`'s bisection."""
+    spans = sorted((start, start + size, _one_line(str(m.get("name") or "?"), 128))
+                   for m in modules
+                   if (start := _vr_hexint(m.get("base"))) is not None
+                   and (size := _vr_hexint(m.get("size"))))
+    return [s[0] for s in spans], [(s[1], s[2]) for s in spans]
+
+
+def _page_label(page: dict[str, Any],
+                spans: tuple[list[int], list[tuple[int, str]]]) -> tuple[str | None, str]:
+    """(the loaded module a page lies in, by the module list's base and size (`_module_spans`),
+    or None; the row's label: that module's name, else the page's type and info as one capped
+    line)."""
     base = _vr_hexint(page.get("base"))
-    for m in modules:
-        start, size = _vr_hexint(m.get("base")), _vr_hexint(m.get("size"))
-        if base is not None and start is not None and size and start <= base < start + size:
-            name = _one_line(str(m.get("name") or "?"), 128)
-            return name, name
+    bases, ends = spans
+    at = bisect.bisect_right(bases, base) - 1 if base is not None else -1
+    if at >= 0 and base < ends[at][0]:
+        return ends[at][1], ends[at][1]
     info = _one_line(str(page.get("info") or "").strip(), MEMORY_INFO_CAP)
     return None, f"{_one_line(str(page.get('type') or '?'), 8)} {info}".strip()
 
@@ -1861,10 +1873,10 @@ def GetMemoryMap(module: Annotated[str, Field(
                      description="Only the pages of this loaded module, by its name as "
                                  "GetModuleList gives it (e.g. 'kernel32.dll'); empty: all.")] = "",
                  protect: Annotated[str, Field(
-                     pattern=r"^[ERWXerwx-]{0,3}$",
-                     description="Only pages whose protection holds this text, as the plugin "
-                                 "writes it (ERW, ER-, -RW, -R-, E--, ---): 'RW' writable, 'E' "
-                                 "or 'X' executable; empty: all.")] = "",
+                     pattern=r"^[ERWXerwx]{0,3}$",
+                     description="Only pages that allow all these, in any order: R read, W "
+                                 "write, E or X execute (e.g. 'RW' writable, 'WX' writable and "
+                                 "executable); empty: all.")] = "",
                  max_rows: Annotated[int, Field(
                      ge=1, le=MEMORY_MAP_ROWS_MAX,
                      description=f"The most rows returned (1-{MEMORY_MAP_ROWS_MAX}).")] = 40,
@@ -1887,7 +1899,8 @@ def GetMemoryMap(module: Annotated[str, Field(
             "detail": _one_line(str(result), 300)}
     modules = _module_list()
     modules = modules if isinstance(modules, list) else []
-    want = protect.upper().replace("X", "E")
+    want = set(protect.upper().replace("X", "E"))
+    spans = _module_spans(modules)
     named = module.strip().lower()
     if named and not any(str(m.get("name") or "").lower() == named for m in modules):
         loaded = ", ".join(_one_line(str(m.get("name") or "?"), 64) for m in modules[:12])
@@ -1897,9 +1910,9 @@ def GetMemoryMap(module: Annotated[str, Field(
                         f"{loaded or 'none (the module list could not be read)'}."}
     rows: list[dict[str, Any]] = []
     for page in pages:
-        if not isinstance(page, dict) or want not in str(page.get("protect") or ""):
+        if not isinstance(page, dict) or not want <= set(str(page.get("protect") or "")):
             continue
-        owner, label = _page_label(page, modules)
+        owner, label = _page_label(page, spans)
         if named and (owner or "").lower() != named:
             continue
         base, size = _vr_hexint(page.get("base")), _vr_hexint(page.get("size"))
@@ -2992,7 +3005,14 @@ _RETURN_NOTES = {
     "ended": "the debuggee ended before the call returned to {at}.",
     "stopped": "the debuggee stopped at {cip} before the call returned to {at} (another "
                "breakpoint, or an exception). Call x64dbg_state.",
+    "other_thread": "a different thread or frame reached the return address first; the "
+                    "inspected call's return was not read.",
 }
+
+
+def _thread_id() -> int | None:
+    """The id of the thread the debuggee is stopped in (x64dbg's `tid()`), or None."""
+    return _parse_value(safe_get("Misc/ParseExpression", {"expression": "tid()"}))
 
 
 def _return_address(dump: dict[str, Any], layout: str | None, cip: int, x64: bool) -> int | None:
@@ -3024,10 +3044,14 @@ def _run_to_return(dump: dict[str, Any], layout: str | None, plan: dict[str, Any
     """(read_return's fields, the state verdict after the run, None when nothing ran), from a
     hit whose registers are `dump`: a breakpoint at the return address, the debuggee run to it
     within the call's `deadline` (startup stops passed as before, into `passed`), the return
-    value and GetLastError read there. The breakpoint is removed on every path; one x64dbg kept
-    there from earlier (`plan["kept"]`) is neither set nor removed."""
+    value and GetLastError read there. The stop at the return counts only in the thread of the
+    hit, in its caller's frame: the stack pointer above the hit's (at a call site, where nothing
+    was pushed yet, not below it); else `other_thread`. The breakpoint is removed on every path;
+    one x64dbg kept there from earlier (`plan["kept"]`) is neither set nor removed."""
     x64 = _vr_is_x64(dump)
     cip = _cip_of(dump)
+    thread = _thread_id()
+    sp = _vr_hexint(_vr_reg(dump, "csp", "rsp", "esp"))
     ret = _return_address(dump, layout, cip, x64) if cip else None
     if not ret:
         return {"returned": False, "return_at": None,
@@ -3051,7 +3075,13 @@ def _run_to_return(dump: dict[str, Any], layout: str | None, plan: dict[str, Any
             now = GetRegisterDump()
             here = _cip_of(now)
             if here == ret:
-                return _returned(now, at, x64), verdict
+                now_sp = _vr_hexint(_vr_reg(now, "csp", "rsp", "esp"))
+                caller = now_sp is not None and sp is not None and (
+                    now_sp >= sp if layout == "call_site" else now_sp > sp)
+                if thread is not None and _thread_id() == thread and caller:
+                    return _returned(now, at, x64), verdict
+                return {"returned": False, "return_at": at,
+                        "return_note": _RETURN_NOTES["other_thread"]}, verdict
             why = _startup_stop(here, plan, passed) if here else ""
             if why and time.time() < deadline:
                 passed.append({"at": hex(here), "why": why})
@@ -3151,6 +3181,9 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
     # Where the debuggee was paused before each run: a reading still there right after the run
     # is the old stop, not a new one.
     before_run = _vr_hexint(before.get("cip")) if state == "paused" else None
+    # Removed at the end unless asked to keep it, or x64dbg kept one there already: setting a
+    # breakpoint where one is succeeds, so removing it would delete the operator's.
+    ours = not keep_breakpoint and target not in plan["kept"]
     try:
         while True:
             DebugRun()
@@ -3173,6 +3206,10 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
             if cip == target:
                 res = _read_call_arguments(dump, arg_count, as_strings)
                 if read_return:
+                    if ours:
+                        # Gone before the run on: another thread calling the sink would stop it.
+                        ours = False
+                        DebugDeleteBreakpoint(bp)
                     back, after = _run_to_return(dump, res.get("layout"), plan, passed,
                                                  deadline, timeout_seconds)
                     verdict = after or verdict
@@ -3206,7 +3243,7 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
                 out["deadline_during_resume"] = True
             return out
     finally:
-        if not keep_breakpoint:
+        if ours:
             try:
                 DebugDeleteBreakpoint(bp)
             except Exception:  # noqa: BLE001
