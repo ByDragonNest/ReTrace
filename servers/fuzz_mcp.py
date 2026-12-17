@@ -758,20 +758,28 @@ def hash_regular_file(path: str, key=None) -> tuple[str, str]:
     """(sha256, "") of the regular file at `path`, read through one descriptor (no final link
     followed, no FIFO blocking) whose stat equals `key` (when given) before the hash and is
     unchanged after it; else ("", why)."""
+    digest, _st, why = hash_open_file(path, key)
+    return digest, why
+
+
+def hash_open_file(path: str, key=None) -> tuple[str, os.stat_result | None, str]:
+    """`hash_regular_file`, with the stat of the descriptor that was hashed: (sha256, fstat,
+    "") or ("", None, why). A caller that compares the file with another takes its size and
+    identity from here, never from a stat of the path (another call, maybe another file)."""
     try:
         fh = _open_binary(path)
     except OSError as e:
-        return "", f"cannot open {path}: {e}"
+        return "", None, f"cannot open {path}: {e}"
     with fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode):
-            return "", f"{path} is not a regular file."
+            return "", None, f"{path} is not a regular file."
         if key is not None and file_key(st) != tuple(key):
-            return "", f"{path} is not the file that was checked."
+            return "", None, f"{path} is not the file that was checked."
         digest = _hash_open(fh)
         if file_key(os.fstat(fh.fileno())) != file_key(st):
-            return "", f"{path} changed while it was being hashed."
-    return digest, ""
+            return "", None, f"{path} changed while it was being hashed."
+    return digest, st, ""
 
 
 def _open_binary(path: str):
