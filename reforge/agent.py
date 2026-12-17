@@ -7366,7 +7366,9 @@ async def _no_delta(_text: str) -> None:
 async def _wrap_up_call(session: Session, host, registry, ctx: dict[str, Any], note: str,
                         digest: str) -> str:
     """The wrap-up's one model call, with no tool offered; its text, "" when it wrote none. A
-    call it writes anyway is refused as unoffered and nothing runs."""
+    call it writes anyway is refused as unoffered and nothing runs. Its input is one text
+    message, not the history: a request that carries tool calls and results must also define
+    tools on Anthropic's API, and this one defines none."""
     from . import model_gateway as _mg
     llm, provider, model = ctx["llm"], ctx["provider_name"], ctx["model_name"]
     lead = getattr(session, "_lead_mode", False)
