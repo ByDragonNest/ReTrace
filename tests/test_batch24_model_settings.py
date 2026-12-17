@@ -612,7 +612,7 @@ def test_reproducibility_names_profile_source_roles_and_fallbacks_fired(rm_spy, 
     assert by["*"]["reference"] == "inherit" and by["*"]["resolves_to"] is None
     assert by["static"]["resolves_to"]["class"] == "local"
     assert mb["fallbacks_fired"] == [{
-        "role": "lead", "failed": "Anthropic · claude-sonnet-4-5",
+        "role": "lead", "failed": "Anthropic · claude-sonnet-4-5", "reason": "not recorded",
         "answered_by": "OpenRouter · anthropic/claude-sonnet-4.5", "calls": 2}]
     md = "\n".join(report_pt._reproducibility_section(s))
     assert "| Operating profile in force | hybrid (source: project override) |" in md
@@ -622,8 +622,8 @@ def test_reproducibility_names_profile_source_roles_and_fallbacks_fired(rm_spy, 
             "anthropic/claude-sonnet-4.5 (cloud) |") in md
     assert "| `static` | `local:qwen3:8b` | none | local · qwen3:8b (local) |" in md
     assert "| `validator` | `inherit` | none |" in md
-    assert ("| lead | Anthropic · claude-sonnet-4-5 | OpenRouter · anthropic/claude-sonnet-4.5 "
-            "| 2 |") in md
+    assert ("| lead | Anthropic · claude-sonnet-4-5 | not recorded | OpenRouter · "
+            "anthropic/claude-sonnet-4.5 | 2 |") in md
 
 
 def test_the_full_report_carries_the_binding_and_the_scope_says_the_projects_profile(
@@ -693,8 +693,8 @@ def test_the_raw_export_names_the_binding_and_the_fallbacks(rm_spy, restored):
     assert ("| lead | anthropic:claude-sonnet-4-5 | openrouter:anthropic/claude-sonnet-4.5 "
             "| Anthropic · claude-sonnet-4-5 (cloud); fallback OpenRouter · "
             "anthropic/claude-sonnet-4.5 (cloud) |") in usage
-    assert ("| lead | Anthropic · claude-sonnet-4-5 | OpenRouter · anthropic/claude-sonnet-4.5 "
-            "| 2 |") in usage
+    assert ("| lead | Anthropic · claude-sonnet-4-5 | not recorded | OpenRouter · "
+            "anthropic/claude-sonnet-4.5 | 2 |") in usage
     bundle = raw_export.build_bundle(s)
     mb = bundle["reproducibility"]["model_binding"]
     assert mb["profile_source"] == "project" and mb["fallbacks_fired"][0]["calls"] == 2

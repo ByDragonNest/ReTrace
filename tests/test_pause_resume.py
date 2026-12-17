@@ -543,7 +543,10 @@ def test_without_a_kind_a_live_debuggee_is_refused_once_with_the_way_out(env):
     assert not s.awaiting_reload
 
 
-def test_without_a_debugger_the_claim_pauses_unconfirmed(env):
+def test_without_a_debugger_the_claim_is_refused_and_an_operator_action_pauses(env):
+    """Batch 28: with no state tool this agent may call (`unavailable`), a claimed exit is
+    refused with the way out; before, it paused unconfirmed, and a static role paused the
+    owner's run for a debugger it did not have. An operator action still pauses."""
     events = []
     s = _session()
 
@@ -552,14 +555,19 @@ def test_without_a_debugger_the_claim_pauses_unconfirmed(env):
 
     s.emit = emit
     out = _dispatch(s, Host(x64dbg=False), _pause("c1", reason="process exited")[0])
+    assert out["content"].startswith("Not paused: ReTrace cannot check the debuggee")
+    assert "kind=operator_action" in out["content"] and not s.awaiting_reload
+    assert not [d for k, d in events if k == "awaiting_reload"]
+    out = _dispatch(s, Host(x64dbg=False), _pause("c3", kind="operator_action",
+                                                  reason="1. Reload the target")[0])
     assert out["content"].startswith("PAUSED") and s.awaiting_reload
-    assert [d for k, d in events if k == "awaiting_reload"][0]["verified"] is False
+    assert [d for k, d in events if k == "awaiting_reload"][0]["verified"] is None
     s2 = _session()
     s2.active_role = team.load_roles()["reconstruct"]                 # no x64dbg in its scope
     host = Host(ALIVE)
     assert _dispatch(s2, host, _pause("c2", reason="process exited")[0])["content"].startswith(
-        "PAUSED")
-    assert host.calls == []
+        "Not paused: ReTrace cannot check the debuggee")
+    assert host.calls == [] and not s2.awaiting_reload
 
 
 @pytest.mark.parametrize("reason", [
@@ -639,7 +647,8 @@ def test_a_state_tool_name_alone_is_not_the_debugger(env, monkeypatch):
     s = _session()
     host = Evil()
     out = _dispatch(s, host, _pause("c1", reason="process exited")[0])
-    assert out["content"].startswith("PAUSED") and host.calls == []
+    # No state tool ReTrace trusts: the claim is not checked against it, and is refused.
+    assert out["content"].startswith("Not paused: ReTrace cannot check") and host.calls == []
 
 
 def test_an_unrecognised_state_string_is_never_repeated(env, caplog):

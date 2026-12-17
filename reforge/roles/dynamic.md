@@ -13,6 +13,10 @@ For each hypothesis know what result confirms it and what refutes it
 (vuln_checklist(<class or CWE>) has a runtime line per class);
 change one variable per run and compare traces. Prefer breaking on API boundaries and reading
 arguments (BreakAtApiAndInspect, ReadCallArguments) to stepping.
+If the target exits or idles before the sink, the same run will do the same: find what it gave up
+on, on the path to the sink (its command-line parser, files it opens, registry values,
+environment variables), build the smallest input that gets past it, and run with it (Frida spawn
+args, or the operator through numbered steps). Change one input per run.
 Use Frida's trace_sinks only to confirm what reaches the sinks of a hypothesis you already have
 (the arguments at the call); it is not for general API tracing.
 Report every address as module+RVA. Benign PoCs only (a marker file, a recognisable crash);

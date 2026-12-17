@@ -62,6 +62,21 @@ class _Host:
         return {"is_error": False, "text": "int check(char *p){ return strcmp(p, key) == 0; }"}
 
 
+class _GoneDebugger(_Host):
+    """A host whose x64dbg reports no debuggee loaded."""
+
+    def __init__(self):
+        super().__init__()
+        self.infos.append(ToolInfo("x64dbg", "x64dbg_state", "Debuggee state.",
+                                   {"type": "object", "properties": {}}))
+
+    async def call(self, qualified, args):
+        if qualified == "x64dbg__x64dbg_state":
+            return {"is_error": False, "text": json.dumps({"state": "no_debuggee",
+                                                           "is_alive": False})}
+        return await super().call(qualified, args)
+
+
 async def _stream(delta, chunks):
     for c in chunks:
         await delta(c)
@@ -239,7 +254,8 @@ def test_a_pause_never_shows_the_models_secret_in_the_chat(monkeypatch):
             events.append({"kind": k, **data})
 
         s.emit = emit
-        host = _Host()
+        # An exit pauses only when a debugger can be asked (batch 28): it says no debuggee.
+        host = _Host() if kind == "operator_action" else _GoneDebugger()
         args = {"reason": f"log in with password={SECRET} first", "kind": kind,
                 "next_plan": f"retry with api_key={SECRET} and read the compare"}
         for n in range(2):                  # an unconfirmed exit pauses on the second claim
