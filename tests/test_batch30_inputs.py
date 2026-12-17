@@ -381,8 +381,7 @@ def test_a_command_line_is_kept_with_its_process_and_audited_without_its_text(en
     card = next(c for c in s.cards if c["tool"] == SETCL)
     assert card["runtime_input"] == {"kind": "command_line",
                                      "args": ["-c", "data file.cfg", MARKER],
-                                     "length": len(' -c "data file.cfg" ' + MARKER),
-                                     "redacted": False}
+                                     "length": len(' -c "data file.cfg" ' + MARKER)}
     cl = s.runtime_inputs["command_line"]
     assert cl["args"] == ["-c", "data file.cfg", MARKER] and cl["pid"] == 4242
     assert cl["verified"] is True
@@ -638,7 +637,13 @@ def test_the_audit_and_the_log_never_hold_the_content(env, tmp_path):
     ({"name": "sitecustomize.py", "text": "x"}, "executable_name"),
     ({"name": "Tool.runtimeconfig.json", "text": "{}"}, "protected_name"),
     ({"name": "tool.deps.json", "text": "{}"}, "protected_name"),
-    ({"name": "toolbox.cfg", "text": "x"}, None),
+    *[({"name": n, "text": "x"}, "protected_name") for n in (
+        "Tool.manifest", "tool.local", "Tool.config", "Tool.dll.config", "tool.exe.config",
+        "Tool.vshost.exe.config", "Tool.vshost.exe.manifest", "Tool.exe.anything")],
+    ({"name": "Tool.vshost.exe", "text": "x"}, "executable_name"),
+    # A program reading its own data file is the normal case (lead decision).
+    *[({"name": n, "text": "x"}, None) for n in (
+        "Tool.ini", "tool.dat", "Tool.cfg", "Tool.json", "Tool.config.bak", "toolbox.cfg")],
 ])
 def test_every_refusal_is_fixed_text_and_writes_nothing(env, tmp_path, args, code):
     s = _session(tmp_path)
@@ -752,14 +757,20 @@ def test_the_card_masks_a_secret_in_the_preview_and_says_so(env, tmp_path):
     assert s.cards[-1]["runtime_input"]["redacted"] is False
 
 
-def test_the_command_line_card_masks_a_secret_argument(env, tmp_path):
+def test_the_command_line_card_shows_the_arguments_exactly_as_sent(env, tmp_path):
+    """Lead decision: the operator approves the payload as written, like every executing
+    payload (`APPROVAL_PAYLOAD_KEYS`); only a staged file's preview is masked."""
     env.setattr(config, "SAFETY_MODE", "assisted")
     s = _session(tmp_path)
     secret = "AKIA" + "ABCDEFGHIJKLMNOP"
-    _dispatch(s, Host(), SETCL, {"args": ["--key", secret]})
+    host = Host()
+    _dispatch(s, host, SETCL, {"args": ["--key", secret]})
     ri = next(c for c in s.cards if c["tool"] == SETCL)["runtime_input"]
-    assert secret not in json.dumps(ri) and ri["redacted"] is True
-    assert ri["length"] == len(" --key " + secret)          # the real line's length
+    assert ri == {"kind": "command_line", "args": ["--key", secret],
+                  "length": len(" --key " + secret)}
+    _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=2)
+    ri = next(c for c in s.cards if c["tool"] == "x64dbg__BreakAndInspect")["runtime_input"]
+    assert ri["args"] == ["--key", secret] and "redacted" not in ri
 
 
 def test_a_manifest_override_decides_the_stage_card(env, tmp_path):
@@ -795,7 +806,7 @@ def test_run_cards_show_the_inputs_the_run_will_use(env, tmp_path):
     _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=2)
     ri = next(c for c in s.cards if c["tool"] == "x64dbg__BreakAndInspect")["runtime_input"]
     assert ri == {"kind": "run_inputs", "input_id": runtime_inputs.current(s, ["-c", "x.cfg"])[0],
-                  "args": ["-c", "x.cfg"], "redacted": False,
+                  "args": ["-c", "x.cfg"],
                   "staged": [{"name": "x.cfg", "size": 3, "sha256": _sha(b"k=v")}]}
     _dispatch(s, host, "frida__trace_sinks", {"target": "<run copy>", "args": "a b"}, n=3)
     card = next(c for c in s.cards if c["tool"] == "frida__trace_sinks")

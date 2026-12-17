@@ -6297,22 +6297,21 @@ def _visible(text: Any, session: Session) -> str:
 def _runtime_input_card(session: Session, qualified: str,
                         args: dict[str, Any]) -> dict[str, Any] | None:
     """What an approval card for a call that sets the debuggee's inputs shows (batch 30): the
-    arguments of a command line as written, or each breakpoint to disable with its module and
-    type from the last reply that listed them and whether ReTrace set it."""
+    arguments of a command line exactly as they will be sent (the operator approves the
+    payload as written, like every executing payload: `APPROVAL_PAYLOAD_KEYS`), the input set a
+    run will use, or each breakpoint to disable with its module and type from the last reply
+    that listed them and whether ReTrace set it."""
     if qualified == f"{_X64DBG}__SetDebuggeeCommandLine":
         given = args.get("args")
         argv = [str(a) for a in given] if isinstance(given, list) else []
-        shown, redacted = _shown_args(argv, session)
-        return {"kind": "command_line", "args": shown, "length": _inputs.args_length(argv),
-                "redacted": redacted}
+        return {"kind": "command_line", "args": argv, "length": _inputs.args_length(argv)}
     via = _run_via(qualified, args)
     if via:
         # A run: the input set it will run with (security review S7), as the repeat guard reads
-        # it; the arguments redacted for display like the command line's own card.
+        # it, its arguments exact.
         argv = _call_args(session, via, args)
-        shown, redacted = _shown_args(argv, session) if argv is not None else (None, False)
         return {"kind": "run_inputs", "input_id": _inputs.current(session, argv)[0],
-                "args": shown, "redacted": redacted,
+                "args": argv,
                 "staged": [{"name": r["name"], "size": r["size"], "sha256": r["sha256"]}
                            for r in _inputs.state(session)["staged"]]}
     if qualified == f"{_X64DBG}__DisableBreakpoints":
@@ -6547,12 +6546,6 @@ def _shown_preview(prev: dict[str, Any], session: Session) -> dict[str, Any]:
     if text == raw:
         return {**prev, "redacted": False}
     return {**prev, "preview_hex": text.encode("latin-1", "replace").hex(), "redacted": True}
-
-
-def _shown_args(argv: list[str], session: Session) -> tuple[list[str], bool]:
-    """Arguments as a card shows them, redacted; whether anything changed."""
-    shown = [_evidence_redact(a, session) for a in argv]
-    return shown, shown != argv
 
 
 def _stage_runtime_input(session: Session, host, args: dict[str, Any], data: bytes, source: str,

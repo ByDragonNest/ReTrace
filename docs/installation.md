@@ -807,8 +807,8 @@ ReTrace lets the dynamic role supply them and keeps track of what was tried.
 - **Command line.** `SetDebuggeeCommandLine` sets the debuggee's command line while x64dbg is
   paused before the entry (after File > Open or Ctrl+F2). It writes the debuggee's memory, so it
   is a `write_or_patch` call: it asks on its own card in `assisted` and `safe` (not in
-  `autonomous`), the card lists the arguments (masked where they look like a secret, and marked
-  so), and it is never inside a runtime plan. How the target splits the line into arguments is up
+  `autonomous`), the card lists the arguments exactly as they will be sent (you approve the
+  payload as written), and it is never inside a runtime plan. How the target splits the line into arguments is up
   to x64dbg and the target's own parser. The audit keeps the argument count, the length and a
   SHA-256, not the text. A command line counts only for the process it was set in: after a
   restart, set it again. Every run's approval card shows the input set it will run with.
@@ -819,10 +819,12 @@ ReTrace lets the dynamic role supply them and keeps track of what was tried.
   the shell or an interpreter acts on (by extension, such as `.scf`, `.library-ms`, `.reg`,
   `.inf`, `.py`, and by content), files a framework reads on its own (`qt.conf`, `desktop.ini`,
   `autorun.inf`, `sitecustomize.py`, `usercustomize.py`), Windows device names, the target's own
-  names, any DLL the target imports, names starting with the run copy's name or stem and a dot
-  (`.exe.local`, `.exe.manifest`, `.exe.config`, `.runtimeconfig.json`, `.deps.json` change how it
-  loads; a data file named after the program, such as `<program>.ini`, is refused too) and files
-  in the folder that ReTrace did not stage. Each file is written to a private temporary file and
+  names, any DLL the target imports, names starting with the run copy's full name and a dot
+  (`<program>.exe.local`, `.exe.manifest`, `.exe.config`), the program's name without its
+  extension followed by a loader suffix (`.manifest`, `.local`, `.config`, `.runtimeconfig.json`,
+  `.deps.json`, `.dll.config`, the `.vshost` forms: they change how it loads; a data file named
+  after the program, such as `<program>.ini` or `<program>.dat`, is allowed) and files in the
+  folder that ReTrace did not stage. Each file is written to a private temporary file and
   renamed, mode 0600. In `assisted` and `safe` each stage asks on a card that previews the
   content (masked where it looks like a secret); `autonomous` asks no card, and removing a file
   never does. The content is kept as an evidence record a finding can cite as the input a run
