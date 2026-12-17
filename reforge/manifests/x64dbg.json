@@ -14,7 +14,7 @@
     {
       "name": "BreakAndInspect",
       "risk_class": "dynamic_execution",
-      "capability": "Sets a breakpoint at an address, RESUMES the debuggee until it is hit, then reads the call arguments. The target runs.",
+      "capability": "Sets a breakpoint at an address, RESUMES the debuggee until it is hit, then reads the call arguments. The target runs. It continues past x64dbg's own entry and TLS-callback breakpoints on the way (at most 3, listed in passed_stops); an exception or any other stop ends the call.",
       "tags": [
         "breakpoint",
         "sink",
@@ -151,6 +151,25 @@
               "function_entry",
               "call_site"
             ]
+          },
+          "passed_stops": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "required": [
+                "at",
+                "why"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       },
@@ -201,7 +220,7 @@
     {
       "name": "BreakAtApiAndInspect",
       "risk_class": "dynamic_execution",
-      "capability": "Sets a breakpoint on an imported API, RESUMES the debuggee until it is called, then reads the arguments. The target runs.",
+      "capability": "Sets a breakpoint on an imported API, RESUMES the debuggee until it is called, then reads the arguments. The target runs. It continues past x64dbg's own entry and TLS-callback breakpoints on the way (at most 3, listed in passed_stops); an exception or any other stop ends the call.",
       "tags": [
         "breakpoint",
         "sink",
