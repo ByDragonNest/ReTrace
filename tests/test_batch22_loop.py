@@ -501,12 +501,20 @@ def test_the_completion_check_sends_a_debugger_run_back_to_the_queue(env, ledger
     s, host = _session(), Host()
     model = Model()
     env.setattr(agent, "get_llm", lambda route=None: model)
-    asyncio.run(agent.run_turn(s, host, ToolRegistry(host), "Confirm the leads"))
+    # A button-launched run (batch 29: a typed instruction is answered, see below).
+    asyncio.run(agent.run_turn(s, host, ToolRegistry(host), ""))
     check = model.requests[1]["history"][-1]["content"]
     head, framed = check.split("[UNTRUSTED DATA", 1)
     assert head.rstrip("\n") == (agent._COMPLETION_CHECK + agent._QUEUE_CHECK).rstrip("\n")
     assert "Runtime queue: 1 ledger item(s)" in framed
     assert "- C-00000001 (createprocessa at 0x400001): needs_runtime" in framed
+    # Typed text is an instruction (owner Q3): the items are named as open, not worked.
+    s2, model2 = _session(), Model()
+    env.setattr(agent, "get_llm", lambda route=None: model2)
+    asyncio.run(agent.run_turn(s2, host, ToolRegistry(host), "Confirm the leads"))
+    head2 = model2.requests[1]["history"][-1]["content"].split("[UNTRUSTED DATA", 1)[0]
+    assert head2.rstrip("\n") == (agent._COMPLETION_CHECK
+                                  + agent.QUEUE_INSTRUCTION_WORK).rstrip("\n")
 
 
 def test_no_debugger_no_queue_in_the_completion_check(env, ledger):
@@ -886,10 +894,18 @@ def test_a_lead_s_completion_check_routes_the_queue(env, ledger):
     s2.agent_mode = "team"
     env.setattr(agent, "get_llm", lambda route=None: lead)
     asyncio.run(agent.run_turn(s2, Host(debugger=False), ToolRegistry(Host(debugger=False)),
-                               "Assess", agent_mode="team"))
+                               "", agent_mode="team"))
     check = lead.requests[1]["history"][-1]["content"]
     head = check.split("[UNTRUSTED DATA", 1)[0].rstrip("\n")
     assert head == (agent._COMPLETION_CHECK + agent.QUEUE_LEAD_DYNAMIC).rstrip("\n")
+    # Typed text is an instruction (owner Q3): delegated only if the message asks for it.
+    lead3, s3 = Model(), _session()
+    s3.agent_mode = "team"
+    env.setattr(agent, "get_llm", lambda route=None: lead3)
+    asyncio.run(agent.run_turn(s3, Host(debugger=False), ToolRegistry(Host(debugger=False)),
+                               "Assess", agent_mode="team"))
+    head3 = lead3.requests[1]["history"][-1]["content"].split("[UNTRUSTED DATA", 1)[0]
+    assert head3.rstrip("\n") == (agent._COMPLETION_CHECK + agent.QUEUE_INSTRUCTION).rstrip("\n")
 
 
 # =========================================================================== real module

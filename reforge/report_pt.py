@@ -3750,6 +3750,7 @@ PLAN_END_WORDS = {
     "role_end": "the role that proposed it returned to the lead",
     "mode_static": "the project was switched to static analysis",
     "unanswered": "a call outside the plan went unanswered by the operator",
+    "wrap_up": "the operator ended the analysis",
 }
 
 

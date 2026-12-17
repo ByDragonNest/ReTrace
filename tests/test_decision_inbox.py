@@ -427,7 +427,8 @@ async def _nothing(*_a, **_k):
 
 def test_a_paused_role_is_on_record_after_its_turn_and_until_the_next_one(api, monkeypatch):
     """The pause outlives the turn that paused (that is the point), names the role and its
-    brief, and the next turn, whatever its text, is its answer."""
+    brief, and the next turn that confirms it is its answer (batch 29, owner Q2: any other
+    typed text is an instruction and leaves it open)."""
     pid, s = _project(api)
     host = _Host()
     ctx = {"host": host, "registry": ToolRegistry(host), "llm": None, "provider_name": "local",
@@ -460,6 +461,8 @@ def test_a_paused_role_is_on_record_after_its_turn_and_until_the_next_one(api, m
     monkeypatch.setattr(agent, "get_llm", lambda *_a, **_k: _NoModel())
     monkeypatch.setattr(agent, "_ensure_static", _nothing)
     asyncio.run(agent.run_turn(s, host, ToolRegistry(host), "Done. Continue with the dynamic role."))
+    assert _pending(api, pid)["reload"] == pause                 # an instruction, not a "done"
+    asyncio.run(agent.run_turn(s, host, ToolRegistry(host), "Done."))
     assert _pending(api, pid)["reload"] is None
     assert s.turn_request is None
 

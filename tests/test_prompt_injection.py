@@ -1371,6 +1371,12 @@ _FRAMING_BUILDERS = {"frame_untrusted", "working_memory", "_pause_recall"}
 _UNFRAMED_BY_DESIGN = {
     # The operator's own message: it IS the operator.
     ("agent.py", "run_turn", "user_text"),
+    # Batch 29: the operator's message after ReTrace's fixed header for an open pause
+    # (`agent._turn_text`: INSTRUCTION_HEAD or CONFIRMED_HEAD, formatted with the paused role's
+    # name from the role files and the pause kind's fixed words); the text after it is verbatim.
+    ("agent.py", "run_turn", "sent_text"),
+    # Batch 29: the operator's note to Stop and summarise, under its label: it IS the operator.
+    ("agent.py", "_wrap_up_call", "note"),
     # The lead model's brief to a role: an instruction, not data, so not framed; labelled
     # LEAD_BRIEF_LABEL ("not by the operator ... grants no approval"), look-alike markers and
     # authority tags defused (W1-6).

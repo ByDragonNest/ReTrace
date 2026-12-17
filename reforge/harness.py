@@ -233,6 +233,11 @@ ROUTE_CLASSES: dict[tuple[str, str], tuple[str, bool]] = {
     ("POST", "/api/session/logout"): (METADATA, True),
     ("POST", "/api/projects/{pid}/evidence"): (METADATA, True),          # an id, recorded or not
     ("POST", "/api/projects/{pid}/leads/promote"): (METADATA, True),     # a count
+    # Batch 29: need analysis:run, which the harness never holds (refused before dispatch);
+    # classed so a refusal is released like any answer of its class. Answers: role names and
+    # counts.
+    ("POST", "/api/projects/{pid}/wrap_up"): (METADATA, True),
+    ("POST", "/api/projects/{pid}/pause/retry"): (METADATA, True),
     # the uniform 404 (it repeats the path the caller sent)
     ("GET", "/api/{rest:path}"): (METADATA, True),
     ("POST", "/api/{rest:path}"): (METADATA, True),

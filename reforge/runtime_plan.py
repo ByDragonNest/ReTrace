@@ -64,7 +64,7 @@ PLANS_KEPT = 20
 PLAN_MODE = "assisted"
 
 END_REASONS = ("budget", "expired", "revoked", "target_changed", "no_debuggee", "turn_end",
-               "name_mismatch", "role_end", "mode_static", "unanswered")
+               "name_mismatch", "role_end", "mode_static", "unanswered", "wrap_up")
 #: Endings that come from the plan's life running out rather than from an event. When the run
 #: budget had been spent by then, the record says `budget` (the plan had done what it allowed).
 _PASSIVE_ENDS = frozenset({"turn_end", "expired", "role_end"})
@@ -105,6 +105,7 @@ END_WORDS = {
     "role_end": "the role that proposed it returned to the lead",
     "mode_static": "the project was switched to static analysis",
     "unanswered": "a call outside the plan was not answered by the operator in time",
+    "wrap_up": "the operator ended the analysis",
 }
 
 _PLAN_ID = re.compile(r"P-[0-9a-f]{8}")

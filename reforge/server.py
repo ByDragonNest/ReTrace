@@ -42,7 +42,7 @@ from .identity import SESSION_ONLY as _SESSION_ONLY
 from .identity import Permission
 from .knowledge import get_kb, peek_kb
 from .mcp_host import MCPHost
-from .session import APPROVAL_NOTE_MAX, SessionStore
+from .session import APPROVAL_NOTE_MAX, SessionStore, pause_escalated
 from .tool_registry import ToolRegistry
 from .workspace import UnsafePathError
 
@@ -2386,6 +2386,17 @@ class MessageIn(BaseModel):
     # every chat turn to the cloud whenever a key was set, even on an install meant to run local.
     llm_route: str | None = None
     agent_mode: str | None = None  # single | team; None = project setting, then settings default
+    # The pause card's resume button (batch 29). A typed message confirms a pause only when it is
+    # one of `agent.RESUME_WORDS`; any other text is an instruction and the pause stays open.
+    resume: bool = False
+
+
+#: The longest note an operator may give with Stop and summarise (batch 29).
+WRAP_UP_NOTE_MAX = 500
+
+
+class WrapUpIn(BaseModel):
+    note: str = Field("", max_length=WRAP_UP_NOTE_MAX)
 
 
 class ApproveIn(BaseModel):
@@ -4022,13 +4033,19 @@ def _build_transcript(inp: dict, session, *, roles: bool = True, call_ids: bool 
         role = m.get("role")
         if role == "user":
             c = m.get("content", "")
-            if c == agent._NUDGE or c == agent._COMPLETION_CHECK or c.startswith("[Automatic static analysis"):
+            if c == agent._NUDGE or c == agent._COMPLETION_CHECK or c == agent.WRAP_UP_STORED \
+                    or c.startswith("[Automatic static analysis"):
                 continue
             last_user = len(items)
-            items.append({"t": "user", "text": c})
+            # What the operator typed, without ReTrace's header for the lead (batch 29).
+            items.append({"t": "user", "text": agent.operator_words(c)})
         elif role == "assistant":
             if m.get("text"):
-                items.append({"t": "assistant", "text": _assistant_text(m["text"], session, ver)})
+                it = {"t": "assistant", "text": _assistant_text(m["text"], session, ver)}
+                if m.get("final_summary"):
+                    # Stop and summarise (batch 29): who wrote it, "model" or "retrace".
+                    it.update(final_summary=True, source=m.get("source"))
+                items.append(it)
             for tc in m.get("tool_calls", []):
                 if roles and tc.get("name") == "delegate":
                     it = {"t": "role", "_id": tc.get("id"), "_args": tc.get("input"),
@@ -4839,7 +4856,7 @@ def _start_turn(session, make_turn) -> None:
 async def message(body: MessageIn, request: Request):
     _actor, sessions = require_body_project(request, body)
     session = sessions["session_id"]
-    if session.busy:
+    if session.busy or session.wrapping_up:
         raise HTTPException(409, "session busy")
     # The analysis mode decides whether the target may run (W2-16), so it is changed only by
     # POST /api/projects/{pid}/mode, audited, never as a side effect of a chat message. The
@@ -4853,7 +4870,7 @@ async def message(body: MessageIn, request: Request):
         session.agent_mode = body.agent_mode
     _start_turn(session, lambda: agent.run_turn(session, _require_host(), _require_registry(),
                                                 body.text, llm_route=body.llm_route,
-                                                agent_mode=body.agent_mode))
+                                                agent_mode=body.agent_mode, resume=body.resume))
     return {"ok": True}
 
 
@@ -4883,10 +4900,13 @@ async def set_project_mode(pid: str, body: ModeIn, request: Request):
                                            "when it ends.", status=409)
     audit.record("project.mode", principal=actor, project_id=pid, previous=old, mode=body.mode)
     session.mode = body.mode
+    # A repeated pause was asked under the old mode (batch 29): it starts again from nothing.
+    streak, session.pause_streak = session.pause_streak, None
     try:
         session.persist()
     except Exception as exc:  # noqa: BLE001 - whatever failed, the change must not stand
         session.mode = old
+        session.pause_streak = streak
         audit.record("project.mode", principal=actor, project_id=pid, outcome="rolled_back",
                      previous=old, mode=body.mode, error=type(exc).__name__)
         logging.getLogger("reforge").error(
@@ -4935,6 +4955,77 @@ async def stop(body: StopIn, request: Request):
     await session.emit("status", text="Ready", busy=False)
     await session.emit("done")
     return {"stopped": cancelled}
+
+
+#: How long Stop and summarise waits for the stopped turn to finish its cleanup before the wrap-up
+#: turn starts (its `finally` resets the per-turn state the wrap-up runs with).
+_WRAP_UP_STOP_S = 10.0
+
+
+@app.post("/api/projects/{pid}/wrap_up", status_code=202)
+async def wrap_up(pid: str, request: Request, body: WrapUpIn | None = None):
+    """Stop and summarise (batch 29). In order: stop the running turn as /api/stop does
+    (approvals withdrawn, runtime plans ended as `wrap_up`); close every paused delegation (it
+    never resumes) and drop the pause, its flag and the pause streak; then one wrap-up turn with
+    no tool (`agent.wrap_up_turn`), during which no delegation and no tool runs. The note is the
+    operator's, given to the model verbatim; the audit keeps its length only."""
+    actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
+    note = (body.note if body is not None else "").strip()
+    if session.wrapping_up:
+        raise APIError("wrap_up_running", "A final summary is already being written for this "
+                                          "project.", status=409)
+    session.wrapping_up = True
+    try:
+        audit.record("analysis.wrap_up", principal=actor, project_id=pid, note_chars=len(note))
+        t = session.task
+        running = t is not None and not t.done()
+        if running:
+            t.cancel()
+        withdrawn = session.clear_pending()
+        for plan_id in _rplan.end_open(session, "wrap_up"):
+            ended = _rplan.get(session, plan_id) or {}
+            audit.record("plan.end", principal=actor, project_id=pid, outcome="applied",
+                         plan_id=plan_id, plan_sha256=ended.get("plan_sha256"),
+                         end_reason="wrap_up", runs_used=ended.get("runs_used"))
+        await _rplan.announce(session)
+        for approval_id in withdrawn:
+            await session.emit("approval_resolved", approval_id=approval_id, decision="withdrawn")
+        if running:
+            # Its `finally` resets per-turn state (the lead flag, the active role): let it run
+            # before the wrap-up turn sets its own.
+            await asyncio.wait({t}, timeout=_WRAP_UP_STOP_S)
+        from . import team as _team
+        closed = _team.close_paused(session)
+        session.pending_reload = None
+        session.awaiting_reload = False
+        session.pause_streak = None
+        session.busy = False
+        roles = [c["role"] for c in closed]
+        await session.emit("wrap_up_started", closed=roles, withdrawn=len(withdrawn))
+        _start_turn(session, lambda: agent.wrap_up_turn(session, host, registry, note, closed))
+    except BaseException:
+        session.wrapping_up = False
+        raise
+    return {"closed": roles, "withdrawn": len(withdrawn)}
+
+
+@app.post("/api/projects/{pid}/pause/retry", status_code=202)
+async def retry_pause(pid: str, request: Request):
+    """"Try once more" after a repeated pause escalated (batch 29): the runtime block lifts and
+    the streak drops to one below the cap, then one turn resumes the role. One more identical
+    pause escalates again at once."""
+    actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
+    if session.busy or session.wrapping_up:
+        raise HTTPException(409, "session busy")
+    if not pause_escalated(session):
+        raise APIError("not_escalated", "No repeated pause has escalated on this project.",
+                       status=409)
+    role = agent.retry_pause(session)
+    audit.record("analysis.pause_retry", principal=actor, project_id=pid, role=role)
+    text = agent.RETRY_TEXT + (f" {agent.RETRY_ROLE_TEXT.format(role=role)}" if role else "")
+    _start_turn(session, lambda: agent.run_turn(session, _require_host(), _require_registry(),
+                                                text, resume=True))
+    return {"resumed": role, "count": session.pause_streak["count"]}
 
 
 #: Domain separation for the note digest: the project key also fingerprints secrets

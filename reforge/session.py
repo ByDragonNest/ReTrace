@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import json
 import os
+import re
 import secrets
 import stat
 import time
@@ -130,6 +131,78 @@ REQUEST_TEXT_MAX = 300
 APPROVAL_NOTE_MAX = 500
 #: Single-agent run records a project keeps (`Session.agent_runs`), as many as role reports.
 AGENT_RUNS_KEPT = 200
+#: Identical pauses for the operator, with no progress in between, at which ReTrace stops asking
+#: (batch 29, owner Q1): that request is refused and the project's runtime queue is blocked
+#: (`ledger.BLOCK_OPERATOR_UNREACHABLE`) until the operator retries or something changes.
+PAUSE_CAP = 3
+#: Requests and debugger states a pause streak keeps, newest last.
+PAUSE_STREAK_KEPT = 10
+#: A request's text in a streak: the pause record's own ceiling (`agent.PAUSE_TEXT_MAX`).
+PAUSE_STREAK_TEXT_MAX = 2000
+_PAUSE_KINDS = ("process_ended", "operator_action")
+_STREAK_ROLE = re.compile(r"[a-z0-9_-]{1,64}")
+_STREAK_STATE = re.compile(r"[a-z_]{1,32}")
+
+
+def _num(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def load_pause_streak(raw: Any) -> dict[str, Any] | None:
+    """A stored pause streak in shape (`Session.pause_streak`), or None: the stored row is not
+    trusted to be in shape, and what cannot be read is no streak."""
+    if not isinstance(raw, dict):
+        return None
+    role, kind, count = raw.get("role"), raw.get("kind"), raw.get("count")
+    if role is not None and not (isinstance(role, str) and _STREAK_ROLE.fullmatch(role)):
+        return None
+    if kind not in _PAUSE_KINDS or isinstance(count, bool) or not isinstance(count, int) \
+            or count < 1:
+        return None
+    first_at, last_at = _num(raw.get("first_at")), _num(raw.get("last_at"))
+    if first_at is None or last_at is None:
+        return None
+    states = [s for s in raw.get("states") or [] if isinstance(s, str)
+              and _STREAK_STATE.fullmatch(s)][-PAUSE_STREAK_KEPT:]
+    requests = [{"at": _num(r.get("at")), "text": str(r.get("text") or "")[
+        :PAUSE_STREAK_TEXT_MAX]} for r in raw.get("requests") or []
+        if isinstance(r, dict) and _num(r.get("at")) is not None][-PAUSE_STREAK_KEPT:]
+    mark = raw.get("mark")
+    mark = ({"evidence": mark["evidence"], "findings": str(mark.get("findings") or ""),
+             "settled": str(mark.get("settled") or "")}
+            if isinstance(mark, dict) and isinstance(mark.get("evidence"), int)
+            and not isinstance(mark.get("evidence"), bool) else None)
+    return {"role": role, "kind": kind, "count": count, "first_at": first_at,
+            "last_at": last_at, "states": states, "requests": requests, "mark": mark}
+
+
+def pause_streak_view(streak: Any) -> dict[str, Any] | None:
+    """The streak as `pending` shows it: everything but ReTrace's progress mark."""
+    if not isinstance(streak, dict):
+        return None
+    return {k: (list(streak[k]) if isinstance(streak.get(k), list) else streak.get(k))
+            for k in ("role", "kind", "count", "first_at", "last_at", "states", "requests")}
+
+
+#: How much of a failed approved call's output its card and the export repeat (batch 29).
+ERROR_LINE_MAX = 160
+
+
+def error_line(text: Any) -> str:
+    """The first non-blank line of a tool's output, at most ERROR_LINE_MAX characters. The
+    caller passes text that is already redacted."""
+    line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+    return line if len(line) <= ERROR_LINE_MAX else line[:ERROR_LINE_MAX - 1] + "…"
+
+
+def pause_escalated(session: Any) -> bool:
+    """The same pause was asked PAUSE_CAP times with nothing changed in between: the operator
+    is taken as unreachable for it (`ledger.runtime_block`)."""
+    streak = getattr(session, "pause_streak", None)
+    count = streak.get("count") if isinstance(streak, dict) else None
+    return isinstance(count, int) and not isinstance(count, bool) and count >= PAUSE_CAP
 
 #: The role whose agent loop is running in this task, set by `team.run_role` around the role's
 #: loop and nowhere else (W3-8). A context variable, not `session.active_role` alone: an HTTP
@@ -315,8 +388,20 @@ class Session:
         self.pending_info: dict[str, dict[str, Any]] = {}
         #: The pause for the operator (`wait_for_reload`) the last turn ended on, or None. Set when
         #: the pause is accepted, it outlives that turn on purpose: it is what the analyst has to
-        #: act on. Cleared when the next turn starts (that turn is the resume) and on Stop.
+        #: act on. Cleared when a turn that confirms it starts (the resume button, a confirmation
+        #: word, a kickoff; a typed instruction leaves it open, batch 29), on Stop, and by Stop
+        #: and summarise.
         self.pending_reload: dict[str, Any] | None = None
+        #: The same pause asked again with no progress in between (batch 29, owner Q1):
+        #: {role, kind, count, first_at, last_at, states, requests, mark}, or None. Persisted:
+        #: a streak spans turns. `pending` shows it without the mark (`pause_streak_view`).
+        self.pause_streak: dict[str, Any] | None = None
+        #: Transient, set by POST .../wrap_up for the one wrap-up turn: no delegation and no
+        #: tool runs while it is set (`agent._dispatch_call`).
+        self.wrapping_up = False
+        #: Transient, for the turn a typed message started while a pause was open and the
+        #: message was not a resume (batch 29, owner Q2): {"role", "kind", "roles"}, else None.
+        self.instruction_paused: dict[str, Any] | None = None
         # --- runtime plans (ADR 0008, `reforge/runtime_plan.py`); in-process, never serialised:
         # a plan ends with its turn, and a restart ends every one. A finished plan's record goes
         # to the investigation log, which is what survives.
@@ -348,6 +433,11 @@ class Session:
         # --- per-turn agent state. Declared here rather than grown onto the instance by the agent,
         # so the type checker can see them and a typo in `agent.py` is an error, not a new attribute.
         self._call_counts: dict[str, int] = {}     # identical-call counter (anti-loop), reset per turn
+        #: What started the running turn (batch 29, `agent.run_turn`): "kickoff", "resume" or
+        #: "instruction"; "" outside a turn.
+        self._turn_kind: str = ""
+        #: The investigation log's length when the running turn started (`failed_in_turn`).
+        self._turn_log_from: int = 0
         self._sent_tools: list[str] | None = None   # tool names sent in the current step
         #: Meta tools a local model loaded by name with search_tools, per role ("" = no role).
         self._meta_loaded: dict[str, set] = {}
@@ -512,7 +602,10 @@ class Session:
         """The decisions waiting for the analyst (W3-5), newest first: the open approvals as
         their cards show them, with the time left recomputed now, and the pause the last turn
         ended on (or None). `as_of` is the server's clock when the list was read: an approval a
-        tab holds that is older than that and not listed has been answered or withdrawn."""
+        tab holds that is older than that and not listed has been answered or withdrawn. Batch
+        29: `pause_streak`, the repeated pause without its progress mark (or None), and
+        `instruction_while_paused`, true while a turn a typed instruction started during a pause
+        runs."""
         now = time.time()
         approvals = []
         for approval_id, info in list(self.pending_info.items()):
@@ -527,6 +620,8 @@ class Session:
         approvals.sort(key=lambda r: r.get("requested_at") or 0, reverse=True)
         return {"approvals": approvals,
                 "reload": dict(self.pending_reload) if self.pending_reload else None,
+                "pause_streak": pause_streak_view(self.pause_streak),
+                "instruction_while_paused": bool(self.instruction_paused),
                 "as_of": now}
 
     def clear_pending(self, *, pause: bool = False) -> list[str]:
@@ -1097,6 +1192,7 @@ class Session:
             "agent_mode": self.agent_mode,
             "model_settings": load_model_settings(self.model_settings),
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
+            "pause_streak": load_pause_streak(self.pause_streak),
             "agent_runs": self.agent_runs[-AGENT_RUNS_KEPT:],
             "llm_usage": self.llm_usage,
             "artifacts": self.artifacts,
@@ -1221,6 +1317,7 @@ class Session:
         s.agent_runs = [r for r in (d.get("agent_runs") or []) if isinstance(r, dict)
                         ][-AGENT_RUNS_KEPT:]
         s.role_threads = dict(d.get("role_threads", {}) or {})
+        s.pause_streak = load_pause_streak(d.get("pause_streak"))
         # Names only: build_tools sends a loaded name only if this agent may use it.
         meta = d.get("meta_loaded")
         s._meta_loaded = ({str(k): {n for n in v if isinstance(n, str)}
