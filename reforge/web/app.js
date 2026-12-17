@@ -1317,6 +1317,8 @@ const RUN_NOT_RUN = {
   unconfirmed:"Not run: the operator has not confirmed this role's paused step",
   wrapping_up:"Not run: the operator ended the analysis",
 };
+/* A paused block whose delegation was resumed (batch 31): its result is the resumed run's. */
+const RUN_RESUMED = "Paused for the operator; the delegation went on in the resumed run below, which holds its result.";
 const RUN_RESTORED_NOTE = "Tool calls are not shown after a reload: the Tool log keeps them.";
 /* A role name as the role files define them; anything else is shown as an unknown role. */
 const RUN_ROLE_NAME = /^[a-z0-9_-]{1,64}$/;
@@ -1376,7 +1378,8 @@ function runCreate(o){
   const run={el, role:String(o.role ?? ""), name:label.name, call:o.call ? String(o.call) : "",
     status:o.status||"running", resume:!!o.resume, tools:o.restored ? null : 0, found:0,
     foundOwn:true, duration:null, budget:false, summary:null, endText:"", waiting:false, usage:null,
-    fbLive:"", lastCard:null, brief:"", calls:0, cost:0, unpriced:0, restored:!!o.restored};
+    fbLive:"", lastCard:null, brief:"", calls:0, cost:0, unpriced:0, restored:!!o.restored,
+    meta:o.restored ? null : 0, prev:null, next:null};
   el.__run=run;
   el.querySelector(".run-head").addEventListener("click", ()=>runSetOpen(run, el.querySelector(".run-body").hidden));
   el.querySelector(".run-more").addEventListener("click", ()=>{
@@ -1427,9 +1430,16 @@ function runPaint(run){
   el.classList.toggle("run-attn", waiting);
   el.classList.toggle("run-done", run.status!=="running");
   // A paused delegation closed by Stop and summarise (batch 29) is not resumable any more.
-  const parts=[run.closed ? "paused, then closed by you" : RUN_STATUS[waiting ? "waiting" : run.status] || run.status];
+  const parts=[run.closed ? "paused, then closed by you"
+    : run.next && run.status==="paused" ? "paused, then resumed"
+    : RUN_STATUS[waiting ? "waiting" : run.status] || run.status];
   if(run.resume) parts.push("resumed");
   if(run.tools!=null) parts.push(`${run.tools} tool call${run.tools===1?"":"s"}`);
+  if(run.meta) parts.push(`${run.meta} meta-tool call${run.meta===1?"":"s"}`);
+  const after=runAfterResume(run);
+  if(after) parts.push(after);
+  // A resumed run's calls count on the paused delegation it continues (batch 31).
+  if(run.prev) runPaint(runChainRoot(run));
   if(run.duration!=null) parts.push(runDuration(run.duration));
   if(run.budget) parts.push("spend ceiling reached");
   el.querySelector(".run-meta").textContent=" · "+parts.join(" · ");
@@ -1467,7 +1477,7 @@ function runPaint(run){
   // The model's words sit behind the provenance edge; ReTrace's own line does not.
   box.classList.toggle("run-model", !!run.summary);
   if(run.summary) box.innerHTML=runSummaryHtml(run.summary);
-  else box.textContent=run.endText || RUN_ENDED;
+  else box.textContent=run.endText || (run.next ? RUN_RESUMED : RUN_ENDED);
 }
 /* A role's result as Markdown (escaped by md), the invisible made visible first, then evidence
    ids and the titles of the project's findings made into links. */
@@ -1541,6 +1551,7 @@ function runStart(e){
   if(runLive) runClose("ended");
   const run=runCreate({role:e.role, task:e.task, resume:e.resume, call:e.call_id});
   stream.appendChild(run.el);
+  runLinkResume(run);
   runLive=run;
   if(runDelegate) runDelegate.started=true;
   runPaint(run); runSetOpen(run, true); scrollDown(run.el);
@@ -1574,6 +1585,7 @@ function runEnd(e){
     if(runLive) runClose("ended");
     run=runCreate({role, task:e.task, resume:e.resume, restored:true, call:e.call_id});
     stream.appendChild(run.el);
+    runLinkResume(run);
   }
   if(runLive===run) runLive=null;
   endAssistant();                          // the lead's next words start a message of their own
@@ -1617,6 +1629,47 @@ function runUsageText(r){
   return [usageModelsText(r.models), `${n(calls)} model call${calls===1?"":"s"}`,
     `${n(r.input_tokens)} in / ${n(r.output_tokens)} out / ${n(r.cache_creation_input_tokens)} written / `+
     `${n(r.cache_read_input_tokens)} read cache tokens`, usageCostText(r)].join(" · ");
+}
+/* ---- a paused delegation and its resumes (batch 31) ----
+   A resume is a new delegate call and a block of its own, but the same delegation: the paused
+   block it continues counts the tool calls made after the resume ("+14 tool calls after
+   resume"), from the resumed blocks' own counts (their tool_call events live, their reports at
+   role_end and after a reload). No new event: role_start's and the transcript item's `resume`
+   pair them. */
+/* The latest paused block of the role that nothing resumed yet and that Stop and summarise did
+   not close. */
+function runLinkResume(run){
+  if(!run.resume) return;
+  let prev=null;
+  for(const el of stream.querySelectorAll(".run-block")){
+    const r=el.__run;
+    if(r && r!==run && r.role===run.role && r.status==="paused" && !r.closed && !r.next) prev=r;
+  }
+  if(!prev) return;
+  prev.next=run; run.prev=prev;
+  run.el.dataset.resumes=prev.call;
+  runPaint(prev);                          // "paused, then resumed"
+}
+function runChainRoot(run){
+  let r=run;
+  while(r.prev) r=r.prev;
+  return r;
+}
+/* "+14 tool calls after resume" on the first block of a resumed delegation; "at least" when a
+   resumed block's count is not known (opened late, after a reconnect). */
+function runAfterResume(run){
+  if(run.prev || !run.next) return "";
+  let n=0, unknown=false;
+  for(let r=run.next; r; r=r.next){ if(r.tools==null) unknown=true; else n+=r.tools; }
+  return `${unknown ? "at least " : ""}+${n} tool call${n===1?"":"s"} after resume`;
+}
+/* A role's call to one of ReTrace's own tools (search_tools, add_finding, read_evidence…: the
+   meta-tool rows of the investigation log), counted on its block. A block opened late keeps no
+   count it cannot know. */
+function runCountMeta(e){
+  if(!e.role || !runLive || runLive.role!==String(e.role) || runLive.meta==null) return;
+  runLive.meta++;
+  runPaint(runLive);
 }
 /* A model call the running role made (a usage event tagged with its name). */
 function runCountCall(run, last){
@@ -1694,6 +1747,7 @@ function runRestore(it){
   // Closed by Stop and summarise (batch 29): shown as such, never paused again.
   run.closed=it.closed==="operator_wrap_up";
   runFromReport(run, it);
+  runLinkResume(run);
   if(status==="not_run"){
     run.endText=RUN_NOT_RUN[it.reason] || RUN_NOT_RUN.refused;
     runNote(run, "No tools were run.");
@@ -3127,12 +3181,44 @@ document.addEventListener("drop", function(e){
 /* ---------- tool log ---------- */
 let toollogData = [];
 function setTcount(n){ setCount("#tcount", n); }
+const TL_CONTROL = {pause:"Paused", resume:"Resumed", operator_message:"Operator message",
+  stop:"Stopped by the operator", wrap_up:"Stop and summarise", escalation:"Pause escalated"};
+/* The log rows that are not MCP tool calls (batch 31). */
+const TL_NOT_CALL = new Set(["meta", "control", "runtime_plan"]);
 function fmtTime(ts){ try{ return new Date(ts*1000).toLocaleTimeString(); }catch(e){ return ""; } }
+/* The investigation timeline (batch 31). Besides MCP tool calls the log holds ReTrace's own
+   tools (`{kind:"meta", tool, role, step, summary}`: a one-line summary, never content), the
+   operator and control events (`{kind:"control", event, role?, detail}`) and a runtime plan's
+   record (`kind:"runtime_plan"`). Each of those is one compact line; the full card is for tool
+   calls. Rows are numbered by their place in the log, so "#41" names the same row under any
+   filter. The rail's count is tool calls only (tlCallCount). */
 function renderToollog(filter){
   const box=$("#toollogList"); if(!box) return; const q=(filter||"").toLowerCase();
-  const rows=toollogData.filter(e=>!q || JSON.stringify(e).toLowerCase().includes(q));
-  if(!rows.length){ box.innerHTML=`<div class="findings-empty">${esc("No calls recorded.")}</div>`; return; }
-  box.innerHTML=rows.map((e,i)=>{
+  const sel=$("#tlKind"), want=sel && sel.value!=="all" ? sel.value : "";
+  const kind=(e)=>e.kind==="meta" || e.kind==="control" || e.kind==="runtime_plan" ? e.kind : "tool";
+  const role=(r)=>r ? `<span class="tl-role" title="${esc("Run by the "+runLabel(r).name+" role")}">${esc(runLabel(r).name)}</span>` : "";
+  const time=(e)=>`<span class="tl-time">${esc(fmtTime(e.ts))}</span>`;
+  // A compact row's one line, cut to 300 characters; the title holds it whole (up to 1,000).
+  const sum=(text)=>{
+    const t=visibleText(text);
+    return `<span class="tl-sum" title="${esc(capText(t, 1000))}">${esc(capText(t, 300))}</span>`;
+  };
+  const meta=(e, n)=>`<div class="tl-row tl-compact tl-meta"><span class="tl-n">#${n}</span>`+
+    `<span class="tl-kind" title="One of ReTrace's own tools, not an MCP tool call">meta</span>`+
+    `<span class="tl-tool">${esc(capText(visibleText(e.tool), 60))}</span>${role(e.role)}`+
+    (Number.isInteger(e.step) ? `<span class="tl-step">step ${e.step}</span>` : "")+
+    `${sum(e.summary)}${time(e)}</div>`;
+  const control=(e, n)=>{
+    const known=Object.prototype.hasOwnProperty.call(TL_CONTROL, e.event);
+    const detail=typeof e.detail==="string" ? e.detail : e.detail==null ? "" : JSON.stringify(e.detail);
+    return `<div class="tl-row tl-compact tl-ctl tl-ctl-${known ? e.event : "other"}"><span class="tl-n">#${n}</span>`+
+      `<span class="tl-kind">control</span>`+
+      `<span class="tl-event">${esc(known ? TL_CONTROL[e.event] : capText(visibleText(e.event), 40))}</span>${role(e.role)}`+
+      (detail ? sum(detail) : "")+time(e)+`</div>`;
+  };
+  const plan=(e, n)=>`<div class="tl-row tl-compact tl-plan"><span class="tl-n">#${n}</span><span class="tl-kind">plan</span>`+
+    `${planTagHtml(e.plan_id)}${sum(e.summary)}${time(e)}</div>`;
+  const tool=(e, n)=>{
     const args=e.args?esc(JSON.stringify(e.args)):"";
     const st=e.is_error
       ? `<span class="tl-err">${icon("alert")}${esc("failed")}</span>`
@@ -3145,20 +3231,27 @@ function renderToollog(filter){
       : e.approved===true
       ? `<span class="tl-appr">${icon("check")}${esc("approved")}</span>`
       : (e.approved===false ? `<span class="tl-deny">${icon("x")}${esc("denied")}</span>` : "");
-    return `<div class="tl-row ${e.is_error?'err':''}"><div class="tl-top"><span class="tl-n">#${i+1}</span>`+
-      `<span class="tl-tool">${esc(e.tool||"?")}</span>${st}${appr}`+
-      `${e.plan_id ? planTagHtml(e.plan_id) : ""}<span class="tl-time">${esc(fmtTime(e.ts))}</span></div>`+
+    return `<div class="tl-row ${e.is_error?'err':''}"><div class="tl-top"><span class="tl-n">#${n}</span>`+
+      `<span class="tl-tool">${esc(e.tool||"?")}</span>${role(e.role)}${st}${appr}`+
+      `${e.plan_id ? planTagHtml(e.plan_id) : ""}${time(e)}</div>`+
       (args?`<div class="tl-args">${args}</div>`:"")+
       (e.result_preview?`<pre class="tl-out">${esc(e.result_preview)}</pre>`:"")+`</div>`;
-  }).join("");
+  };
+  const row={meta, control, runtime_plan:plan, tool};
+  const rows=toollogData.map((e,i)=>({e, n:i+1}))
+    .filter(x=>(!want || kind(x.e)===want) && (!q || JSON.stringify(x.e).toLowerCase().includes(q)));
+  if(!rows.length){ box.innerHTML=`<div class="findings-empty">${esc(toollogData.length ? "No row matches." : "No calls recorded.")}</div>`; return; }
+  box.innerHTML=rows.map(x=>row[kind(x.e)](x.e, x.n)).join("");
 }
+function tlCallCount(rows){ return rows.filter(e=>!TL_NOT_CALL.has(e.kind)).length; }
 async function loadToollog(){
   if(!sessionId) return;
   try{ const r=await (await fetch(`/api/projects/${sessionId}/toollog`)).json();
-    toollogData=r.log||[]; setTcount(toollogData.length); renderToollog($("#tlSearch")?$("#tlSearch").value:""); }
+    toollogData=r.log||[]; setTcount(tlCallCount(toollogData)); renderToollog($("#tlSearch")?$("#tlSearch").value:""); }
   catch(e){}
 }
 const _tlSearch=$("#tlSearch"); if(_tlSearch) _tlSearch.addEventListener("input",e=>renderToollog(e.target.value));
+const _tlKind=$("#tlKind"); if(_tlKind) _tlKind.addEventListener("change",()=>renderToollog($("#tlSearch").value));
 
 /* ---------- evidence ---------- */
 function evidenceLocation(loc){
@@ -3309,11 +3402,14 @@ function localizeFindingText(text){
 
 const FINDING_CLASS_LABEL = {
   vulnerability: "Vulnerability", hardening: "Hardening weakness",
-  informational: "Informational", rejected: "Rejected",
+  informational: "Informational", rejected: "Rejected", observation: "Observation",
 };
 
-/* Mirrors reforge/assessment.py:classify() so the list and the dashboard never disagree. */
+/* Mirrors reforge/assessment.py:classify() so the list and the dashboard never disagree. An
+   observation (batch 31: a lead admitted with no evidence and no CWE) is not a finding at all:
+   it has a class of its own, listed apart and never counted. */
 function findingClass(f){
+  if(f.kind==="observation") return "observation";
   const st=(f.status||"").trim().toLowerCase();
   if(st==="rejected"||st==="false_positive") return "rejected";
   if((f.vuln_type||"").trim().toLowerCase()==="hardening") return "hardening";
@@ -3345,6 +3441,67 @@ function roleOf(f){
   const m=String((f&&f.produced_by_tool)||"").match(/^llm:([a-z][a-z0-9_-]{0,23})$/i);
   return m && m[1]!=="add_finding" && m[1]!=="test" ? m[1] : "";
 }
+/* ---- disputes between roles, related findings, observations (batch 31) ----
+   Shapes (contract 2026-12-17-batch31, section C): `model_dispute.by_role` names the role whose
+   write on another role's model finding became a dispute; `related_to` is the id of the finding
+   a competing hypothesis relates to, or null; `kind: "observation"` marks a lead admitted with
+   no evidence and no CWE. A role name, a reason and a title are model-written: visibleText,
+   then esc. */
+function isObservation(f){ return f.kind==="observation"; }
+/* "the validator role"; a name that is not a role name is quoted as what the model wrote. */
+function disputeByText(d){
+  const r=String(d.by_role ?? "");
+  return RUN_ROLE_NAME.test(r) ? `the ${r} role` : `a role named “${capText(visibleText(r), 40)}”`;
+}
+/* The dispute as the case file reads it: the reason made visible (a bidi override or a tag
+   character shows as ⟨U+…⟩), everything else as stored. */
+function disputeShown(d){
+  return d ? {...d, reason:visibleText(String(d.reason ?? ""))} : null;
+}
+/* The list row's line: "Disputed by the validator role: “…”", the reason cut to `max`. */
+function disputeLineText(d, max){
+  const r=visibleText(String(d.reason ?? "")).trim();
+  const why=r && r!=="no reason given" ? `“${capText(r, max)}”` : "no reason given";
+  return `Disputed by ${disputeByText(d)}: ${why}`;
+}
+function findingIdText(id){ return capText(visibleText(String(id ?? "")), 40); }
+/* The finding `related_to` names, by its id, when this tab holds exactly one with it. */
+function relatedFinding(f){
+  const idx=f.related_to ? findingIndexByRef({id:String(f.related_to)}) : null;
+  return idx==null ? null : {idx, f:findingsData[idx]};
+}
+/* The list row's second line: the dispute and the related finding. The row is a button, so
+   nothing in it is a link: the case file has the link. */
+function findingSubHtml(f){
+  const out=[];
+  const d=f.model_dispute;
+  if(d && d.by_role){
+    const full=disputeLineText(d, 1000);
+    out.push(`<span class="f-dispute" title="${esc(full+" (written by the AI model, not verified)")}">`+
+      `<span class="f-who">AI model</span>${esc(disputeLineText(d, 140))}</span>`);
+  }
+  if(f.related_to){
+    const rel=relatedFinding(f);
+    out.push(`<span class="f-related">Related to <span class="mono">${esc(findingIdText(f.related_to))}</span>`+
+      (rel ? ` <span class="f-related-t">${esc(visibleText(localizeFindingText(rel.f.title||"")))}</span>` : "")+`</span>`);
+  }
+  return out.length ? `<div class="f-sub">${out.join("")}</div>` : "";
+}
+/* The case file's "Related to F-…": a link to that case file, or the id as text when this
+   project holds no finding with it. */
+function relatedToHtml(f){
+  if(!f.related_to) return "";
+  const rel=relatedFinding(f);
+  const id=esc(findingIdText(f.related_to));
+  const why=`<span class="cf-relto-why">A competing hypothesis: recorded as a finding of its own because its CWE or location differs.</span>`;
+  if(!rel) return `<p class="cf-relto">Related to <span class="mono">${id}</span> <span class="cf-s-muted">(no finding with this id in this project)</span> ${why}</p>`;
+  const title=visibleText(localizeFindingText(rel.f.title||""));
+  return `<p class="cf-relto">Related to <button class="btn-link mono cf-relto-link" type="button" data-open-finding="${rel.idx}" `+
+    `title="${esc("Open the case file: "+title)}">${id}</button> <span class="cf-relto-t">${esc(title)}</span> ${why}</p>`;
+}
+const OBSERVATION_NOTE = "An observation, not a finding: the lead was recorded without an evidence record or a CWE. "
+  + "It is not counted in the severity totals or in “HIGH if confirmed”.";
+
 function findingCardHTML(f){
   const cls=findingClass(f);
   const conf=f.confidence!=null?Math.round(findingConfidence(f)*100):null;
@@ -3352,8 +3509,10 @@ function findingCardHTML(f){
   const sev=esc((f.severity||"INFO").toUpperCase());
   const rv=engineReviewOf(f, currentVerdict(f));
   const role=roleOf(f);
+  const obs=cls==="observation";
   return `<div class="f-top">`+
-      `<span class="sev sev-${sev}">${esc(f.severity||"INFO")}</span>`+
+      (obs ? `<span class="sev sev-obs" title="${esc(`Observation: not counted. The lead stated ${sev}.`)}">OBS</span>`
+        : `<span class="sev sev-${sev}">${esc(f.severity||"INFO")}</span>`)+
     `</div>`+
     `<div class="f-main">`+
       `<div class="f-title">${esc(localizeFindingText(f.title||""))}</div>`+
@@ -3373,7 +3532,9 @@ function findingCardHTML(f){
         (conf!=null?`<span class="f-conf" title="${esc("Deterministic confidence from evidence signals")}">${conf}%</span>`:"")+
         `<span class="f-ev${evCount?"":" f-ev-zero"}" title="${esc(evCount?`${evCount} evidence record${evCount===1?"":"s"} cited`:"No evidence record cited")}">Ev ${evCount}</span>`+
       `</span>`+
-    `</div>`;
+      (obs ? `<span class="f-obs-sev" title="${esc(`The lead stated ${sev}; an observation is not counted`)}">stated ${sev}</span>` : "")+
+    `</div>`+
+    findingSubHtml(f);
 }
 
 function findingConfidence(f){
@@ -3400,21 +3561,22 @@ function findingMatchesFilter(f, ignoreClass){
 
 /* Vulnerabilities first: with "All classes" the list runs vulnerabilities, then hardening,
    informational and rejected, each by severity. */
-const CLASS_ORDER={vulnerability:0, hardening:1, informational:2, rejected:3};
+const CLASS_ORDER={vulnerability:0, hardening:1, informational:2, rejected:3, observation:4};
 function findingOrder(a, b){
   const c=(CLASS_ORDER[findingClass(a.f)]??4)-(CLASS_ORDER[findingClass(b.f)]??4);
   if(c) return c;
   return (SEV_ORDER[(a.f.severity||"INFO").toUpperCase()]??4)-(SEV_ORDER[(b.f.severity||"INFO").toUpperCase()]??4);
 }
 function findingRowHtml(f, idx){
-  return `<button type="button" class="finding sev-${esc((f.severity||"INFO").toUpperCase())}" data-fidx="${idx}">${findingCardHTML(f)}</button>`;
+  const edge=isObservation(f) ? "obs" : `sev-${esc((f.severity||"INFO").toUpperCase())}`;
+  return `<button type="button" class="finding ${edge}" data-fidx="${idx}">${findingCardHTML(f)}</button>`;
 }
-const _fGroupOpen={other:false, rejected:false};
+const _fGroupOpen={other:false, rejected:false, observations:false};
 /* Under the default "Vulnerabilities" filter, the rest stays one click away, counted. */
 function otherFindingsHtml(){
   if(findingFilter.cls!=="vulnerability") return "";
   const rest=findingsData.map((f,idx)=>({f,idx}))
-    .filter(x=>findingClass(x.f)!=="vulnerability" && findingMatchesFilter(x.f, true))
+    .filter(x=>!isObservation(x.f) && findingClass(x.f)!=="vulnerability" && findingMatchesFilter(x.f, true))
     .sort(findingOrder);
   const other=rest.filter(x=>findingClass(x.f)!=="rejected");
   const rejected=rest.filter(x=>findingClass(x.f)==="rejected");
@@ -3424,19 +3586,33 @@ function otherFindingsHtml(){
     : "";
   return group("other", "Hardening and informational", other)+group("rejected", "Rejected", rejected);
 }
+/* Observations (batch 31), apart from the findings under every class filter: a lead with no
+   evidence and no CWE is where to look, not a finding, and no total counts it. */
+function observationsHtml(){
+  const rows=findingsData.map((f,idx)=>({f,idx}))
+    .filter(x=>isObservation(x.f) && findingMatchesFilter(x.f, true)).sort(findingOrder);
+  if(!rows.length) return "";
+  return `<details class="f-group f-group-obs" data-fgroup="observations"${_fGroupOpen.observations?" open":""}>`+
+    `<summary>${icon("chevron-right")}Observations <span class="f-group-n">${rows.length}</span>`+
+    `<span class="f-group-note">not findings: no evidence record and no CWE; not counted in any total</span></summary>`+
+    `<div class="findings-grid">${rows.map(x=>findingRowHtml(x.f, x.idx)).join("")}</div></details>`;
+}
 
 function renderFindings(){
   const box=$("#findingsList"); if(!box) return;
   const counts=findingsData.reduce((acc,f)=>{ const c=findingClass(f); acc[c]=(acc[c]||0)+1; return acc; },{});
+  // Observations are not findings (batch 31): every count below leaves them out.
+  const nObs=counts.observation||0, nReal=findingsData.length-nObs;
   // The rail counts vulnerabilities, neutrally: red is a severity, and a count is not one.
   setCount("#fcount", counts.vulnerability||0);
   const badge=$("#fcount");
-  if(badge) badge.title=`${counts.vulnerability||0} vulnerabilities; ${findingsData.length} findings in all`;
+  if(badge) badge.title=`${counts.vulnerability||0} vulnerabilities; ${nReal} findings in all`
+    + (nObs ? `; ${nObs} observation${nObs===1?"":"s"}, not counted` : "");
   syncCitedBy();
 
   const visible=findingsData
     .map((f,idx)=>({f,idx}))
-    .filter(x=>findingMatchesFilter(x.f))
+    .filter(x=>!isObservation(x.f) && findingMatchesFilter(x.f))
     .sort(findingOrder);
 
   const sum=$("#findingsSummary");
@@ -3444,7 +3620,8 @@ function renderFindings(){
     sum.textContent=findingsData.length
       ? `${counts.vulnerability||0} vulnerabilities · ${counts.hardening||0} hardening · `
         + `${counts.informational||0} informational${counts.rejected?` · ${counts.rejected} rejected`:""}`
-        + (visible.length!==findingsData.length?`  —  showing ${visible.length}`:"")
+        + (nObs ? ` · ${nObs} observation${nObs===1?"":"s"}, not counted` : "")
+        + (visible.length!==nReal?`  —  showing ${visible.length}`:"")
       : "";
   }
 
@@ -3455,17 +3632,18 @@ function renderFindings(){
     box.innerHTML=apiErrorHtml("Findings could not be loaded. This is not an empty project.", projectLoadError);
     return;
   }
-  if(!findingsData.length && (leadsData.length || locatedRows().length)){
+  const obs=observationsHtml();
+  if(!nReal && (leadsData.length || locatedRows().length)){
     // Leads wait above: the project is not empty, nothing has been judged yet.
     const n=leadsData.length+locatedRows().length;
     box.innerHTML=`<div class="empty-state"><div class="empty-state-ic">${icon("flag","ic ic-lg")}</div>`+
       `<h3>No findings recorded yet</h3>`+
       `<p>${n} lead${n===1?" is":"s are"} waiting above. A lead is where to look, not a finding: `+
-      `ask the agent to review the leads, or record the ones you choose as findings.</p></div>`;
+      `ask the agent to review the leads, or record the ones you choose as findings.</p></div>`+obs;
+    bindFindingGroups(box);
     return;
   }
-  if(!findingsData.length){
-    box.innerHTML=`<div class="empty-state"><div class="empty-state-ic">${icon("flag","ic ic-lg")}</div>`+
+  const empty=`<div class="empty-state"><div class="empty-state-ic">${icon("flag","ic ic-lg")}</div>`+
       `<h3>No findings yet</h3>`+
       `<p>No vulnerability has been identified for this target. Run a vulnerability audit, or `+
       `review the attack surface to decide where to look first.</p>`+
@@ -3473,13 +3651,14 @@ function renderFindings(){
         `<button class="solid-btn" type="button" data-empty-action="playbooks">Run a playbook</button>`+
         `<button class="btn-sm" type="button" data-empty-action="posture">Review attack surface</button>`+
       `</div></div>`;
-    return;
-  }
+  if(!findingsData.length){ box.innerHTML=empty; return; }
+  // Observations only: still no finding, and they wait below the empty state.
+  if(!nReal){ box.innerHTML=empty+obs; bindFindingGroups(box); return; }
   const rest=otherFindingsHtml();
-  if(!visible.length && !rest){
+  if(!visible.length && !rest && !obs){
     box.innerHTML=`<div class="empty-state"><div class="empty-state-ic">${icon("search","ic ic-lg")}</div>`+
       `<h3>No finding matches these filters</h3>`+
-      `<p>${findingsData.length} finding${findingsData.length===1?"":"s"} exist in this project.</p>`+
+      `<p>${nReal} finding${nReal===1?"":"s"} exist in this project.</p>`+
       `<div class="empty-state-actions"><button class="btn-sm" type="button" id="fClearFilters">Clear filters</button></div></div>`;
     const c=$("#fClearFilters");
     if(c) c.onclick=()=>{ findingFilter={q:"",severity:"",cls:"",status:"",needsDecision:false,engine:false}; syncFindingFilterUI(); renderFindings(); };
@@ -3490,7 +3669,10 @@ function renderFindings(){
       : `<p class="findings-empty">${esc(findingFilter.cls==="vulnerability"
           ? "No vulnerability matches. Hardening and informational findings are listed below."
           : "No finding matches.")}</p>`)
-    + rest;
+    + rest + obs;
+  bindFindingGroups(box);
+}
+function bindFindingGroups(box){
   box.querySelectorAll("details.f-group").forEach(d=>d.addEventListener("toggle",()=>{ _fGroupOpen[d.dataset.fgroup]=d.open; }));
 }
 /* One handler for every row, in the main list and in the collapsed groups. */
@@ -4045,7 +4227,8 @@ function relatedHtml(f){
     ${related.length?`<h4 class="cf-h4">Related findings</h4>
       <ul class="cf-related">${related.map(({x,i})=>`<li>
         <button type="button" data-open-finding="${i}">
-          <span class="sev sev-${esc((x.severity||"INFO").toUpperCase())}">${esc(x.severity||"INFO")}</span>
+          ${isObservation(x) ? `<span class="sev sev-obs" title="Observation: not counted">OBS</span>`
+            : `<span class="sev sev-${esc((x.severity||"INFO").toUpperCase())}">${esc(x.severity||"INFO")}</span>`}
           ${esc(localizeFindingText(x.title||""))}</button></li>`).join("")}</ul>`:""}
     ${imports.length?`<h4 class="cf-h4">Related imports</h4>
       <div class="api-chips">${imports.map(n=>`<button class="api-chip" type="button" data-api="${esc(n)}">${esc(n)}</button>`).join("")}</div>`:""}`;
@@ -4074,15 +4257,17 @@ async function openFinding(idx){
   const cls=findingClass(f);
   const sevUp=(f.severity||"INFO").toUpperCase();
   const role=roleOf(f);
+  const obs=cls==="observation";
 
   // Render what we already have immediately; enrich once the auxiliary data arrives.
   const shell=(x)=>{
     const cv=x.verdict && x.verdict.report && x.verdict.report.cvss;
     return `
     <article class="case-file">
-      <header class="cf-head sev-${esc(sevUp)}">
+      <header class="cf-head ${obs?"obs":`sev-${esc(sevUp)}`}">
         <div class="cf-badges">
-          <span class="cf-sev sev-${esc(sevUp)}">${esc(sevUp)}</span>
+          ${obs?`<span class="cf-sev sev-obs" title="${esc(`The lead stated ${sevUp}; an observation is not counted`)}">OBS</span>`
+            :`<span class="cf-sev sev-${esc(sevUp)}">${esc(sevUp)}</span>`}
           <span class="f-class f-class-${cls}">${esc(FINDING_CLASS_LABEL[cls])}</span>
           ${f.cwe?`<span class="cf-cwe">${esc(f.cwe)}</span>`:""}
           ${cv && cv.score!=null?`<span class="cf-cvss" title="${esc([cv.label, cv.vector].filter(Boolean).join(" · "))}">CVSS ${esc(Number(cv.score).toFixed(1))}</span>`:""}
@@ -4094,6 +4279,8 @@ async function openFinding(idx){
         </div>
         <h2 class="cf-title">${esc(localizeFindingText(f.title||""))}</h2>
         ${f.location?`<div class="cf-loc mono">${esc(f.location)}</div>`:""}
+        ${obs?`<p class="cf-obs-note">${esc(OBSERVATION_NOTE)}</p>`:""}
+        ${relatedToHtml(f)}
       </header>
 
       ${caseStripHtml(f, x.verdict, x.loading)}
@@ -4623,8 +4810,19 @@ function reviewBlockHtml(f, idx){
     parts.push(`<div class="cf-decision"><span class="cf-review-k">Analyst decision</span>
       <span class="cf-review-v">${esc(decisionWord(r))} by <strong>${esc(who)}</strong>${r.by_name&&r.by?` <span class="mono">(${esc(r.by)})</span>`:""}${reviewWhen(r.at)?` on ${esc(reviewWhen(r.at))}`:""}: “${esc(r.reason||"")}”</span></div>`);
   }
-  const d=f.model_dispute;
-  if(d){
+  const d=disputeShown(f.model_dispute);
+  if(d && d.by_role){
+    // Batch 31: another model role wrote on this role's finding. The author's text stays; the
+    // writer's reason is quoted and framed as the model's.
+    const change=disputeChanges(d);
+    parts.push(`<div class="cf-dispute cf-dispute-role"><span class="cf-review-k">Model dispute</span>
+      <span class="cf-review-v"><strong class="cf-dispute-by">Disputed by ${esc(disputeByText(d))}:</strong> ${esc(disputeReason(f, d))}.
+      ${change==="no change" ? "It proposes no status or severity change." : `It proposes ${esc(change)}.`}
+      Evidence it cites: <span class="mono">${esc((d.evidence_refs||[]).join(", ")||"none")}</span>.
+      Not applied: the author's text, severity and confidence stay until the lead or you decide.</span>
+      <span class="rv-actions"><button class="btn-sm" type="button" data-rv="apply_dispute">Apply the change</button>
+      <button class="btn-sm" type="button" data-rv="dismiss_dispute">Dismiss</button></span></div>`);
+  }else if(d){
     parts.push(`<div class="cf-dispute"><span class="cf-review-k">The AI model proposes</span>
       <span class="cf-review-v">${esc(disputeChanges(d))}. Its reason: ${esc(disputeReason(f, d))}.
       Evidence it cites: <span class="mono">${esc((d.evidence_refs||[]).join(", ")||"none")}</span>.
@@ -5774,7 +5972,7 @@ function handle(e){
     case "evidence": if(e.evidence){ staleFindingAux(); evidenceData.push(e.evidence); setEcount(evidenceData.length); syncCitedBy(); if($("#view-evidence").classList.contains("active")) renderEvidence($("#evSearch")?$("#evSearch").value:""); } break;
     case "usage": renderUsage(e.summary, e.last); break;
     case "tool_call": {
-      if(e.meta){endAssistant(); if(e.tool==="delegate") runDelegateCall(e); break;}
+      if(e.meta){endAssistant(); if(e.tool==="delegate") runDelegateCall(e); else runCountMeta(e); break;}
       pauseSinceTool(e);
       // A call the transcript drew still running: its card, not a second one.
       const known=toolCardFor(e, true);
