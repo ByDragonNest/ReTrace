@@ -771,18 +771,11 @@ def kept_as_observation(f: Any) -> bool:
     return isinstance(f, dict) and str(f.get("kind") or "").strip().lower() == OBSERVATION_KIND
 
 
-#: Investigation-log rows that record a step, not a tool call (batch 31, A3): a meta tool
-#: (`search_tools`, `add_finding`, `delegate`, ...) and an operator or control event (pause,
-#: resume, operator message, stop, wrap-up, escalation). No count or scan of tool calls reads
-#: them; the hand-off export lists them (`raw_export.timeline`).
-LOG_STEP_KINDS = frozenset({"meta", "control"})
-
-
 def is_tool_call(entry: Any) -> bool:
-    """A log entry that records a tool call: not a runtime plan's record (`runtime_plan.
-    is_record`) and not a meta-tool or control row (`LOG_STEP_KINDS`)."""
-    return (isinstance(entry, dict) and not _rplan.is_record(entry)
-            and entry.get("kind") not in LOG_STEP_KINDS)
+    """A log entry that records a tool call: a dict that is not a runtime plan's record, a
+    meta-tool row or a control row (`runtime_plan.is_record`, the one rule every count and scan
+    of tool calls uses)."""
+    return isinstance(entry, dict) and not _rplan.is_record(entry)
 
 
 def bucket_of(f: dict[str, Any]) -> str:
@@ -866,6 +859,16 @@ def redact_text(value: Any, fp_key: Any = None) -> Any:
     return value
 
 
+def _redact_dispute(d: dict[str, Any], fp_key: Any) -> dict[str, Any]:
+    """A dispute's copy with its reason and its writer's `text` masked."""
+    out = dict(d)
+    if isinstance(out.get("reason"), str):
+        out["reason"] = redact_text(out["reason"], fp_key)
+    if isinstance(out.get("text"), dict):
+        out["text"] = {k: redact_text(v, fp_key) for k, v in out["text"].items()}
+    return out
+
+
 def redact_view(findings: list[dict[str, Any]], fp_key: Any = None) -> None:
     """Mask secrets in the text of the view's COPIES, in place (security review M2): a password,
     an access key or a token an analyst or the model wrote into a finding reaches no client
@@ -877,8 +880,12 @@ def redact_view(findings: list[dict[str, Any]], fp_key: Any = None) -> None:
             if f.get(key) not in (None, ""):
                 f[key] = redact_text(f[key], fp_key)
         d = f.get("model_dispute")
-        if isinstance(d, dict) and isinstance(d.get("reason"), str):
-            f["model_dispute"] = {**d, "reason": redact_text(d["reason"], fp_key)}
+        if isinstance(d, dict):
+            f["model_dispute"] = _redact_dispute(d, fp_key)
+        o = f.get("other_disputes")
+        if isinstance(o, list):
+            f["other_disputes"] = [_redact_dispute(x, fp_key) if isinstance(x, dict) else x
+                                   for x in o]
         a = f.get("analyst_review")
         if isinstance(a, dict) and isinstance(a.get("reason"), str):
             # The analyst's reason is printed in 7C, the provenance and SARIF's justification.
@@ -933,7 +940,7 @@ def report_view(session) -> dict[str, Any]:
       confirmed, unconfirmed, refuted, observations    the four buckets, each sorted
       counts              {bucket: n, "hardening": n, "informational": n,
                           "kept_as_observation": n}: the last, leads admission kept as
-                          observations (A2), are among the observations (and informational)
+                          observations (A2), are among the observations, not informational
       severity            {"confirmed": {band: n}, "unconfirmed": {band: n}, "total": {band: n}}
       risk                {"confirmed": band|NONE|NOT_ASSESSED, "potential": the same}: the
                           confirmed risk, and, separately, the risk if every open lead were
@@ -1001,8 +1008,9 @@ def report_view(session) -> dict[str, Any]:
 
     severity = {name: _sev_counts(buckets[name]) for name in ("confirmed", "unconfirmed")}
     severity["total"] = {b: severity["confirmed"][b] + severity["unconfirmed"][b] for b in _BANDS}
-    hardening = [f for f in buckets["observations"]
-                 if str(f.get("vuln_type") or "").strip().lower() == "hardening"]
+    kept = [f for f in buckets["observations"] if kept_as_observation(f)]
+    hardening = [f for f in buckets["observations"] if not kept_as_observation(f)
+                 and str(f.get("vuln_type") or "").strip().lower() == "hardening"]
     scored = sum(1 for f in buckets["confirmed"] if cvss_assessment(f)["score"] is not None)
     risk = {"confirmed": _worst(buckets["confirmed"], "confirmed_severity"),
             "potential": _worst(buckets["confirmed"] + buckets["unconfirmed"],
@@ -1016,9 +1024,8 @@ def report_view(session) -> dict[str, Any]:
         **buckets,
         "counts": {**{b: len(buckets[b]) for b in BUCKETS},
                    "hardening": len(hardening),
-                   "informational": len(buckets["observations"]) - len(hardening),
-                   "kept_as_observation": sum(1 for f in buckets["observations"]
-                                              if kept_as_observation(f))},
+                   "informational": len(buckets["observations"]) - len(hardening) - len(kept),
+                   "kept_as_observation": len(kept)},
         "severity": severity,
         "risk": risk,
         "not_assessed": unexamined,
@@ -1821,8 +1828,8 @@ def _authority_sentences(rv: dict[str, Any],
                  "proposed by the AI model that is not applied: a model cannot change the "
                  "verdict of a finding it does not own, and applying it needs an analyst's "
                  "review (see \"Model dispute\").")
-        roles = sorted({disputed_by(f) for f in rv["disputes"]} - {""})
-        by_role = sum(1 for f in rv["disputes"] if disputed_by(f))
+        roles = sorted({r for f in rv["disputes"] for r in dispute_roles(f)})
+        by_role = sum(1 for f in rv["disputes"] if dispute_roles(f))
         if roles:
             L.append(f"**{by_role}** of them {'is' if by_role == 1 else 'are'} disputed by "
                      f"another AI role than the one that wrote the finding ("
@@ -3041,14 +3048,97 @@ def related_to_line(f: dict[str, Any], rv: dict[str, Any]) -> str:
 
 def disputed_by(f: dict[str, Any]) -> str:
     """The team role whose write on this finding is its open dispute (`model_dispute.by_role`,
-    batch 31, A2), as `role_name` prints it; "" for a dispute that names no role."""
+    batch 31, A2: present only on a cross-role dispute), as `role_name` prints it; "" for a
+    dispute that names no role."""
     d = f.get("model_dispute")
     return role_name(d.get("by_role")) if isinstance(d, dict) else ""
 
 
-def _dispute_line(f: dict[str, Any]) -> str:
+#: At most this many further roles' disputes are kept on a finding (`other_disputes`, A2).
+OTHER_DISPUTES_MAX = 3
+
+
+def open_disputes(f: dict[str, Any]) -> list[dict[str, Any]]:
+    """The finding's open disputes: `model_dispute`, then each of `other_disputes` (further
+    roles' disputes, same shape, at most OTHER_DISPUTES_MAX)."""
+    first = f.get("model_dispute")
+    out = [first] if isinstance(first, dict) and first else []
+    others = f.get("other_disputes")
+    out += [d for d in (others if isinstance(others, list) else [])
+            if isinstance(d, dict) and d][:OTHER_DISPUTES_MAX]
+    return out
+
+
+def dispute_roles(f: dict[str, Any]) -> list[str]:
+    """The roles that dispute this finding (`open_disputes` with a `by_role`), once each."""
+    out: list[str] = []
+    for d in open_disputes(f):
+        role = role_name(d.get("by_role"))
+        if role and role not in out:
+            out.append(role)
+    return out
+
+
+def status_raised_by(f: dict[str, Any]) -> str:
+    """The role whose status raise was applied to this finding (`status_by: "llm:<role>"`,
+    batch 31), as `role_name` prints it; "" when none."""
+    by = f.get("status_by")
+    if not (isinstance(by, str) and by.startswith("llm:")):
+        return ""
+    return role_name(by[4:])
+
+
+def status_by_line(f: dict[str, Any]) -> str:
+    """"Confirmed by the <role> role (status raised with new evidence)" when another role's raise
+    stands and the reported status is confirmed; when the reported status is lower (the gate
+    capped it), the raise is stated with the status reported. "" when no role raised it."""
     from .engine import status as _st
-    d = f.get("model_dispute") or {}
+    role = status_raised_by(f)
+    if not role:
+        return ""
+    if _st.is_confirmed(_st.normalize(f.get("status"))):
+        return f"Confirmed by the {role} role (status raised with new evidence)."
+    return (f"Status raised by the {role} role with new evidence; the status reported here is "
+            f"{_status_label(f)}.")
+
+
+#: The fields of a dispute's `text` (the writer's prose, filtered at admission), in print order.
+_DISPUTE_TEXT_FIELDS = ("title", "description", "impact", "recommendation", "plain", "narrative")
+#: How much of each field of a dispute's `text` the report prints.
+DISPUTE_TEXT_CLIP = 400
+
+
+def _end(text: str) -> str:
+    """`text` ending in a full stop (or the mark it has), so the next sentence starts cleanly."""
+    text = text.rstrip()
+    return text if not text or text.endswith((".", "!", "?", "…")) else text + "."
+
+
+def _dispute_text_line(d: dict[str, Any], known: list[Any], role: str) -> str:
+    """"What the <role> role wrote": the writer's own text, kept on the dispute and not applied
+    (`text`), each field through the unsupported-claim filter, in quotes it cannot close, after
+    the label. "" when there is none."""
+    text = d.get("text")
+    if not isinstance(text, dict) or not text:
+        return ""
+    keys = [k for k in _DISPUTE_TEXT_FIELDS if k in text] + sorted(
+        str(k) for k in text if k not in _DISPUTE_TEXT_FIELDS)
+    parts = []
+    for k in keys:
+        shown = _model_text(text.get(k), known, clip=DISPUTE_TEXT_CLIP)
+        if shown:
+            parts.append(f"{_id_text(k, 30) or 'text'}: \"{_unquote(shown)}\"")
+    if not parts:
+        return ""
+    who = f"the {role} role" if role else "the AI model"
+    return (f"What {who} wrote (AI model text, not verified, not applied to the finding): "
+            + "; ".join(parts) + ".")
+
+
+def _one_dispute(f: dict[str, Any], d: dict[str, Any], also: bool = False) -> list[str]:
+    """One open dispute as report lines: the dispute itself, then what its writer wrote."""
+    from .engine import intake as _intake
+    from .engine import status as _st
     changes = []
     if d.get("status"):
         changes.append(f"status {_st.normalize(d.get('from_status'))} → {_st.normalize(d['status'])}")
@@ -3073,20 +3163,50 @@ def _dispute_line(f: dict[str, Any]) -> str:
         reason = written or "removed by the unsupported-claim filter."
     cited = _ids(d.get("evidence_refs")) or "none"
     when = _when(d.get("ts"))
-    role = disputed_by(f)
-    if role:
-        # Another AI role wrote on a finding it does not own (batch 31, A2): who disputes it
-        # and why come first. A reason the role's model gave is labelled before it starts.
-        why = (f"(reason written by the AI model, not verified) {written}" if written
-               else f"reason {reason}")
-        change = "; ".join(changes) or "no status or severity change"
-        return (f"**Model dispute.** Disputed by the {role} role: {why} Proposed change: "
-                f"{change}; not applied, the finding keeps its author's text and verdict until "
-                f"an analyst or the lead decides. Evidence it cites: {cited}."
-                f"{' Proposed on ' + when + '.' if when else ''}")
-    return (f"**Model dispute (proposed by the AI model{' on ' + when if when else ''}; not "
-            f"applied, it needs an analyst's review):** {'; '.join(changes) or 'no change'}. "
-            f"The model's reason: {reason} Evidence it cites: {cited}.")
+    role = role_name(d.get("by_role"))
+    if not role:
+        line = (f"**Model dispute (proposed by the AI model{' on ' + when if when else ''}; not "
+                f"applied, it needs an analyst's review):** {'; '.join(changes) or 'no change'}. "
+                f"The model's reason: {reason} Evidence it cites: {cited}.")
+        text = _dispute_text_line(d, known, "")
+        return [line] + ([text] if text else [])
+    # A cross-role dispute (batch 31, A2): another AI role wrote on a role's finding. Who
+    # disputes it and why come first; a reason the role's model gave is labelled before it starts.
+    why = (f"(reason written by the AI model, not verified) {_end(written)}" if written
+           else f"reason {reason}")
+    proposed = []
+    if d.get("status"):
+        proposed.append(f"{_st.normalize(d['status'])} (the finding is "
+                        f"{_st.normalize(d.get('from_status'))})")
+    if d.get("severity"):
+        proposed.append(f"severity {_band(d['severity'])} (the finding is "
+                        f"{_band(d.get('from_severity'))})")
+    what = ("It proposes " + " and ".join(proposed) if proposed
+            else "It proposes no status or severity change")
+    # Only the lead or an analyst decides a role's finding that no analyst has decided; on one
+    # an analyst decided, or one no model role owns, only an analyst does.
+    lead_can = _is_model(f) and not _intake.decided(f)
+    decides = ("the finding keeps its author's text and verdict until an analyst or the lead "
+               "decides" if lead_can else "it needs an analyst's review")
+    head = "**Model dispute.** Also disputed" if also else "**Model dispute.** Disputed"
+    line = (f"{head} by the {role} role: {why} {what}; not applied, {decides}. Evidence it "
+            f"cites: {cited}.{' Proposed on ' + when + '.' if when else ''}")
+    text = _dispute_text_line(d, known, role)
+    return [line] + ([text] if text else [])
+
+
+def dispute_lines(f: dict[str, Any]) -> list[str]:
+    """Every open dispute of the finding (`open_disputes`), each with what its writer wrote."""
+    out: list[str] = []
+    for i, d in enumerate(open_disputes(f)):
+        out += _one_dispute(f, d, also=i > 0)
+    return out
+
+
+def _dispute_line(f: dict[str, Any]) -> str:
+    """The first line of the finding's `model_dispute` (`dispute_lines` has them all)."""
+    lines = _one_dispute(f, f.get("model_dispute") or {})
+    return lines[0]
 
 
 def _provenance(f: dict[str, Any], rv: dict[str, Any], index: dict[str, Any]) -> list[str]:
@@ -3138,8 +3258,10 @@ def _provenance(f: dict[str, Any], rv: dict[str, Any], index: dict[str, Any]) ->
         L.append("- " + decision)
     if f.get("status_capped_note"):
         L.append(f"- Status capped: {_neutral(f['status_capped_note'])}.")
-    if f.get("model_dispute"):
-        L.append("- " + _dispute_line(f))
+    L += ["- " + line for line in dispute_lines(f)]
+    raised = status_by_line(f)
+    if raised:
+        L.append("- " + raised)
     merged = f.get("merged_verdicts")
     for m in merged if isinstance(merged, list) else []:
         if not isinstance(m, dict):
@@ -3425,8 +3547,7 @@ def _detailed(session: Session, rv: dict[str, Any]) -> list[str]:
 def _observation_notes(f: dict[str, Any], rv: dict[str, Any]) -> list[str]:
     """The dispute and the related entry of an observation in 7D, as nested list items."""
     out = []
-    if f.get("model_dispute"):
-        out.append("  - " + _dispute_line(f))
+    out += ["  - " + line for line in dispute_lines(f)]
     rel = related_to_line(f, rv)
     if rel:
         out.append("  - " + rel)
@@ -4273,7 +4394,7 @@ def _gated_not_run(log: list[Any], pid: str = "") -> list[dict[str, Any]]:
     log = list(log or [])
     digests = _log_args_keys(pid, log)
     for entry, digest in zip(log, digests):
-        if not isinstance(entry, dict) or entry.get("produced_by") or entry.get("pasted"):
+        if not is_tool_call(entry) or entry.get("produced_by") or entry.get("pasted"):
             continue
         key = (str(entry.get("tool") or ""), digest)
         outcome = _approval_outcome(entry)
@@ -4334,7 +4455,7 @@ def _debuggee_marks(log: Any, records: list[dict[str, Any]], role: str | None
     its previous report to its own, and owns the calls logged under its name."""
     hits: list[tuple[float, str, str]] = []
     for e in log or []:
-        if not isinstance(e, dict) or (str(e.get("role") or "") or None) != role:
+        if not is_tool_call(e) or (str(e.get("role") or "") or None) != role:
             continue
         key = _debuggee_reason(e)
         ts = e.get("ts")
