@@ -16,11 +16,17 @@ What has to hold:
 - The save bar: N changes, Review (the diff from /api/settings/preview, relaxations marked, an
   explicit confirm), Discard, Save. A 422's messages appear on the fields they name.
 - Security: the config folder, "outside the source folder", the secrets file mode, the commit
-  guard with its command.
+  guard with its command; copies of the key store left outside the protected folder, in red.
+- A field the API does not change (`writable` false) is disabled and says where to set it; a
+  credential-shaped value (`withheld`, value null) is hidden, never crashes the view, has no
+  "changed" dot and no Reset. A 409 `relaxation_unconfirmed` reopens the review on its keys, and
+  only the review's explicit confirm sends `confirm_relaxation`.
 - Everything escaped, every control labelled, nothing inline (CSP), English only.
 
 The JavaScript runs in node against stubbed fetch answers shaped like the contract. Where the
-contract leaves a detail open, the assumptions are listed in SET_SHAPES below.
+contract leaves a detail open, the assumptions are listed in SET_SHAPES below. The tests at the
+end build their answers from the real backend (settings.schema, config.current_settings,
+config.secrets_status and the security route) in a temporary config folder.
 """
 from __future__ import annotations
 
@@ -45,12 +51,17 @@ needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 SET_SHAPES = {
     "schema": "GET /api/settings/schema answers a JSON list of field objects",
     "type": "a field's `type` is bool | int | float | str | list | dict; `enum` present means a choice",
-    "env_var": "an `env` field is set by REFORGE_<KEY upper-case> (settings.env_overrides)",
+    "env_var": "every field names its variable in `env_var`; the UI never derives it",
+    "writable": "`writable` false: the API refuses a change (API_READ_ONLY, or set by the environment)",
+    "withheld": "`withheld` true: a credential-shaped value, sent as null, whatever the field's type",
     "post": "POST /api/settings and the preview take {<schema key>: value, ..., persist: bool}",
     "errors": "422 detail and preview errors are strings `key: message` (settings.describe_errors)",
     "relaxes": "a field's `relaxes` says its current value is more permissive than its default",
     "provider_key": "the provider field is `llm_provider`, the profile `operating_profile`",
-    "secrets_file_mode": "a display string such as 0600",
+    "secrets_file_mode": "a display string such as 0600, null when there is no key store yet",
+    "hook_active": "true, false, or null when git is not available or this is not a checkout",
+    "leftovers": "GET /api/settings/security lists stray copies as path strings (fix27b)",
+    "relaxation_409": "POST /api/settings answers 409 {error:{code:relaxation_unconfirmed}, relaxed:[keys]}",
 }
 
 #: Markup a server answer or a stored value could carry in any field.
@@ -126,7 +137,8 @@ function $(sel){ return sel.startsWith("#") ? document.getElementById(sel.slice(
 
 /* One field of each kind the schema can describe, and the cards. */
 const F = (key, group, type, value, def, extra) => Object.assign({key, group, label:key.replace(/_/g, " "), help:`Help for ${key}.`,
-  type, default:def, value, source:"default", relaxes:false, restart:false, advanced:false}, extra || {});
+  type, default:def, value, source:"default", relaxes:false, restart:false, advanced:false, writable:true,
+  env_var:"REFORGE_" + key.toUpperCase()}, extra || {});
 const SCHEMA = [
   F("llm_provider", "models", "str", "openrouter", "auto", {label:"Provider", enum:["auto", "anthropic", "openrouter", "local", "none"], source:"file"}),
   F("anthropic_model", "models", "str", "claude-sonnet-4-5", "claude-sonnet-4-5", {label:"Model"}),
@@ -138,20 +150,25 @@ const SCHEMA = [
   F("local_model_hosts", "models", "list", [], [], {label:"Local model hosts"}),
   F("local_temperature", "models", "float", 0.2, 0.2, {label:"Temperature", min:0, max:2, advanced:true}),
   F("prompt_profile", "models", "str", "auto", "auto", {label:"Prompt profile", enum:["auto", "full", "compact"]}),
+  F("role_models", "models", "dict", {}, {}, {label:"Model per role", advanced:true}),
   F("project_budget_usd", "models", "float", 0, 0, {label:"Spend ceiling per project (USD)", min:0}),
   F("operating_profile", "profile", "str", "hybrid", "frontier", {label:"Operating profile", enum:["offline_deterministic", "local_only", "hybrid", "frontier"], source:"file"}),
   F("safety_mode", "safety", "str", "autonomous", "assisted", {label:"Safety mode", enum:["safe", "assisted", "autonomous"], source:"file", relaxes:true}),
   F("approval_timeout_minutes", "safety", "int", 30, 30, {label:"Approval timeout (minutes)", min:1, max:1440}),
   F("max_agent_steps", "analysis", "int", 40, 40, {label:"Step limit", min:0}),
-  F("team_role_max_steps", "analysis", "int", null, null, {label:"Team role step limit", min:0}),
-  F("max_run_minutes", "analysis", "int", 480, 240, {label:"Time limit per run (minutes)", min:0, source:"env"}),
+  F("team_role_max_steps", "analysis", "int", null, null, {label:"Team role step limit", min:0, nullable:true}),
+  F("max_run_minutes", "analysis", "int", 480, 240, {label:"Time limit per run (minutes)", min:0, source:"env", writable:false}),
   F("agent_mode", "analysis", "str", "single", "single", {label:"Agent mode", enum:["single", "team"]}),
   F("tool_call_timeout", "tools", "int", 120, 120, {label:"Tool call timeout (s)", min:1}),
   F("analyst_name", "reports", "str", "", "", {label:"Your name"}),
   F("report_use_llm_enrichment", "reports", "bool", false, false, {label:"Model enrichment in reports"}),
-  F("auth_required", "access", "bool", true, true, {label:"Sign-in required", restart:true}),
-  F("auth_trust_localhost", "access", "bool", false, true, {label:"Trust localhost", source:"profile"}),
-  F("oidc_role_map", "advanced", "dict", {}, {}, {label:"OIDC role map", advanced:true}),
+  F("auth_required", "access", "bool", true, true, {label:"Sign-in required", restart:true, writable:false}),
+  F("auth_trust_localhost", "access", "bool", false, true, {label:"Trust localhost", source:"profile", writable:false}),
+  F("allowed_hosts", "access", "list", [], [], {label:"Allowed hosts", writable:false}),
+  F("cors_allow_origins", "access", "list", null, [], {label:"CORS origins", restart:true, writable:false, withheld:true}),
+  F("local_keep_alive", "models", "str", null, "", {label:"Keep alive", withheld:true}),
+  F("oidc_role_map", "advanced", "dict", {}, {}, {label:"OIDC role map", advanced:true, writable:false}),
+  F("verbose", "advanced", "bool", false, false, {label:"Verbose logging", restart:true}),
   F("log_level", "advanced", "str", "INFO", "INFO", {label:"Log level", enum:["DEBUG", "INFO", "WARNING", "ERROR"], restart:true, advanced:true}),
 ];
 const SETTINGS = {provider_resolved:"openrouter", local_model:"qwen3:8b", openrouter_model:"deepseek/deepseek-chat-v3.1",
@@ -161,7 +178,7 @@ const SETTINGS = {provider_resolved:"openrouter", local_model:"qwen3:8b", openro
 const SECRETS = {anthropic_api_key:{set:true, source:"store"}, openrouter_api_key:{set:true, source:"env"},
   local_api_key:{set:false, source:null}};
 const SECURITY = {config_dir:"/Users/analyst/Library/Application Support/ReTrace", secrets_file_mode:"0600",
-  in_source_tree:false, hook_active:false, hook_command:"sh scripts/install_git_hooks.sh"};
+  in_source_tree:false, hook_active:false, hook_command:"sh scripts/install_git_hooks.sh", leftovers:[]};
 function serve(over){
   over = over || {};
   routes["GET /api/settings/schema"] = {status:200, body: over.schema || SCHEMA};
@@ -269,6 +286,7 @@ def test_every_old_entry_point_opens_the_view():
     # The links out of the view.
     assert 'else if(t.dataset.setLink === "team") openTeamModels("install");' in _WIRING
     assert 'else if(t.dataset.setLink === "library") openLibrary();' in _WIRING
+    assert 'else if(t.dataset.setLeft) setGo("security");' in _WIRING, "the red badge in the head jumps to Security"
 
 
 @needs_node
@@ -288,15 +306,18 @@ out.focused = document.activeElement && document.activeElement.id;
 out.current = navButtons.filter(b => b.attrs["aria-current"] === "true").map(b => b.dataset.setGo);
 await openSettings(null, "analyst_name");
 out.focusedField = document.activeElement && document.activeElement.id;
-await openSettings(null, "oidc_role_map");     // advanced: shown first
+await openSettings(null, "local_temperature");     // advanced: shown first
 out.advanced = _set.showAdvanced;
 out.focusedAdv = document.activeElement && document.activeElement.id;
+await openSettings(null, "auth_required");         // read-only: a disabled control takes no focus
+out.focusedRo = document.activeElement && document.activeElement.id;
 """)
     assert out["palette"] == [[None, None], ["models", None], ["profile", None], ["security", None]]
     assert out["switched"] == ["settings"]
     assert out["focused"] == "setH-security" and out["current"] == ["security"]
     assert out["focusedField"] == "setI-analyst_name"
-    assert out["advanced"] is True and out["focusedAdv"] == "setI-oidc_role_map"
+    assert out["advanced"] is True and out["focusedAdv"] == "setI-local_temperature"
+    assert out["focusedRo"] == "setH-access"
 
 
 # =========================================================================== fields from the schema
@@ -427,9 +448,11 @@ setEdit("local_base_url", "http://gpu-box.lan:11434/v1");
 out.after = {cls: document.getElementById("setF-local_base_url").className, dot: document.getElementById("setD-local_base_url").innerHTML,
   marks: document.getElementById("setM-local_base_url").innerHTML, reset: document.getElementById("setX-local_base_url").innerHTML,
   bar: els.setBar.hidden, n: els.setBarN.innerHTML, nav: els["setN-models"].innerHTML, badge: [els.setNavBadge.hidden, els.setNavBadge.textContent]};
-setToggle("auth_required");
+setToggle("verbose");
 out.restart = els.setBarN.innerHTML;
-out.switchNow = document.getElementById("setC-auth_required").innerHTML;
+out.switchNow = document.getElementById("setC-verbose").innerHTML;
+setToggle("auth_required");                      // read-only: nothing happens
+out.roToggle = [Object.keys(_set.pending).includes("auth_required"), els.setBarN.innerHTML];
 // Reset: the default, and the change is no longer pending (the value in force was the default).
 setReset("local_base_url");
 out.reset = {pending: Object.keys(_set.pending), ctl: document.getElementById("setC-local_base_url").innerHTML,
@@ -461,17 +484,21 @@ function _row(html, key){ const s = html.indexOf(`id="setF-${key}"`), e = html.i
     assert a["bar"] is False and a["n"] == "<strong>1 change</strong>"
     assert a["nav"] == '1<span class="sr-only"> unsaved</span>' and a["badge"] == [False, "1"]
     assert out["restart"] == "<strong>2 changes</strong><span>1 needs a restart</span>"
-    assert 'role="switch" aria-checked="false"' in out["switchNow"]
+    assert 'role="switch" aria-checked="true"' in out["switchNow"]
+    assert out["roToggle"] == [False, "<strong>2 changes</strong><span>1 needs a restart</span>"]
     r = out["reset"]
-    assert r["pending"] == ["auth_required"] and 'value="http://127.0.0.1:11434/v1"' in r["ctl"] and r["x"] == ""
+    assert r["pending"] == ["verbose"] and 'value="http://127.0.0.1:11434/v1"' in r["ctl"] and r["x"] == ""
     assert r["focus"] == "setI-local_base_url"
     assert out["resetSaved"] == "anthropic/claude-sonnet-4.5" and out["n2"].startswith("<strong>2 changes</strong>")
 
 
 @needs_node
 def test_an_env_field_is_read_only_and_names_its_variable():
+    # The variable comes from the schema's `env_var` (a historical alias included), never derived
+    # from the key: this one is deliberately not REFORGE_<KEY>.
     out = _async(r"""
-serve({schema: SCHEMA.map(f => f.key === "operating_profile" ? {...f, source:"env"} : f)});
+serve({schema: SCHEMA.map(f => f.key === "operating_profile" ? {...f, source:"env", writable:false}
+  : f.key === "max_run_minutes" ? {...f, env_var:"RETRACE_RUN_MINUTES"} : f)});
 await loadSettings();
 const html = els["setG-analysis"].innerHTML;
 const s = html.indexOf('id="setF-max_run_minutes"'), e = html.indexOf(' id="setF-', s + 10);
@@ -483,9 +510,11 @@ out.cards = els.setProfiles.innerHTML;
 out.pending2 = Object.keys(_set.pending);
 """)
     row = out["row"]
-    assert 'title="Set by the environment variable REFORGE_MAX_RUN_MINUTES: read-only here"' in row
-    assert "env: REFORGE_MAX_RUN_MINUTES</span>" in row and '<use href="#i-lock"/>' in row
-    assert "Read-only: set by REFORGE_MAX_RUN_MINUTES in the environment. Change or unset it there, then restart." in row
+    assert "REFORGE_MAX_RUN_MINUTES" not in row
+    assert 'title="Set by the environment variable RETRACE_RUN_MINUTES: read-only here"' in row
+    assert "env: RETRACE_RUN_MINUTES</span>" in row and '<use href="#i-lock"/>' in row
+    assert "Read-only: set by RETRACE_RUN_MINUTES in the environment. Change or unset it there, then restart." in row
+    assert "Read-only here:" not in row, "an env field keeps its own note"
     assert re.search(r'<input id="setI-max_run_minutes"[^>]* disabled>', row)
     assert "data-set-reset" not in row, "no Reset for a value the environment sets"
     assert "class=\"set-dot\"" in row, "it still says the value is not the default"
@@ -566,7 +595,7 @@ out.bar = els.setBar.hidden;
     assert "This change relaxes the posture" in r
     assert out["saveDisabled"] is True and out["saveAfterConfirm"] is False
     assert out["post"] == [{"local_base_url": "http://gpu-box.lan:11434/v1", "openrouter_data_policy": "account_default",
-                            "persist": True}]
+                            "persist": True, "confirm_relaxation": True}], "sent only after the explicit confirm"
     assert out["closed"] is True and out["pending"] == [] and out["bar"] is True
     assert out["msg"] == ["2 changes saved.", "set-msg is-ok"]
     assert ["model", "local", "qwen3:8b"] in out["applied"] and ["safety", "assisted"] in out["applied"]
@@ -578,10 +607,10 @@ out.bar = els.setBar.hidden;
 def test_a_plain_change_saves_without_the_review_and_until_restart_sends_persist_false():
     out = _async(r"""
 serve();
-routes["POST /api/settings/preview"] = {status:200, body:{changes:[{key:"auth_required", from:true, to:false, relaxes:false}], errors:[], warnings:[]}};
+routes["POST /api/settings/preview"] = {status:200, body:{changes:[{key:"verbose", from:false, to:true, relaxes:false}], errors:[], warnings:[]}};
 routes["POST /api/settings"] = {status:200, body:SETTINGS};
 await loadSettings();
-setToggle("auth_required");
+setToggle("verbose");
 _set.persist = false;
 await setSave();
 out.review = els.setReviewModal.hidden;
@@ -601,9 +630,9 @@ confirmAnswer = true; setDiscard();
 out.discarded = [Object.keys(_set.pending), confirms.at(-1), els.setMsg.textContent];
 """)
     assert out["review"] is True
-    assert out["post"] == [["/api/settings/preview", {"auth_required": False, "persist": False}],
-                           ["/api/settings", {"auth_required": False, "persist": False}]]
-    assert out["msg"] == "1 change applied until restart. Restart ReTrace for auth_required to take effect."
+    assert out["post"] == [["/api/settings/preview", {"verbose": True, "persist": False}],
+                           ["/api/settings", {"verbose": True, "persist": False}]], "no confirm_relaxation without the box"
+    assert out["msg"] == "1 change applied until restart. Restart ReTrace for verbose to take effect."
     assert out["reviewOpen"] is True and out["confirmHidden"] is True and out["reviewSave"] is False
     assert out["kept"] == ["analyst_name"]
     assert out["discarded"] == [[], "Discard 1 unsaved change?", "1 change discarded."]
@@ -644,9 +673,9 @@ out.inline = errOf("max_agent_steps");
 // A client-side parse error stops the save before any request.
 els.setReviewModal.hidden = true;
 const n = sent.length;
-setEdit("oidc_role_map", "{not json");
+setEdit("role_models", "{not json");
 await setSave();
-out.local = [sent.length - n, els.setMsg.textContent, errOf("oidc_role_map")];
+out.local = [sent.length - n, els.setMsg.textContent, errOf("role_models")];
 """)
     assert out["err"] == "<span>plain http:// to a host that is not declared is refused</span>"
     assert re.search(r'<input id="setI-local_base_url"[^>]*aria-invalid="true"', out["row"])
@@ -715,7 +744,10 @@ out.test = [sent.at(-1).method + " " + sent.at(-1).path, sent.at(-1).body, m()];
     assert ">Key from environment</span>" in b and ">No key</span>" in b
     for name in ("anthropic_api_key", "openrouter_api_key", "local_api_key"):
         tag = re.search(rf'<input id="setKI-{name}"[^>]*>', b).group(0)
-        assert 'type="password"' in tag and 'autocomplete="new-password"' in tag and "value=" not in tag
+        assert 'type="password"' in tag and "value=" not in tag
+        # No password manager offers to save or fill it (new-password invites a generator).
+        assert 'autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore' in tag
+        assert "new-password" not in tag
         assert f'<label class="set-f-l" for="setKI-{name}">API key</label>' in b
     assert 'placeholder="Paste a new key to replace it"' in b
     # An environment key: no input, no Remove; Test still works.
@@ -801,20 +833,260 @@ out.off = els.setSecurity.innerHTML;
 serve({security:{...SECURITY, hook_active:true}});
 await loadSettings();
 out.on = els.setSecurity.innerHTML;
-serve({security:{...SECURITY, hook_active:null, in_source_tree:true}});
+serve({security:{...SECURITY, hook_active:null, in_source_tree:true, secrets_file_mode:null}});
 await loadSettings();
 out.none = els.setSecurity.innerHTML;
+out.noneHead = els.setWhere.innerHTML;
+serve({security:{...SECURITY, secrets_file_mode:"0644"}});
+await loadSettings();
+out.open = els.setSecurity.innerHTML;
+out.nav = [els.setNavLeft.hidden, els.setNavLeft.innerHTML];
+out.head = els.setWhere.innerHTML;
 """)
     off = out["off"]
     assert "<dt>Config folder</dt><dd><code>/Users/analyst/Library/Application Support/ReTrace</code>" in off
     assert ">outside the source folder</span>" in off and 'class="badge badge-ok"' in off
     assert "<dt>Settings file</dt><dd><code>/Users/analyst/Library/Application Support/ReTrace/settings.json</code></dd>" in off
-    assert "<dt>Secrets file mode</dt><dd><code>0600</code>" in off
+    assert "<dt>Secrets file mode</dt><dd><code>0600</code><span class=\"set-sec-note\">readable by your user only</span></dd>" in off
+    assert ">outside the source folder</span>" in out["head"] and out["nav"] == [True, ""]
     assert ">not active</span>" in off and '<code id="setHookCmd">sh scripts/install_git_hooks.sh</code>' in off
     assert 'data-set-copy="hook"' in off
     assert ">active</span>" in out["on"] and "setHookCmd" not in out["on"]
-    assert ">not a git checkout</span>" in out["none"] and ">inside the source folder</span>" in out["none"]
-    assert 'class="badge badge-deny"' in out["none"]
+    assert ">git not available or not a git checkout</span>" in out["none"] and ">inside the source folder</span>" in out["none"]
+    assert 'class="badge badge-deny"' in out["none"] and ">inside the source folder</span>" in out["noneHead"]
+    # No key store yet: no mode to show, and no claim about who can read it.
+    assert "no key store yet" in out["none"] and "readable by your user only" not in out["none"]
+    assert "outside the source folder" not in out["noneHead"]
+    # Any other mode is not private, and says so.
+    assert "<code>0644</code>" in out["open"] and ">not private</span>" in out["open"]
+    assert "readable by your user only" not in out["open"]
+
+
+# =========================================================================== read-only and withheld
+@needs_node
+def test_a_field_the_api_does_not_change_is_disabled_and_says_where_to_set_it():
+    out = _async(r"""
+serve();
+await loadSettings();
+out.access = els["setG-access"].innerHTML;
+setEdit("allowed_hosts", "evil.example");
+setToggle("auth_required");
+setReset("auth_trust_localhost");
+out.pending = Object.keys(_set.pending);
+""")
+    a = out["access"]
+    for key in ("auth_required", "auth_trust_localhost", "allowed_hosts"):
+        row = _row(a, key)
+        assert re.search(rf'id="setI-{key}"[^>]* disabled>', row), key
+        assert ("Read-only here: set it in settings.json, the environment or <code>retrace config set</code>." in row), key
+        assert "data-set-reset" not in row, key
+        assert f"<span>env <code>REFORGE_{key.upper()}</code></span>" in row, "the variable that would set it"
+        assert re.search(rf'<div class="set-f[^"]* is-ro[^"]*" id="setF-{key}"', a), key
+    assert '<span class="badge set-src set-src-ro" title="Read-only here: set it in settings.json, the environment or `retrace config set`.">' in _row(a, "auth_required")
+    # Changed from default is still said (the dot), but there is nothing to reset here.
+    assert 'class="set-dot"' in _row(a, "auth_trust_localhost")
+    assert out["pending"] == [], "no edit, toggle or reset reaches a read-only field"
+
+
+@needs_node
+def test_a_withheld_value_of_any_type_is_hidden_never_crashes_and_has_no_dot_or_reset():
+    out = _async(r"""
+const W = (k, type, def, extra) => F(k, "reports", type, null, def, Object.assign({withheld:true}, extra || {}));
+serve({schema: [...SCHEMA, W("w_bool", "bool", false), W("w_int", "int", 3, {min:1}), W("w_dict", "dict", {}),
+  W("w_enum", "str", "a", {enum:["a", "b"]}), W("w_adv", "str", "", {advanced:true}),
+  W("w_env", "str", "", {source:"env", writable:false, env_var:"REFORGE_W_ENV"})]});
+await loadSettings();
+out.html = ["setG-models", "setG-access", "setG-reports"].map(id => els[id].innerHTML).join("");
+out.dirty = Object.values(_set.byKey).filter(f => f.withheld).map(f => setChanged(_set, f));
+setEdit("local_keep_alive", "5m");
+setReset("w_int");
+setToggle("w_bool");
+out.pending = Object.keys(_set.pending);
+setSearch("keep alive");
+out.found = els["setG-models"].innerHTML.includes('id="setF-local_keep_alive"');
+""")
+    h = out["html"]
+    assert out["dirty"] == [False] * 8 and out["pending"] == [] and out["found"] is True
+    for key in ("cors_allow_origins", "local_keep_alive", "w_bool", "w_int", "w_dict", "w_enum", "w_adv"):
+        row = _row(h, key)
+        assert (f'<input id="setI-{key}" class="field-in mono set-in set-withheld" type="text" value="" placeholder="hidden"' in row), key
+        assert re.search(rf'id="setI-{key}"[^>]* disabled>', row), key
+        assert f'<label class="set-f-l" id="setL-{key}" for="setI-{key}">' in row, key
+        assert "Hidden: the value looks like a credential. Edit settings.json." in row, key
+        assert 'class="set-dot"' not in row and "data-set-reset" not in row, key
+        assert '<span class="badge set-hidden"' in row and "Read-only here:" not in row, key
+    assert "null" not in _row(h, "cors_allow_origins").split("set-f-ctl")[1]
+    env = _row(h, "w_env")
+    assert "Hidden: the value looks like a credential. Read-only: set by REFORGE_W_ENV in the environment." in env
+    assert "Edit settings.json" not in env
+
+
+@needs_node
+def test_a_409_reopens_the_review_on_the_keys_it_names_and_only_the_confirm_sends_it():
+    out = _async(r"""
+serve();
+routes["POST /api/settings/preview"] = {status:200, body:{changes:[
+  {key:"local_base_url", from:"http://127.0.0.1:11434/v1", to:"http://gpu-box.lan:11434/v1", relaxes:false},
+  {key:"analyst_name", from:"", to:"Ada", relaxes:false}], errors:[], warnings:[]}};
+routes["POST /api/settings"] = (init) => JSON.parse(init.body).confirm_relaxation === true
+  ? {status:200, body:SETTINGS}
+  : {status:409, body:{error:{code:"relaxation_unconfirmed", message:"confirm the relaxation"}, relaxed:["local_base_url", "local_model_hosts"]}};
+await loadSettings();
+setEdit("local_base_url", "http://gpu-box.lan:11434/v1");
+setEdit("analyst_name", "Ada");
+await setSave();                                   // the preview saw no relaxation: straight to POST
+out.first = sent.filter(s => s.method === "POST" && s.path === "/api/settings").map(s => s.body);
+out.open = !els.setReviewModal.hidden;
+out.review = els.setReviewBody.innerHTML;
+out.confirmShown = !els.setConfirmWrap.hidden;
+out.blocked = els.setReviewSave.disabled;
+out.msg = els.setMsg.textContent;
+out.pending = Object.keys(_set.pending).sort();
+_set.confirmed = true; setPaintReview(_set);
+await setConfirmSave();
+out.second = sent.filter(s => s.method === "POST" && s.path === "/api/settings").map(s => s.body).at(-1);
+out.done = [Object.keys(_set.pending), _set.relaxed, els.setMsg.textContent];
+""")
+    assert out["first"] == [{"local_base_url": "http://gpu-box.lan:11434/v1", "analyst_name": "Ada", "persist": True}]
+    assert out["open"] is True and out["confirmShown"] is True and out["blocked"] is True
+    r = out["review"]
+    assert '<tr class="is-relax is-flagged"><th scope="row"><span class="set-rv-l">Base URL</span><code>local_base_url</code></th>' in r
+    assert '<tr class=""><th scope="row"><span class="set-rv-l">Your name</span>' in r
+    assert r.index("local_base_url</code></th>") < r.index("analyst_name</code></th>"), "the flagged key first"
+    assert "The server counts these changes as relaxing the posture: <code>local_base_url</code>, <code>local_model_hosts</code>." in r
+    assert "Also counted as relaxations: <code>local_model_hosts</code>." in r
+    assert '<span class="set-rv-relaxn">1 relaxation</span>' in r
+    assert out["msg"] == "Not saved: confirm the relaxations first (local_base_url, local_model_hosts)."
+    assert out["pending"] == ["analyst_name", "local_base_url"], "nothing is lost"
+    assert out["second"] == {"local_base_url": "http://gpu-box.lan:11434/v1", "analyst_name": "Ada", "persist": True,
+                             "confirm_relaxation": True}
+    assert out["done"] == [[], [], "2 changes saved."]
+
+
+@needs_node
+def test_copies_left_outside_the_protected_folder_are_red_in_the_nav_the_head_and_security():
+    out = _async(r"""
+serve({security:{...SECURITY, leftovers:["/Users/analyst/src/ReTrace/.reforge_secrets.json", "/Users/analyst/src/ReTrace/settings.json"]}});
+await loadSettings();
+out.nav = [els.setNavLeft.hidden, els.setNavLeft.innerHTML];
+out.head = els.setWhere.innerHTML;
+out.sec = els.setSecurity.innerHTML;
+serve({security:{...SECURITY, leftovers:["/Users/analyst/state/.reforge_harness_token"]}});
+await loadSettings();
+out.one = [els.setNavLeft.innerHTML, els.setWhere.innerHTML];
+setSearch("leftovers");
+out.search = els["setSec-security"].hidden;
+""")
+    hidden, badge = out["nav"]
+    assert hidden is False and badge == '2<span class="sr-only"> copies outside the protected folder</span>'
+    head, sec = out["head"], out["sec"]
+    assert ('<button class="badge badge-deny set-left-badge" type="button" data-set-left="1" aria-controls="setSec-security">' in head
+            and "2 copies left outside the protected folder</button>" in head)
+    assert "outside the source folder" not in head and "outside the source folder" not in sec
+    assert sec.index('id="setLeftovers"') < sec.index('<dl class="set-dl">'), "the copies come first"
+    for path in ("/Users/analyst/src/ReTrace/.reforge_secrets.json", "/Users/analyst/src/ReTrace/settings.json"):
+        assert f"<li><code>{path}</code></li>" in sec
+    assert "This copy is outside the protected folder and could be committed. Move or delete it, then restart." in sec
+    assert out["one"][0] == '1<span class="sr-only"> copy outside the protected folder</span>'
+    assert "1 copy left outside the protected folder" in out["one"][1]
+    assert out["search"] is False
+
+
+# =========================================================================== the real backend's answers
+@pytest.fixture()
+def real(tmp_path, monkeypatch):
+    """GET answers built by the real backend in a temporary config folder: the schema (with an
+    environment variable set, a credential-shaped list and string written by hand), the running
+    configuration, the key status and the security route."""
+    from fastapi.testclient import TestClient
+
+    from reforge import auth, config, secret_store, server
+    from reforge import settings as settings_mod
+
+    for var in secret_store.ENV_VARS.values():
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "SECRETS_FILE", tmp_path / ".reforge_secrets.json")
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    saved = (config.SETTINGS, dict(config._secrets))
+    auth.atomic_write_json(tmp_path / ".reforge_secrets.json", {"auth_token": config.AUTH_TOKEN})
+    config._apply_secrets({"auth_token": config.AUTH_TOKEN})
+    # Values a hand may have written into settings.json; the writer would refuse them.
+    effective = settings_mod.Settings(cors_allow_origins=["https://" "ghp_" + "Z" * 36 + ".example"],
+                                      local_keep_alive="sk-or-" "v1-" + "a" * 48)
+    monkeypatch.setattr(config, "SETTINGS", effective)
+    config._export()
+    try:
+        with TestClient(server.app) as c:
+            c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
+            answers = {"settings": c.get("/api/settings").json(), "secrets": c.get("/api/secrets").json(),
+                       "security": c.get("/api/settings/security").json()}
+            (tmp_path / ".reforge_secrets.json").unlink()
+            answers["security_no_store"] = c.get("/api/settings/security").json()
+    finally:
+        config.SETTINGS = saved[0]
+        config._apply_secrets(saved[1])
+        config._export()
+    answers["schema"] = settings_mod.schema(effective, tmp_path, environ={"REFORGE_TOOL_CALL_TIMEOUT": "90"})
+    # `leftovers` arrives with fix27b; until then the route does not send it.
+    for key in ("security", "security_no_store"):
+        answers[key].setdefault("leftovers", [])
+    return answers
+
+
+@needs_node
+def test_the_real_schema_renders_read_only_withheld_and_env_rows(real):
+    schema = real["schema"]
+    ro = [f["key"] for f in schema if not f["writable"]]
+    withheld = [f["key"] for f in schema if f.get("withheld")]
+    from reforge.settings import API_READ_ONLY
+    assert set(ro) == set(API_READ_ONLY) | {"tool_call_timeout"}, "the API's read-only list, plus the env one"
+    assert {"cors_allow_origins", "local_keep_alive"} <= set(withheld)
+    assert all(f["value"] is None for f in schema if f.get("withheld"))
+    out = _async(r"""
+const REAL = __REAL__;
+serve({schema: REAL.schema, settings: REAL.settings, secrets: REAL.secrets, security: REAL.security});
+await loadSettings();
+_set.showAdvanced = true; setRender();
+out.errors = _set.loadErrors.length;
+out.html = ["models", "profile", "safety", "analysis", "tools", "reports", "access", "advanced"].map(g => els["setG-" + g].innerHTML).join("");
+out.cards = [els.setProviders.innerHTML.split('role="radio"').length - 1, els.setProfiles.innerHTML.split('role="radio"').length - 1];
+out.sec = els.setSecurity.innerHTML;
+out.head = els.setWhere.innerHTML;
+serve({schema: REAL.schema, settings: REAL.settings, secrets: REAL.secrets, security: REAL.security_no_store});
+await loadSettings();
+out.secNoStore = els.setSecurity.innerHTML;
+""".replace("__REAL__", json.dumps(real)))
+    h = out["html"]
+    assert out["errors"] == 0 and out["cards"] == [5, 4]
+    cards = {"llm_provider", "operating_profile"}
+    for f in schema:
+        if f["key"] not in cards:
+            assert f'id="setF-{f["key"]}"' in h, f["key"]
+    for key in ro:
+        if key in cards:
+            continue
+        row = _row(h, key)
+        assert re.search(rf'id="setI-{key}"[^>]* disabled>', row), key
+        assert "data-set-reset" not in row, key
+        assert ("Read-only here: set it in settings.json" in row or "Read-only: set by" in row or "Hidden:" in row), key
+    # The whole Access section is read-only here.
+    access = [f["key"] for f in schema if f["group"] == "access"]
+    assert access and set(access) <= set(ro)
+    for key in ("cors_allow_origins", "local_keep_alive"):
+        row = _row(h, key)
+        assert 'placeholder="hidden"' in row and "Hidden: the value looks like a credential. Edit settings.json." in row
+        assert 'class="set-dot"' not in row
+    for secret in ("ghp_" + "Z" * 36, "sk-or-" "v1-" + "a" * 48):
+        assert secret not in h
+    env = _row(h, "tool_call_timeout")
+    assert "env: REFORGE_TOOL_CALL_TIMEOUT</span>" in env and re.search(r'id="setI-tool_call_timeout"[^>]* disabled>', env)
+    # Security, as the route answers it: the store written 0600, then no store at all.
+    assert real["security"]["secrets_file_mode"] == "0600" and real["security_no_store"]["secrets_file_mode"] is None
+    assert "readable by your user only" in out["sec"] and f"<code>{real['security']['config_dir']}</code>" in out["sec"]
+    assert "no key store yet" in out["secNoStore"] and "readable by your user only" not in out["secNoStore"]
+    assert ">outside the source folder</span>" in out["head"]
 
 
 # =========================================================================== escaping
@@ -823,10 +1095,11 @@ def test_everything_the_server_says_is_escaped():
     out = _async(r"""
 const P = __PAYLOAD__;
 const bad = SCHEMA.map(f => ({...f, label: f.label + P, help: f.help + P}));
-bad.push({key:"x_payload", group:"reports", label:P, help:P, type:"str", default:P, value:P, source:"default", relaxes:false, restart:false, advanced:false});
-bad.push({key:"y_payload", group:"reports", label:"Choice", help:"h", type:"str", enum:[P, "b"], default:P, value:"b", source:"default", relaxes:false, restart:false, advanced:false});
+bad.push({key:"x_payload", group:"reports", label:P, help:P, type:"str", default:P, value:P, source:"default", relaxes:false, restart:false, advanced:false, writable:true, env_var:P});
+bad.push({key:"y_payload", group:"reports", label:"Choice", help:"h", type:"str", enum:[P, "b"], default:P, value:"b", source:"default", relaxes:false, restart:false, advanced:false, writable:true, env_var:"REFORGE_Y"});
+bad.push({key:"z_payload", group:"reports", label:"Read-only", help:"h", type:"str", default:"", value:"v", source:"default", relaxes:false, restart:false, advanced:false, writable:false, env_var:P});
 serve({schema: bad, settings: {...SETTINGS, settings_file: P, local_endpoint_problem: P, settings_unreadable: [P]},
-       security: {...SECURITY, config_dir: P, secrets_file_mode: P, hook_command: P}});
+       security: {...SECURITY, config_dir: P, secrets_file_mode: P, hook_command: P, leftovers: [P]}});
 routes["POST /api/settings/preview"] = {status:200, body:{changes:[{key:"x_payload", from:P, to:P + "2", relaxes:true}], errors:[P], warnings:[P]}};
 routes["POST /api/secrets/anthropic_api_key/test"] = {status:200, body:{ok:true, detail:P}};
 await loadSettings();
@@ -837,6 +1110,9 @@ await setKeyTest("anthropic_api_key");
 routes["POST /api/settings"] = {status:422, body:{detail:["x_payload: " + P, P]}};
 _set.review = null;
 await setCommit(_set);
+routes["POST /api/settings"] = {status:409, body:{error:{code:"relaxation_unconfirmed", message:P}, relaxed:["x_payload", P]}};
+await setCommit(_set, false);
+out.review409 = els.setReviewBody.innerHTML;
 out.html = Object.values(els).map(e => e.innerHTML).join("\n");
 out.parts = {review: els.setReviewBody.innerHTML, security: els.setSecurity.innerHTML, where: els.setWhere.innerHTML,
   problems: els.setProblems.innerHTML, reports: els["setG-reports"].innerHTML, models: els["setG-models"].innerHTML,
@@ -854,6 +1130,9 @@ out.parts = {review: els.setReviewBody.innerHTML, security: els.setSecurity.inne
     assert f'<code class="set-v-from">{escaped}' in out["parts"]["review"]
     assert f"Connection works: {escaped}" in out["parts"]["models"]
     assert PAYLOAD in out["parts"]["msg"], "textContent carries it as text"
+    assert f"<code>{escaped}" in out["review409"], "a key a 409 names is escaped too"
+    assert f"<li><code>{escaped}" in out["parts"]["security"], "and a leftover path"
+    assert f"env <code>{escaped}" in rep, "and a read-only field's variable"
 
 
 # =========================================================================== CSP, tokens, owner rules, English
@@ -866,14 +1145,17 @@ def test_the_settings_code_keeps_to_the_csp_the_tokens_and_the_owner_rules():
         "no typeof guards for same-file symbols"
     assert not re.search(r"esc\((?:[^()]|\([^()]*\))*\)\.slice\(", section)
     assert ".innerHTML = " in section and "textContent" in section
-    for token in ("--set-changed:", "--set-pending:", "--set-relax:", "--set-error:", "--set-nav-w:", "--set-ctl-w:"):
+    for token in ("--set-changed:", "--set-pending:", "--set-relax:", "--set-error:", "--set-error-line:",
+                  "--on-set-error:", "--set-nav-w:", "--set-ctl-w:"):
         assert token in CSS, token
     for rule in (".set-layout{", ".set-nav-i[aria-current=\"true\"]{", ".set-f.is-pending{", ".set-f.has-err{",
                  ".set-relax{", ".set-card.is-on{", ".set-sw[aria-checked=\"true\"] .set-sw-knob{", ".set-bar{",
-                 ".set-rv-tbl tr.is-relax{", ".set-dl{"):
+                 ".set-rv-tbl tr.is-relax{", ".set-dl{", ".set-nav-alert{", ".set-left{", ".set-rv-tbl tr.is-flagged{",
+                 ".set-hidden{", ".set-src-ro{"):
         assert rule in CSS, rule
     # Keys: never a value attribute on the password input, never a masked fragment.
-    assert 'type="password" autocomplete="new-password"' in _SET
+    assert 'type="password" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore' in _SET
+    assert "new-password" not in _SET
     assert "masked" not in _SET
 
 
