@@ -166,6 +166,7 @@ class ApiError extends Error {
     // The path only: a query string can carry a token or a filter, and this text is shown.
     this.path = String(path || "").split(/[?#]/)[0];
     this.details = [];             // a 422's messages, one each (api() fills it)
+    this.body = null;              // the answer's JSON, when it had one (a 409's `relaxed`)
   }
 }
 async function api(path, init){
@@ -201,6 +202,7 @@ async function api(path, init){
     const message = env.message || details.join("; ") || r.statusText;
     const err = new ApiError(r.status, env.code || "", message, method, path);
     err.details = details;
+    err.body = body;
     throw apiProblem(err);
   }
   if(!parsed) throw apiProblem(new ApiError(r.status, "unreadable_answer", "the answer is not JSON", method, path));
@@ -8869,14 +8871,17 @@ async function openLibrary(newKind){
 /* ---------- settings (batch 27) ----------
    The Settings view. Every setting the server describes in GET /api/settings/schema sits in the
    section its `group` names, with its control, its default, where its value comes from (`env`
-   is read-only and names its variable, `profile` is explained), whether its value relaxes the
-   shipped posture and whether it needs a restart. The provider and the operating profile are
+   names its variable, `profile` is explained), whether its value relaxes the shipped posture and
+   whether it needs a restart. A field the API does not change (`writable` false: the Access
+   settings, the server options, and whatever the environment sets) is shown disabled; a value
+   that looks like a credential (`withheld`) is never sent, so it is shown as hidden. The provider and the operating profile are
    cards; widening the profile asks first.
 
    Changes are collected in `pending` and counted in the bar at the bottom. Save sends them to
    POST /api/settings/preview first: a relaxation, a warning or an error opens the review, and a
-   relaxation needs an explicit confirm there. The server is the judge: the messages of a 422 (or
-   of the preview) appear on the fields they name, `key: message`.
+   relaxation needs an explicit confirm there, and only that confirm sends `confirm_relaxation`.
+   The server is the judge: the messages of a 422 (or of the preview) appear on the fields they
+   name, `key: message`, and a 409 `relaxation_unconfirmed` reopens the review on the keys it names.
 
    Keys never enter this state. Each is a password input that is never prefilled: its value is
    read once, the input is cleared, and it goes to PUT /api/secrets/{name}. The view shows only
@@ -8888,7 +8893,7 @@ const SET_SECTIONS = ["models", "profile", "team", "safety", "analysis", "tools"
 const SET_SECTION_TEXT = {
   team:"team & models model per role fallback project override",
   library:"library skills roles versions",
-  security:"security config folder settings file secrets file mode commit guard git hook pre-commit"};
+  security:"security config folder settings file secrets file mode commit guard git hook pre-commit copies leftovers"};
 /* The two settings drawn as cards instead of field rows, and where. */
 const SET_CARDS = {llm_provider:"setProviders", operating_profile:"setProfiles"};
 const SET_PROVIDER = {
@@ -8919,19 +8924,23 @@ const SET_KEY_HELP = {
   env:"Read from the environment, which wins over a saved key. Change or unset the variable there, then restart.",
   none:"Paste the key: it goes to the secrets file of the config folder, never to the settings file."};
 const SET_PROFILE_SOURCE = "Set by the deployment profile: on a team install it overrides the saved value.";
+const SET_RO_NOTE = "Read-only here: set it in settings.json, the environment or `retrace config set`.";
+const SET_HIDDEN_NOTE = "Hidden: the value looks like a credential. Edit settings.json.";
 let _set = null;
 
 function setFresh(){
   return {loading:true, loadErrors:[], fields:[], byKey:{}, settings:null, secrets:null, security:null,
     pending:{}, errors:{}, local:{}, general:[], query:"", showAdvanced:false, persist:true,
-    keyMsg:{}, keyBusy:{}, busy:false, review:null, confirmed:false, msg:null, problemsHtml:null, ready:null};
+    keyMsg:{}, keyBusy:{}, busy:false, review:null, relaxed:[], confirmed:false, msg:null, problemsHtml:null, ready:null};
 }
 const setSame = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 function setValue(st, f){ return Object.hasOwn(st.pending, f.key) ? st.pending[f.key] : f.value; }
-function setChanged(st, f){ return !setSame(setValue(st, f), f.default); }
-function setEnvVar(f){ return "REFORGE_" + f.key.toUpperCase(); }
-function setReadOnly(f){ return f.source === "env"; }
+/* A withheld value is not known here, so it is never "changed from default". */
+function setChanged(st, f){ return !f.withheld && !setSame(setValue(st, f), f.default); }
+function setEnvVar(f){ return f.env_var; }
+function setReadOnly(f){ return !f.writable || !!f.withheld; }
 function setPlural(n, word){ return `${n} ${word}${n === 1 ? "" : "s"}`; }
+function setCopies(n){ return `${n} ${n === 1 ? "copy" : "copies"}`; }
 /* A value as the diff and the default line show it. */
 function setValText(v){
   if(v === null) return "(none)";
@@ -8941,12 +8950,12 @@ function setValText(v){
 function setQuery(st){ return st.query.trim().toLowerCase(); }
 function setMatches(f, q){ return [f.label, f.help, f.key].some(s => String(s).toLowerCase().includes(q)); }
 /* A field is listed when it matches the search; with no search, unless it is advanced and the
-   advanced fields are hidden. A value off its default, an unsaved change or an error is never
-   hidden. */
+   advanced fields are hidden. A value off its default or withheld, an unsaved change or an error
+   is never hidden. */
 function setShown(st, f){
   const q = setQuery(st);
   if(q) return setMatches(f, q);
-  return !f.advanced || st.showAdvanced || f.group === "advanced" || setChanged(st, f) ||
+  return !f.advanced || st.showAdvanced || f.group === "advanced" || setChanged(st, f) || !!f.withheld ||
     Object.hasOwn(st.pending, f.key) || !!st.errors[f.key] || !!st.local[f.key];
 }
 function setGroupFields(st, g){ return st.fields.filter(f => f.group === g && !SET_CARDS[f.key]); }
@@ -8964,6 +8973,8 @@ function setMarksHtml(st, f){
   if(f.source === "env") m.push(`<span class="badge set-src set-src-env" title="${esc(`Set by the environment variable ${setEnvVar(f)}: read-only here`)}">${icon("lock")}env: ${esc(setEnvVar(f))}</span>`);
   else if(f.source === "file") m.push(`<span class="badge set-src" title="Saved in the settings file">file</span>`);
   else if(f.source === "profile") m.push(`<span class="badge set-src set-src-prof" title="${esc(SET_PROFILE_SOURCE)}">profile</span>`);
+  if(f.withheld) m.push(`<span class="badge set-hidden" title="The value looks like a credential: it is not shown or sent">${icon("lock")}hidden</span>`);
+  else if(!f.writable && f.source !== "env") m.push(`<span class="badge set-src set-src-ro" title="${esc(SET_RO_NOTE)}">${icon("lock")}read-only</span>`);
   if(f.relaxes) m.push(`<span class="badge set-relax" title="More permissive than the shipped default">relaxes</span>`);
   if(f.restart) m.push(`<span class="badge set-restart" title="Takes effect after ReTrace restarts">restart</span>`);
   if(Object.hasOwn(st.pending, f.key)) m.push(`<span class="badge set-unsaved">unsaved</span>`);
@@ -8984,6 +8995,8 @@ function setControlHtml(st, f){
   const k = esc(f.key), id = `setI-${k}`, v = setValue(st, f), dis = setReadOnly(f) ? " disabled" : "";
   const attrs = ` data-set-key="${k}" aria-describedby="setH-${k} setE-${k}"`+
     (st.errors[f.key] || st.local[f.key] ? ' aria-invalid="true"' : "") + dis;
+  // Whatever its type: the value is not here to show or edit.
+  if(f.withheld) return `<input id="${id}" class="field-in mono set-in set-withheld" type="text" value="" placeholder="hidden"${attrs}>`;
   if(f.type === "bool"){
     return `<button id="${id}" class="set-sw" type="button" role="switch" aria-checked="${v ? "true" : "false"}"${attrs}>`+
       `<span class="set-sw-track" aria-hidden="true"><span class="set-sw-knob"></span></span><span class="set-sw-word">${v ? "On" : "Off"}</span></button>`;
@@ -9025,15 +9038,20 @@ function setRowClass(st, f){
 }
 function setFieldHtml(st, f){
   const k = esc(f.key), range = setRangeText(f), ex = SET_MODEL_EXAMPLES[f.key];
-  const label = setSeg(f) && f.type !== "bool" ? `<span class="set-f-l" id="setL-${k}">${esc(f.label)}</span>`
+  const label = setSeg(f) && !f.withheld ? `<span class="set-f-l" id="setL-${k}">${esc(f.label)}</span>`
     : `<label class="set-f-l" id="setL-${k}" for="setI-${k}">${esc(f.label)}</label>`;
-  const note = f.source === "env" ? `<span class="set-f-note">Read-only: set by ${esc(setEnvVar(f))} in the environment. Change or unset it there, then restart.</span>`
+  // One note: why the control is disabled (env names its variable), or where a profile value comes from.
+  const env = `Read-only: set by ${esc(setEnvVar(f))} in the environment. Change or unset it there, then restart.`;
+  const note = f.withheld ? `<span class="set-f-note">${f.source === "env" ? `Hidden: the value looks like a credential. ${env}` : esc(SET_HIDDEN_NOTE)}</span>`
+    : f.source === "env" ? `<span class="set-f-note">${env}</span>`
+    : !f.writable ? `<span class="set-f-note">Read-only here: set it in settings.json, the environment or <code>retrace config set</code>.</span>`
     : f.source === "profile" ? `<span class="set-f-note">${esc(SET_PROFILE_SOURCE)}</span>` : "";
   return `<div class="${setRowClass(st, f)}" id="setF-${k}" data-key="${k}">`+
     `<div class="set-f-main">`+
       `<div class="set-f-head"><span class="set-dot-slot" id="setD-${k}">${setDotHtml(st, f)}</span>${label}<span class="set-marks" id="setM-${k}">${setMarksHtml(st, f)}</span></div>`+
       `<p class="set-f-help" id="setH-${k}">${esc(f.help)}${ex ? ` <span class="set-f-ex">e.g. ${ex.map(x => `<code>${esc(x)}</code>`).join(", ")}</span>` : ""}${note}</p>`+
-      `<p class="set-f-meta"><code class="set-f-key">${k}</code><span>default <code>${esc(setValText(f.default))}</code></span>${range ? `<span>${esc(range)}</span>` : ""}</p>`+
+      `<p class="set-f-meta"><code class="set-f-key">${k}</code>${!f.writable && f.source !== "env" ? `<span>env <code>${esc(setEnvVar(f))}</code></span>` : ""}`+
+        `<span>default <code>${esc(setValText(f.default))}</code></span>${range ? `<span>${esc(range)}</span>` : ""}</p>`+
     `</div>`+
     `<div class="set-f-ctl"><span class="set-ctl" id="setC-${k}">${setControlHtml(st, f)}</span><span class="set-x" id="setX-${k}">${setResetHtml(st, f)}</span></div>`+
     `<p class="set-f-err" id="setE-${k}">${setErrHtml(st, f)}</p>`+
@@ -9097,7 +9115,7 @@ function setKeyHtml(st, p){
       `<p class="set-f-meta"><code class="set-f-key">${n}</code></p>`+
     `</div>`+
     `<div class="set-key-ctl">`+
-      `<input id="setKI-${n}" class="field-in mono" type="password" autocomplete="new-password" spellcheck="false" `+
+      `<input id="setKI-${n}" class="field-in mono" type="password" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore spellcheck="false" `+
         `placeholder="${ph}" aria-describedby="setKH-${n} setKM-${n}"${env || busy ? " disabled" : ""}>`+
       `<div class="set-key-btns">`+
         `<button class="btn-sm" type="button" data-set-secret="save" data-name="${n}"${env || busy ? " disabled" : ""}>${icon("key")}${busy === "save" ? "Saving…" : src === "store" ? "Replace" : "Save key"}</button>`+
@@ -9149,23 +9167,42 @@ function setGroupHtml(st, g){
     `<div class="set-block">${html}</div>`;
 }
 
-/* ---- Security: where the settings and keys live, and the commit guard */
+/* ---- Security: where the settings and keys live, copies left behind, and the commit guard */
+/* Where the config folder stands: inside the source folder, or with copies left outside it (the
+   folder may be fine, the copies are not), or safe. The view's head shows the same badge. */
+function setWhereBadge(s){
+  const n = s.leftovers.length;
+  if(n) return `<button class="badge badge-deny set-left-badge" type="button" data-set-left="1" aria-controls="setSec-security">${icon("alert")}${setCopies(n)} left outside the protected folder</button>`;
+  return s.in_source_tree ? `<span class="badge badge-deny">${icon("alert")}inside the source folder</span>`
+    : `<span class="badge badge-ok">${icon("check")}outside the source folder</span>`;
+}
+function setLeftoversHtml(s){
+  if(!s.leftovers.length) return "";
+  return `<div class="set-left" id="setLeftovers">`+
+    `<p class="set-left-h">${icon("alert")}<strong>${setCopies(s.leftovers.length)} of the key store, the settings or the harness token outside the protected folder</strong></p>`+
+    `<ul class="set-left-list">${s.leftovers.map(x => `<li><code>${esc(x)}</code></li>`).join("")}</ul>`+
+    `<p class="set-left-do">This copy is outside the protected folder and could be committed. Move or delete it, then restart.</p>`+
+  `</div>`;
+}
+function setModeHtml(mode){
+  if(mode === null) return `<span class="badge set-src">none</span><span class="set-sec-note">no key store yet: it is created with mode 0600 when the first key is saved</span>`;
+  return `<code>${esc(mode)}</code>` + (mode === "0600" ? `<span class="set-sec-note">readable by your user only</span>`
+    : `<span class="badge badge-deny">${icon("alert")}not private</span><span class="set-sec-note">other accounts on this machine may read the keys: restrict the file to mode 0600</span>`);
+}
 function setSecurityHtml(st){
   const s = st.security;
   if(!s) return "";
-  const where = s.in_source_tree
-    ? `<span class="badge badge-deny">${icon("alert")}inside the source folder</span>`
-    : `<span class="badge badge-ok">${icon("check")}outside the source folder</span>`;
+  const where = setWhereBadge(s);
   const guard = s.hook_active === true
     ? `<span class="badge badge-ok">${icon("check")}active</span><span class="set-sec-note">git refuses a commit that stages the settings, the secrets file, a database or key-shaped text.</span>`
     : s.hook_active === false
       ? `<span class="badge badge-gate">${icon("alert")}not active</span><span class="set-sec-note">Run this once in the repository so git refuses a commit that carries a key or a settings file:</span>`+
         `<span class="set-cmd"><code id="setHookCmd">${esc(s.hook_command)}</code><button class="btn-sm" type="button" data-set-copy="hook">${icon("copy")}Copy</button></span>`
-      : `<span class="badge set-src">not a git checkout</span><span class="set-sec-note">This install is not a source checkout: there is no commit to guard.</span>`;
-  return `<dl class="set-dl">`+
+      : `<span class="badge set-src">git not available or not a git checkout</span><span class="set-sec-note">ReTrace cannot tell whether git guards this folder; without a checkout there is no commit to guard.</span>`;
+  return setLeftoversHtml(s) + `<dl class="set-dl">`+
     `<dt>Config folder</dt><dd><code>${esc(s.config_dir)}</code>${where}</dd>`+
     (st.settings ? `<dt>Settings file</dt><dd><code>${esc(st.settings.settings_file)}</code></dd>` : "")+
-    `<dt>Secrets file mode</dt><dd><code>${esc(s.secrets_file_mode)}</code><span class="set-sec-note">readable by your user only</span></dd>`+
+    `<dt>Secrets file mode</dt><dd>${setModeHtml(s.secrets_file_mode)}</dd>`+
     `<dt>Commit guard</dt><dd class="set-guard">${guard}</dd>`+
   `</dl>`;
 }
@@ -9224,8 +9261,12 @@ function setPaintMsg(st){
   m.className = "set-msg" + (st.msg ? " is-" + st.msg.kind : "");
 }
 function setPaintHead(st){
-  $("#setWhere").innerHTML = st.security
-    ? `${icon("lock")}<span>Settings and keys are stored in <code>${esc(st.security.config_dir)}</code></span>` : "";
+  const s = st.security;
+  $("#setWhere").innerHTML = s
+    ? `${icon("lock")}<span>Settings and keys are stored in <code>${esc(s.config_dir)}</code></span>${setWhereBadge(s)}` : "";
+  const left = $("#setNavLeft"), n = s ? s.leftovers.length : 0;
+  left.hidden = !n;
+  left.innerHTML = n ? `${n}<span class="sr-only"> ${n === 1 ? "copy" : "copies"} outside the protected folder</span>` : "";
   setPaintMsg(st);
   // An alert region: redrawn only when what it says changes, not on every keystroke in the filter.
   const pr = $("#setProblems"), html = setProblemsHtml(st);
@@ -9344,7 +9385,8 @@ function setFocusField(key){
   setRender();
   const row = document.getElementById("setF-" + key) || document.getElementById("setSec-" + f.group);
   row.scrollIntoView({block:"center"});
-  const ctl = document.getElementById("setI-" + key) || document.getElementById("setH-" + f.group);
+  // A disabled control cannot take the focus: its section's heading does, the row in view.
+  const ctl = (!setReadOnly(f) && document.getElementById("setI-" + key)) || document.getElementById("setH-" + f.group);
   ctl.focus({preventScroll:true});
 }
 
@@ -9390,6 +9432,7 @@ function setToggle(key){
 }
 function setReset(key){
   const st = _set, f = st.byKey[key];
+  if(setReadOnly(f)) return;
   delete st.local[key];
   setPut(st, f, f.default);
   setPaintField(st, key, true);
@@ -9426,7 +9469,8 @@ function setDiscard(){
 }
 
 /* ---- saving: preview, review, commit */
-function setBody(st){ return {...st.pending, persist:st.persist}; }
+/* `confirm`: the analyst ticked the relaxation box in the review; nothing else sends it. */
+function setBody(st, confirm){ return {...st.pending, persist:st.persist, ...(confirm ? {confirm_relaxation:true} : {})}; }
 /* The server's messages, `key: message`, on the fields they name; the rest above the view. */
 function setMapErrors(st, msgs){
   st.errors = {}; st.general = [];
@@ -9453,9 +9497,9 @@ function setFail(st, e){
 async function setPreview(st){
   st.busy = true; st.msg = null;
   setPaintBar(st);
-  try{ st.review = await api("/api/settings/preview", {json:setBody(st)}); }
+  try{ st.review = await api("/api/settings/preview", {json:setBody(st, false)}); }
   catch(e){ st.busy = false; setFail(st, e); return false; }
-  st.busy = false; st.confirmed = false;
+  st.busy = false; st.confirmed = false; st.relaxed = [];
   setMapErrors(st, st.review.errors);
   setRender();
   return true;
@@ -9471,7 +9515,7 @@ async function setSave(){
   if(!await setPreview(st)) return;
   const pv = st.review;
   if(pv.errors.length || pv.warnings.length || pv.changes.some(c => c.relaxes)){ setOpenReview(); return; }
-  await setCommit(st);
+  await setCommit(st, false);
 }
 /* Review: the preview, always shown. */
 async function setReviewChanges(){
@@ -9479,21 +9523,34 @@ async function setReviewChanges(){
   if(!st || st.busy || !Object.keys(st.pending).length) return;
   if(await setPreview(st)) setOpenReview();
 }
-async function setCommit(st){
+async function setCommit(st, confirm){
   const keys = Object.keys(st.pending), restart = keys.filter(k => st.byKey[k].restart), persisted = st.persist;
   st.busy = true;
   setPaintBar(st);
   let r;
-  try{ r = await api("/api/settings", {json:setBody(st)}); }
-  catch(e){ st.busy = false; setFail(st, e); return false; }
+  try{ r = await api("/api/settings", {json:setBody(st, confirm)}); }
+  catch(e){
+    st.busy = false;
+    // The server counts a relaxation the review did not confirm: back to the review, on those keys.
+    if(e instanceof ApiError && e.status === 409 && e.code === "relaxation_unconfirmed"){ await setUnconfirmed(st, e); return false; }
+    setFail(st, e); return false;
+  }
   st.busy = false;
-  st.pending = {}; st.errors = {}; st.general = []; st.review = null;
+  st.pending = {}; st.errors = {}; st.general = []; st.review = null; st.relaxed = [];
   setApplied(r);
   st.msg = r.persist_error ? {kind:"err", text:`Applied, but not saved to the settings file: ${r.persist_error}`}
     : {kind:"ok", text:`${setPlural(keys.length, "change")} ${persisted ? "saved" : "applied until restart"}.`+
        (restart.length ? ` Restart ReTrace for ${restart.join(", ")} to take effect.` : "")};
   await setReload(st);
   return true;
+}
+async function setUnconfirmed(st, e){
+  const relaxed = e.body.relaxed;
+  if(!st.review && !await setPreview(st)) return;
+  st.relaxed = relaxed; st.confirmed = false;
+  st.msg = {kind:"err", text:`Not saved: confirm the ${relaxed.length === 1 ? "relaxation" : "relaxations"} first (${relaxed.join(", ")}).`};
+  setRender();
+  setOpenReview();
 }
 /* What the rest of the page shows of the configuration, from POST /api/settings's answer. */
 function setApplied(r){
@@ -9506,26 +9563,32 @@ function setApplied(r){
   renderSafety(r.safety_mode);
   $("#llmBanner").hidden = r.provider_resolved !== "none";
 }
+/* A change relaxes when the preview says so, or when a 409 named its key. */
+function setRelaxes(st, c){ return c.relaxes || st.relaxed.includes(c.key); }
 function setReviewHtml(st){
   const pv = st.review, label = (k) => st.byKey[k] ? st.byKey[k].label : k;
-  const rows = [...pv.changes].sort((a, b) => Number(b.relaxes) - Number(a.relaxes));
+  const rows = pv.changes.map(c => ({...c, relaxes:setRelaxes(st, c), flagged:!c.relaxes && st.relaxed.includes(c.key)})).sort((a, b) => Number(b.relaxes) - Number(a.relaxes));
   const relax = rows.filter(c => c.relaxes).length;
+  const unlisted = st.relaxed.filter(k => !pv.changes.some(c => c.key === k));
   const list = (cls, head, items) => items.length
     ? `<div class="mb-msgs ${cls}"><strong class="mb-msgs-h">${esc(head)}</strong><ul>${items.map(m => `<li>${esc(m)}</li>`).join("")}</ul></div>` : "";
   return `<p class="set-rv-sum"><strong>${esc(setPlural(rows.length, "change"))}</strong>`+
       `<span>${st.persist ? "saved to the settings file" : "applied until ReTrace restarts"}</span>`+
       (relax ? `<span class="set-rv-relaxn">${esc(setPlural(relax, "relaxation"))}</span>` : "") + `</p>`+
+    (st.relaxed.length ? `<p class="set-rv-409" role="note">${icon("alert")}<span>The server counts ${st.relaxed.length === 1 ? "this change" : "these changes"} as relaxing the posture: `+
+      `<code>${st.relaxed.map(esc).join("</code>, <code>")}</code>. Confirm below to save.</span></p>` : "")+
     list("mb-err", "The server refuses these changes:", pv.errors)+
     list("mb-warn", "Warnings:", pv.warnings)+
     (rows.length ? `<div class="tbl-wrap"><table class="tbl set-rv-tbl"><thead><tr><th scope="col">Setting</th><th scope="col">From</th><th scope="col">To</th><th scope="col"><span class="sr-only">Relaxes</span></th></tr></thead><tbody>`+
-      rows.map(c => `<tr class="${c.relaxes ? "is-relax" : ""}"><th scope="row"><span class="set-rv-l">${esc(label(c.key))}</span><code>${esc(c.key)}</code></th>`+
+      rows.map(c => `<tr class="${c.relaxes ? "is-relax" : ""}${c.flagged ? " is-flagged" : ""}"><th scope="row"><span class="set-rv-l">${esc(label(c.key))}</span><code>${esc(c.key)}</code></th>`+
         `<td><code class="set-v-from">${esc(setValText(c.from))}</code></td><td><code class="set-v-to">${esc(setValText(c.to))}</code></td>`+
         `<td>${c.relaxes ? `<span class="badge set-relax">relaxes</span>` : ""}</td></tr>`).join("")+
       `</tbody></table></div>` : `<p class="set-none">Nothing would change: the values are those in force.</p>`)+
-    (relax ? `<p class="set-rv-warn" role="note">${icon("alert")}<span>${relax === 1 ? "This change relaxes" : "These changes relax"} the posture: the agent may do or send more without asking you. Tick the box below to confirm.</span></p>` : "");
+    (unlisted.length ? `<p class="set-none">Also counted as relaxations: <code>${unlisted.map(esc).join("</code>, <code>")}</code>.</p>` : "")+
+    (relax || st.relaxed.length ? `<p class="set-rv-warn" role="note">${icon("alert")}<span>${relax === 1 ? "This change relaxes" : "These changes relax"} the posture: the agent may do or send more without asking you. Tick the box below to confirm.</span></p>` : "");
 }
 function setPaintReview(st){
-  const pv = st.review, relax = pv.changes.some(c => c.relaxes);
+  const pv = st.review, relax = st.relaxed.length > 0 || pv.changes.some(c => c.relaxes);
   $("#setReviewBody").innerHTML = setReviewHtml(st);
   $("#setConfirmWrap").hidden = !relax;
   $("#setConfirm").checked = st.confirmed;
@@ -9542,8 +9605,9 @@ function setOpenReview(){
 async function setConfirmSave(){
   const st = _set;
   if(!st.review || $("#setReviewSave").disabled) return;
+  const confirm = !$("#setConfirmWrap").hidden && st.confirmed;
   closeModal($("#setReviewModal"));
-  await setCommit(st);
+  await setCommit(st, confirm);
 }
 
 /* ---- keys: PUT, DELETE and test; the value is read once and the input cleared */
@@ -9597,9 +9661,10 @@ async function setKeyTest(name){
 {
   const view = $("#view-settings"), body = $("#setBody");
   view.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-set-go],[data-set-link],[data-set-reset],[data-set-secret],[data-set-card],[data-set-copy],.set-sw");
+    const t = e.target.closest("[data-set-go],[data-set-left],[data-set-link],[data-set-reset],[data-set-secret],[data-set-card],[data-set-copy],.set-sw");
     if(!t || t.disabled || !_set) return;
     if(t.dataset.setGo) setGo(t.dataset.setGo);
+    else if(t.dataset.setLeft) setGo("security");
     else if(t.dataset.setLink === "team") openTeamModels("install");
     else if(t.dataset.setLink === "library") openLibrary();
     else if(t.dataset.setReset) setReset(t.dataset.setReset);

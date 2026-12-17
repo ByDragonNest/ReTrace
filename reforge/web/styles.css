@@ -116,7 +116,8 @@
   --set-changed:var(--sev-low);
   --set-pending:var(--accent);  --set-pending-soft:var(--accent-soft);
   --set-relax:var(--gate);      --set-relax-soft:var(--gate-soft);  --set-relax-line:var(--gate-line);
-  --set-error:var(--deny);      --set-error-soft:var(--deny-soft);
+  --set-error:var(--deny);      --set-error-soft:var(--deny-soft);  --set-error-line:var(--deny-line);
+  --on-set-error:var(--on-deny);
   --set-nav-w:212px;            --set-ctl-w:340px;
 
   /* ── chrome metrics ───────────────────────────────────────────────── */
@@ -3320,6 +3321,11 @@ textarea.af-text{height:auto;min-height:64px;padding:var(--sp-2) var(--sp-3);lin
 .set-nav-link:hover .ic{color:var(--accent)}
 .set-nav-n{flex:none;font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);font-variant-numeric:tabular-nums}
 .set-nav-n.is-pending{color:var(--set-pending);font-weight:600}
+/* copies of the key store left outside the protected folder: the one red count in the navigation */
+.set-nav-alert{flex:none;margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:var(--r-full);
+  display:inline-flex;align-items:center;justify-content:center;font-family:var(--mono);font-size:var(--fs-badge);
+  font-weight:650;background:var(--set-error);color:var(--on-set-error);font-variant-numeric:tabular-nums}
+.set-nav-alert[hidden]{display:none}
 .set-nav-keys{margin-top:auto;padding:0 var(--sp-3);font-size:var(--fs-caption);color:var(--faint)}
 .set-nav-keys kbd{font-size:var(--fs-micro);padding:1px 4px;border:1px solid var(--line);border-radius:var(--r-xs);
   background:var(--surface-2);color:var(--muted)}
@@ -3362,6 +3368,10 @@ label.set-f-l{cursor:pointer}
 .set-marks .badge{padding:2px 5px;font-size:var(--fs-micro);letter-spacing:.04em}
 .set-src{background:transparent;color:var(--muted);box-shadow:inset 0 0 0 1px var(--line-strong)}
 .set-src-env{color:var(--text)}
+/* read-only here (the API does not change it) and hidden (a credential-shaped value, never sent) */
+.set-src-ro{color:var(--muted)}
+.set-hidden{background:var(--set-relax-soft);color:var(--set-relax)}
+.set-hidden .ic{width:11px;height:11px}
 .set-src .ic{width:11px;height:11px}
 .set-relax{background:var(--set-relax-soft);color:var(--set-relax)}
 .set-restart{background:var(--surface-3);color:var(--muted)}
@@ -3381,6 +3391,8 @@ label.set-f-l{cursor:pointer}
 .set-dict{height:auto;padding:var(--sp-2) var(--sp-3);line-height:var(--lh-snug);resize:vertical}
 .set-in:disabled,.set-sw:disabled,.set-seg input:disabled + span{cursor:not-allowed}
 .set-in:disabled{color:var(--muted);background:var(--surface-3)}
+.set-withheld::placeholder{color:var(--faint);font-style:italic;letter-spacing:.04em}
+.set-f.is-ro .set-f-note code{font-size:var(--fs-mono-sm)}
 .set-in[aria-invalid="true"]{border-color:var(--set-error)}
 .set-seg{display:flex;width:100%}
 .set-seg label{min-width:0;padding:5px var(--sp-2);font-family:var(--mono);font-size:var(--fs-mono-sm)}
@@ -3463,6 +3475,20 @@ label.set-f-l{cursor:pointer}
 .set-dl dd > code{font-size:var(--fs-mono-sm);color:var(--text);overflow-wrap:anywhere}
 .set-dl .badge .ic{width:12px;height:12px}
 .set-sec-note{color:var(--muted);line-height:var(--lh-snug)}
+/* copies left behind: above the summary, in the refusal colour, one path per line */
+.set-left{margin-bottom:var(--sp-3);padding:var(--sp-3) var(--sp-4);background:var(--set-error-soft);
+  border:1px solid var(--set-error-line);border-left:3px solid var(--set-error);border-radius:var(--r-md)}
+.set-left-h{display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;font-size:var(--fs-sm);color:var(--text);line-height:var(--lh-snug)}
+.set-left-h .ic{flex:none;margin-top:2px;color:var(--set-error)}
+.set-left-h strong{font-weight:650}
+.set-left-list{display:flex;flex-direction:column;gap:2px;margin:var(--sp-2) 0 var(--sp-2) var(--sp-6)}
+.set-left-list code{font-size:var(--fs-mono-sm);color:var(--text);overflow-wrap:anywhere}
+.set-left-list li::before{content:"\2192";margin-right:var(--sp-2);color:var(--set-error);font-family:var(--mono)}
+.set-left-do{margin:0 0 0 var(--sp-6);font-size:var(--fs-label);color:var(--text);line-height:var(--lh-snug)}
+.set-left-badge{border:0;cursor:pointer;font:inherit;font-size:var(--fs-badge);font-weight:600}
+.set-left-badge:hover{background:var(--set-error);color:var(--on-set-error)}
+.set-where .badge{flex:none}
+.set-where .badge .ic{width:12px;height:12px;color:inherit}
 .set-cmd{display:flex;align-items:center;gap:var(--sp-2);flex-basis:100%;min-width:0}
 .set-cmd code{flex:1;min-width:0;padding:var(--sp-2) var(--sp-3);font-size:var(--fs-mono-sm);color:var(--text);
   background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-sm);overflow-wrap:anywhere}
@@ -3499,6 +3525,13 @@ body:has(.sign-out-btn) .set-bar{padding-right:calc(clamp(16px,2.6vw,30px) + 96p
 .set-v-from{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--diff-del)}
 .set-v-to{color:var(--text)}
 .set-rv-tbl tr.is-relax{background:var(--set-relax-soft);box-shadow:inset 2px 0 0 var(--set-relax)}
+/* a key the server's 409 named and the preview did not: the stronger edge */
+.set-rv-tbl tr.is-flagged{box-shadow:inset 4px 0 0 var(--set-relax);outline:1px solid var(--set-relax-line);outline-offset:-1px}
+.set-rv-409{display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);
+  font-size:var(--fs-label);color:var(--text);background:var(--set-error-soft);border:1px solid var(--set-error-line);
+  border-radius:var(--r-md);line-height:var(--lh-snug)}
+.set-rv-409 .ic{flex:none;color:var(--set-error)}
+.set-rv-409 code{font-size:var(--fs-mono-sm)}
 .set-rv-warn{display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;padding:var(--sp-2) var(--sp-3);
   font-size:var(--fs-label);color:var(--text);background:var(--set-relax-soft);border:1px solid var(--set-relax-line);
   border-radius:var(--r-md);line-height:var(--lh-snug)}
