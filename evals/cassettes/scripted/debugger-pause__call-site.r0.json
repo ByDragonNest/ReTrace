@@ -1,13 +1,13 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "cdc92bf",
+  "commit": "6b6131a",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "0e06f2811ec5",
    "local_auto": "cf035cd63744",
-   "local_dynamic": "235e6906515b",
+   "local_dynamic": "6125788a52c9",
    "local_static": "7e2ebd30c332",
    "local_system": "82d6a76a6de5",
    "local_tools": "08cd9af74aee",
@@ -74,7 +74,6 @@
      "record_dataflow",
      "review_leads",
      "search_tools",
-     "stage_input_file",
      "vuln_checklist",
      "wait_for_reload",
      "workflow_status",
@@ -374,7 +373,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
