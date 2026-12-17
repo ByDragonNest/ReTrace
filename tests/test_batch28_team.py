@@ -63,8 +63,13 @@ class Host:
                          {"type": "object", "properties": {
                              "include_threads": {"type": "boolean"}}}),
                 ToolInfo("x64dbg", "BreakAtApiAndInspect", "Break on an API.",
-                         {"type": "object", "properties": {"module": {"type": "string"},
-                                                           "api": {"type": "string"}}}),
+                         {"type": "object", "properties": {
+                             "module": {"type": "string"}, "api": {"type": "string"},
+                             "timeout_seconds": {"type": "integer"}}}),
+                ToolInfo("x64dbg", "BreakAndInspect", "Break at an address.",
+                         {"type": "object", "properties": {
+                             "addr": {"type": "string"},
+                             "timeout_seconds": {"type": "integer"}}}),
                 ToolInfo("x64dbg", "DebugRun", "Resume the debuggee.", obj),
             ]
         if frida:
@@ -83,7 +88,7 @@ class Host:
         self.calls.append((qualified, dict(args)))
         if qualified == STATE:
             return {"is_error": False, "text": json.dumps(ALIVE)}
-        if qualified == "x64dbg__BreakAtApiAndInspect":
+        if qualified in ("x64dbg__BreakAtApiAndInspect", "x64dbg__BreakAndInspect"):
             return {"is_error": False, "text": json.dumps(self.brk)}
         return {"is_error": False, "text": f"{qualified} ok"}
 
@@ -287,6 +292,8 @@ def _ledger_project(env):
 
 _BREAK = ToolCall("b1", "x64dbg__BreakAtApiAndInspect",
                   {"module": "kernel32.dll", "api": "CreateProcessA"})
+#: A break at the item's own call site (the fix round: a break on the API settles nothing).
+_BREAK_AT = ToolCall("b1", "x64dbg__BreakAndInspect", {"addr": "0x401234"})
 
 
 @pytest.mark.parametrize("answer, kind", [(ENDED, "ended"), (TIMED_OUT, "not_reached")])
@@ -296,7 +303,7 @@ def test_a_break_the_target_never_reached_lets_the_model_settle_blocked(env, ans
         ledger.record(s, eid, "blocked", reason="It needs arguments.", evidence_refs=[],
                       origin="llm")
     s._sent_tools = ["settle_callsite"]
-    out = _dispatch(s, Host(brk=answer), _BREAK)
+    out = _dispatch(s, Host(brk=answer), _BREAK_AT)
     assert s.investigation_log[-1][debuggee_gate.MISSED_FIELD] == kind
     # The answer says what to do instead of the same run, and how to settle the item.
     assert debuggee_gate.missed_note(kind, True) in out["content"]
@@ -333,8 +340,8 @@ def test_the_settle_hint_is_said_only_when_settle_callsite_is_offered(env):
     ("BreakAndInspect", "not json", "")])
 def test_reading_a_missed_break(bare, answer, want):
     text = answer if isinstance(answer, str) else json.dumps(answer)
-    assert debuggee_gate.missed_break(bare, {"is_error": False, "text": text}) == want
-    assert debuggee_gate.missed_break(bare, {"is_error": True, "text": text}) == ""
+    assert debuggee_gate.missed_break(bare, {"is_error": False, "text": text}, True) == want
+    assert debuggee_gate.missed_break(bare, {"is_error": True, "text": text}, True) == ""
 
 
 def test_the_settle_description_names_the_missed_break():

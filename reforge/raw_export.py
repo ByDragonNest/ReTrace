@@ -705,7 +705,8 @@ def build_markdown(session) -> str:
     key = rp.project_fp_key(session)
     parts: list[str] = []
     parts.append(_h(1, f"ReTrace — Investigation export: {rp._neutral(name)}"))
-    parts.append(_kv("Generated", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")))
+    parts.append(_kv("Generated", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                     + (f"; {rp.RUNNING_NOTE}" if rp.generated_while_running(session) else "")))
     parts.append(_kv("Project ID", rp._code(getattr(session, "id", "")) or "—"))
     parts.append(
         "\n> The analyst's hand-off of this investigation (offline, deterministic). "
@@ -1518,6 +1519,7 @@ def build_bundle(session) -> dict[str, Any]:
     return {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_while_running": rp.generated_while_running(session),
         "project": {"id": getattr(session, "id", None), "name": getattr(session, "name", None)},
         "authority": rv["authority"],
         "about": ("Findings bucketed by the report view (the client report's classifier). "

@@ -4427,7 +4427,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                      redacted_args=shown_red if display_args is None else None,
                      plan_id=plan_id or None)
     _log_operator_note(session, op_note)
-    missed = _missed_break(qualified, res)
+    missed = _missed_break(host, qualified, args, res)
     if missed:
         # ReTrace's own reading of the break, on the call's entry: the ledger reads it (batch 28).
         session.investigation_log[-1][_gate.MISSED_FIELD] = missed
@@ -4498,7 +4498,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         await _plan_ran(session, plan_id, qualified, eid, is_err)
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
             "raw": res, "content": content, "cut": bool(cut and eid),
-            **({"plan_id": plan_id} if plan_id else {})}
+            **({"plan_id": plan_id} if plan_id else {}),
+            **({"break_missed": missed} if missed else {})}
 
 
 async def _plan_ran(session: Session, plan_id: str, qualified: str, eid: str | None,
@@ -5313,7 +5314,6 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
                                is_error=False, meta=True)
             return {"id": tc.id, "content": refusal, "is_error": False}
 
-    session.awaiting_reload = True       # signals run_turn to end the turn cleanly
     verified = {"terminated": True, "not_needed": None}.get(check["status"], False)
     # Who paused and on what (W3-5), on the event and on the project's record of the pause, so a
     # tab that opens or reloads after the turn ended still shows what the analyst has to do.
@@ -5342,7 +5342,10 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
         msg += ("\n\nReload/restart the target in x64dbg, then send me a message "
                 "(e.g. «reloaded») to have me continue the dynamic analysis.")
     log.info("[%s] ⏸ wait_for_reload accepted (%s, check %s)", session.id, kind, check["status"])
+    # Set together, once nothing above can raise: a pause is never half recorded (the flag that
+    # ends the turn and refuses the step's later calls, without the record that says who asked).
     session.pending_reload = dict(pause)
+    session.awaiting_reload = True       # signals run_turn to end the turn cleanly
     await session.emit("awaiting_reload", **pause)
     await session.emit("assistant_delta", text="\n\n" + msg)
     what = "act" if kind == "operator_action" else "reload the binary"
@@ -5437,6 +5440,16 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
 async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
                          offered=None) -> dict[str, Any]:
     args = tc.input or {}
+    if tc.name != "delegate" and getattr(session, "awaiting_reload", False):
+        # The turn is paused for the operator (an earlier call of this step): nothing after it
+        # runs, whatever it is; a delegation is answered by `team.run_role`, which names who
+        # asked. A run, a plan, a settlement or a finding would otherwise act behind the
+        # operator's back while the pause card is shown (security review S3).
+        from . import team as _team
+        log.info("[%s] ⏸ a call after the pause in this step was not run", session.id)
+        await session.emit("tool_result", tool=tc.name, text=_team.PAUSED_CALL_NOT_RUN,
+                           is_error=True, meta=True)
+        return _llm_mod.tool_result(tc.id, _team.PAUSED_CALL_NOT_RUN, True)
     if tc.name == "wait_for_reload" and not may_pause(session):
         # Before the generic "not offered" refusal: this one says what to do instead.
         text = PAUSE_NOT_AVAILABLE.format(role=_run_role_name(session))
@@ -5866,10 +5879,9 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if out.get("duplicate"):
         _note_duplicate(session, sig, base)
     poll_note = _note_poll(session, host, registry, qualified, out, sig, ev_before)
-    missed = _missed_break(qualified, out.get("raw")) if out.get("executed") else ""
-    if missed:
+    if out.get("break_missed"):
         poll_note += _gate.missed_note(
-            missed, "settle_callsite" in (getattr(session, "_sent_tools", None) or ()))
+            out["break_missed"], "settle_callsite" in (getattr(session, "_sent_tools", None) or ()))
     content = out["content"] + poll_note
     if warning and out.get("executed", True):
         content = warning + content
@@ -5888,11 +5900,19 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
             **({"plan_id": out["plan_id"]} if out.get("plan_id") else {})}
 
 
-def _missed_break(qualified: str, raw: Any) -> str:
+def _missed_break(host, qualified: str, args: dict[str, Any], raw: Any) -> str:
     """The debugger's break tool answered that its breakpoint was not hit because the target
-    exited first or the wait ran out (`debuggee_gate.missed_break`), else ""."""
+    exited first or a long enough wait ran out (`debuggee_gate.missed_break`), else "". The
+    wait is the call's `timeout_seconds` (the tool's default when absent), under the ceiling the
+    server derives from the host's call timeout for it (`MCPHost.timeout_for`)."""
     server, _sep, bare = qualified.partition("__")
-    return _gate.missed_break(bare, raw) if server in _DEBUGGER_SERVERS else ""
+    if server not in _DEBUGGER_SERVERS:
+        return ""
+    asked = args.get("timeout_seconds", _gate.BREAK_DEFAULT_WAIT)
+    timeout_for = getattr(host, "timeout_for", None)      # eval and test hosts have none
+    host_timeout = (timeout_for(qualified) if callable(timeout_for)
+                    else getattr(config, "TOOL_CALL_TIMEOUT", 120))
+    return _gate.missed_break(bare, raw, _gate.waited_long_enough(asked, host_timeout))
 
 
 # ---- The polling guard on debugger waits (batch 22, from ARTEX) -------------------------------
@@ -6314,7 +6334,7 @@ def failure_reason(exc: BaseException) -> str:
     status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
     if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
         return f"HTTP {status}"
-    # The journal keeps a plain identifier (`llm_cost._JOURNAL_REASON`).
+    # What the journal and the report accept (`llm_cost.FALLBACK_REASON`).
     return re.sub(r"[^A-Za-z0-9_]", "", type(exc).__name__)[:64] or "Exception"
 
 
@@ -6800,6 +6820,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     # A new turn is the answer to the pause the last one ended on, whatever its text (W3-5); and
     # what this turn is for, for the "For" row of its approval cards.
     session.pending_reload = None
+    session.awaiting_reload = False
     session.turn_request = _cut(_evidence_redact(user_text, session), 300)
     await _ensure_static(session)        # always-on static baseline, before anything else
     try:

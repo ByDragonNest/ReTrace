@@ -80,6 +80,14 @@ POLL_SETTLE = (" If the runtime check cannot be done now, say so in the concerne
 #: call names (`engine.ledger`), and adds MISSED_NOTE to the answer.
 BREAK_TOOLS = frozenset({"BreakAndInspect", "BreakAtApiAndInspect"})
 MISSED_FIELD = "break_missed"
+#: The x64dbg server's break wait (`servers/x64dbg.py`, pinned by a test): the tool's default
+#: `timeout_seconds`, and the most it waits, BREAK_MARGIN under the host's call timeout and at
+#: most BREAK_WAIT_MAX (`break_wait_ceiling`).
+BREAK_DEFAULT_WAIT, BREAK_WAIT_MAX, BREAK_MARGIN = 30, 90, 20
+#: A timeout counts as "not reached" only after a wait of at least the default, or of this share
+#: of the ceiling when the ceiling is lower (security review S2): a 1-second break would
+#: otherwise let the model settle any item blocked on demand.
+BREAK_FLOOR_SHARE = 0.8
 MISSED_ENDED, MISSED_NOT_REACHED = "ended", "not_reached"
 _MISSED_WHAT = {MISSED_ENDED: "the target exited before the breakpoint",
                 MISSED_NOT_REACHED: "the breakpoint was not reached in time"}
@@ -88,8 +96,9 @@ MISSED_NOTE = ("\n[ReTrace: {what}. The same run with the same input will do the
                "file it opens, a registry value, an environment variable, a GUI action. Build the "
                "smallest input that gets past it and run with it (Frida spawn args, or the "
                "operator in numbered steps); change one input per run.{settle}]")
-MISSED_SETTLE = (" If that input cannot be supplied now, settle_callsite the item blocked and "
-                 "name the missing input in the reason.")
+MISSED_SETTLE = (" If that input cannot be supplied now, a break at the item's own address that "
+                 "is not reached either lets you settle_callsite it blocked; name the missing "
+                 "input in the reason.")
 
 #: Why a call was refused, by the key `decide` returns. Fixed text only.
 WHY = {
@@ -312,10 +321,25 @@ def idle_wait(bare: str, result: Any) -> bool:
     return obj.get("timeout") is True and obj.get("paused") is not True
 
 
-def missed_break(bare: str, result: Any) -> str:
+def waited_long_enough(asked: Any, host_timeout: float) -> bool:
+    """Whether a break that asked `asked` seconds waited at least the floor: BREAK_DEFAULT_WAIT,
+    or BREAK_FLOOR_SHARE of the ceiling when that is lower. The wait is the server's: `asked`
+    between 1 s and its ceiling; a value it could not read as a number waited nothing."""
+    try:
+        asked = int(asked)
+    except (TypeError, ValueError):
+        return False
+    ceiling = max(1, min(BREAK_WAIT_MAX, int(host_timeout) - BREAK_MARGIN))
+    return max(1, min(asked, ceiling)) >= min(BREAK_DEFAULT_WAIT, BREAK_FLOOR_SHARE * ceiling)
+
+
+def missed_break(bare: str, result: Any, waited_enough: bool) -> str:
     """MISSED_ENDED or MISSED_NOT_REACHED for a break tool's answer whose breakpoint was not hit
     because the debuggee exited first (`state` terminated) or the wait ran out (`timeout`); ""
-    otherwise (a hit, a stop elsewhere, a refusal). Read from the tool's own top-level fields."""
+    otherwise (a hit, a stop elsewhere, a refusal). A timeout counts only after a wait of the
+    floor (`waited_enough`, `waited_long_enough`) and not when the server's deadline fell while
+    it resumed past a startup stop (`deadline_during_resume`). Read from the tool's own
+    top-level fields."""
     if bare not in BREAK_TOOLS or (isinstance(result, dict) and result.get("is_error")):
         return ""
     obj = _as_obj(result)
@@ -323,7 +347,10 @@ def missed_break(bare: str, result: Any) -> str:
         return ""
     if obj.get("state") == "terminated":
         return MISSED_ENDED
-    return MISSED_NOT_REACHED if obj.get("timeout") is True else ""
+    if (obj.get("timeout") is True and waited_enough
+            and obj.get("deadline_during_resume") is not True):
+        return MISSED_NOT_REACHED
+    return ""
 
 
 def missed_note(kind: str, settle: bool) -> str:
