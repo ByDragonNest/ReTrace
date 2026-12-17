@@ -705,6 +705,10 @@ def test_repeated_pause_and_resume_keeps_the_saved_thread_bounded(env, monkeypat
                                                        {"kind": "operator_action",
                                                         "reason": "the process exited: reload it"})]])
         s.awaiting_reload = False
+        # Each cycle's steps read the same canned output: batch 29 would stop the third
+        # identical pause (`session.PAUSE_CAP`). The cap is tested in test_batch29_control.py;
+        # here every pause must be accepted.
+        s.pause_streak = None
         asyncio.run(team.run_role(s, ctx, "dynamic", brief, resume=k > 0))
         thread = s.role_threads["dynamic"]
         assert sum(llm_context._message_chars(m) for m in thread
