@@ -3854,4 +3854,18 @@ body:has(.sign-out-btn) .set-bar{padding-right:calc(clamp(16px,2.6vw,30px) + 96p
 .led-tried-out{font-size:var(--fs-badge);font-weight:600;color:var(--muted)}
 .led-tried-out[data-outcome="hit"]{color:var(--inp-yes)}
 .led-tried-at{font-size:var(--fs-badge);color:var(--faint)}
+/* fix round: every place a file reaches, one per line; a redacted preview; the inputs of a run-class card */
+.inp-reaches{display:flex;flex-direction:column;gap:2px}
+.inp-redacted{display:flex;align-items:flex-start;gap:var(--sp-2);margin:var(--sp-1) 0;font-size:var(--fs-label);color:var(--muted)}
+.inp-redacted .ic{flex:none;margin-top:1px;color:var(--faint)}
+.inp-err-row td{background:var(--surface);padding-top:0}
+.ap-run-inputs{margin:0;display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);
+  border:1px dashed var(--foreign-line);border-radius:var(--r-md);background:var(--surface-2)}
+.ap-run-inputs figcaption{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-2);
+  font-size:var(--fs-label);font-weight:600;color:var(--text)}
+.ap-run-inputs figcaption code{font-size:var(--fs-mono-sm)}
+.ap-run-inputs figcaption .ap-prov-note{font-weight:400;color:var(--muted)}
+.ap-run-files{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.ap-run-files li{display:flex;align-items:baseline;gap:var(--sp-2)}
+.ap-run-files code{font-size:var(--fs-mono-sm)}
 @media (max-width:760px){.inp-folder{margin-left:0}.inp-grid{grid-template-columns:1fr}}

@@ -2387,14 +2387,17 @@ async function exportGraphArtifact(kind){
    drew from the foreign rate bucket a hostile page can spend (see openEventStream). The file is
    always saved as `name`, the caller's: a name taken from the answer could carry bidi or control
    characters or a misleading extension. */
-async function downloadApi(path, name){
+async function downloadApi(path, name, onRefused){
+  // `onRefused(answer)`: the caller says why in place (the answer, or null when there was none)
+  // instead of the alert. Resolves to whether the file was saved.
   try{
     const r=await fetch(path);
-    if(!r.ok){ alert("Download failed."); return; }
+    if(!r.ok){ if(onRefused) onRefused(r); else alert("Download failed."); return false; }
     const blob=await r.blob(); const url=URL.createObjectURL(blob);
     const a=document.createElement("a"); a.href=url; a.download=name;
     document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
-  }catch(e){ alert("Network error during the download."); }
+    return true;
+  }catch(e){ if(onRefused) onRefused(null); else alert("Network error during the download."); return false; }
 }
 {const a=$("#exportSarif"); if(a) a.addEventListener("click",()=>exportGraphArtifact("sarif"));
  const b=$("#exportCdx"); if(b) b.addEventListener("click",()=>exportGraphArtifact("cyclonedx"));}
@@ -6044,13 +6047,15 @@ function renderApproval(e, opts){
   const tone=RISK_TONE[level]||"high";
   const ident=(e.target_identity && typeof e.target_identity==="object") ? e.target_identity : null;
   // A command line, breakpoints to disable or a staged file (batch 30): the card draws its own rows
-  // from `runtime_input`, so the generic payload rows (and, for a file, the Target row) would only
-  // repeat them.
-  const ri=e.runtime_input || null;
+  // and consequence from `runtime_input`, so the generic payload rows (and, for a file, the Target
+  // row) would only repeat them. A run-class card (`run_inputs`) keeps its generic rows and adds
+  // the inputs the run will have.
+  const runInputs=e.runtime_input && e.runtime_input.kind==="run_inputs" ? e.runtime_input : null;
+  const ri=runInputs ? null : (e.runtime_input || null);
   const target=ri && ri.kind==="staged_file" ? null : approvalTarget(e.args, ident && ident.run_file_arg);
   const operation=ri ? inputsOperation(ri) : approvalOperation(e.tool, e.args, ident && ident.run_file_arg);
   const payloads=ri ? [] : approvalPayloads(e.tool, e.args, e.payload_keys);
-  const consequence=ri && ri.kind==="command_line" ? INPUTS_CMD_CONSEQUENCE : e.consequence;
+  const consequence=ri ? INPUTS_CONSEQUENCE[ri.kind] : e.consequence;
   const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
   const signer=approvalSigner(ident);
@@ -6092,6 +6097,7 @@ function renderApproval(e, opts){
       ${e.reason?`<dt>Why approval is needed</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
     ${ri ? inputsCardBlockHtml(ri) : ""}
+    ${runInputs ? inputsRunBlockHtml(runInputs) : ""}
     ${consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(consequence)}</p>`:""}
     ${opts.drawer ? "" : planOutsideHtml()}
     ${expiresMin?`<p class="ap-prov-note">If nobody answers within ${expiresMin} minute${expiresMin===1?"":"s"}, the action is not run.</p>`:""}
@@ -7658,6 +7664,10 @@ const INPUTS_REACHES = {
   operator:   ["gate", "x64dbg runs on another machine. After approving, download the file from Runtime inputs and copy it beside the target there."],
   unknown:    ["none", "Not known yet: no debugger reading."],
 };
+/* The panel speaks after the approval, so its remote line does not say "After approving". */
+const INPUTS_REACHES_PANEL = Object.assign({}, INPUTS_REACHES, {
+  operator:   ["gate", "x64dbg runs on another machine: download each file and copy it beside the target there."],
+});
 /* The panel's head says the same in a few words, so it reads while folded. */
 const INPUTS_REACHES_CHIP = {
   yes_x64dbg: "reaches the program (x64dbg)", yes_frida: "reaches the program (Frida)",
@@ -7666,8 +7676,21 @@ const INPUTS_REACHES_CHIP = {
 const INPUTS_OPEN_RUN_COPY = "Open this file in x64dbg (File > Open) so the staged files reach the program.";
 const INPUTS_REMOTE_BANNER = "x64dbg runs on another machine. Copy these files beside the target there; ReTrace cannot put them there itself.";
 const INPUTS_EMPTY = "No inputs set. The target runs with x64dbg's own command line and no extra files.";
-const INPUTS_CMD_CONSEQUENCE = "Changes the command line of the process paused in x64dbg, before it starts. The program reads these arguments when it runs.";
 const INPUTS_SOURCE = {text: "Text written by the AI model", hex: "Bytes written by the AI model"};
+/* The card's own consequence line: the server's generic one ("may not be reversible") would
+   contradict a card that says how to undo it. */
+const INPUTS_CONSEQUENCE = {
+  command_line: "Changes the command line of the process paused in x64dbg, before it starts. The program reads these arguments when it runs.",
+  staged_file: "Writes this file into the project's run folder. You can remove it from Runtime inputs.",
+  disable_breakpoints: "Disables these breakpoints in x64dbg. You can turn them on again in x64dbg's Breakpoints tab.",
+};
+/* `redacted: true`: the host hid secret-like values in what the card shows. */
+const INPUTS_REDACTED = {
+  staged_file: "Secret-like values are hidden in this preview; the file itself is unchanged.",
+  command_line: "Secret-like values are hidden in this list; the arguments sent to x64dbg are unchanged.",
+};
+const INPUTS_NO_RUN_FOLDER = "No run folder: the target runs from its own folder, so files cannot be staged.";
+const INPUTS_CHANGED_ON_DISK = "The file changed on disk since it was staged; not downloaded.";
 
 /* ---- shared pieces ---- */
 /* A copy button for a path or a hash: the text rides in data-copy, escaped once. */
@@ -7686,9 +7709,19 @@ function inputsOpenRunCopyHtml(path){
   return `<div class="inp-open" role="note">${icon("alert")}<div class="inp-open-b">`+
     `<span>${esc(INPUTS_OPEN_RUN_COPY)}</span>${inputsPathHtml(path, "the run copy's path")}</div></div>`;
 }
-function inputsReachesHtml(reaches){
-  const [tone, text] = INPUTS_REACHES[reaches] || INPUTS_REACHES.unknown;
-  return `<span class="inp-reach" data-tone="${tone}">${esc(text)}</span>`;
+/* Every place the file reaches: `reaches_all` when it names more than one (x64dbg and Frida),
+   else `reaches`. */
+function inputsReachList(reaches, all){
+  return all.length>1 ? all : [reaches];
+}
+function inputsReachesHtml(list, words){
+  return list.map(r => {
+    const [tone, text] = words[r] || words.unknown;
+    return `<span class="inp-reach" data-tone="${tone}">${esc(text)}</span>`;
+  }).join("");
+}
+function inputsRedactedHtml(kind){
+  return `<p class="inp-redacted" role="note">${icon("lock")}<span>${esc(INPUTS_REDACTED[kind])}</span></p>`;
 }
 
 /* ---- the approval cards (B7 `runtime_input`) ---- */
@@ -7710,7 +7743,7 @@ function inputsCardRowsHtml(ri){
         args.map((a, i) => `<li><span class="ap-argn mono">argv[${i+1}]</span><code class="inp-arg mono">${esc(visibleText(a))}</code></li>`).join("")+`</ol>`
       : `<span class="inp-none">(none: clears the arguments)</span>`;
     return `<dt>Program</dt><dd>the file x64dbg is debugging, as x64dbg names it</dd>`+
-      `<dt>Arguments</dt><dd>${list}<span class="ap-prov-note">Written by the AI model, not verified.</span></dd>`+
+      `<dt>Arguments</dt><dd>${list}<span class="ap-prov-note">Written by the AI model, not verified.</span>${ri.redacted ? inputsRedactedHtml("command_line") : ""}</dd>`+
       `<dt>Length</dt><dd><span class="mono">${esc(String(planInt(ri.length, 0)))}</span> characters</dd>`;
   }
   if(ri.kind==="staged_file"){
@@ -7718,6 +7751,7 @@ function inputsCardRowsHtml(ri){
       ? `Copy of artifact <code class="mono">${esc(visibleText(ri.artifact_id))}</code> (${esc(visibleText(ri.artifact_name))})`
       : esc(INPUTS_SOURCE[ri.source] || INPUTS_SOURCE.text);
     const rp = ri.replaces;
+    const reach = inputsReachList(ri.reaches, planArr(ri.reaches_all).map(String));
     return `<dt>Name</dt><dd><code class="mono">${esc(visibleText(ri.name))}</code></dd>`+
       `<dt>Size</dt><dd><span class="mono">${esc(String(planInt(ri.size, 0)))}</span> bytes</dd>`+
       `<dt>SHA-256</dt><dd><code class="mono plan-sha">${esc(visibleText(ri.sha256))}</code></dd>`+
@@ -7725,7 +7759,7 @@ function inputsCardRowsHtml(ri){
       `<dt>Purpose</dt><dd><figure class="plan-hyp"><figcaption>Written by the AI model, not verified</figcaption><blockquote>${esc(visibleText(ri.purpose || "(none given)"))}</blockquote></figure></dd>`+
       `<dt>Destination</dt><dd>The project's run folder, beside the run copy of the target.${ri.run_folder ? inputsPathHtml(ri.run_folder, "the run folder path") : ""}</dd>`+
       (rp ? `<dt>Replaces</dt><dd>The file staged before under this name: <span class="mono">${esc(String(planInt(rp.size, 0)))}</span> bytes, SHA-256 <code class="mono plan-sha">${esc(visibleText(rp.sha256))}</code></dd>` : "")+
-      `<dt>Reaches the target</dt><dd>${inputsReachesHtml(ri.reaches)}${ri.reaches==="no" ? inputsOpenRunCopyHtml(ri.run_copy_path) : ""}</dd>`;
+      `<dt>Reaches the target</dt><dd><span class="inp-reaches">${inputsReachesHtml(reach, INPUTS_REACHES)}</span>${reach.includes("no") ? inputsOpenRunCopyHtml(ri.run_copy_path) : ""}</dd>`;
   }
   return "";
 }
@@ -7749,9 +7783,25 @@ function inputsCardBlockHtml(ri){
     const size = planInt(ri.size, 0);
     const cap = ri.preview_cut ? `first ${n} of ${size} bytes` : `the whole file, ${size} bytes`;
     return `<figure class="ap-preview-fig"><figcaption>Preview (${esc(cap)}), ${hex ? "as a hex dump" : "as text"}; written by the AI model</figcaption>`+
+      (ri.redacted ? inputsRedactedHtml("staged_file") : "")+
       `<pre class="ap-preview mono" tabindex="0">${esc(visibleText(body))}</pre></figure>`;
   }
   return "";
+}
+/* A run-class card (an x64dbg break, a Frida spawn): the inputs this run will have. `args` null:
+   x64dbg's own command line. The arguments and file names are the model's. */
+function inputsRunBlockHtml(ri){
+  const files = planArr(ri.staged);
+  const args = ri.args==null ? null : planArr(ri.args).map(a => String(a ?? ""));
+  return `<figure class="ap-run-inputs"><figcaption>Inputs for this run <code class="mono">${esc(planIdText(ri.input_id))}</code>`+
+    `<span class="ap-prov-note">Written by the AI model, not verified</span></figcaption>`+
+    `<div class="plan-in-row"><span class="plan-in-k">Command line</span>${args ? inputsArgsHtml(args) : `<span class="plan-in-v">x64dbg's own command line</span>`}</div>`+
+    `<div class="plan-in-row"><span class="plan-in-k">Staged files</span>`+
+    (files.length
+      ? `<ul class="ap-run-files" aria-label="${esc(`Files staged for this run (${files.length})`)}">`+
+        files.map(f => `<li><code class="mono">${esc(visibleText(f.name))}</code><span class="plan-x">${esc(String(planInt(f.size, 0)))} bytes · ${inputsShaShort(f.sha256)}</span></li>`).join("")+`</ul>`
+      : `<span class="plan-in-v">none</span>`)+
+    `</div></figure>`;
 }
 /* Bytes as an offset / hex / ASCII dump, 16 to a line. */
 function inputsHexDump(hex){
@@ -7772,7 +7822,8 @@ function inputsFresh(){
   try{ open = localStorage.getItem("reforge-inputs-open")==="1"; }catch(e){ /* private mode: folded */ }
   // state: the server's (inputsNormalize) or null; confirm: the file name the Remove question is
   // about; confirmErr: why the last remove failed; msg: a line under the table.
-  return {state:null, open, confirm:null, confirmErr:"", removing:false, msg:""};
+  // downloading: the file name being fetched; dlFail: {name, text} why its download failed.
+  return {state:null, open, confirm:null, confirmErr:"", removing:false, msg:"", downloading:null, dlFail:null};
 }
 let inputs = inputsFresh();
 
@@ -7790,6 +7841,7 @@ function inputsNormalize(s){
       purpose: String(f.purpose ?? ""), staged_at: Number(f.staged_at) || 0, role: String(f.role ?? "")})),
     input_id: String(s.input_id ?? ""),
     reaches: String(s.reaches ?? "unknown"),
+    reaches_all: planArr(s.reaches_all).map(String),
     run_folder: String(s.run_folder ?? ""),
     run_copy_path: String(s.run_copy_path ?? ""),
     // The pid of the process the gate last read in x64dbg; null when there is no reading.
@@ -7810,7 +7862,8 @@ function inputsShown(st){
 function inputsPanelHtml(st, ui, pid){
   const cmd = inputsCmd(st);
   const files = st.staged;
-  const remote = st.reaches==="operator";
+  const reach = inputsReachList(st.reaches, st.reaches_all);
+  const remote = reach.includes("operator");
   const sumArgs = cmd.own ? null : cmd.cl.args;
   const [tone] = INPUTS_REACHES[st.reaches] || INPUTS_REACHES.unknown;
   const head = `<div class="inp-head">`+
@@ -7819,11 +7872,11 @@ function inputsPanelHtml(st, ui, pid){
       (st.input_id ? `<code class="inp-id mono">${esc(planIdText(st.input_id))}</code>` : "")+
       `<span class="inp-sum" title="${esc(visibleText(inputsSummary(sumArgs, files)))}">${esc(visibleText(inputsSummary(sumArgs, files)))}</span></button>`+
     `<span class="inp-chip" data-tone="${tone}">${esc(INPUTS_REACHES_CHIP[st.reaches] || INPUTS_REACHES_CHIP.unknown)}</span>`+
-    `<span class="inp-folder"><span class="inp-k">Run folder</span>${inputsPathHtml(st.run_folder, "the run folder path")}</span>`+
+    `<span class="inp-folder"><span class="inp-k">Run folder</span>${st.run_folder ? inputsPathHtml(st.run_folder, "the run folder path") : `<span class="inp-none">${esc(INPUTS_NO_RUN_FOLDER)}</span>`}</span>`+
   `</div>`;
   let body = "";
   if(remote && files.length) body += `<p class="inp-banner" role="note">${icon("alert")}<span>${esc(INPUTS_REMOTE_BANNER)}</span></p>`;
-  if(st.reaches==="no") body += inputsOpenRunCopyHtml(st.run_copy_path);
+  if(reach.includes("no")) body += inputsOpenRunCopyHtml(st.run_copy_path);
   if(cmd.own && !files.length){
     body += `<p class="inp-empty">${esc(INPUTS_EMPTY)}</p>`;
   }else{
@@ -7838,7 +7891,7 @@ function inputsPanelHtml(st, ui, pid){
     body += files.length ? inputsTableHtml(files, ui, pid) : `<p class="inp-empty">No files staged in the run folder.</p>`;
   }
   if(ui.msg) body += `<p class="inp-msg" role="alert">${esc(ui.msg)}</p>`;
-  body += `<dl class="inp-grid"><dt>Reaches the target</dt><dd>${inputsReachesHtml(st.reaches)}</dd>`+
+  body += `<dl class="inp-grid"><dt>Reaches the target</dt><dd><span class="inp-reaches">${inputsReachesHtml(reach, INPUTS_REACHES_PANEL)}</span></dd>`+
     `<dt>Current input set</dt><dd>${st.input_id ? `<code class="mono">${esc(planIdText(st.input_id))}</code> ` : ""}`+
     `<span class="inp-note">${esc(visibleText(inputsSummary(sumArgs, files)))}</span></dd></dl>`;
   return head+`<div id="inputsBody" class="inp-body"${ui.open ? "" : " hidden"}>${body}</div>`;
@@ -7848,17 +7901,18 @@ function inputsTableHtml(files, ui, pid){
   // A row's buttons carry its index in the list, never the name: the name is the model's text.
   const rows = files.map((f, i) => {
     const name = visibleText(f.name);
-    // A same-origin path of encoded parts: encodeURIComponent leaves no quote, angle bracket or ampersand.
-    const href = `/api/projects/${encodeURIComponent(pid)}/staged_inputs/${encodeURIComponent(f.name)}`;
     const asking = ui.confirm===f.name;
+    const dlErr = ui.dlFail && ui.dlFail.name===f.name ? ui.dlFail.text : "";
     const row = `<tr${asking ? ' class="inp-asking"' : ""}><td><code class="mono">${esc(name)}</code></td>`+
       `<td class="num mono">${esc(String(f.size))}</td>`+
       `<td><span class="inp-sha"><code class="mono" title="${esc(visibleText(f.sha256))}">${inputsShaShort(f.sha256)}</code>${copyBtnHtml(f.sha256, `the SHA-256 of ${f.name}`)}</span></td>`+
-      `<td>Staged by ${esc(visibleText(f.role || "an unnamed role"))} at <span class="mono">${esc(clockText(f.staged_at, false))}</span></td>`+
-      `<td><a class="btn-sm inp-dl" href="${href}" download="${esc(name)}" aria-label="${esc(`Download ${name}`)}" data-inp-focus="dl:${i}">${icon("download")}Download</a></td>`+
+      // No role: the single agent staged it.
+      `<td>Staged by ${f.role ? esc(visibleText(f.role)) : "the agent"} at <span class="mono">${esc(clockText(f.staged_at, false))}</span></td>`+
+      `<td><button class="btn-sm inp-dl" type="button" data-i="${i}" aria-label="${esc(`Download ${name}`)}" data-inp-focus="dl:${i}"${ui.downloading===f.name ? ' aria-busy="true"' : ""}>${icon("download")}Download</button></td>`+
       `<td><button class="btn-sm btn-err inp-rm" type="button" data-i="${i}" aria-label="${esc(`Remove ${name}`)}" aria-expanded="${asking?"true":"false"}" data-inp-focus="rm:${i}"${ui.removing ? " disabled" : ""}>Remove</button></td></tr>`;
-    if(!asking) return row;
-    return row+`<tr class="inp-confirm-row"><td colspan="6"><div class="inp-confirm" role="group" aria-label="${esc(`Remove ${name}`)}">`+
+    const failed = dlErr ? `<tr class="inp-err-row"><td colspan="6"><p class="inp-err" role="alert">${esc(dlErr)}</p></td></tr>` : "";
+    if(!asking) return row+failed;
+    return row+failed+`<tr class="inp-confirm-row"><td colspan="6"><div class="inp-confirm" role="group" aria-label="${esc(`Remove ${name}`)}">`+
       `<span class="inp-q">Remove <code class="mono">${esc(name)}</code> from the run folder? The next run will not have it.</span>`+
       `<button class="btn-sm btn-err inp-rm-yes" type="button" data-inp-focus="rm-yes"${ui.removing ? " disabled" : ""}>${ui.removing ? "Removing…" : "Remove"}</button>`+
       `<button class="btn-sm inp-rm-no" type="button" data-inp-focus="rm-no"${ui.removing ? " disabled" : ""}>Keep it</button>`+
@@ -7959,6 +8013,30 @@ async function inputsRemove(){
   inputsFocus("toggle");
   await inputsRestore(pid);
 }
+/* Download a staged file through downloadApi, so the request carries this tab's session check
+   value. A 409 `changed_on_disk`: the file is no longer what was staged, so nothing is saved. */
+async function inputsDownload(index){
+  const f = inputs.state.staged[Number(index)], pid = sessionId;
+  if(!f || !pid || inputs.downloading) return;
+  const name = f.name;
+  inputs.downloading = name; inputs.dlFail = null;
+  inputsPaint();
+  let refused = null;
+  const ok = await downloadApi(`/api/projects/${encodeURIComponent(pid)}/staged_inputs/${encodeURIComponent(name)}`,
+    visibleText(name), (r) => { refused = r; });
+  if(sessionId!==pid) return;
+  inputs.downloading = null;
+  if(!ok){
+    let code = "";
+    if(refused){ try{ const j = await refused.json(); code = j && j.error ? String(j.error.code || "") : ""; }catch(e){ /* no JSON body */ } }
+    inputs.dlFail = {name, text: !refused ? "Not downloaded: the API did not answer."
+      : refused.status===409 && code==="changed_on_disk" ? INPUTS_CHANGED_ON_DISK
+      : refused.status===404 ? "Not downloaded: ReTrace no longer has this staged file."
+      : `Not downloaded: HTTP ${refused.status}${code ? " · "+code : ""}.`};
+  }
+  inputsPaint();
+  inputsFocus("dl:"+inputs.state.staged.findIndex(x => x.name===name));
+}
 /* Copy buttons, wherever they are (panel, approval cards, the drawer's copies). */
 async function copyFromButton(b){
   let ok = true;
@@ -7976,6 +8054,7 @@ async function copyFromButton(b){
       const t = ev.target.closest("button"); if(!t || t.dataset.copy!=null) return;
       if(t.classList.contains("inp-toggle")) inputsToggle();
       else if(t.classList.contains("inp-rm")) inputsAskRemove(t.dataset.i);
+      else if(t.classList.contains("inp-dl")) inputsDownload(t.dataset.i);
       else if(t.classList.contains("inp-rm-yes")) inputsRemove();
       else if(t.classList.contains("inp-rm-no")) inputsCancelRemove();
     });

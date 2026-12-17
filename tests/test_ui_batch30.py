@@ -114,7 +114,7 @@ def test_the_command_line_rows_list_each_argument_numbered_and_escaped():
 const ri = {{kind: "command_line", args: {_js(args)}, length: 57}};
 out.rows = inputsCardRowsHtml(ri); out.block = inputsCardBlockHtml(ri); out.op = inputsOperation(ri);
 out.empty = inputsCardRowsHtml({{kind: "command_line", args: [], length: 24}});
-out.consequence = INPUTS_CMD_CONSEQUENCE;
+out.consequence = INPUTS_CONSEQUENCE.command_line;
 """)
     rows = out["rows"]
     _clean(rows)
@@ -134,10 +134,12 @@ out.consequence = INPUTS_CMD_CONSEQUENCE;
 
 def test_the_card_hides_the_generic_payload_for_runtime_inputs():
     render = _fn("renderApproval")
-    assert "const ri=e.runtime_input || null;" in render
     assert "const payloads=ri ? [] : approvalPayloads(e.tool, e.args, e.payload_keys);" in render
     assert 'const target=ri && ri.kind==="staged_file" ? null : approvalTarget(' in render
-    assert 'const consequence=ri && ri.kind==="command_line" ? INPUTS_CMD_CONSEQUENCE : e.consequence;' in render
+    assert "const consequence=ri ? INPUTS_CONSEQUENCE[ri.kind] : e.consequence;" in render
+    # A run-class card keeps its own rows and adds the inputs of the run (fix round).
+    assert 'const ri=runInputs ? null : (e.runtime_input || null);' in render
+    assert '${runInputs ? inputsRunBlockHtml(runInputs) : ""}' in render
     assert '${ri ? inputsCardRowsHtml(ri) : ""}' in render and '${ri ? inputsCardBlockHtml(ri) : ""}' in render
     # The card's own rows come before the payloads and the details, as on every card.
     assert render.index("inputsCardRowsHtml(ri)") < render.index("payloads.map(") < render.index('<details class="ap-args">')
@@ -293,13 +295,13 @@ def test_the_panel_body_lists_the_command_line_and_the_files_with_named_actions(
     assert f'data-copy="{SHA}" aria-label="Copy the SHA-256 of data.cfg"' in html
     assert 'Staged by dynamic at <span class="mono">13:00</span>' in html
     assert "Staged by dyn&quot;&gt;&lt;img" in html
-    assert ('<a class="btn-sm inp-dl" href="/api/projects/p30/staged_inputs/x%E2%80%AEy.bin" download="x⟨U+202E⟩y.bin"'
-            in html), "the route by the name as staged; the saved name with the invisible made visible"
+    # Download is a button through downloadApi (the session header goes with it), by row index.
+    assert '<button class="btn-sm inp-dl" type="button" data-i="1" aria-label="Download x⟨U+202E⟩y.bin"' in html
+    assert "href=" not in html.split("<table", 1)[1].split("</table>")[0].replace('href="#i-', "")
     assert 'data-i="1" aria-label="Remove x⟨U+202E⟩y.bin"' in html and 'data-inp-focus="rm:1"' in html
-    assert 'href="/api/projects/p30/staged_inputs/data.cfg" download="data.cfg" aria-label="Download data.cfg"' in html
     assert 'aria-label="Remove x⟨U+202E⟩y.bin"' in html and 'aria-label="Download x⟨U+202E⟩y.bin"' in html
-    assert ('<dt>Reaches the target</dt><dd><span class="inp-reach" data-tone="ok">Yes: x64dbg runs the run copy '
-            'from this folder.</span></dd>') in html
+    assert ('<dt>Reaches the target</dt><dd><span class="inp-reaches"><span class="inp-reach" data-tone="ok">Yes: x64dbg '
+            'runs the run copy from this folder.</span></span></dd>') in html
     assert '<dt>Current input set</dt><dd><code class="mono">I-1a2b3c4d</code>' in html
     assert "inp-banner" not in html and "inp-open" not in html
 
@@ -485,3 +487,102 @@ def test_the_new_text_is_english():
     assert not _IT_WORD.search(words), _IT_WORD.search(words)
     i = HTML.index("Runtime inputs (batch 30)")
     assert not _IT_WORD.search(HTML[i:i + 600])
+
+
+# ============================================================================ fix round (lead, 2026-12-17)
+@needs_node
+def test_each_card_says_its_own_consequence_not_the_generic_one():
+    out = _node("out.c = INPUTS_CONSEQUENCE;")
+    assert out["c"] == {
+        "command_line": ("Changes the command line of the process paused in x64dbg, before it starts. "
+                         "The program reads these arguments when it runs."),
+        "staged_file": "Writes this file into the project's run folder. You can remove it from Runtime inputs.",
+        "disable_breakpoints": ("Disables these breakpoints in x64dbg. You can turn them on again in x64dbg's "
+                                "Breakpoints tab."),
+    }
+
+
+@needs_node
+def test_a_redacted_card_says_the_values_are_hidden_not_changed():
+    out = _node(f"""
+out.cmd = inputsCardRowsHtml({{kind: "command_line", args: ["-key", "[redacted]"], length: 20, redacted: true}});
+out.plain = inputsCardRowsHtml({{kind: "command_line", args: ["-key"], length: 10}});
+out.file = inputsCardBlockHtml({_js(_staged(redacted=True))});
+out.fileplain = inputsCardBlockHtml({_js(_staged())});
+""")
+    assert ('<p class="inp-redacted" role="note"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-lock"/></svg>'
+            '<span>Secret-like values are hidden in this list; the arguments sent to x64dbg are unchanged.</span></p>') in out["cmd"]
+    assert "Secret-like values are hidden in this preview; the file itself is unchanged." in out["file"]
+    assert out["file"].index("inp-redacted") < out["file"].index("<pre")
+    assert "inp-redacted" not in out["plain"] and "inp-redacted" not in out["fileplain"]
+
+
+@needs_node
+def test_reaches_all_shows_every_place_the_file_reaches():
+    out = _node(f"""
+out.both = inputsCardRowsHtml({_js(_staged(reaches="no", reaches_all=["no", "yes_frida"]))});
+out.one = inputsCardRowsHtml({_js(_staged(reaches="yes_x64dbg", reaches_all=["yes_x64dbg"]))});
+out.panel = inputsPanelHtml(inputsNormalize({_js(_state(reaches="no", reaches_all=["no", "yes_frida"]))}),
+  {{open: true, confirm: null, confirmErr: "", removing: false, msg: ""}}, "p30");
+""")
+    both = ('<span class="inp-reaches"><span class="inp-reach" data-tone="gate">No: x64dbg runs the target from another '
+            'folder on this machine.</span><span class="inp-reach" data-tone="ok">Yes: Frida starts the run copy in '
+            'this folder.</span></span>')
+    assert both in out["both"] and '<div class="inp-open" role="note">' in out["both"]
+    assert out["one"].count('class="inp-reach"') == 1
+    assert both in out["panel"] and '<div class="inp-open" role="note">' in out["panel"]
+
+
+@needs_node
+def test_the_inputs_of_a_run_class_card():
+    ri = {"kind": "run_inputs", "input_id": "I-1a2b3c4d", "args": ["-in", "a‮b", PAYLOAD],
+          "staged": [{"name": "d‮.cfg", "size": 412, "sha256": SHA}]}
+    out = _node(f"""
+out.full = inputsRunBlockHtml({_js(ri)});
+out.own = inputsRunBlockHtml({{kind: "run_inputs", input_id: "I-00000000", args: null, staged: []}});
+out.empty = inputsRunBlockHtml({{kind: "run_inputs", input_id: "I-2", args: [], staged: []}});
+""")
+    f = out["full"]
+    _clean(f)
+    assert f.startswith('<figure class="ap-run-inputs"><figcaption>Inputs for this run <code class="mono">I-1a2b3c4d</code>'
+                        '<span class="ap-prov-note">Written by the AI model, not verified</span></figcaption>')
+    assert '<code class="inp-arg mono">a⟨U+202E⟩b</code>' in f
+    assert '<ul class="ap-run-files" aria-label="Files staged for this run (1)">' in f
+    assert f'<li><code class="mono">d⟨U+202E⟩.cfg</code><span class="plan-x">412 bytes · {SHA[:12]}…</span></li>' in f
+    assert "<span class=\"plan-in-v\">x64dbg's own command line</span>" in out["own"]
+    assert '<span class="plan-in-k">Staged files</span><span class="plan-in-v">none</span>' in out["own"]
+    assert "none: clears the arguments" in out["empty"]
+
+
+@needs_node
+def test_the_panel_wording_of_the_fix_round():
+    remote = _panel(_state(reaches="operator"))
+    assert ('<span class="inp-reach" data-tone="gate">x64dbg runs on another machine: download each file and copy it '
+            'beside the target there.</span>') in remote
+    assert "After approving" not in remote
+    agent = _panel(_state(staged=[dict(_state()["staged"][0], role="")]))
+    assert 'Staged by the agent at <span class="mono">13:00</span>' in agent
+    assert "unnamed" not in agent
+    nofolder = _panel(_state(run_folder="", staged=[], command_line=None), {"open": False})
+    assert ('<span class="inp-k">Run folder</span><span class="inp-none">No run folder: the target runs from its own '
+            'folder, so files cannot be staged.</span>') in nofolder
+    assert "copy-btn" not in nofolder.split('<div id="inputsBody"')[0]
+
+
+@needs_node
+def test_a_failed_download_is_said_in_its_row():
+    html = _panel(_state(), {"dlFail": {"name": "data.cfg", "text": "The file changed on disk since it was staged; not downloaded."}})
+    row = html.split('aria-label="Remove data.cfg"', 1)[1]
+    assert row.split("</tr>", 1)[1].startswith(
+        '<tr class="inp-err-row"><td colspan="6"><p class="inp-err" role="alert">The file changed on disk since it was '
+        'staged; not downloaded.</p></td></tr>')
+    dl = _fn("inputsDownload")
+    assert "await downloadApi(`/api/projects/${encodeURIComponent(pid)}/staged_inputs/${encodeURIComponent(name)}`," in dl
+    assert 'refused.status===409 && code==="changed_on_disk" ? INPUTS_CHANGED_ON_DISK' in dl
+    api = _fn("downloadApi")
+    assert "if(onRefused) onRefused(r); else alert(\"Download failed.\");" in api
+
+
+def test_the_fix_round_css_is_there():
+    for rule in (".inp-reaches{", ".inp-redacted{", ".inp-err-row td{", ".ap-run-inputs{", ".ap-run-files{"):
+        assert rule in CSS, rule
