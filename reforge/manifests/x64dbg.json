@@ -917,11 +917,11 @@
       "input_schema": {
         "properties": {
           "args": {
-            "description": "The program's arguments after its name (argv[1:]), one per item, in order. Printable ASCII without double quotes; an item with spaces is quoted for you. [] clears them.",
+            "description": "The program's arguments after its name (argv[1:]), one per item, in order. Printable ASCII without double quotes or semicolons; an item with spaces is quoted for you. [] clears them.",
             "items": {
               "maxLength": 900,
               "minLength": 1,
-              "pattern": "^[\\x20\\x21\\x23-\\x7e]+$",
+              "pattern": "^[\\x20\\x21\\x23-\\x3a\\x3c-\\x7e]+$",
               "type": "string"
             },
             "maxItems": 32,
