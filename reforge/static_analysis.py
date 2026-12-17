@@ -159,14 +159,25 @@ def _version_text(raw: Any) -> str:
     return " ".join(text.split())[:VERSION_VALUE_MAX]
 
 
-def version_info(pe_obj: Any) -> dict[str, str]:
+def version_info(pe_obj: Any, gaps: list[str]) -> dict[str, str]:
     """{FileVersion, ProductVersion, CompanyName, ProductName, OriginalFilename, PDB}: what the
     PE's version resource and its CodeView debug entry say, each present key a capped line. The
     lead and its roles read it from the working memory instead of hunting for it (the owner's
-    third run spent delegations on it). Raises on a file pefile cannot read (`_guarded`)."""
+    third run spent delegations on it). The two directories are read apart, each guarded
+    (`_guarded`, a coverage gap in `gaps`): a crafted debug directory does not cost the version
+    resource, nor the other way round."""
+    out: dict[str, str] = dict(_guarded("The version resource reader", gaps, _version_strings,
+                                        pe_obj) or {})
+    pdb = _guarded("The debug directory reader", gaps, _pdb_path, pe_obj)
+    if pdb:
+        out["PDB"] = pdb
+    return out
+
+
+def _version_strings(pe_obj: Any) -> dict[str, str]:
+    """The StringFileInfo keys of VERSION_KEYS from the version resource."""
     pe_obj.parse_data_directories(directories=[
-        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"],
-        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]])
+        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
     out: dict[str, str] = {}
     for info in (getattr(pe_obj, "FileInfo", None) or [])[:_VERSION_TABLES_MAX]:
         for entry in (info or [])[:_VERSION_TABLES_MAX]:
@@ -179,13 +190,19 @@ def version_info(pe_obj: Any) -> dict[str, str]:
                         text = _version_text(value)
                         if text:
                             out[key] = text
+    return out
+
+
+def _pdb_path(pe_obj: Any) -> str:
+    """The first CodeView entry's PDB path from the debug directory, "" when none."""
+    pe_obj.parse_data_directories(directories=[
+        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]])
     for debug in (getattr(pe_obj, "DIRECTORY_ENTRY_DEBUG", None) or [])[:_VERSION_TABLES_MAX]:
         pdb = getattr(getattr(debug, "entry", None), "PdbFileName", None)
-        if pdb and "PDB" not in out:
-            text = _version_text(pdb)
-            if text:
-                out["PDB"] = text
-    return out
+        text = _version_text(pdb) if pdb else ""
+        if text:
+            return text
+    return ""
 
 
 def _guarded(what: str, gaps: list[str], fn, *args):
@@ -307,8 +324,7 @@ def analyze(path: str) -> dict[str, Any]:
     # the report, and the rest of the baseline (mitigations, other readers) is kept.
     gaps: list[str] = []
     parsed_pe = is_pe and pe.get("pefile") and not pe.get("error")
-    version = (_guarded("The version resource reader", gaps, version_info, pe_obj)
-               if parsed_pe else None)
+    version = version_info(pe_obj, gaps) if parsed_pe else None
     if version:
         target["version_info"] = version
     hard = hardening.audit(path)

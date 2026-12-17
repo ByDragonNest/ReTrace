@@ -1110,7 +1110,7 @@ class Session:
         still collide.
 
         `model_role` (batch 31): the role of the model agent that wrote an `llm` candidate ("lead"
-        for a team's lead, "single" for a single agent; "" when not known, the bridge). A write by
+        for a team's lead, "single" for a single agent, "bridge" for the bridge). A write by
         another role on a role's finding that names another CWE family or another location
         (`intake.competes`) is a competing hypothesis: it is admitted as a new finding with
         `related_to` naming the one it competes with (or goes to the finding stored at its own
@@ -1130,6 +1130,9 @@ class Session:
         if (prior is not None and _intake.cross_role(prior, origin, writer)
                 and _intake.competes(prior, finding)):
             other = prior
+            if self._finding_key(other) == key:
+                # Two findings with one (title, location) are one finding to every reader.
+                raise _intake.SameKeyCompeting(str(other.get("id") or ""))
             prior = next((f for f in self.findings
                           if f is not other and self._finding_key(f) == key), None)
             related = "" if prior is not None else str(other.get("id") or "")
@@ -1172,15 +1175,11 @@ class Session:
 
     def _twin(self, prior: dict[str, Any], admitted: dict[str, Any]) -> dict[str, Any] | None:
         """Another stored finding (not `prior`) that `admitted` would duplicate: the same
-        (title, location), when the update changes them, or the same id. An update that keeps
-        its (title, location) makes no new collision: a competing hypothesis (batch 31,
-        `intake.competes`) can share them with the finding it competes with."""
+        (title, location), or the same id."""
         key, fid = self._finding_key(admitted), str(admitted.get("id") or "")
-        moved = key != self._finding_key(prior)
         return next((f for f in self.findings
                      if isinstance(f, dict) and f is not prior
-                     and ((moved and self._finding_key(f) == key)
-                          or (fid and str(f.get("id")) == fid))),
+                     and (self._finding_key(f) == key or (fid and str(f.get("id")) == fid))),
                     None)
 
     def review_finding(self, record: dict[str, Any], *, decision: str, reason: str,
