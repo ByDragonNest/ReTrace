@@ -70,6 +70,8 @@ KEY_PATTERNS: dict[str, str] = {
     "Anthropic key": r"sk-ant-[0-9A-Za-z_-]{10,}",
     "OpenRouter key": r"sk-or-[0-9A-Za-z_-]{20,}",
     "OpenAI key": r"sk-(?:proj-)?[0-9A-Za-z]{32,}",
+    "OpenAI project or service key": r"sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}",
+    "Hugging Face token": r"hf_[A-Za-z0-9]{30,}",
     "Stripe key": r"(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{10,}",
     "private key block": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     "JSON Web Token": r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
@@ -295,6 +297,8 @@ async def probe(name: str, cfg) -> dict[str, Any]:
         return {"ok": False, "detail": "no key is set"}
     if name == "local_api_key" and not str(cfg.LOCAL_BASE_URL or ""):
         return {"ok": False, "detail": "no local model endpoint is set (local_base_url)"}
+    if name == "local_api_key" and _cleartext_off_host(cfg):
+        return {"ok": False, "detail": PLAIN_HTTP_REFUSAL}
     provider, url, headers, endpoint = _probe_request(name, cfg)
     model = model_for(provider, cfg)
     try:
@@ -319,6 +323,35 @@ async def probe(name: str, cfg) -> dict[str, Any]:
         model_gateway.end_send()
     ok, detail = _outcome(code)
     return {"ok": ok, "detail": detail}
+
+
+#: The answer of a local key test that would send a real key over plain http off this machine.
+PLAIN_HTTP_REFUSAL = "refused: the key would travel unencrypted to a non-local host"
+
+
+def _cleartext_off_host(cfg) -> bool:
+    """A real local key (not the placeholder) and `local_base_url` over plain http to a host
+    that is not this machine (security NOTE 4): the test does not send it."""
+    from urllib.parse import urlsplit
+
+    key = str(getattr(cfg, "LOCAL_API_KEY", "") or "")
+    if not key or key == LOCAL_KEY_PLACEHOLDER:
+        return False
+    try:
+        parts = urlsplit(str(cfg.LOCAL_BASE_URL or ""))
+    except ValueError:
+        return True
+    if parts.scheme.lower() != "http":
+        return False
+    host = (parts.hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    import ipaddress
+
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
 
 
 def _reason(exc: Exception) -> str:

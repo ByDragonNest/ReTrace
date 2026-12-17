@@ -9,15 +9,16 @@ directory, outside the source tree:
     field defaults -> CONFIG_DIR/settings.json -> REFORGE_* environment -> deployment profile
 
 CONFIG_DIR (`state_root.default_config_dir`) is REFORGE_CONFIG_DIR, else REFORGE_STATE_DIR, else
-the per-user data folder, even for a source checkout. It holds `settings.json` and the secrets
-store (folder 0700, files 0600). Provider keys come from that store or from the environment
-(`secret_store`), never from a file git tracks. The state (database, projects, workspaces) stays
-in STATE_ROOT, as before. A settings file or secrets store an earlier version left in STATE_ROOT
-is moved once, at import (`config_move`).
+the per-user data folder, even for a source checkout. It holds `settings.json`, the secrets store
+and the harness token (folder 0700, files 0600). Provider keys come from that store or from the
+environment (`secret_store`), never from a file git tracks. The state (database, projects,
+workspaces) stays in STATE_ROOT, as before. Into the default config directory, the files an
+earlier version left in STATE_ROOT are moved once, at import; into one named by the environment
+nothing is moved, and what is left behind is reported (`config_move`, `CONFIG_LEFTOVERS`).
 
 This module re-exports every setting under its historical UPPER_CASE name, so the modules that
 read `config.X` keep working. Assigning to these names affects only this process: use
-`apply_runtime()` to change settings and `persist_settings()` to save them.
+`change_settings()` to change settings and `persist_settings()` to save them.
 """
 import json
 import logging
@@ -91,12 +92,22 @@ JOBS_DIR = _state_perms.private_dir(STATE_ROOT / "jobs")
 SERVERS_STATE_FILE = STATE_ROOT / "servers_state.json"
 
 # ---- the config directory: settings and secrets, never in the source tree -------------------
-CONFIG_DIR = _state_root.default_config_dir(_os.environ.get(_state_root.CONFIG_ENV), _state_env)
-_config_dir_is_root = _state_root.is_inside(ROOT, CONFIG_DIR) and _state_root.is_inside(
-    CONFIG_DIR, ROOT)
-_state_perms.private_dir(CONFIG_DIR, tighten=not _config_dir_is_root)
-#: The config directory is inside a source checkout: only REFORGE_CONFIG_DIR or REFORGE_STATE_DIR
-#: pointed there can do that. Said at start and in the Settings "Security" section.
+_config_env = _os.environ.get(_state_root.CONFIG_ENV)
+CONFIG_DIR = _state_root.default_config_dir(_config_env, _state_env)
+#: The environment named the config directory (REFORGE_CONFIG_DIR or REFORGE_STATE_DIR): nothing
+#: is moved into it, and what an earlier version left elsewhere is only reported.
+CONFIG_DIR_EXPLICIT = bool((_config_env or "").strip() or (_state_env or "").strip())
+_state_perms_shared = _state_root.is_inside(CONFIG_DIR, STATE_ROOT) and _state_root.is_inside(
+    STATE_ROOT, CONFIG_DIR)
+# Each raises `config_move.MoveRefused` (a SystemExit): a config directory another account owns
+# or can write, a store or settings file another account owns or a link, or a config directory
+# inside a git work tree, the checkout or the state directory.
+_config_move.prepare_config_dir(CONFIG_DIR, shared_with_state=_state_perms_shared)
+_config_move.check_config_dir(CONFIG_DIR)
+_config_move.check_location(CONFIG_DIR, root=ROOT, source_checkout=_is_source_checkout(ROOT),
+                            state_root=STATE_ROOT, state_env=_state_env)
+#: The config directory is inside a source checkout: only REFORGE_STATE_DIR pointed there (the
+#: one location the checks let through) can do that. Said at start and in Settings "Security".
 CONFIG_IN_SOURCE_TREE = _is_source_checkout(ROOT) and _state_root.is_inside(CONFIG_DIR, ROOT)
 if CONFIG_IN_SOURCE_TREE:
     _log.warning("The config directory %s is inside the source checkout %s: settings and keys "
@@ -105,10 +116,32 @@ if CONFIG_IN_SOURCE_TREE:
 SETTINGS_FILE = CONFIG_DIR / _settings_mod.SETTINGS_FILENAME
 SECRETS_FILE = _secret_store.store_path(CONFIG_DIR)
 
-# A settings file or secrets store an earlier version kept in STATE_ROOT (the source checkout
-# itself, for a checkout) is moved here once. Raises `config_move.MoveRefused` (a SystemExit)
-# when one exists and cannot be read.
-CONFIG_MOVED = _config_move.move_into_config_dir(STATE_ROOT, CONFIG_DIR)
+# Into the DEFAULT config directory only, the settings file, secrets store and harness token an
+# earlier version kept in STATE_ROOT (the source checkout itself, for a checkout) are moved once.
+# Raises `config_move.MoveRefused` when one exists and cannot be read.
+if CONFIG_DIR_EXPLICIT:
+    CONFIG_MOVED = {name: "absent" for name in _config_move.MOVED}
+else:
+    CONFIG_MOVED = _config_move.move_into_config_dir(STATE_ROOT, CONFIG_DIR)
+
+
+def config_leftovers() -> list[str]:
+    """The secrets stores (with their locks), settings files and harness tokens still present
+    at ROOT (a source checkout) and at STATE_ROOT, outside the config directory, whatever the
+    environment says. Paths only."""
+    places = ([ROOT] if _is_source_checkout(ROOT) else []) + [STATE_ROOT]
+    return _config_move.leftovers(places, CONFIG_DIR)
+
+
+#: What was left behind at this start (`config_leftovers`): logged here, printed by
+#: `retrace check`, listed by `GET /api/settings/security`.
+CONFIG_LEFTOVERS = config_leftovers()
+for _left in CONFIG_LEFTOVERS:
+    _log.warning("Left behind outside the config directory %s: %s. ReTrace does not read it%s; "
+                 "move what you need into the config directory (or Settings), then delete it.",
+                 CONFIG_DIR, _left,
+                 " (REFORGE_CONFIG_DIR or REFORGE_STATE_DIR is set, so nothing is moved)"
+                 if CONFIG_DIR_EXPLICIT else "")
 
 
 def _load_secrets() -> dict[str, Any]:
@@ -384,9 +417,10 @@ def _export() -> None:
     """Publish the settings object under the historical UPPER_CASE module names. Re-run after
     every runtime change."""
     s = SETTINGS
-    globals().update(_facade(s))
+    facade = _facade(s)
+    globals().update(facade)
     # Created 0700; an existing folder (the operator may have chosen it) is left as it is.
-    _state_perms.private_dir(WORKSPACE_DIR, tighten=False)
+    _state_perms.private_dir(facade["WORKSPACE_DIR"], tighten=False)
     _oidc_changed(s)
 
 
@@ -418,13 +452,16 @@ def _oidc_changed(s) -> None:
 
 
 _export()
+# The workspace is known only now: a config directory inside it is refused too.
+_config_move.check_location(CONFIG_DIR, root=ROOT, source_checkout=_is_source_checkout(ROOT),
+                            state_root=STATE_ROOT, state_env=_state_env, workspace=WORKSPACE_DIR)  # noqa: F821 - assigned by _export() above
 
 
 def startup_provider_note() -> str:
     """What `auto` resolved to, said once at startup (and by `reforge doctor`-style callers)."""
     if SETTINGS.llm_provider != "auto":
         return f"llm_provider={SETTINGS.llm_provider}"
-    note = f"llm_provider=auto resolved to {LLM_PROVIDER}"
+    note = f"llm_provider=auto resolved to {LLM_PROVIDER}"  # noqa: F821 - a facade global (_export)
     if OPENROUTER_API_KEY and not OPENROUTER_KEY_IN_STORE:
         note += ("; OPENROUTER_API_KEY from the environment is used only with "
                  "llm_provider=openrouter (set the key in Settings for auto to pick OpenRouter)")
@@ -438,7 +475,7 @@ _log.info("%s", startup_provider_note())
 # so a deployment that fronts ReTrace with its own authenticating proxy does not mint an unused
 # credential.
 AUTH_TOKEN = _os.environ.get("REFORGE_TOKEN") or _secrets.get("auth_token") or ""
-if AUTH_REQUIRED and not AUTH_TOKEN:
+if SETTINGS.auth_required and not AUTH_TOKEN:
     import secrets as _pysecrets
     AUTH_TOKEN = _pysecrets.token_urlsafe(24)
     save_secrets({"auth_token": AUTH_TOKEN})
@@ -475,25 +512,40 @@ def _reload_secrets() -> None:
         _log.warning("LLM clients could not be reset after a key change: %s", type(exc).__name__)
 
 
+#: Provider keys this process replaced or deleted through the API: no longer in force, but text
+#: written before the change can still carry one, so redaction keeps masking them for the rest
+#: of the process (`redact._known_secrets`, like `auth.REPLACED_TOKENS`).
+REPLACED_SECRETS: set[str] = set()
+
+
+def _retire(name: str, keep: str = "") -> None:
+    old = _secrets.get(name)
+    if isinstance(old, str) and old and old != keep and old != _secret_store.LOCAL_KEY_PLACEHOLDER:
+        REPLACED_SECRETS.add(old)
+
+
 def put_secret(name: str, value: str) -> None:
     """Store one provider key in the config directory's secrets store and put it in force.
     `secret_store.SecretRefused` for a name outside the closed list or a value of the wrong
     shape, `secret_store.StoreUnavailable` when the store cannot be written. Never logs the
-    value."""
+    value. The key it replaces stays known to redaction (`REPLACED_SECRETS`)."""
     _secret_store.put(CONFIG_DIR, name, value)
+    _retire(name, keep=value)
     _reload_secrets()
 
 
 def delete_secret(name: str) -> bool:
     """Remove one provider key from the store; returns whether it held one. A key that comes
-    from the environment stays in force (the environment wins)."""
+    from the environment stays in force (the environment wins). The removed key stays known to
+    redaction (`REPLACED_SECRETS`)."""
     held = _secret_store.delete(CONFIG_DIR, name)
+    _retire(name)
     _reload_secrets()
     return held
 
 
 # ---------------------------------------------------------------- runtime changes
-#: Names `apply_runtime` and `persist_settings` accept that are not field names.
+#: Names `change_settings` and `persist_settings` accept that are not field names.
 _ALIASES = {"provider": "llm_provider"}
 
 
@@ -519,8 +571,7 @@ def runtime_update(values: dict[str, Any], *, none_clears: bool = False) -> dict
     only tighten (turning the gate off needs `safety_mode="autonomous"` by name, so a stale
     `require_approval: false` from an old client cannot quietly disable it).
 
-    None: "not changed" for the keyword callers (`apply_runtime`, `persist_settings`), whose
-    absent parameters are None; with `none_clears` (the settings API, where an absent key is
+    None: "not changed" for the internal callers (`persist_settings`); with `none_clears` (the settings API, where an absent key is
     the "not changed" and null is sent on purpose) it clears the field, which `Settings` refuses
     for a field that cannot be empty."""
     update: dict[str, Any] = {}
@@ -588,27 +639,27 @@ def plan_runtime(update: dict[str, Any], *, refuse_unusable_endpoint: bool = Fal
     return candidate
 
 
-def apply_runtime(provider=None, anthropic_model=None, local_model=None, local_base_url=None,
-                  require_approval=None, safety_mode=None, deployment_profile=None,
-                  local_model_hosts=None, refuse_unusable_endpoint: bool = False,
-                  analyst_name=None, openrouter_model=None, openrouter_data_policy=None,
-                  prompt_profile=None, max_agent_steps=None, team_role_max_steps=None,
-                  max_run_minutes=None, role_models=None, role_fallbacks=None,
-                  **fields: Any) -> None:
-    """Update settings for the running process (`plan_runtime`, then put in force). Any field
-    can be passed by name in `fields`; the named parameters are the historical ones. Provider
-    keys are not settings: `put_secret`."""
-    values = dict(provider=provider, anthropic_model=anthropic_model, local_model=local_model,
-                  local_base_url=local_base_url, require_approval=require_approval,
-                  safety_mode=safety_mode, deployment_profile=deployment_profile,
-                  local_model_hosts=local_model_hosts, analyst_name=analyst_name,
-                  openrouter_model=openrouter_model,
-                  openrouter_data_policy=openrouter_data_policy, prompt_profile=prompt_profile,
-                  max_agent_steps=max_agent_steps, team_role_max_steps=team_role_max_steps,
-                  max_run_minutes=max_run_minutes, role_models=role_models,
-                  role_fallbacks=role_fallbacks, **fields)
+def change_settings(values: dict[str, Any], *, none_clears: bool = False,
+                    commit: bool = True) -> tuple[dict[str, Any], Any]:
+    """THE way to change settings at run time, for the server and every other caller: `values`
+    by field name (or the historical `provider`) are mapped (`runtime_update`), checked and
+    validated whole (`plan_runtime`), and, with `commit`, put in force (the facade re-exported).
+    Returns (update as field names, the settings object). Without `commit` nothing changes: what
+    the preview and the relaxation check read. A change of `local_base_url` or
+    `local_model_hosts` that leaves an endpoint `local_only` would refuse at every call is
+    refused. Provider keys are not settings (ValueError): `put_secret`.
+
+    None: "not changed", unless `none_clears` (the settings API, where an absent key is "not
+    changed" and null is sent on purpose to clear)."""
+    global SETTINGS
     _refuse_keys(values)
-    _put_in_force(runtime_update(values), refuse_unusable_endpoint=refuse_unusable_endpoint)
+    update = runtime_update(values, none_clears=none_clears)
+    candidate = (plan_runtime(update, refuse_unusable_endpoint=bool(
+        {"local_base_url", "local_model_hosts"} & set(update))) if update else SETTINGS)
+    if commit:
+        SETTINGS = candidate
+        _export()
+    return update, candidate
 
 
 def _refuse_keys(values: dict[str, Any]) -> None:
@@ -619,19 +670,12 @@ def _refuse_keys(values: dict[str, Any]) -> None:
                          "settings.json")
 
 
-def _put_in_force(update: dict[str, Any], *, refuse_unusable_endpoint: bool = False) -> None:
-    global SETTINGS
-    if update:
-        SETTINGS = plan_runtime(update, refuse_unusable_endpoint=refuse_unusable_endpoint)
-    _export()
-
-
 def persist_settings(values: dict[str, Any]) -> Path:
-    """Apply `values` (field names, or the historical `provider`) and save the settings file in
-    the config directory. Never writes the source tree, and never a secret: a provider key is
-    refused (ValueError) and so is any value that looks like one (`Settings.save`)."""
-    _refuse_keys(values)
-    _put_in_force(runtime_update(values))
+    """Apply `values` (field names, or the historical `provider`; `change_settings`) and save the
+    settings file in the config directory. Never writes the source tree, and never a secret: a
+    provider key is refused (ValueError) and so is any value that looks like one
+    (`Settings.save`)."""
+    change_settings(values)
     return SETTINGS.save(CONFIG_DIR)
 
 
@@ -639,6 +683,8 @@ def current_settings() -> dict[str, Any]:
     """What the UI and /api/settings report. Read from the validated object, not the mirrored
     globals, so the reported posture can never drift from the one actually in force. Provider
     keys appear as booleans only: no fragment of a key, ever."""
+    from .model_gateway import display_url
+
     s = SETTINGS
     return {
         "deployment_profile": s.deployment_profile,
@@ -657,7 +703,9 @@ def current_settings() -> dict[str, Any]:
         "team_role_max_steps": s.team_role_max_steps,
         "max_run_minutes": s.max_run_minutes,
         "local_model": s.local_model,
-        "local_base_url": s.local_base_url,
+        # Without a user:password@ part (security S2, `model_gateway.display_url`). The schema
+        # withholds any other credential-shaped value (`settings.schema`).
+        "local_base_url": display_url(s.local_base_url),
         "local_model_hosts": list(s.local_model_hosts),
         "local_endpoint_problem": s.local_endpoint_problem(),
         "local_model_hosts_warning": s.local_model_hosts_warning(),
@@ -693,23 +741,24 @@ def model_for(provider: str | None) -> str:
     """The configured model id of `provider` (the resolved provider when None); "" for "none":
     no model is in force, and the Anthropic default name was never going to be called (the
     status probe used to say "none / claude-sonnet-4-5")."""
-    provider = provider or LLM_PROVIDER
+    # The facade globals below are assigned by `_export()` (declared, not bound, at the top).
+    provider = provider or LLM_PROVIDER  # noqa: F821 - a facade global (_export)
     if provider == "none":
         return ""
     if provider == "local":
-        return LOCAL_MODEL
+        return LOCAL_MODEL  # noqa: F821 - a facade global (_export)
     if provider == "openrouter":
-        return OPENROUTER_MODEL
-    return ANTHROPIC_MODEL
+        return OPENROUTER_MODEL  # noqa: F821 - a facade global (_export)
+    return ANTHROPIC_MODEL  # noqa: F821 - a facade global (_export)
 
 
 def active_model() -> str:
-    return model_for(LLM_PROVIDER)
+    return model_for(LLM_PROVIDER)  # noqa: F821 - a facade global (_export)
 
 
 def prompt_compact(provider: str | None = None) -> bool:
     """Whether `provider`'s model gets the compact prompt and tool menu (`prompt_profile`)."""
-    return SETTINGS.prompt_profile_for(provider or LLM_PROVIDER) == "compact"
+    return SETTINGS.prompt_profile_for(provider or LLM_PROVIDER) == "compact"  # noqa: F821 - a facade global (_export)
 
 
 def step_limit_text(limit: Any) -> str:

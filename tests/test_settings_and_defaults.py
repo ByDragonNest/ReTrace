@@ -255,11 +255,11 @@ def test_the_facade_exposes_every_setting_and_stays_in_sync():
 
     original = config.SETTINGS.safety_mode
     try:
-        config.apply_runtime(safety_mode="safe")
+        config.change_settings(dict(safety_mode="safe"))
         assert config.SAFETY_MODE == "safe" and config.SETTINGS.safety_mode == "safe"
         assert config.REQUIRE_APPROVAL is True
     finally:
-        config.apply_runtime(safety_mode=original)
+        config.change_settings(dict(safety_mode=original))
     assert config.SAFETY_MODE == original
 
 
@@ -268,21 +268,21 @@ def test_the_legacy_require_approval_toggle_can_only_tighten():
     from reforge import config
     original = config.SETTINGS.safety_mode
     try:
-        config.apply_runtime(safety_mode="assisted")
-        config.apply_runtime(require_approval=False)
+        config.change_settings(dict(safety_mode="assisted"))
+        config.change_settings(dict(require_approval=False))
         assert config.REQUIRE_APPROVAL is True, "the gate was switched off by the legacy toggle"
-        config.apply_runtime(safety_mode="autonomous")
-        config.apply_runtime(require_approval=True)
+        config.change_settings(dict(safety_mode="autonomous"))
+        config.change_settings(dict(require_approval=True))
         assert config.REQUIRE_APPROVAL is True, "the legacy toggle must still be able to tighten"
     finally:
-        config.apply_runtime(safety_mode=original)
+        config.change_settings(dict(safety_mode=original))
 
 
 def test_an_invalid_runtime_change_leaves_the_running_settings_untouched():
     from reforge import config
     before = config.SETTINGS.safety_mode
     with pytest.raises(Exception):
-        config.apply_runtime(safety_mode="definitely-not-a-mode")
+        config.change_settings(dict(safety_mode="definitely-not-a-mode"))
     assert config.SETTINGS.safety_mode == before
     assert config.SAFETY_MODE == before
 

@@ -1,0 +1,4 @@
+#!/bin/sh
+# ReTrace commit guard for a merge that commits by itself (`git merge` without conflicts): the
+# same checks as a commit, on what the merge stages.
+exec "$(dirname "$0")/pre-commit"

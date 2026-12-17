@@ -23,7 +23,7 @@ import json
 import sys
 from typing import Any
 
-from . import secret_store as _secret_store     # standard library only at import: no settings
+from . import secret_store as _secret_store  # standard library only at import: no settings
 
 #: The provider keys: secrets, never settings (`secret_store.NAMES`, the closed list).
 _SECRET_FIELDS = frozenset(_secret_store.NAMES)
@@ -56,10 +56,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_config_show(args: argparse.Namespace) -> int:
     from . import config
+    from . import settings as settings_mod
     from .model_gateway import display_url
 
     payload = config.SETTINGS.model_dump(mode="json")
-    payload["local_base_url"] = display_url(payload.get("local_base_url", ""))
+    # URLs without a user:password@ part, and any value shaped like a credential withheld (the
+    # rule of the Settings schema): this output gets pasted into tickets.
+    for key in ("local_base_url", "neo4j_uri", "oidc_jwks_url"):
+        payload[key] = display_url(payload.get(key, ""))
+    withheld = sorted(settings_mod.secret_shaped_keys(payload))
+    for key in withheld:
+        payload[key] = None
+    if withheld:
+        payload["_withheld"] = withheld
     # Provider keys are not settings: whether each is set, and where from, never a value.
     payload["_secrets"] = config.secrets_status()
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -542,6 +551,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"profile: {s.deployment_profile} | safety: {s.safety_mode} | egress: {s.operating_profile}")
     print(f"state dir: {config.STATE_ROOT}")
     print(f"config dir: {config.CONFIG_DIR}")
+    leftovers = config.config_leftovers()
+    for path in leftovers:
+        print(f"left behind (not read; move what you need, then delete it): {path}")
     print(f"settings file: {config.SETTINGS_FILE} ({'present' if config.SETTINGS_FILE.exists() else 'defaults'})")
     print(f"routes: {len(server.app.routes)}")
     import asyncio as _asyncio

@@ -11,7 +11,8 @@ Talks to a running ReTrace over HTTP (`/api/v1/...`). Configure with environment
     RETRACE_URL      default http://127.0.0.1:8000
     RETRACE_HARNESS_TOKEN_FILE
                      the file holding ReTrace's harness token; default
-                     $REFORGE_STATE_DIR/.reforge_harness_token (ReTrace creates it at start on
+                     <config dir>/.reforge_harness_token (REFORGE_CONFIG_DIR, else
+                     REFORGE_STATE_DIR, else the per-user folder; ReTrace creates it at start on
                      the workstation profile; `retrace harness-token` prints where it is)
     RETRACE_TOKEN    the harness token itself, instead of the file (a harness on another host)
     RETRACE_PROJECT  the project id this session works on (or pass project= on each call)
@@ -108,7 +109,7 @@ def _base() -> str:
     return os.environ.get("RETRACE_URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1"
 
 
-#: The harness token's file name in ReTrace's state directory (reforge/harness.py
+#: The harness token's file name in ReTrace's config directory (reforge/harness.py
 #: TOKEN_FILENAME; a test keeps the two equal). Mirrored: this server runs without reforge too.
 HARNESS_TOKEN_FILENAME = ".reforge_harness_token"
 TOKEN_FILE_ENV = "RETRACE_HARNESS_TOKEN_FILE"
@@ -117,10 +118,10 @@ HARNESS_HEADER = "X-Retrace-Harness"
 
 
 def _token_file() -> str:
-    """Where the harness token is read from: RETRACE_HARNESS_TOKEN_FILE, else ReTrace's state
-    directory: REFORGE_STATE_DIR, else ReTrace's own default for the `reforge` package found
-    next to this server (`reforge.state_root.default_state_root`, the rule `config.STATE_ROOT`
-    uses: the source checkout, or the per-user data folder for an installed package).
+    """Where the harness token is read from: RETRACE_HARNESS_TOKEN_FILE, else ReTrace's config
+    directory (batch 27): REFORGE_CONFIG_DIR, else REFORGE_STATE_DIR, else the per-user data
+    folder (`reforge.state_root.default_config_dir`, the rule `config.CONFIG_DIR` uses, for a
+    source checkout too).
 
     Found without importing `reforge.config`, which reads ReTrace's settings and secrets store
     (and creates the access token when there is none): finding the harness token must not touch
@@ -129,10 +130,12 @@ def _token_file() -> str:
     env = os.environ.get(TOKEN_FILE_ENV, "").strip()
     if env:
         return os.path.expanduser(env)
-    state = os.environ.get("REFORGE_STATE_DIR", "").strip()
-    if state:
-        return os.path.join(os.path.realpath(os.path.expanduser(state)), HARNESS_TOKEN_FILENAME)
-    try:
+    for var in ("REFORGE_CONFIG_DIR", "REFORGE_STATE_DIR"):    # the rule's first two steps
+        folder = os.environ.get(var, "").strip()
+        if folder:
+            return os.path.join(os.path.realpath(os.path.expanduser(folder)),
+                                HARNESS_TOKEN_FILENAME)
+    try:                                                       # the per-user folder: reforge's
         here = os.path.dirname(os.path.abspath(__file__))
         if here not in sys.path:
             sys.path.insert(0, here)
@@ -140,10 +143,10 @@ def _token_file() -> str:
 
         root, _tried = ensure_reforge()
         if root:
-            from reforge.state_root import default_state_root
+            from reforge.state_root import default_config_dir
 
-            state_dir = default_state_root(None, os.path.realpath(root))
-            return os.path.join(os.path.realpath(str(state_dir)), HARNESS_TOKEN_FILENAME)
+            config_dir = default_config_dir(None, None)
+            return os.path.join(os.path.realpath(str(config_dir)), HARNESS_TOKEN_FILENAME)
     except Exception:  # noqa: BLE001 - a broken locator must not take the server down
         pass
     return ""
@@ -158,7 +161,7 @@ def _harness_token() -> str:
     path = _token_file()
     if not path:
         raise ToolError(f"no harness token: set {TOKEN_FILE_ENV} to the file `retrace "
-                        "harness-token` prints (or REFORGE_STATE_DIR to ReTrace's state "
+                        "harness-token` prints (or REFORGE_CONFIG_DIR to ReTrace's config "
                         "directory), then retry. Nothing was sent.")
     try:
         with open(path, encoding="utf-8") as fh:

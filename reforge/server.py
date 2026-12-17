@@ -480,6 +480,12 @@ async def lifespan(app: FastAPI):
             _log.error("retention sweep failed: %s", exc)
 
     _log.info("Settings and keys are kept in %s (the config directory).", config.CONFIG_DIR)
+    left = config.config_leftovers()
+    if left:
+        # Paths only, never read (each is also named at import, and in Settings > Security).
+        _log.warning("%d configuration file(s) left behind outside the config directory: %s. "
+                     "Move what you need into %s (or Settings), then delete them.",
+                     len(left), ", ".join(left), config.CONFIG_DIR)
     try:
         from . import git_guard
 
@@ -577,6 +583,8 @@ async def _api_error_handler(_request: Request, exc: APIError):
         # messages there (`detail_list`).
         listed = getattr(exc, "detail_list", None)
         body["detail"] = list(listed) if listed is not None else exc.message
+    # Fields a route's contract puts beside the envelope (batch 27: the 409's `relaxed`).
+    body.update(getattr(exc, "top_extra", None) or {})
     return JSONResponse(body, status_code=exc.status)
 
 
@@ -3006,11 +3014,17 @@ class SettingsIn(BaseModel):
     model_config = {"extra": "allow"}
 
     persist: bool = False
+    #: A change that relaxes the posture (`settings.value_relaxes`) is applied only with this
+    #: set: the Settings view asks in its review dialog first (security S3). Otherwise 409.
+    confirm_relaxation: bool = False
 
 
 #: Most settings one request may change (there are fewer than 100 fields).
 _SETTINGS_MAX_KEYS = 128
 _KEY_SHAPE = re.compile(r"[a-z_]{1,64}")
+#: Settings the API may tighten but never relax, even with `confirm_relaxation` (security S3):
+#: a lower floor for unmanifested tools is set from a shell on the machine.
+_API_TIGHTEN_ONLY = frozenset({"unmanifested_risk_floor"})
 
 
 def _keyed(key: str, message: str) -> str:
@@ -3070,6 +3084,11 @@ def _settings_changes(body: SettingsIn) -> tuple[dict[str, Any], list[str]]:
         if value is None and not _settings._field_type(fields[field].annotation)[2]:
             problems.append(f"{key}: this setting cannot be cleared; send a value")
             continue
+        if field in _API_TIGHTEN_ONLY and _settings.value_relaxes(field, value,
+                                                                  in_force.get(field)):
+            problems.append(f"{key}: can only be tightened through the API; use retrace config "
+                            "set")
+            continue
         if _settings.secret_shaped_keys({key: value}):
             problems.append(_keyed(key, _settings.secret_refusal([key])))
             continue
@@ -3114,21 +3133,21 @@ def _binding_messages(messages: list[str], update: dict[str, Any]) -> list[str]:
             for m in messages]
 
 
-def _plan_settings(body: SettingsIn):
-    """(update as field names, candidate Settings) for a request, or the 422 that refuses it."""
+def _plan_settings(body: SettingsIn, *, commit: bool = False):
+    """(update as field names, candidate Settings) for a request, or the 422 that refuses it.
+    With `commit`, the change is put in force (`config.change_settings`, the one function the
+    server changes settings through)."""
     from pydantic import ValidationError
 
     changes, problems = _settings_changes(body)
     if problems:
         raise _settings_invalid(problems)
-    update = config.runtime_update(changes, none_clears=True)
+    update: dict[str, Any] = {}
     try:
-        candidate = config.plan_runtime(
-            update,
-            # Under local_only, a new endpoint that every call would refuse is refused here,
-            # with the reason, instead of failing every turn later.
-            refuse_unusable_endpoint=("local_base_url" in update
-                                      or "local_model_hosts" in update))
+        # Under local_only, a new endpoint that every call would refuse is refused here, with
+        # the reason, instead of failing every turn later (`change_settings`).
+        update = config.runtime_update(changes, none_clears=True)
+        update, candidate = config.change_settings(changes, none_clears=True, commit=commit)
     except config.RoleBindingRejected as exc:
         # The model binding: one message per problem (batch 24 contract §2), keyed.
         error = _model_settings_invalid(_binding_messages(exc.messages, update))
@@ -3200,7 +3219,8 @@ async def settings_preview(body: SettingsIn, request: Request):
     if hosts:
         warnings.append(hosts)
     endpoint = candidate.local_endpoint_problem()
-    if endpoint and candidate.resolve_provider(bool(config.ANTHROPIC_API_KEY)) == "local":
+    if endpoint and candidate.resolve_provider(bool(config.ANTHROPIC_API_KEY),
+                                               config._openrouter_for_auto()) == "local":
         warnings.append(endpoint)
     return {"changes": changes, "errors": [], "warnings": warnings}
 
@@ -3229,9 +3249,22 @@ async def update_settings(body: SettingsIn, request: Request):
     except APIError:
         _audit("refused", [])
         raise
-    _audit("ok", _relaxed_keys(update, before, candidate))
-    config.SETTINGS = candidate
-    config._export()
+    relaxed = _relaxed_keys(update, before, candidate)
+    if relaxed and not body.confirm_relaxation:
+        # Nothing is written: the Settings view confirms in its review dialog, then resends
+        # with `confirm_relaxation: true` (security S3).
+        _audit("unconfirmed", relaxed)
+        error = APIError("relaxation_unconfirmed",
+                         "this change relaxes the posture (" + ", ".join(relaxed) + "); send it "
+                         "again with \"confirm_relaxation\": true to apply it", status=409)
+        error.top_extra = {"relaxed": relaxed}
+        raise error
+    try:
+        update, candidate = _plan_settings(body, commit=True)
+    except APIError:
+        _audit("refused", [])
+        raise
+    _audit("ok", relaxed)
     llm.reset()
     if body.persist:
         try:
@@ -3323,8 +3356,8 @@ async def test_secret(name: str, request: Request):
 
 @app.get("/api/settings/security")
 async def settings_security(request: Request):
-    """Where settings and keys are stored, and whether the commit guard is on (read from git's
-    configuration; ReTrace never changes it)."""
+    """Where settings and keys are stored, what was left behind elsewhere, and whether the
+    commit guard is on (read from git's configuration; ReTrace never changes it)."""
     require(request, Permission.SETTINGS_READ)
     from . import git_guard
     try:
@@ -3332,9 +3365,13 @@ async def settings_security(request: Request):
     except OSError:
         mode = None
     active = await asyncio.to_thread(git_guard.hook_active, config.ROOT)
+    leftovers = await asyncio.to_thread(config.config_leftovers)
     return {"config_dir": str(config.CONFIG_DIR), "secrets_file_mode": mode,
             "in_source_tree": bool(config.CONFIG_IN_SOURCE_TREE),
-            "hook_active": active, "hook_command": git_guard.HOOK_COMMAND}
+            "hook_active": active, "hook_command": git_guard.HOOK_COMMAND,
+            # Secrets stores, settings files and harness tokens left at ROOT or STATE_ROOT,
+            # outside the config directory: paths only, never read.
+            "leftovers": leftovers}
 
 
 # ---------------------------------------------------------------- model per role (batch 24)

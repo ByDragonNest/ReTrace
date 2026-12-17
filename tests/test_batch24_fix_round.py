@@ -416,12 +416,12 @@ def test_a_change_under_a_binding_is_rechecked(restored_settings, change):
     if "local_base_url" in change:
         # Two local keys, one on loopback: moving the endpoint to a declared lab host keeps one
         # family (own compute), so it holds.
-        config.apply_runtime(local_base_url=change["local_base_url"],
-                             local_model_hosts=["gpu.lab.internal"])
+        config.change_settings({"local_base_url": change["local_base_url"],
+                                "local_model_hosts": ["gpu.lab.internal"]})
         assert config.SETTINGS.local_base_url == change["local_base_url"]
         return
     with pytest.raises(config.RoleBindingRejected) as err:
-        config.apply_runtime(**change)
+        config.change_settings(dict(change))
     assert any("never mixed" in m for m in err.value.messages)
     assert config.SETTINGS is before and config.LLM_PROVIDER == "anthropic"
 
