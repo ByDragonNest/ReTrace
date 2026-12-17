@@ -292,7 +292,21 @@ def test_sending_a_message_always_ends_at_the_bottom(app):
     assert app.js("stream.scrollHeight - stream.scrollTop - stream.clientHeight") <= 2
     assert app.js("follow.pinned") is True
     sent = [b for m, p, b in app.posts if p == "/api/message"]
-    assert sent and sent[-1]["resume"] is False and sent[-1]["text"] == "Look at the second call site."
+    assert sent and sent[-1]["text"] == "Look at the second call site."
+    assert sent[-1]["resume"] is False and sent[-1]["launch"] is False, "typed text is neither"
+
+
+def test_the_buttons_that_start_an_analysis_send_launch(app):
+    app.answers[("POST", "/api/message")] = {"ok": True}
+    app.page.locator('.launch-btn[data-launch="dynamic"]').click()
+    app.wait("$('#stopBtn').hidden === false")
+    app.js("setIdle()")
+    app.js("findingsData.push({id: 'F-0001', title: 'CreateProcessA with an unquoted path'})")
+    app.js("switchTab('findings')")
+    app.page.locator("#validateAll").click()
+    app.js("setIdle()")
+    sent = [b for m, p, b in app.posts if p == "/api/message"]
+    assert len(sent) == 2 and all(b["launch"] is True and b["resume"] is False for b in sent)
 
 
 # ============================================================================ 1. costs out of the stream
@@ -378,14 +392,24 @@ def test_a_refused_wrap_up_says_why_inline(app):
 
 
 # ============================================================================ 4-5. pauses
-def _pause(app, at, role="dynamic"):
-    app.ev({"kind": "awaiting_reload", "reason": "Reload the target in x64dbg", "next_plan": "Break on CreateProcessA",
-            "pause_kind": "process_ended", "verified": True, "role": role, "role_task": "t", "requested_at": at, "ts": at})
+_PAUSE = {"reason": "Reload the target in x64dbg", "next_plan": "Break on CreateProcessA", "pause_kind": "process_ended",
+          "verified": True, "role_task": "t"}
+
+
+def _pause(app, at, role="dynamic", streak=None):
+    app.ev({"kind": "awaiting_reload", **_PAUSE, "role": role, "requested_at": at, "ts": at, "pause_streak": streak})
+
+
+def _holds(app, at, role="dynamic", streak=None):
+    """The server's pending list while the pause requested at `at` is open (read on `done`)."""
+    app.project = project_payload(pending={"approvals": [], "as_of": at, "pause_streak": streak,
+                                           "reload": {**_PAUSE, "role": role, "requested_at": at}})
 
 
 def test_a_typed_instruction_keeps_the_pause_open_and_the_button_resumes(app):
     app.answers[("POST", "/api/message")] = {"ok": True}
     app.ev({"kind": "role_start", "role": "dynamic", "task": "t", "call_id": "c1", "ts": 10})
+    _holds(app, 20)
     _pause(app, 20)
     app.ev({"kind": "role_end", "role": "dynamic", "call_id": "c1", "paused": True, "ts": 21}, {"kind": "done", "ts": 22})
     line = app.page.locator("#pauseLine")
@@ -393,46 +417,113 @@ def test_a_typed_instruction_keeps_the_pause_open_and_the_button_resumes(app):
     assert line.inner_text().startswith("Dynamic is paused. A message here goes to the lead as an instruction; "
                                         "the request stays open. To continue, press \"I've reloaded the target, resume\". "
                                         "To end, use Stop and summarise.")
-    app.ev({"kind": "user_message", "text": "stop the analysis and make a summary", "ts": 30})
+    app.ev({"kind": "user_message", "text": "stop the analysis and make a summary", "resumes": False, "ts": 30})
     assert app.page.locator(".reload-wait:not([data-settled])").count() == 1, "an instruction does not settle it"
-    app.ev({"kind": "user_message", "text": "  Done. ", "ts": 31})
-    assert app.page.locator(".reload-wait:not([data-settled])").count() == 0, "a typed done resumes"
+    # The server decides: even the button's own words, re-sent from the resend icon, are not a
+    # resume unless the server says so.
+    app.ev({"kind": "user_message", "text": "Reloaded. Continue with the dynamic role.", "resumes": False, "ts": 30.5})
+    assert app.page.locator(".reload-wait:not([data-settled])").count() == 1
+    app.ev({"kind": "user_message", "text": "  Done. ", "resumes": True, "ts": 31})
+    assert app.page.locator(".reload-wait:not([data-settled])").count() == 0, "a resume the server marks settles it"
+    _holds(app, 40)
     _pause(app, 40)
     app.ev({"kind": "done", "ts": 41})
-    app.page.locator(".reload-wait:not([data-settled]) .rw-resume").click()
-    app.wait("!decisions.reload")
+    app.frames()
+    resume = app.page.locator(".reload-wait:not([data-settled]) .rw-resume")
+    resume.click()
+    app.wait("decisions.reload && decisions.reload.resuming")
     sent = [b for m, p, b in app.posts if p == "/api/message"][-1]
-    assert sent["resume"] is True and sent["text"] == "Reloaded. Continue with the dynamic role."
+    assert sent["resume"] is True and sent["launch"] is False and sent["text"] == "Reloaded. Continue with the dynamic role."
+    # Accepted, not yet settled: the card says so and cannot be pressed twice; the echo settles it.
+    card = app.page.locator(".reload-wait:not([data-settled])")
+    assert card.locator(".rw-status").inner_text() == "Resuming…" and resume.is_disabled()
+    app.ev({"kind": "user_message", "text": "Reloaded. Continue with the dynamic role.", "resumes": True, "ts": 50})
+    assert app.js("decisions.reload") is None
+    assert app.page.locator(".reload-wait:not([data-settled])").count() == 0
 
 
-def test_a_repeat_is_one_live_card_asked_n_times_and_the_pill_stays_at_one(app):
+def _streak(n, ats):
+    """The server's streak view after the n-th identical request (agent.note_pause_request)."""
+    texts = ("Reload the target", "Reload it again", "Reload once more")
+    return {"role": "dynamic", "kind": "process_ended", "count": n, "first_at": ats[0], "last_at": ats[n - 1],
+            "states": ["no_debuggee"] * n, "requests": [{"at": ats[k], "text": texts[k]} for k in range(n)]}
+
+
+def test_a_repeat_is_one_live_card_then_the_escalation_and_the_pill_stays_at_one(app):
+    """The real sequence: the 1st and 2nd requests pause (the 2nd card says "Asked 2 times"); the
+    3rd is refused by the server and arrives as pause_escalated, never as a third live card."""
     t0 = 1797512400
     ats = (t0, t0 + 240, t0 + 420)
-    streak = {"role": "dynamic", "kind": "process_ended", "count": 3, "first_at": t0, "last_at": ats[2],
-              "states": ["no_debuggee", "no_debuggee", "no_debuggee"],
-              "requests": [{"at": ats[0], "text": "Reload the target"}, {"at": ats[1], "text": "Reload it again"},
-                           {"at": ats[2], "text": "Reload once more"}]}
-    for n, at in enumerate(ats, start=1):
-        app.project = project_payload(pending={"approvals": [], "reload": None, "as_of": at,
-                                               "pause_streak": dict(streak, count=n, requests=streak["requests"][:n])})
+    for n in (1, 2):
+        at = ats[n - 1]
         app.ev({"kind": "role_start", "role": "dynamic", "task": "t", "call_id": f"c{n}", "ts": at - 1})
         app.ev({"kind": "tool_call", "tool": "x64dbg__x64dbg_state", "args": {}, "role": "dynamic", "ts": at - 1})
-        _pause(app, at)
-        app.wait("decisions.reload && (decisions.reload.streak || %d === 1)" % n)
-        app.ev({"kind": "role_end", "role": "dynamic", "call_id": f"c{n}", "paused": True, "ts": at + 1})
+        _holds(app, at, streak=_streak(n, ats))
+        _pause(app, at, streak=_streak(n, ats))
+        app.ev({"kind": "role_end", "role": "dynamic", "call_id": f"c{n}", "paused": True, "ts": at + 1},
+               {"kind": "done", "ts": at + 2})
+        app.frames()
         assert app.js("$('#decisionPillText').textContent") == "Waiting for you · 1"
-        if n < 3:
-            app.ev({"kind": "user_message", "text": "Reloaded. Continue with the dynamic role.", "ts": at + 5})
+        if n == 1:
+            assert app.page.locator(".reload-wait .rw-asked").first.is_hidden(), "a first request has no count"
+            app.ev({"kind": "user_message", "text": "Reloaded. Continue with the dynamic role.", "resumes": True,
+                    "ts": at + 5})
     live = app.page.locator(".reload-wait:not([data-settled])")
     assert live.count() == 1
-    assert live.locator(".rw-asked").inner_text() == "Asked 3 times"
+    assert live.locator(".rw-asked").inner_text() == "Asked 2 times"
     assert live.locator(".rw-since").inner_text() == \
         "Since the last request: 0 model steps, 1 tool call (x64dbg_state); nothing new recorded."
-    assert live.locator(".rw-earlier summary").inner_text() == "Earlier requests (2)"
+    assert live.locator(".rw-earlier summary").inner_text() == "Earlier requests (1)"
+    live.locator(".rw-earlier summary").click()
+    assert [t.inner_text() for t in live.locator(".rw-said").all()] == ["Reload the target"], "not this pause's own"
     folded = app.page.locator(".reload-wait.rw-folded")
-    assert folded.count() == 2
-    assert "asked again below" in folded.first.inner_text()
-    assert app.js("$('#decisionLive').textContent") == "Dynamic asked again (3rd time)"
+    assert folded.count() == 1 and "asked again below" in folded.first.inner_text()
+    assert app.js("$('#decisionLive').textContent") == "Dynamic asked again (2nd time)"
+    # Resumed, the role asks a third time: refused, escalated.
+    app.ev({"kind": "user_message", "text": "Reloaded. Continue with the dynamic role.", "resumes": True, "ts": ats[1] + 5},
+           {"kind": "role_start", "role": "dynamic", "task": "t", "call_id": "c3", "ts": ats[2] - 1},
+           {"kind": "pause_escalated", "role": "dynamic", "pause_kind": "process_ended", "count": 3,
+            "states": ["no_debuggee"] * 3, "ts": ats[2]})
+    assert app.page.locator(".reload-wait:not([data-settled])").count() == 0
+    assert app.page.locator(".reload-wait.rw-folded").count() == 2
+    assert app.page.locator("#stream .pause-escalated").count() == 1
+    assert app.js("$('#decisionPillText').textContent") == "Waiting for you · 1"
+    assert app.page.locator(".rw-asked:visible").count() == 0, "never \"Asked 3 times\" on a live card"
+
+
+def test_a_role_closed_by_stop_and_summarise_is_not_paused_after_a_reload(app):
+    """The transcript role item's `closed`: shown closed, folded, never listed as paused work."""
+    app.project = project_payload(transcript=[
+        {"t": "user", "text": "Validate the CreateProcessA call site."},
+        {"t": "role", "role": "dynamic", "task": "Break on CreateProcessA", "status": "paused", "call_id": "c1",
+         "summary": "PAUSED", "closed": "operator_wrap_up"},
+        {"t": "role", "role": "reconstruct", "task": "Rebuild the parser", "status": "paused", "call_id": "c2",
+         "summary": "PAUSED", "closed": None}])
+    app.js(f"openProject({json.dumps(PID)})")
+    app.wait("stream.querySelectorAll('.run-block').length === 2")
+    blocks = app.page.locator(".run-block")
+    assert "paused, then closed by you" in blocks.nth(0).locator(".run-meta").inner_text()
+    assert app.js("stream.querySelectorAll('.run-block')[0].__run.closed") is True
+    assert app.js("stream.querySelectorAll('.run-block')[1].__run.closed") is False
+    assert app.js("wrapPausedRoles()") == ["reconstruct"]
+    app.js("setBusy('Working…')")
+    app.page.click("#wrapBtn")
+    assert app.page.locator("#wrapText").inner_text() == (
+        "ReTrace stops the running step, closes 1 paused or pending delegation (reconstruct), and asks the lead "
+        "for one final summary with no tools. Nothing else runs.")
+
+
+def test_a_single_agent_pause_is_cleared_not_closed(app):
+    app.js("currentAgentMode = 'single'")
+    _holds(app, 20, role=None)
+    _pause(app, 20, role=None)
+    app.ev({"kind": "done", "ts": 21})
+    app.frames()
+    wrap = app.page.locator("#wrapBtn")
+    assert wrap.is_visible(), "idle with a paused agent: Stop and summarise stands alone"
+    wrap.click()
+    assert app.page.locator("#wrapText").inner_text() == (
+        "ReTrace clears the agent's pause, and asks the agent for one final summary with no tools. Nothing else runs.")
 
 
 def test_the_escalation_card_offers_three_ways_out_and_retry_calls_the_route(app):
