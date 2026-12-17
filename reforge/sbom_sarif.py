@@ -658,6 +658,11 @@ def _result(f: dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
         # observation (a lead with no evidence id and no CWE: not a finding).
         "related_to": rp.related_to(f) or None,
         "kept_as_observation": rp.kept_as_observation(f),
+        # Further roles' disputes (A2), and the role whose status raise was applied.
+        "other_disputes": [_dispute({"evidence_refs": f.get("evidence_refs"),
+                                     "model_dispute": d}) for d in rp.open_disputes(f)[1:]],
+        "status_raised_by_role": rp.status_raised_by(f) or None,
+        "status_by_in_report": rp.status_by_line(f) or None,
         "analyst_decision": decision,
         **_severity(f, bucket),
         "confidence": fx.confidence(f),

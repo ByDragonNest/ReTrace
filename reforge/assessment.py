@@ -39,7 +39,11 @@ _PRIORITY_BY_SEVERITY = {"CRITICAL": "high", "HIGH": "high", "MEDIUM": "medium",
 # finding classification
 # --------------------------------------------------------------------------------------
 def classify(f: dict[str, Any]) -> str:
-    """``vulnerability`` | ``hardening`` | ``informational`` | ``rejected``.
+    """``vulnerability`` | ``hardening`` | ``informational`` | ``observation`` | ``rejected``.
+
+    ``observation`` is a lead admission kept as an observation (batch 31, A2: no evidence id and
+    no CWE, `report_pt.kept_as_observation`), the SPA's class of the same name: not a finding,
+    and not counted as informational either.
 
     The dashboard's names for the report's buckets (`report_pt.bucket_of`), so the dashboard and
     the report cannot classify a finding differently: confirmed and unconfirmed are
@@ -50,20 +54,23 @@ def classify(f: dict[str, Any]) -> str:
 
     Pass engine-reviewed findings (`report_pt.report_view`); `snapshot` does.
     """
-    from .report_pt import bucket_of
+    from .report_pt import bucket_of, kept_as_observation
     kind = bucket_of(f)
     if kind == "refuted":
         return "rejected"
     if kind == "observations":
+        if kept_as_observation(f):
+            return "observation"
         return ("hardening" if (f.get("vuln_type") or "").strip().lower() in _HARDENING_TYPES
                 else "informational")
     return "vulnerability"
 
 
 def bucket(found: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Split a finding list into the four top-level buckets, preserving order."""
+    """Split a finding list into the top-level buckets (`classify`), preserving order."""
     out: dict[str, list[dict[str, Any]]] = {
-        "vulnerabilities": [], "hardening": [], "informational": [], "rejected": [],
+        "vulnerabilities": [], "hardening": [], "informational": [], "observation": [],
+        "rejected": [],
     }
     for f in found or []:
         key = classify(f)
@@ -484,6 +491,7 @@ def snapshot(session) -> dict[str, Any]:
         "vulnerabilities": rv["confirmed"] + rv["unconfirmed"],
         "hardening": [f for f in rv["observations"] if classify(f) == "hardening"],
         "informational": [f for f in rv["observations"] if classify(f) == "informational"],
+        "observation": [f for f in rv["observations"] if classify(f) == "observation"],
         "rejected": list(rv["refuted"]),
     }
     surface = attack_surface(session)
@@ -492,7 +500,7 @@ def snapshot(session) -> dict[str, Any]:
     # The analysis coverage is read once, for the scope panel and the readiness advice.
     limits = scope_limits(session, rv)
     # The call-site ledger (batch 22), read once for the readiness list and the counts below.
-    from .report_pt import disputed_by, ledger_data
+    from .report_pt import dispute_roles, ledger_data
     ledger = ledger_data(session)
     ready = _readiness.compute(session, rv, coverage=limits["analysis_coverage"], ledger=ledger)
     phases = workflow.guidance(session, rv, ready["counts"]["blocking"])
@@ -541,10 +549,11 @@ def snapshot(session) -> dict[str, Any]:
             "engine_disagreements": len(rv["disagreements"]),
             "model_disputes": len(rv["disputes"]),
             # Of those, the ones another AI role raised on a finding it does not own (A2).
-            "model_disputes_by_role": sum(1 for f in rv["disputes"] if disputed_by(f)),
-            # Leads recorded with no evidence id and no CWE, kept as observations (A2): among
-            # `observations` and `informational`, never in `vulnerabilities` or `severity`.
-            "kept_as_observation": rv["counts"].get("kept_as_observation", 0),
+            "model_disputes_by_role": sum(1 for f in rv["disputes"] if dispute_roles(f)),
+            # Leads recorded with no evidence id and no CWE, kept as observations (A2): the
+            # `observation` class (`classify`, the SPA's), among the report's `observations`,
+            # never in `vulnerabilities`, `informational` or `severity`.
+            "kept_as_observation": len(buckets["observation"]),
             # Analyzer results waiting for review (`session.leads`): under LLM-first the static
             # pass writes leads, not findings, so "no findings" is not "nothing found".
             "leads": len([x for x in getattr(session, "leads", None) or []

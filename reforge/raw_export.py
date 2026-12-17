@@ -482,8 +482,10 @@ def _finding_md(f: dict[str, Any], bucket: str, n: int, rv: dict[str, Any],
     if f.get("unresolved_evidence_refs"):
         L.append(_kv("Cited ids not found in the evidence store",
                      rp._ids(f["unresolved_evidence_refs"]) or "unreadable ids"))
-    if f.get("model_dispute"):
-        L.append("- " + rp._dispute_line(f) + "\n")
+    L += ["- " + line + "\n" for line in rp.dispute_lines(f)]
+    raised = rp.status_by_line(f)
+    if raised:
+        L.append("- " + raised + "\n")
     decision = rp._decision_line(f)
     if decision:
         L.append("- " + decision + "\n")
@@ -908,8 +910,9 @@ def build_markdown(session) -> str:
         parts.append(
             "_Every tool call ReTrace logged, with the operator's approval decision and note "
             "where the call needed one, every meta-tool step of the AI model (search_tools, "
-            "add_finding, delegate and the like: its role, step and ReTrace's one-line summary, "
-            "never its content), every operator and control event (listed again below), every "
+            "read_evidence, review_leads and the like: its role, step and ReTrace's one-line "
+            "summary, never its content; a delegate that ran and an add_finding that wrote a "
+            "record are their delegation and finding rows), every operator and control event (listed again below), every "
             "delegation to a team role and every change to a finding's record, oldest first. Times are UTC, to the minute. A role's brief was "
             "written by the lead AI model._\n\n")
         rows = [[ev["when"] or "—", _log_kind(ev), _log_detail(ev)] for ev in events]
@@ -1063,35 +1066,14 @@ _FINDING_ACTION_WORDS = {
 CONTROL_EVENTS = {"pause": "pause", "resume": "resume", "operator_message": "operator message",
                   "stop": "Stop", "wrap_up": "Stop and summarise", "escalation": "escalation"}
 #: What a paused role waits for (`agent._PAUSE_KIND_WORDS`).
-_PAUSE_KIND_WORDS = {"operator_action": "waiting for an operator action",
-                     "process_ended": "waiting for a reload of the target"}
+_PAUSE_KIND_WORDS = {"operator_action": "an operator action",
+                     "process_ended": "a reload of the target"}
 #: Who wrote a Stop and summarise summary (`agent._wrap_up_end`'s `source`).
 _SUMMARY_SOURCE_WORDS = {"model": "written by the lead AI model, not verified by the engine",
                          "retrace": "ReTrace's digest of the project record (no model call)"}
 #: How an operator message is reported: never its text, only its length and this verdict.
 _MESSAGE_VERDICT_WORDS = {"resumed": "resumed the paused role",
                           "instruction": "taken as an instruction (did not resume a role)"}
-
-
-def _step_field(e: dict[str, Any], *names: str) -> Any:
-    """A meta or control row's field: on the row, else in its `detail` when that is an object."""
-    detail = e.get("detail")
-    for name in names:
-        if e.get(name) not in (None, ""):
-            return e[name]
-        if isinstance(detail, dict) and detail.get(name) not in (None, ""):
-            return detail[name]
-    return None
-
-
-def _step_text(e: dict[str, Any], *names: str) -> str:
-    """A control row's text: its `detail` when that is a string, else the first of `names` in
-    it (or on the row) that is one."""
-    detail = e.get("detail")
-    if isinstance(detail, str):
-        return detail
-    value = _step_field(e, *names)
-    return value if isinstance(value, str) else ""
 
 
 def _count(value: Any) -> int | None:
@@ -1109,37 +1091,37 @@ def _meta_row(e: dict[str, Any], key: Any) -> dict[str, Any]:
 
 
 def _control_row(e: dict[str, Any], key: Any) -> dict[str, Any]:
-    """An operator or control row (A3: `{"kind": "control", "event", "role"?, "detail"}`).
+    """An operator or control row as the host writes it (`Session.log_control`: `event`, a string
+    `detail`, `role` when one is concerned, and the structured fields of `CONTROL_FIELDS`).
 
-    An operator message is reported by its length and verdict only: its text is never read
-    (`length` or `chars`, and `resumes`, on the row or in a `detail` object). A pause's or a
-    resume's request is the paused role's AI model's text, masked, cut and labelled. Any other
-    event's detail is ReTrace's line, masked and cut."""
+    - operator_message: `length` and `resumes` only. Its `detail` is not read either: the
+      operator's text is never exported.
+    - pause: `pause_kind`; its `detail` is the paused role's request, the AI model's text
+      (redacted and capped by the host), masked again, cut and labelled unverified.
+    - resume, escalation: `pause_kind`; `detail` is ReTrace's own line.
+    - wrap_up: `source` (model or retrace); `detail` is ReTrace's own line.
+    - stop: `detail`, ReTrace's own line."""
     event = str(e.get("event") or "")
     row: dict[str, Any] = {"kind": "control",
                            "event": event if event in CONTROL_EVENTS
                            else rp._ident(event, 30) or "unknown",
                            "role": rp.role_name(e.get("role")) or None}
     if event == "operator_message":
-        resumes = _step_field(e, "resumes")
-        row["length"] = _count(_step_field(e, "length", "chars"))
+        resumes = e.get("resumes")
+        row["length"] = _count(e.get("length"))
         row["verdict"] = ("resumed" if resumes is True else "instruction" if resumes is False
                           else None)
         return row
-    if event in ("pause", "resume"):
-        kind = e.get("pause_kind")
-        if kind in (None, "") and isinstance(e.get("detail"), dict):
-            kind = e["detail"].get("kind")
-        row["pause_kind"] = rp._ident(kind, 30) or None
-        request = _step_text(e, "request", "text")
-        row["as_stored_unverified"] = _unverified(
-            "llm", request=_capped(_masked(request, key)) if request else None)
+    detail = _capped(_masked(rp._one_line(e.get("detail")), key))
+    if event in ("pause", "resume", "escalation"):
+        row["pause_kind"] = rp._ident(e.get("pause_kind"), 30) or None
+    if event == "pause":
+        row["as_stored_unverified"] = _unverified("llm", request=detail or None)
         return row
     if event == "wrap_up":
-        source = str(_step_field(e, "summary_source", "source") or "")
-        row["summary_source"] = source if source in _SUMMARY_SOURCE_WORDS else None
-    text = _step_text(e, "text", "summary")
-    row["detail"] = _capped(_masked(rp._one_line(text), key)) if text else ""
+        source = str(e.get("source") or "")
+        row["source"] = source if source in _SUMMARY_SOURCE_WORDS else None
+    row["detail"] = detail
     return row
 
 
@@ -1172,7 +1154,8 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
             continue
         ts = _num(e.get("ts", e.get("time")))
         if e.get("kind") == "meta":
-            events.append({"ts": ts, "seq": (0, i), **_meta_row(e, key)})
+            if not _repeats_another_row(e):
+                events.append({"ts": ts, "seq": (0, i), **_meta_row(e, key)})
             continue
         if e.get("kind") == "control":
             events.append({"ts": ts, "seq": (0, i), **_control_row(e, key)})
@@ -1229,16 +1212,16 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
             "role": str(r.get("role") or "") or None,
             "as_stored_unverified": _unverified(
                 "llm", brief=_capped(_masked(str(r.get("task") or ""), key))),
-            "outcome": ("paused, then closed by the operator" if r.get("closed")
-                        else "paused, waiting for the operator" if r.get("paused")
-                        else "finished"),
+            "outcome": _delegation_outcome(r),
             "tool_calls": r.get("tool_calls"), "findings_added": r.get("findings_added"),
             "steps": r.get("steps"),
-            # A resumed delegation (`resume`), and the resumes folded into this row when the
-            # host updates it as the resumed role finishes (A3: its counts then include the
-            # calls made after each resume).
+            # A resumed run (`resume`: it continued a paused delegation and has its own row), and
+            # on the delegation that paused, what its resumed runs did (A3: `resumes`, and
+            # `after_resume`, counted apart from this row's own `tool_calls` and
+            # `findings_added`, which stop at the pause).
             "resumed": r.get("resume") is True,
             "resumes": _count(r.get("resumes")),
+            "after_resume": _after_resume(r),
             # Who answered and what it cost (batch 23); absent from reports written before.
             **_delegation_usage(r),
         })
@@ -1337,6 +1320,44 @@ def _delegation_usage(r: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _after_resume(r: dict[str, Any]) -> dict[str, Any] | None:
+    """A paused delegation's `after_resume` ({"tool_calls", "findings_added", "paused"}, written
+    by `team._count_after_resume`), or None when no resumed run is counted on it."""
+    after = r.get("after_resume")
+    if not isinstance(after, dict):
+        return None
+    return {"tool_calls": _count(after.get("tool_calls")) or 0,
+            "findings_added": _count(after.get("findings_added")) or 0,
+            "paused": after.get("paused") is True}
+
+
+def _delegation_outcome(r: dict[str, Any]) -> str:
+    """How a delegation ended. A paused one that was resumed says so, and how its last resumed
+    run ended (`after_resume.paused`); its own `paused` flag stays set by the host."""
+    if r.get("closed"):
+        return "paused, then closed by the operator"
+    after = _after_resume(r)
+    if r.get("paused") and after is not None:
+        return ("paused, resumed, and paused again, waiting for the operator" if after["paused"]
+                else "paused, then resumed and finished")
+    if r.get("paused"):
+        return "paused, waiting for the operator"
+    return "finished"
+
+
+#: A meta row the export does not list, because another row already says the same thing: a
+#: `delegate` that ran is the delegation's own row (`team.delegation_summary` ends in ": not run"
+#: when it did not run), and an `add_finding` that wrote a record is that finding's history row
+#: (`agent._handle_finding`'s summary starts with "not recorded" when nothing was written).
+def _repeats_another_row(e: dict[str, Any]) -> bool:
+    summary = str(e.get("summary") or "")
+    if e.get("tool") == "delegate":
+        return not summary.endswith(": not run")
+    if e.get("tool") == "add_finding":
+        return not summary.startswith("not recorded")
+    return False
+
+
 def _log_kind(ev: dict[str, Any]) -> str:
     kind = ev.get("kind")
     if kind == "tool_call":
@@ -1389,11 +1410,14 @@ def control_detail(ev: dict[str, Any]) -> str:
                   if ev.get("length") is not None else "length not recorded")
         verdict = _MESSAGE_VERDICT_WORDS.get(ev.get("verdict") or "", "verdict not recorded")
         return f"{length}; {verdict}; the text is not exported"
-    if event in ("pause", "resume"):
-        bits = []
-        if ev.get("pause_kind"):
-            bits.append(_PAUSE_KIND_WORDS.get(ev["pause_kind"], f"kind {ev['pause_kind']}"))
+    words = (_PAUSE_KIND_WORDS.get(ev["pause_kind"], f"kind {ev['pause_kind']}")
+             if ev.get("pause_kind") else "")
+    kind = (f"waiting for {words}" if event == "pause" else f"a pause for {words}") \
+        if words else ""
+    if event == "pause":
+        # Only a pause carries the AI model's words: the role's request to the operator.
         request = (ev.get("as_stored_unverified") or {}).get("request") or ""
+        bits = [kind] if kind else []
         if request:
             text = rp._neutral(rp.neutralise_labels(
                 rp._one_line(request)[:LOG_DETAIL_CHARS], rp.MODEL_WORDS))
@@ -1401,8 +1425,14 @@ def control_detail(ev: dict[str, Any]) -> str:
         return "; ".join(bits) or "no request recorded"
     detail = rp._neutral(str(ev.get("detail") or "")[:LOG_DETAIL_CHARS])
     if event == "wrap_up":
-        source = _SUMMARY_SOURCE_WORDS.get(ev.get("summary_source") or "", "not recorded")
+        # The host's line opens with the same source ("summary source: model; operator note:
+        # N characters"): it is said once, from `source`.
+        if detail.startswith("summary source:"):
+            detail = detail.partition("; ")[2]
+        source = _SUMMARY_SOURCE_WORDS.get(ev.get("source") or "", "not recorded")
         return f"summary source: {source}" + (f"; {detail}" if detail else "")
+    if kind:
+        detail = f"{kind}; {detail}" if detail else kind
     return detail or "no detail recorded"
 
 
@@ -1423,11 +1453,16 @@ def _log_detail(ev: dict[str, Any]) -> str:
         if ev.get("model_text"):
             bits.append(f"{ev['model_text']}, {ev['input_tokens']} input / "
                         f"{ev['output_tokens']} output tokens, cost {ev['cost_text']}")
-        if ev.get("resumes"):
-            bits.append(f"resumed {ev['resumes']} time{'' if ev['resumes'] == 1 else 's'} after "
-                        "a pause (the counts include the calls made after each resume)")
-        elif ev.get("resumed"):
-            bits.append("a resumed delegation (it continued a paused one)")
+        after = ev.get("after_resume")
+        if after:
+            n, m = after["tool_calls"], after["findings_added"]
+            bits.append(f"+{n} tool call{'' if n == 1 else 's'}, {m} finding"
+                        f"{'' if m == 1 else 's'} after resume"
+                        + (f" ({ev['resumes']} resumed run{'' if ev['resumes'] == 1 else 's'})"
+                           if ev.get("resumes") else ""))
+        if ev.get("resumed"):
+            bits.append("a resumed run of a paused delegation (its calls and findings are also "
+                        "counted on that delegation's row, after resume)")
         brief = ev["as_stored_unverified"].get("brief") or ""
         return ("; ".join(bits) + (f"; brief (by the lead AI model): {brief[:LOG_DETAIL_CHARS]}"
                                    if brief else ""))
@@ -1591,32 +1626,49 @@ def _unverified(written_by: Any, **text: Any) -> dict[str, Any]:
     return {"written_by": written_by or None, "claim_filter": _UNVERIFIED, **text}
 
 
-#: The `model_dispute` keys admission writes itself (`engine.intake._model_dispute`), plus the
-#: disputing role (batch 31, A2). Any other key is the writer's and is exported only under
+#: The dispute keys admission writes itself (`engine.intake._model_dispute`), the disputing
+#: role and the writer's text kept apart (batch 31, A2). Any other key is exported only under
 #: `as_stored_unverified`.
 _DISPUTE_KEYS = ("status", "severity", "from_status", "from_severity", "evidence_refs", "tool",
                  "ts", "applies_with", "by_role")
 
 
-def _dispute_json(f: dict[str, Any]) -> dict[str, Any] | None:
-    """`model_dispute` with its reason as the report shows it, the exact reason labelled. Who
-    disputes it (`disputed_by_role`, A2) is given beside the reason, which is the AI model's."""
+def _one_dispute_json(f: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
+    """One open dispute with its reason as the report shows it, and what its writer wrote
+    (`text`) as the report shows it; the exact reason and text labelled unverified. Who
+    disputes it (`disputed_by_role`) is given beside the reason, which is the AI model's."""
     from .engine import intake
-    d = f.get("model_dispute")
-    if not isinstance(d, dict) or not d:
-        return None
     raw = d.get("reason")
     known = list(f.get("evidence_refs") or []) + list(d.get("evidence_refs") or [])
     shown = (rp._model_text(raw, known) if raw and raw != intake.NO_REASON else "")
-    other = {k: v for k, v in d.items() if k not in _DISPUTE_KEYS and k != "reason"}
+    text = d.get("text") if isinstance(d.get("text"), dict) else {}
+    other = {k: v for k, v in d.items() if k not in _DISPUTE_KEYS + ("reason", "text")}
+    stored: dict[str, Any] = {"reason": raw}
+    if text:
+        stored["text"] = text
+    if other:
+        stored["other_fields"] = other
     return {**{k: d[k] for k in _DISPUTE_KEYS if k in d},
-            "disputed_by_role": rp.disputed_by(f) or None,
+            "disputed_by_role": rp.role_name(d.get("by_role")) or None,
             "reason_in_report": shown or None,
             "reason_written_by": "llm",
             # No separate reason: the model's text with its changes is its note (`enrichment`).
             "reason_in_model_note": bool(not shown and rp._model_note(f)),
-            "as_stored_unverified": _unverified("llm", reason=raw,
-                                                **({"other_fields": other} if other else {}))}
+            "text_in_report": {str(k): rp._model_text(v, known, clip=rp.DISPUTE_TEXT_CLIP)
+                               for k, v in text.items()} or None,
+            "as_stored_unverified": _unverified("llm", **stored)}
+
+
+def _dispute_json(f: dict[str, Any]) -> dict[str, Any] | None:
+    """`model_dispute` as data (`_one_dispute_json`), or None."""
+    d = f.get("model_dispute")
+    return _one_dispute_json(f, d) if isinstance(d, dict) and d else None
+
+
+def _other_disputes_json(f: dict[str, Any]) -> list[dict[str, Any]]:
+    """`other_disputes` (further roles' disputes, at most `report_pt.OTHER_DISPUTES_MAX`)."""
+    return [_one_dispute_json(f, d) for d in rp.open_disputes(f)[1:]] \
+        if isinstance(f.get("model_dispute"), dict) and f.get("model_dispute") else []
 
 
 def _enrichment_json(f: dict[str, Any]) -> dict[str, Any] | None:
@@ -1709,6 +1761,11 @@ def _finding_json(f: dict[str, Any], bucket: str, rv: dict[str, Any]) -> dict[st
                                     "quotes": rp.runtime_quotes(f)} if rp.runtime_quotes(f)
         else None,
         "model_dispute": _dispute_json(f),
+        "other_disputes": _other_disputes_json(f),
+        # The role whose status raise was applied (`status_by`, batch 31), and the line the
+        # report prints for it.
+        "status_by": f.get("status_by") if rp.status_raised_by(f) else None,
+        "status_by_in_report": rp.status_by_line(f) or None,
         # The analyst's decision (W3-2): who, when, what and why, as admission stored it, with
         # secret-looking values in the reason masked on the view (`report_pt.redact_view`).
         "analyst_review": f.get("analyst_review") if isinstance(f.get("analyst_review"), dict)
@@ -1819,20 +1876,28 @@ def build_bundle(session) -> dict[str, Any]:
                   "a team role (as_stored_unverified.brief: written by the lead AI model) and "
                   "every entry of a finding's history; kind meta rows are the AI model's "
                   "meta-tool steps (tool, role, step and ReTrace's one-line summary, never the "
-                  "content), kind control rows its operator and control events (event: pause, "
-                  "resume, operator_message, stop, wrap_up, escalation; a pause's or resume's "
-                  "request is the AI model's text, unverified; an operator message carries only "
-                  "its length and verdict, resumed or instruction, never its text); a "
-                  "delegation's resumes counts the resumes folded into its row, whose counts "
-                  "then include the calls made after each resume; when is UTC to the minute, "
+                  "content; a delegate that ran and an add_finding that wrote a record are not "
+                  "listed, their delegation and finding rows say it), kind control rows its "
+                  "operator and control events (event: pause, resume, operator_message, stop, "
+                  "wrap_up, escalation; only a pause's request is the AI model's text, "
+                  "unverified, every other detail is ReTrace's; an operator message carries "
+                  "only its length and verdict, resumed or instruction, never its text); a "
+                  "delegation that paused carries resumes (its resumed runs) and after_resume "
+                  "(tool_calls, findings_added and paused over those runs), counted apart from "
+                  "its own tool_calls and findings_added, which stop at the pause; each resumed "
+                  "run also has its own row (resumed: true); when is UTC to the minute, "
                   "ts the exact time. operator_control repeats the control rows and adds "
                   "final_summaries, the Stop and summarise summaries kept in the transcript "
                   "(source: model, the lead AI model's unverified text, or retrace, ReTrace's "
                   "digest). A finding's kind is observation for a lead recorded with no "
                   "evidence id and no CWE (kept_as_observation): not a finding, its claimed "
                   "severity counted in no total, risk or priority. model_dispute."
-                  "disputed_by_role names the AI role that disputes a finding it does not own; "
-                  "the reason is that role's model's text (reason_written_by: llm). related_to "
+                  "disputed_by_role names the AI role that disputes a role's finding it did "
+                  "not write; the reason is that role's model's text (reason_written_by: llm), "
+                  "and text_in_report what that role wrote, filtered, not applied to the "
+                  "finding; other_disputes lists further roles' disputes in the same form. "
+                  "status_by (llm:<role>) names the role whose status raise, with new "
+                  "evidence, was applied. related_to "
                   "is the finding an entry was recorded beside (a different CWE or location). "
                   "llm_usage is the model use on record: calls (one per agent step), tokens, "
                   "estimated_cost_usd (null when no call carries a price; local_calls and "
