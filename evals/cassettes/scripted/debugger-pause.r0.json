@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "16c81cd",
+  "commit": "0fbffe2",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -152,7 +152,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -212,7 +212,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "52f64eecc571c870",
+    "history": "41b091ca1a446606",
     "messages": 7,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -302,7 +302,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "b3e87375619d69e0",
+    "history": "c6825582198b555d",
     "messages": 10,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -352,12 +352,12 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "4d5d9593055ee35d",
+    "history": "50aa6124289829a9",
     "messages": 12,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -420,7 +420,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "9e7f16292b5c392f",
+    "history": "3901523a0c4e6c7b",
     "messages": 14,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -470,7 +470,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "d78c149693e833d3",
+    "history": "47ba28dc4fc05f06",
     "messages": 16,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -522,7 +522,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "343bc36c6f607f66",
+    "history": "7b473e2592481b12",
     "messages": 18,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -612,7 +612,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "0e391ca9966908fa",
+    "history": "6265b6f17c18a55b",
     "messages": 21,
     "system": "7f44ab74276869e9",
     "tools": [
@@ -656,7 +656,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "e903122edff0daed",
+    "history": "298c6c7d9f247496",
     "messages": 23,
     "system": "7f44ab74276869e9",
     "tools": [

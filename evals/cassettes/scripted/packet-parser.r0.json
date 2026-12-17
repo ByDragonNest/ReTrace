@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "16c81cd",
+  "commit": "0fbffe2",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
