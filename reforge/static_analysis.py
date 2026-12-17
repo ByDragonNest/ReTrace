@@ -142,6 +142,52 @@ def _pe_profile(data: bytes) -> dict[str, Any]:
             "timestamp": ts, "import_count": len(set(imports)), "_pe": pe}
 
 
+#: The StringFileInfo keys kept in `version_info` (batch 31, A4), and each value's cap.
+VERSION_KEYS = ("FileVersion", "ProductVersion", "CompanyName", "ProductName",
+                "OriginalFilename")
+VERSION_VALUE_MAX = 120
+#: At most this many version tables and debug entries are read: a hostile file can declare
+#: thousands.
+_VERSION_TABLES_MAX = 8
+
+
+def _version_text(raw: Any) -> str:
+    """A version resource value as one printable line of at most VERSION_VALUE_MAX characters:
+    the target's own text, shown to a model inside a frame."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+    text = "".join(ch if ch.isprintable() else " " for ch in text.replace("\x00", ""))
+    return " ".join(text.split())[:VERSION_VALUE_MAX]
+
+
+def version_info(pe_obj: Any) -> dict[str, str]:
+    """{FileVersion, ProductVersion, CompanyName, ProductName, OriginalFilename, PDB}: what the
+    PE's version resource and its CodeView debug entry say, each present key a capped line. The
+    lead and its roles read it from the working memory instead of hunting for it (the owner's
+    third run spent delegations on it). Raises on a file pefile cannot read (`_guarded`)."""
+    pe_obj.parse_data_directories(directories=[
+        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"],
+        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"]])
+    out: dict[str, str] = {}
+    for info in (getattr(pe_obj, "FileInfo", None) or [])[:_VERSION_TABLES_MAX]:
+        for entry in (info or [])[:_VERSION_TABLES_MAX]:
+            if getattr(entry, "Key", b"") != b"StringFileInfo":
+                continue
+            for table in (getattr(entry, "StringTable", None) or [])[:_VERSION_TABLES_MAX]:
+                for key in VERSION_KEYS:
+                    value = (table.entries or {}).get(key.encode("ascii"))
+                    if key not in out and value:
+                        text = _version_text(value)
+                        if text:
+                            out[key] = text
+    for debug in (getattr(pe_obj, "DIRECTORY_ENTRY_DEBUG", None) or [])[:_VERSION_TABLES_MAX]:
+        pdb = getattr(getattr(debug, "entry", None), "PdbFileName", None)
+        if pdb and "PDB" not in out:
+            text = _version_text(pdb)
+            if text:
+                out["PDB"] = text
+    return out
+
+
 def _guarded(what: str, gaps: list[str], fn, *args):
     """`fn(*args)`, or None with a coverage gap naming `what` when it raises."""
     try:
@@ -257,15 +303,20 @@ def analyze(path: str) -> dict[str, Any]:
         "md5": md5, "sha256": sha256, "entropy": overall_entropy,
         "import_count": pe.get("import_count", 0), "pefile": pe.get("pefile", False),
     }
+    # Each reader below runs guarded: one that fails on a hostile input becomes a coverage gap in
+    # the report, and the rest of the baseline (mitigations, other readers) is kept.
+    gaps: list[str] = []
+    parsed_pe = is_pe and pe.get("pefile") and not pe.get("error")
+    version = (_guarded("The version resource reader", gaps, version_info, pe_obj)
+               if parsed_pe else None)
+    if version:
+        target["version_info"] = version
     hard = hardening.audit(path)
     if hard.get("findings"):
         findings = hard["findings"] + findings   # mitigation gaps first — they frame exploitability
     # Sink/source inventory: kept ONLY as attack-surface context (where to point Ghidra/x64dbg),
     # never as findings. Presence of a dangerous sink is not a vulnerability.
     attack = sinks.inventory(imports)
-    # Each reader below runs guarded: one that fails on a hostile input becomes a coverage gap in
-    # the report, and the rest of the baseline (mitigations, other readers) is kept.
-    gaps: list[str] = []
     libsres = _guarded("Component fingerprinting and the lifecycle table", gaps,
                        libs.audit, path) or {}
     if libsres.get("findings"):
@@ -275,7 +326,6 @@ def analyze(path: str) -> dict[str, Any]:
         findings = findings + crypto["findings"]
     # Windows load surface (W4-5): imports looked up in the application directory first. A lead
     # for the ACL check, an INFO indicator at most; only for an image that parsed.
-    parsed_pe = is_pe and pe.get("pefile") and not pe.get("error")
     surface, extra = _read("The Windows load-surface reader", gaps, parsed_pe,
                            lambda: winsurface.load_surface(data, pe_obj), winsurface.findings)
     findings = findings + extra

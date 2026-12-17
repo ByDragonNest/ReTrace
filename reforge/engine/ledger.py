@@ -69,6 +69,7 @@ from typing import Any
 
 from .. import debuggee_gate as _gate
 from .. import evidence as _ev
+from .. import runtime_plan as _rplan
 from ..session import PAUSE_CAP, pause_escalated
 from . import rejection as _rejection
 from . import status as st
@@ -807,7 +808,7 @@ def runtime_block(session: Any) -> str:
         if rows and not any(r.get("state") == "connected" for r in dyn):
             return BLOCK_NO_TOOL
     calls = [e for e in getattr(session, "investigation_log", None) or []
-             if isinstance(e, dict) and _runtime_tool(e.get("tool"))
+             if isinstance(e, dict) and not _rplan.is_record(e) and _runtime_tool(e.get("tool"))
              and (not e.get("refused") or e.get("refused") == TARGET_STATE_REFUSED)]
     if calls:
         last = calls[-1]
@@ -924,7 +925,8 @@ def _refused_for(session: Any, e: Mapping[str, Any]) -> bool:
     of it, so it settles none (security review S2)."""
     import json
     for entry in (getattr(session, "investigation_log", None) or [])[-2000:]:
-        if not (isinstance(entry, dict) and _runtime_tool(entry.get("tool"))):
+        if not (isinstance(entry, dict) and not _rplan.is_record(entry)
+                and _runtime_tool(entry.get("tool"))):
             continue
         refused = entry.get("approved") is False or entry.get("refused") in BLOCKING_REFUSALS
         if not (refused or entry.get(_gate.MISSED_FIELD)):

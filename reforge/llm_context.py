@@ -753,6 +753,22 @@ def _record_line(session: Any, eid: str) -> str:
         f"({_clip(arg, 60)})" if arg else "")
 
 
+#: The version resource fields the working memory names, in this order (batch 31, A4).
+VERSION_FIELDS = ("FileVersion", "ProductVersion", "CompanyName", "ProductName",
+                  "OriginalFilename", "PDB")
+
+
+def version_info_lines(prof: dict[str, Any]) -> list[str]:
+    """`Version info: FileVersion=...; PDB=...` from the target profile's `version_info`
+    (`static_analysis.version_info`), or nothing: a data line, the target's own text, framed by
+    the caller. Each value was capped when it was read."""
+    info = prof.get("version_info") if isinstance(prof, dict) else None
+    if not isinstance(info, dict):
+        return []
+    parts = [f"{k}={_clip(info[k], 120)}" for k in VERSION_FIELDS if info.get(k)]
+    return ["Version info: " + "; ".join(parts)] if parts else []
+
+
 def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 0) -> str:
     """The working memory message: ReTrace's own lines outside the frame (counts, ids in ReTrace's
     format), what the target or a model wrote (file name, sinks, finding titles, tool arguments)
@@ -788,9 +804,14 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
     if prof:
         mitig = [m for m in (prof.get("mitigations") or []) if isinstance(m, dict)]
         missing = [str(m.get("name")) for m in mitig if m.get("present") is False and m.get("name")]
-        data.append(f"Target: {_clip(prof.get('file'), 80)} ({_clip(prof.get('format'), 20)} "
+        # The placeholder, never the stored file's name: in the owner's third run a model passed
+        # the name (or a path it made up from it) and 32 calls failed (batch 31).
+        data.append(f'Target: pass "{TARGET_PLACEHOLDER}" as the path for any tool that reads '
+                    f"the target file ({_clip(prof.get('format'), 20)} "
                     f"{_clip(prof.get('arch'), 20)})"
+                    + (f" (file name: {_clip(prof.get('file'), 80)})" if prof.get("file") else "")
                     + (f"; missing mitigations: {_clip(', '.join(missing), 160)}" if missing else ""))
+        data.extend(version_info_lines(prof))
     data.extend(target_path_lines(session))
     site_lines = callsite_hint_lines(session)
     if site_lines:

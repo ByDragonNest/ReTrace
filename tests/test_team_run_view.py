@@ -190,9 +190,12 @@ def test_a_roles_work_carries_its_name_and_the_transcript_rebuilds_the_run(monke
     assert events[end]["role_findings"] == 1 and events[end]["tool_calls"] == 1
     assert events[end]["text_rules"] == team.REPORT_TEXT_RULES
     assert s.role_reports[-1]["call_id"] == "l1"
-    # The tool log says which role ran the call.
-    assert [(e["tool"], e.get("role")) for e in s.investigation_log] == [
-        ("ghidra__decompile_function", "static")]
+    # The tool log says which role ran the call; since batch 31 the meta tools are rows of their
+    # own (`kind: meta`): the lead's delegate and the role's add_finding.
+    assert [(e["tool"], e.get("role")) for e in s.investigation_log
+            if not e.get("kind")] == [("ghidra__decompile_function", "static")]
+    assert [(e["tool"], e.get("role")) for e in s.investigation_log if e.get("kind") == "meta"] \
+        == [("add_finding", "static"), ("delegate", None)]
 
     items = server._transcript(s)
     assert [it["t"] for it in items][:2] == ["user", "role"]
