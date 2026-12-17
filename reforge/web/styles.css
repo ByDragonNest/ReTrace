@@ -154,6 +154,7 @@
   --tl-meta-edge:var(--line-strong);
   --tl-pause:var(--gate);       --tl-resume:var(--ok);           --tl-stop:var(--deny);
   --tl-op:var(--sev-low);
+  --statusby:var(--ok);         --statusby-soft:var(--ok-soft);  --statusby-line:var(--ok-line);
 
   /* ── chrome metrics ───────────────────────────────────────────────── */
   --rail-w:244px; --topbar-h:58px; --card-pad:clamp(16px,2.2vw,22px);
@@ -3913,6 +3914,35 @@ body:has(.sign-out-btn) .set-bar{padding-right:calc(clamp(16px,2.6vw,30px) + 96p
 .cf-relto-why{flex-basis:100%;font-size:var(--fs-label);color:var(--faint)}
 .cf-dispute-role{border-color:var(--dispute-line);background:var(--dispute-soft)}
 .cf-dispute-by{font-weight:600;color:var(--text)}
+/* The list row's dispute line: the quote shrinks, "+N more disputes" never does. */
+.f-dispute-line{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0;max-width:100%}
+.f-dispute-line .f-dispute{flex:0 1 auto}
+.f-more-disputes{flex:none;font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;color:var(--dispute)}
+/* Another role raised the status with new evidence (status_by). */
+.f-statusby{display:inline-flex;align-items:center;font-family:var(--mono);font-size:var(--fs-badge);
+  line-height:1;padding:3px 6px;border-radius:var(--r-xs);white-space:nowrap;
+  color:var(--statusby);background:var(--statusby-soft);border:1px solid var(--statusby-line)}
+.cf-statusby{margin:var(--sp-2) 0 0;font-size:var(--fs-sm);color:var(--muted)}
+.cf-statusby strong{color:var(--statusby);font-weight:600}
+/* What the disputing role wrote: the model's prose behind the foreign edge (provenance rule). */
+.cf-dispute-wrote,.cf-dispute-more{flex-basis:100%;min-width:0}
+.cf-dispute-text-h{font-size:var(--fs-label);font-weight:600;color:var(--muted);margin-bottom:var(--sp-1)}
+.cf-dispute-text-h .cf-who,.cf-dispute-more .cf-who{font-weight:400;color:var(--faint)}
+.cf-dispute-text{max-height:16em;overflow:auto;padding:var(--sp-2) var(--sp-3);
+  border:1px dashed var(--foreign-line);border-radius:var(--r-sm);background:var(--surface);
+  font-size:var(--fs-sm);color:var(--text);overflow-wrap:anywhere}
+.cf-dispute-text p{margin:0 0 var(--sp-2);white-space:pre-wrap}
+.cf-dispute-text p:last-child{margin-bottom:0}
+.cf-dispute-text .cf-h4{margin:var(--sp-2) 0 var(--sp-1);font-size:var(--fs-label)}
+.cf-dispute-text .cf-h4:first-child{margin-top:0}
+.cf-dispute-more > summary{display:flex;align-items:center;gap:var(--sp-1);cursor:pointer;
+  font-size:var(--fs-label);color:var(--muted);padding:var(--sp-1) 0}
+.cf-dispute-more > summary .ic{transition:transform var(--dur-fast) var(--ease)}
+.cf-dispute-more[open] > summary .ic{transform:rotate(90deg)}
+.cf-disputes-other{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);
+  border:1px solid var(--dispute-line);border-radius:var(--r-md);background:var(--surface-2)}
+.cf-disputes-other ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--sp-3)}
+.cf-disputes-other li{font-size:var(--fs-sm);line-height:var(--lh-relaxed);color:var(--text);overflow-wrap:anywhere}
 
 /* The timeline: a tool call keeps its card; ReTrace's own tools, the operator
    and control events and a plan's record are one line each, so an analyst

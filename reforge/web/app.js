@@ -1663,11 +1663,17 @@ function runAfterResume(run){
   for(let r=run.next; r; r=r.next){ if(r.tools==null) unknown=true; else n+=r.tools; }
   return `${unknown ? "at least " : ""}+${n} tool call${n===1?"":"s"} after resume`;
 }
-/* A role's call to one of ReTrace's own tools (search_tools, add_finding, read_evidence…: the
-   meta-tool rows of the investigation log), counted on its block. A block opened late keeps no
-   count it cannot know. */
+/* ReTrace's own tools whose `tool_call` events carry `meta: true` and that the investigation log
+   records as meta rows (batch 31). `delegate` is the lead's and opens a block instead; other
+   meta events (findings_review, attack_surface, record_dataflow, project_status) are not
+   counted. */
+const RUN_META_TOOLS = new Set(["search_tools", "add_finding", "read_evidence", "wait_for_reload",
+  "settle_callsite", "propose_runtime_plan", "stage_input_file", "review_leads"]);
+/* A role's call to one of those tools, counted on its block. A block opened late keeps no count
+   it cannot know. */
 function runCountMeta(e){
-  if(!e.role || !runLive || runLive.role!==String(e.role) || runLive.meta==null) return;
+  if(!RUN_META_TOOLS.has(String(e.tool)) || !e.role || !runLive || runLive.role!==String(e.role)
+     || runLive.meta==null) return;
   runLive.meta++;
   runPaint(runLive);
 }
@@ -3183,8 +3189,6 @@ let toollogData = [];
 function setTcount(n){ setCount("#tcount", n); }
 const TL_CONTROL = {pause:"Paused", resume:"Resumed", operator_message:"Operator message",
   stop:"Stopped by the operator", wrap_up:"Stop and summarise", escalation:"Pause escalated"};
-/* The log rows that are not MCP tool calls (batch 31). */
-const TL_NOT_CALL = new Set(["meta", "control", "runtime_plan"]);
 function fmtTime(ts){ try{ return new Date(ts*1000).toLocaleTimeString(); }catch(e){ return ""; } }
 /* The investigation timeline (batch 31). Besides MCP tool calls the log holds ReTrace's own
    tools (`{kind:"meta", tool, role, step, summary}`: a one-line summary, never content), the
@@ -3195,7 +3199,8 @@ function fmtTime(ts){ try{ return new Date(ts*1000).toLocaleTimeString(); }catch
 function renderToollog(filter){
   const box=$("#toollogList"); if(!box) return; const q=(filter||"").toLowerCase();
   const sel=$("#tlKind"), want=sel && sel.value!=="all" ? sel.value : "";
-  const kind=(e)=>e.kind==="meta" || e.kind==="control" || e.kind==="runtime_plan" ? e.kind : "tool";
+  // A row without `kind` is an MCP tool call; every other row names what it is.
+  const kind=(e)=>e.kind ? String(e.kind) : "tool";
   const role=(r)=>r ? `<span class="tl-role" title="${esc("Run by the "+runLabel(r).name+" role")}">${esc(runLabel(r).name)}</span>` : "";
   const time=(e)=>`<span class="tl-time">${esc(fmtTime(e.ts))}</span>`;
   // A compact row's one line, cut to 300 characters; the title holds it whole (up to 1,000).
@@ -3237,13 +3242,18 @@ function renderToollog(filter){
       (args?`<div class="tl-args">${args}</div>`:"")+
       (e.result_preview?`<pre class="tl-out">${esc(e.result_preview)}</pre>`:"")+`</div>`;
   };
+  // A kind this page does not know yet: one line with its name and its summary.
+  const other=(e, n)=>`<div class="tl-row tl-compact tl-other"><span class="tl-n">#${n}</span>`+
+    `<span class="tl-kind">${esc(capText(visibleText(e.kind), 16))}</span>${role(e.role)}`+
+    `${sum(typeof e.summary==="string" ? e.summary : "")}${time(e)}</div>`;
   const row={meta, control, runtime_plan:plan, tool};
   const rows=toollogData.map((e,i)=>({e, n:i+1}))
     .filter(x=>(!want || kind(x.e)===want) && (!q || JSON.stringify(x.e).toLowerCase().includes(q)));
   if(!rows.length){ box.innerHTML=`<div class="findings-empty">${esc(toollogData.length ? "No row matches." : "No calls recorded.")}</div>`; return; }
-  box.innerHTML=rows.map(x=>row[kind(x.e)](x.e, x.n)).join("");
+  box.innerHTML=rows.map(x=>(row[kind(x.e)] || other)(x.e, x.n)).join("");
 }
-function tlCallCount(rows){ return rows.filter(e=>!TL_NOT_CALL.has(e.kind)).length; }
+/* MCP tool calls: the log rows without `kind` (meta, control and plan rows all name theirs). */
+function tlCallCount(rows){ return rows.filter(e=>!e.kind).length; }
 async function loadToollog(){
   if(!sessionId) return;
   try{ const r=await (await fetch(`/api/projects/${sessionId}/toollog`)).json();
@@ -3405,9 +3415,10 @@ const FINDING_CLASS_LABEL = {
   informational: "Informational", rejected: "Rejected", observation: "Observation",
 };
 
-/* Mirrors reforge/assessment.py:classify() so the list and the dashboard never disagree. An
-   observation (batch 31: a lead admitted with no evidence and no CWE) is not a finding at all:
-   it has a class of its own, listed apart and never counted. */
+/* The same classes as reforge/assessment.py:classify(), so the list and the dashboard never
+   disagree: vulnerability, hardening, informational, rejected, and (batch 31) observation, a
+   lead admitted with no evidence and no CWE, which is not a finding at all: listed apart and
+   never counted. */
 function findingClass(f){
   if(f.kind==="observation") return "observation";
   const st=(f.status||"").trim().toLowerCase();
@@ -3449,9 +3460,61 @@ function roleOf(f){
    then esc. */
 function isObservation(f){ return f.kind==="observation"; }
 /* "the validator role"; a name that is not a role name is quoted as what the model wrote. */
-function disputeByText(d){
-  const r=String(d.by_role ?? "");
+function roleRefText(role){
+  const r=String(role ?? "");
   return RUN_ROLE_NAME.test(r) ? `the ${r} role` : `a role named “${capText(visibleText(r), 40)}”`;
+}
+function disputeByText(d){ return roleRefText(d.by_role); }
+/* `status_by: "llm:<role>"`: another role raised the status with new evidence. */
+function statusByRole(f){
+  const m=/^llm:(.+)$/s.exec(String(f.status_by ?? ""));
+  return m ? m[1] : "";
+}
+/* What a dispute asks: the requested status (stored only when it was not applied) and severity. */
+function disputeAsksText(d){
+  const asks=[];
+  if(d.status) asks.push(visibleText(d.status));
+  if(d.severity) asks.push(`severity ${visibleText(d.from_severity||"?")} → ${visibleText(d.severity)}`);
+  return asks.length ? `It proposes ${asks.join("; ")}; not applied.` : "It proposes no status or severity change.";
+}
+/* A cross-role dispute's reason; with none, its prose (below) is where the role argued. */
+function roleDisputeReason(f, d){
+  const r=String(d.reason ?? "").trim();
+  if((!r || r==="no reason given") && disputeTextRows(d).length) return "none given as a separate reason; what it wrote is below";
+  return disputeReason(f, d);
+}
+/* The disputing role's prose (`text`): one string, or its fields (description, impact…). */
+function disputeTextRows(d){
+  const t=d.text;
+  if(typeof t==="string") return t.trim() ? [["", t]] : [];
+  return t ? Object.entries(t).filter(([k,v])=>typeof v==="string" && v.trim() && k!=="evidence_refs") : [];
+}
+/* "What the validator role wrote", framed as the model's, behind the foreign edge. `folded`: in a
+   <details>, for the disputes listed under the pending one. */
+function disputeTextHtml(d, folded){
+  const rows=disputeTextRows(d);
+  if(!rows.length) return "";
+  // A dispute from before batch 31 names no role: the AI model wrote it.
+  const head=esc(d.by_role ? `What ${disputeByText(d)} wrote` : "What the AI model wrote");
+  const body=`<div class="cf-dispute-text" tabindex="0" aria-label="${head}">`+
+    rows.map(([k,v])=>(k ? `<h4 class="cf-h4">${esc(ENRICH_LABEL[k]||k.replace(/_/g," "))}</h4>` : "")+`<p>${esc(visibleText(v))}</p>`).join("")+`</div>`;
+  const who=`<span class="cf-who">Written by the AI model, not verified.</span>`;
+  return folded
+    ? `<details class="cf-dispute-more"><summary>${icon("chevron-right")}${head} ${who}</summary>${body}</details>`
+    : `<div class="cf-dispute-wrote"><div class="cf-dispute-text-h">${head} ${who}</div>${body}</div>`;
+}
+/* One cross-role dispute as the case file states it. */
+function roleDisputeLineHtml(f, d){
+  return `<strong class="cf-dispute-by">Disputed by ${esc(disputeByText(d))}:</strong> ${esc(roleDisputeReason(f, d))}. `+
+    `${esc(disputeAsksText(d))} Evidence it cites: <span class="mono">${esc((d.evidence_refs||[]).join(", ")||"none")}</span>.`;
+}
+/* `other_disputes` (at most 3, the same shape): on record beside the pending one. */
+function otherDisputesHtml(f){
+  const list=(f.other_disputes||[]).map(disputeShown);
+  if(!list.length) return "";
+  return `<div class="cf-disputes-other"><span class="cf-review-k">Other disputes (${list.length})</span>`+
+    `<ul>${list.map(d=>`<li>${roleDisputeLineHtml(f, d)}${disputeTextHtml(d, true)}</li>`).join("")}</ul>`+
+    `<p class="cf-note">Apply and Dismiss act on the pending dispute above only.</p></div>`;
 }
 /* The dispute as the case file reads it: the reason made visible (a bidi override or a tag
    character shows as ⟨U+…⟩), everything else as stored. */
@@ -3475,11 +3538,13 @@ function relatedFinding(f){
 function findingSubHtml(f){
   const out=[];
   const d=f.model_dispute;
+  const more=(f.other_disputes||[]).length;
+  const moreHtml=more ? `<span class="f-more-disputes">+${more} more dispute${more===1?"":"s"}</span>` : "";
   if(d && d.by_role){
     const full=disputeLineText(d, 1000);
-    out.push(`<span class="f-dispute" title="${esc(full+" (written by the AI model, not verified)")}">`+
-      `<span class="f-who">AI model</span>${esc(disputeLineText(d, 140))}</span>`);
-  }
+    out.push(`<span class="f-dispute-line"><span class="f-dispute" title="${esc(full+" (written by the AI model, not verified)")}">`+
+      `<span class="f-who">AI model</span>${esc(disputeLineText(d, 140))}</span>${moreHtml}</span>`);
+  }else if(more) out.push(`<span class="f-dispute-line">${moreHtml}</span>`);
   if(f.related_to){
     const rel=relatedFinding(f);
     out.push(`<span class="f-related">Related to <span class="mono">${esc(findingIdText(f.related_to))}</span>`+
@@ -3522,6 +3587,7 @@ function findingCardHTML(f){
       `<span class="f-class f-class-${cls}">${esc(FINDING_CLASS_LABEL[cls])}</span>`+
       (f.cwe?`<span class="cwe">${esc(f.cwe)}</span>`:"")+
       (role?`<span class="f-role" title="${esc("Proposed by the "+role+" role")}">${esc(role)}</span>`:"")+
+      (statusByRole(f)?`<span class="f-statusby" title="${esc(`Confirmed by ${roleRefText(statusByRole(f))}: it raised the status with new evidence`)}">confirmed by ${esc(RUN_ROLE_NAME.test(statusByRole(f)) ? statusByRole(f) : "another role")}</span>`:"")+
       analystBadgeHtml(f)+
       reviewChipsHtml(f)+
     `</div>`+
@@ -4280,6 +4346,7 @@ async function openFinding(idx){
         <h2 class="cf-title">${esc(localizeFindingText(f.title||""))}</h2>
         ${f.location?`<div class="cf-loc mono">${esc(f.location)}</div>`:""}
         ${obs?`<p class="cf-obs-note">${esc(OBSERVATION_NOTE)}</p>`:""}
+        ${statusByRole(f)?`<p class="cf-statusby"><strong>Confirmed by ${esc(roleRefText(statusByRole(f)))}</strong>: it raised the status with new evidence.</p>`:""}
         ${relatedToHtml(f)}
       </header>
 
@@ -4814,22 +4881,23 @@ function reviewBlockHtml(f, idx){
   if(d && d.by_role){
     // Batch 31: another model role wrote on this role's finding. The author's text stays; the
     // writer's reason is quoted and framed as the model's.
-    const change=disputeChanges(d);
     parts.push(`<div class="cf-dispute cf-dispute-role"><span class="cf-review-k">Model dispute</span>
-      <span class="cf-review-v"><strong class="cf-dispute-by">Disputed by ${esc(disputeByText(d))}:</strong> ${esc(disputeReason(f, d))}.
-      ${change==="no change" ? "It proposes no status or severity change." : `It proposes ${esc(change)}.`}
-      Evidence it cites: <span class="mono">${esc((d.evidence_refs||[]).join(", ")||"none")}</span>.
-      Not applied: the author's text, severity and confidence stay until the lead or you decide.</span>
+      <span class="cf-review-v">${roleDisputeLineHtml(f, d)}
+      The author's text, severity and confidence stay until the lead or you decide.</span>
       <span class="rv-actions"><button class="btn-sm" type="button" data-rv="apply_dispute">Apply the change</button>
-      <button class="btn-sm" type="button" data-rv="dismiss_dispute">Dismiss</button></span></div>`);
+      <button class="btn-sm" type="button" data-rv="dismiss_dispute">Dismiss</button></span>
+      ${disputeTextHtml(d, false)}</div>`);
   }else if(d){
     parts.push(`<div class="cf-dispute"><span class="cf-review-k">The AI model proposes</span>
       <span class="cf-review-v">${esc(disputeChanges(d))}. Its reason: ${esc(disputeReason(f, d))}.
       Evidence it cites: <span class="mono">${esc((d.evidence_refs||[]).join(", ")||"none")}</span>.
       Not applied: the finding is not the model's to change.</span>
       <span class="rv-actions"><button class="btn-sm" type="button" data-rv="apply_dispute">Apply the change</button>
-      <button class="btn-sm" type="button" data-rv="dismiss_dispute">Dismiss</button></span></div>`);
+      <button class="btn-sm" type="button" data-rv="dismiss_dispute">Dismiss</button></span>
+      ${disputeTextHtml(d, false)}</div>`);
   }
+  const others=otherDisputesHtml(f);
+  if(others) parts.push(others);
   return parts.length ? `<section class="cf-review">${parts.join("")}</section>` : "";
 }
 function reviewFooterHtml(f, idx){
