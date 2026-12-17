@@ -492,7 +492,7 @@ def snapshot(session) -> dict[str, Any]:
     # The analysis coverage is read once, for the scope panel and the readiness advice.
     limits = scope_limits(session, rv)
     # The call-site ledger (batch 22), read once for the readiness list and the counts below.
-    from .report_pt import ledger_data
+    from .report_pt import disputed_by, ledger_data
     ledger = ledger_data(session)
     ready = _readiness.compute(session, rv, coverage=limits["analysis_coverage"], ledger=ledger)
     phases = workflow.guidance(session, rv, ready["counts"]["blocking"])
@@ -540,6 +540,11 @@ def snapshot(session) -> dict[str, Any]:
             "observations": rv["counts"]["observations"],
             "engine_disagreements": len(rv["disagreements"]),
             "model_disputes": len(rv["disputes"]),
+            # Of those, the ones another AI role raised on a finding it does not own (A2).
+            "model_disputes_by_role": sum(1 for f in rv["disputes"] if disputed_by(f)),
+            # Leads recorded with no evidence id and no CWE, kept as observations (A2): among
+            # `observations` and `informational`, never in `vulnerabilities` or `severity`.
+            "kept_as_observation": rv["counts"].get("kept_as_observation", 0),
             # Analyzer results waiting for review (`session.leads`): under LLM-first the static
             # pass writes leads, not findings, so "no findings" is not "nothing found".
             "leads": len([x for x in getattr(session, "leads", None) or []
