@@ -60,7 +60,6 @@ def _answers():
 @pytest.fixture(scope="module")
 def server():
     pytest.importorskip("mcp.server.fastmcp")
-    pytest.importorskip("requests")
     return xt.load_server()
 
 
@@ -208,6 +207,13 @@ _SAME = object()
 ENTRY = "0x7ff600003000"
 
 
+def _breakpoint(addr: str, *, singleshoot: bool, hits: int) -> dict:
+    """A row of the plugin's Breakpoint/List, its keys as GetBreakpointList documents them."""
+    return {"type": 1, "addr": addr, "enabled": True, "singleshoot": singleshoot, "active": True,
+            "name": "", "module": "target.exe", "hitCount": hits, "fastResume": False,
+            "silent": False, "breakCondition": "", "logText": "", "commandText": ""}
+
+
 def _plugin(*, debugging=True, running=False, second=_SAME, cip="0x7ff600001000", strings=True,
             frames=2, after_runs=(), kept=False):
     """`after_runs`: where the debuggee is paused after each Debug/Run, in turn (batch 28: x64dbg's
@@ -253,20 +259,22 @@ def _plugin(*, debugging=True, running=False, second=_SAME, cip="0x7ff600001000"
                                          "string": "B" * 600},
         "String/GetAt?addr=0x1": {"address": "0x1", "found": False, "string": ""},
         "Memory/Read?addr=0x1&size=256": "",
-        # Batch 28, a stop elsewhere: the breakpoints set earlier, and the main image's headers
-        # (unreadable here: no TLS callbacks are known).
-        "Breakpoint/List?type=all": {"count": 1 if kept else 0, "breakpoints": [
-            {"type": 1, "addr": cip, "enabled": True, "singleshoot": False, "active": True,
-             "name": "", "module": "target.exe", "hitCount": 1, "fastResume": False,
-             "silent": False, "breakCondition": "", "logText": "", "commandText": ""}
-        ] if kept else []},
-        "Memory/Read?addr=0x7ff600000000&size=4096": "",
+        # Batch 28 (fix round), read before the run: x64dbg's one-shot entry breakpoint, still
+        # pending, and a breakpoint set earlier; no hardware breakpoint. The image is the
+        # debugger machine's, so no TLS callback is known. At a stop: a breakpoint event there.
+        "Breakpoint/List?type=all": {"count": 2 if kept else 1, "breakpoints": [
+            _breakpoint(ENTRY, singleshoot=True, hits=0)] + (
+            [_breakpoint(cip, singleshoot=False, hits=1)] if kept else [])},
+        "Breakpoint/List?type=hardware": {"count": 0, "breakpoints": []},
+        "Misc/ParseExpression?expression=ex.code()": "0x80000003",
+        "Misc/ParseExpression?expression=ex.addr()": cip,
     }
     node = world
     for at in after_runs:
         node["after_run"] = dict({k: v for k, v in world.items() if k != "after_run"},
                                  Is_Debugging={"isDebugging": True},
-                                 RegisterDump=dict(regs, cip=at))
+                                 RegisterDump=dict(regs, cip=at),
+                                 **{"Misc/ParseExpression?expression=ex.addr()": at})
         node = node["after_run"]
     return world, seq
 
@@ -572,3 +580,12 @@ def test_no_debuggee_is_a_refusal_before_anything_runs(server, tool, args, debug
     text, err = xt.generate(server, tool, args, Plugin(world), 0)
     assert err and "nothing was set or run" in text or "nothing was run" in text, text
     assert not any(k.startswith(("Debug/SetBreakpoint", "Debug/Run")) for k in asked)
+
+
+def test_the_tape_bridge_answers_the_servers_posts(server):
+    """Batch 28: safe_post is (endpoint, body, params); a command with a space travels as the
+    body, and the world answers it by endpoint and query."""
+    world = {"ExecCommand?limit=100&offset=0": {"success": True,
+                                                "refView": {"rowCount": 0, "rows": []}}}
+    text, err = xt.generate(server, "ExecCommand", {"cmd": "bp 0x401000"}, world, 0)
+    assert not err and '"success": true' in text

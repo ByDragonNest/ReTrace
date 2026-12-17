@@ -602,6 +602,28 @@ def test_target_modules_counts_the_loaded_copy_of_the_target(roots, tmp_path, mo
     assert FRIDA._target_modules([str(host)], whole=False)["modules"]["checked"] == "partial"
 
 
+def test_target_modules_keys_each_file_by_its_open_handle(roots, tmp_path, monkeypatch):
+    """Code review S3 (batch 28): a stat of the path and the fstat of the handle may key the same
+    file differently (Windows: another device and file id through another call). The comparison
+    uses the handle's own size and digest, so the loaded copy is still counted."""
+    _root, host, lib = roots
+    copy = tmp_path / "plugin-copy.so"
+    shutil.copyfile(lib, copy)
+    monkeypatch.setattr(FRIDA, "host_record", lambda: {"target": str(lib)})
+    real_stat = os.stat
+
+    def other_key(p, *a, **k):
+        st = real_stat(p, *a, **k)
+        fields = list(st)
+        fields[1] += 1                       # st_ino
+        fields[2] += 1                       # st_dev
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(FRIDA.os, "stat", other_key)
+    assert FRIDA._target_modules([str(host), str(copy)]) == {"modules": {
+        "target_sha256": _sha(lib.read_bytes()), "loaded": 1, "listed": 2, "checked": "all"}}
+
+
 @pytest.mark.parametrize("path", ["\\\\fileserver\\share\\evil.dll", "//fileserver/share/x.so",
                                   "\\\\.\\GLOBALROOT\\Device\\Mup\\x\\y.dll",
                                   "\\\\?\\UNC\\host\\s\\z.dll"])

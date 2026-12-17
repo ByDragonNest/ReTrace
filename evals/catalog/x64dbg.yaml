@@ -124,7 +124,8 @@ tools:
     breakpoints are continued past within the same wait (at most 3).
     Returns: JSON with `debuggee` (`state`, `pid`, `image`: check `image.sha256` is the
     target's), `breakpoint`, `hit` and, when hit, `stopped_at`, `arch`, `layout` and
-    `arguments`; `passed_stops` (`at`, `why`) when startup stops were passed. `hit` is true only
+    `arguments`; `passed_stops` (`at`, `why`) when startup stops were passed, and
+    `deadline_during_resume` true if the wait ran out after one. `hit` is true only
     with cip at the breakpoint; "unverified" when cip could not be read (no arguments); false
     with why (a timeout, the process ended, an exception or other stop, a breakpoint kept from
     an earlier call) otherwise.

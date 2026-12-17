@@ -34,6 +34,7 @@ from fuzz_mcp import (  # noqa: E402
     confine_binary_stat,
     expected_sha256,
     file_key,
+    hash_open_file,
     hash_regular_file,
     host_record,
     macho_signature,
@@ -741,12 +742,13 @@ def _target_modules(paths: list[str] | None, whole: bool = True) -> dict[str, An
     target = record.get("target") if record else None
     if not isinstance(target, str) or not target or local_path_problem(target):
         return {}
+    # The size and the digest of the open handle: a stat of the path is another look at it,
+    # which on some systems keys the same file differently from the handle's fstat.
     try:
-        tst = os.stat(target)
-    except (OSError, ValueError):
+        want, tst, why = hash_open_file(target)
+    except ValueError:
         return {}
-    want, why = hash_regular_file(target, file_key(tst))
-    if why or not want:
+    if why or not want or tst is None:
         return {}
     loaded = 0
     complete = bool(whole)
@@ -773,11 +775,11 @@ def _target_modules(paths: list[str] | None, whole: bool = True) -> dict[str, An
             complete = False
             break
         hashed += 1
-        digest, why = hash_regular_file(real, file_key(st))
-        if why:
+        digest, hst, why = hash_open_file(real)
+        if why or hst is None:
             complete = False
             continue
-        loaded += digest == want
+        loaded += hst.st_size == tst.st_size and digest == want
     return {"modules": {"target_sha256": want, "loaded": loaded, "listed": len(paths),
                         "checked": "all" if complete else "partial"}}
 

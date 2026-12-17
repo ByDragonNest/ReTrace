@@ -28,6 +28,9 @@ x64dbg_plugin:
       Debug/SetBreakpoint: Debug/SetBreakpoint executed
       Debug/DeleteBreakpoint: Debug/DeleteBreakpoint executed
       Misc/RemoteGetProcAddress?api=strcpy&module=msvcrt.dll: "0x7ffb1a2c3e10"
+      # Batch 28: the breakpoints, read before a composite runs the debuggee. None: x64dbg's
+      # one-shot entry breakpoint went when the entry ran, long before these situations.
+      Breakpoint/List: {count: 0, breakpoints: []}
     # Batch 21: x64dbg_state reads the pid (`$pid`) and the main module (`mod.main()`) through
     # the plugin's expression evaluator; the answers are plain hex text.
     process: &process
