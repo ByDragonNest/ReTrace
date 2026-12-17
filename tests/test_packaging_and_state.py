@@ -218,17 +218,17 @@ def test_console_script_entry_point_is_importable_and_callable(pyproject):
 
 # --------------------------------------------------------------------------- state isolation
 def test_secrets_are_stored_outside_the_source_tree():
+    """Batch 27: the secrets store and the settings file live in the config directory
+    (REFORGE_CONFIG_DIR, else REFORGE_STATE_DIR, else the per-user folder), never in the source
+    tree."""
     from reforge import config
-    assert config.SECRETS_FILE.resolve().is_relative_to(Path(config.STATE_ROOT).resolve()), \
-        f"secrets must live under STATE_ROOT, not at {config.SECRETS_FILE}"
-    assert not config.SECRETS_FILE.resolve().is_relative_to(Path(config.ROOT).resolve()), \
-        "secrets file resolves inside the source tree"
-
-
-def test_legacy_secrets_location_is_still_readable():
-    """An existing install keeps working: the old path is read, the new one is written."""
-    from reforge import config
-    assert config.LEGACY_SECRETS_FILE == Path(config.ROOT) / ".reforge_secrets.json"
+    assert config.SECRETS_FILE.resolve().is_relative_to(Path(config.CONFIG_DIR).resolve()), \
+        f"secrets must live in the config directory, not at {config.SECRETS_FILE}"
+    assert config.SETTINGS_FILE.resolve().is_relative_to(Path(config.CONFIG_DIR).resolve())
+    for path in (config.SECRETS_FILE, config.SETTINGS_FILE):
+        assert not path.resolve().is_relative_to(Path(config.ROOT).resolve()), \
+            f"{path.name} resolves inside the source tree"
+    assert not config.CONFIG_IN_SOURCE_TREE
 
 
 def test_knowledge_index_cache_is_written_outside_the_source_tree():
@@ -543,7 +543,7 @@ def test_no_runtime_state_or_archive_is_tracked_by_git():
 # One path of each kind that must never be committed, and a few shipped ones that must.
 _MUST_BE_IGNORED = [
     ".reforge_secrets.json", ".reforge_harness_token", ".reforge_harness_token.1a2b.tmp",
-    ".env", ".env.local", "settings.json", "servers_state.json", "mcp.servers.json", "reforge.db", "reforge.db-wal", "reforge.db-shm",
+    ".env", ".env.local", "server.pem", "keys/id.key", "settings.json", "servers_state.json", "mcp.servers.json", "reforge.db", "reforge.db-wal", "reforge.db-shm",
     "reforge.db.backup-20261013-191551", "projects/49971d6d25b4.json", "projects/.gitkeep",
     "sessions/s", "jobs/j.json", "workspace/p/sample.exe", "workspace/p/graph.sqlite",
     "workspace/p/artifacts/A-1.bin", "uploads/u", "audit/audit.jsonl",

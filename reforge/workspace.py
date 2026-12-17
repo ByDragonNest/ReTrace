@@ -597,6 +597,7 @@ def _reject_if_state(resolved: Path, ws: Path) -> None:
     secrets store are not samples, and `external_roots` naming a parent of STATE_ROOT (or
     `allow_outside_workspace`) must not make them readable through analyze, diff or target.
     """
+    _reject_if_config(resolved, ws)
     state = Path(getattr(config, "STATE_ROOT", "") or "")
     if not str(state):
         return
@@ -621,6 +622,26 @@ def _reject_if_state(resolved: Path, ws: Path) -> None:
             return
     raise UnsafePathError("ReTrace's state directory (projects database, mirrors, audit trail, "
                           "settings) is not analysable; only the workspace inside it is")
+
+
+def _reject_if_config(resolved: Path, ws: Path) -> None:
+    """Refuse a path into the config directory (batch 27: `settings.json` and the secrets
+    store, outside the state directory for a source checkout), unless it is inside the
+    workspace. `external_roots` naming a parent of it (the home folder) must not make the
+    provider keys or the access token readable through analyze, diff or target."""
+    config_dir = Path(getattr(config, "CONFIG_DIR", "") or "")
+    if not str(config_dir):
+        return
+    try:
+        config_dir = config_dir.resolve()
+        state = Path(getattr(config, "STATE_ROOT", "") or "").resolve()
+    except (OSError, RuntimeError):
+        return
+    if config_dir == state:
+        return                                    # the state-directory check covers it
+    if _same_or_inside(resolved, config_dir) and not _same_or_inside(resolved, ws):
+        raise UnsafePathError("ReTrace's config directory (settings and the secrets store) is "
+                              "not analysable")
 
 
 def _is_within(child: Path, parent: Path) -> bool:

@@ -802,7 +802,7 @@ def test_local_only_refuses_an_endpoint_every_call_would_refuse(settings_api):
     config._export()
     before = config.SETTINGS.local_base_url
     resp = settings_api.post("/api/settings", json={"local_base_url": "https://gpu.example/v1"})
-    assert resp.status_code == 400 and "local_model_hosts" in resp.json()["error"]["message"]
+    assert resp.status_code == 422 and "local_model_hosts" in resp.json()["error"]["message"]
     assert config.SETTINGS.local_base_url == before
     ok = settings_api.post("/api/settings", json={"local_base_url": "https://gpu.example/v1",
                                                   "local_model_hosts": ["https://gpu.example"]})

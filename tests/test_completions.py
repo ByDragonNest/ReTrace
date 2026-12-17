@@ -945,7 +945,7 @@ def test_the_settings_route_refuses_an_unusable_local_base_url(api, url):
     before = config.SETTINGS
     try:
         resp = api.post("/api/settings", json={"local_base_url": url})
-        assert resp.status_code == 400, resp.text
+        assert resp.status_code == 422, resp.text           # batch 27 contract
         assert "local_base_url" in resp.text and "invalid settings" in resp.text
         assert config.SETTINGS.local_base_url == before.local_base_url
         assert config.LOCAL_BASE_URL == before.local_base_url
@@ -1051,7 +1051,7 @@ def test_settings_errors_never_quote_the_rejected_input(tmp_path, api):
     before = config.SETTINGS
     try:
         resp = api.post("/api/settings", json={"local_base_url": secret_url})
-        assert resp.status_code == 400 and "s3cr3t" not in resp.text
+        assert resp.status_code == 422 and "s3cr3t" not in resp.text    # batch 27 contract
         assert "local_base_url" in resp.text
     finally:
         config.SETTINGS = before

@@ -1,0 +1,131 @@
+#!/bin/sh
+# ReTrace commit guard (batch 27). POSIX sh; needs only git and the POSIX tools.
+#
+# Refuses a commit that stages:
+#   - a file that must never be committed: the secrets store (.reforge_secrets.json*), the
+#     harness token (.reforge_harness_token*), a settings file (settings.json), a database
+#     (*.db, *.db-wal, *.db-shm, *.db.backup-*, *.sqlite*), an environment file (.env*), a key
+#     or certificate file (*.pem, *.key);
+#   - added content shaped like a known credential (Anthropic, OpenRouter, OpenAI, GitHub,
+#     GitLab, Slack, AWS, Google, Stripe, private-key blocks, JSON Web Tokens).
+# It reads what is staged (`git diff --cached`), never the working tree, and never prints a
+# matched value: only the path, the kind of credential and the line numbers.
+#
+# Enable it once per clone:  sh scripts/install_git_hooks.sh   (sets core.hooksPath .githooks)
+# The only way past it is git's own `git commit --no-verify`. The expressions mirror
+# reforge/secret_store.py KEY_PATTERNS; tests/test_no_secret_literals.py keeps them in step.
+
+LC_ALL=C
+export LC_ALL
+TAB=$(printf '\t')
+NL='
+'
+
+patterns() {
+	cat <<'EOF'
+AWS access key id	(AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}
+Google API key	AIza[0-9A-Za-z_-]{30,}
+GitHub token	(ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}
+GitHub fine-grained token	github_pat_[0-9A-Za-z_]{20,}
+GitLab token	glpat-[0-9A-Za-z_-]{10,}
+Slack token	xox[abposr]-[0-9A-Za-z-]{10,}
+Anthropic key	sk-ant-[0-9A-Za-z_-]{10,}
+OpenRouter key	sk-or-[0-9A-Za-z_-]{20,}
+OpenAI key	sk-(proj-)?[0-9A-Za-z]{32,}
+Stripe key	(sk|rk)_(live|test)_[0-9A-Za-z]{10,}
+private key block	-----BEGIN [A-Z ]*PRIVATE KEY-----
+JSON Web Token	eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
+EOF
+}
+
+forbidden_reason() {
+	base=${1##*/}
+	case $base in
+		.reforge_secrets.json | .reforge_secrets.json.*) echo "the secrets store" ;;
+		.reforge_harness_token | .reforge_harness_token.*) echo "the harness token" ;;
+		settings.json) echo "a settings file" ;;
+		*.db | *.db-* | *.db.* | *.sqlite | *.sqlite3) echo "a database" ;;
+		.env*) echo "an environment file" ;;
+		*.pem | *.key) echo "a key or certificate file" ;;
+	esac
+}
+
+# The lines a path adds, as "<new line number><TAB><text>", from the staged diff. A binary
+# file has no text diff: its whole staged blob is scanned instead, with line number "-".
+added_lines() {
+	if git diff --cached --numstat -- "$1" | grep -q "^-${TAB}-${TAB}"; then
+		git cat-file blob ":$1" 2>/dev/null | tr -c '[:print:]\n' '\n' | sed "s/^/-${TAB}/"
+		return
+	fi
+	git diff --cached --no-color --no-ext-diff --unified=0 -- "$1" | awk -v tab="$TAB" '
+		/^@@ / {
+			n = $3; sub(/^\+/, "", n); sub(/,.*/, "", n); line = n + 0; next
+		}
+		/^\+\+\+ / { next }
+		/^\+/ { print line tab substr($0, 2); line++ }
+	'
+}
+
+staged=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT) || {
+	echo "ReTrace commit guard: could not list the staged files; commit refused." >&2
+	exit 1
+}
+
+problems=""
+note() { problems="$problems$NL  $1"; }
+
+old_ifs=$IFS
+IFS=$NL
+set -f
+for path in $staged; do
+	IFS=$old_ifs
+	reason=$(forbidden_reason "$path")
+	if [ -n "$reason" ]; then
+		note "$path: $reason must never be committed"
+	elif ! git cat-file -e ":$path" 2>/dev/null; then
+		note "$path: the staged content could not be read (an unusual file name?)"
+	else
+		lines=$(added_lines "$path")
+		if [ -n "$lines" ]; then
+			hits=$(patterns | while IFS=$TAB read -r kind rx; do
+				where=$(printf '%s\n' "$lines" | cut -f2- | grep -n -E -e "$rx" \
+					| cut -d: -f1 | head -n 5)
+				[ -n "$where" ] || continue
+				if [ "${lines%%"$TAB"*}" = "-" ]; then
+					echo "looks like a credential ($kind), in binary content"
+					continue
+				fi
+				numbers=""
+				for i in $where; do
+					numbers="$numbers $(printf '%s\n' "$lines" | sed -n "${i}p" | cut -f1)"
+				done
+				echo "looks like a credential ($kind), line(s):$numbers"
+			done)
+			if [ -n "$hits" ]; then
+				IFS=$NL
+				for hit in $hits; do
+					note "$path: $hit"
+				done
+				IFS=$old_ifs
+			fi
+		fi
+	fi
+	IFS=$NL
+done
+IFS=$old_ifs
+set +f
+
+if [ -n "$problems" ]; then
+	cat >&2 <<EOF
+ReTrace commit guard: this commit was refused.$problems
+
+Keys and tokens belong in ReTrace's secrets store (Settings > Models & keys), kept in the config
+directory outside this checkout; settings files and databases are per-install state.
+Unstage a file with:  git restore --staged <path>
+Rotate any key that was ever written into a tracked file.
+If you are certain this is not a secret (a test fixture: split it into adjacent string literals,
+see tests/test_no_secret_literals.py), git's own 'git commit --no-verify' skips this check.
+EOF
+	exit 1
+fi
+exit 0

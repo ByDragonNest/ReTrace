@@ -286,8 +286,8 @@ REPLACED_TOKENS: set[str] = set()
 
 
 class RotationRefused(RuntimeError):
-    """The access token cannot be rotated here (it comes from the environment, the secrets file
-    is a link or unreadable, the legacy file cannot be cleaned). Nothing was written."""
+    """The access token cannot be rotated here (it comes from the environment, or the secrets
+    file is a link or unreadable). Nothing was written."""
 
 
 class SecretsUnreadable(RuntimeError):
@@ -514,16 +514,14 @@ def atomic_write_json(path, data: dict[str, object]) -> None:
             pass
 
 
-def write_access_token(path, token: str, *, legacy=None) -> None:
+def write_access_token(path, token: str) -> None:
     """Store `token` under `TOKEN_KEY` in the secrets file at `path` (`atomic_write_json`),
-    keeping the other secrets in it. When there is no store at `path` yet (missing or empty),
-    the other secrets are carried over from `legacy` (an install that still keeps them next to
-    the source). Refuses (`RotationRefused`) a store it cannot read: rewriting it would lose
-    the secrets it could not read. The caller holds `secrets_lock`."""
+    keeping the other secrets in it. Refuses (`RotationRefused`) a store it cannot read:
+    rewriting it would lose the secrets it could not read. The caller holds `secrets_lock`.
+    (A store an earlier version kept next to the source is moved into the config directory at
+    start, `config_move`; nothing here reads an older location.)"""
     try:
         current = read_secrets_file(path)
-        if current is None and legacy is not None:
-            current = read_secrets_file(legacy)
     except SecretsUnreadable as exc:
         raise RotationRefused(f"{exc}; nothing was written, so no other secret is lost") from None
     current = dict(current or {})
@@ -534,58 +532,23 @@ def write_access_token(path, token: str, *, legacy=None) -> None:
         raise RotationRefused(str(exc)) from None
 
 
-def _legacy_with_token(legacy) -> dict[str, object] | None:
-    """The legacy store's content when it still holds an access token, else None."""
-    if legacy is None:
-        return None
-    try:
-        content = read_secrets_file(legacy)
-    except SecretsUnreadable as exc:
-        raise RotationRefused(f"{exc}; it may hold the previous token, so nothing was "
-                              "written. Fix or remove it, then rotate again.") from None
-    return content if content and TOKEN_KEY in content else None
-
-
-def _rotate_file_locked(env, report: dict[str, object] | None) -> tuple[str, object]:
-    import os
-
+def _rotate_file_locked(env) -> tuple[str, object]:
     from . import config
 
     if env.get(TOKEN_ENV):
         raise RotationRefused(f"the access token comes from the {TOKEN_ENV} environment "
                               "variable; change it there")
-    legacy = config.LEGACY_SECRETS_FILE
     path = config.SECRETS_FILE
-    stale = _legacy_with_token(legacy) if legacy != path else None
-    if stale is not None and not os.access(os.path.dirname(os.path.abspath(legacy)) or ".",
-                                           os.W_OK | os.X_OK):
-        raise RotationRefused(f"{legacy} (an older location) still holds the access token and "
-                              "its directory cannot be written, so the old token could not be "
-                              "removed from it; nothing was written. Remove its 'auth_token' "
-                              "key yourself, then rotate again.")
     token = new_access_token()
-    write_access_token(path, token, legacy=legacy)
-    if stale is not None:
-        stale.pop(TOKEN_KEY, None)
-        try:
-            atomic_write_json(legacy, stale)
-        except (OSError, SecretsUnreadable) as exc:
-            raise RotationRefused(
-                f"the new token was written to {path}, but the previous one could not be "
-                f"removed from {legacy} ({type(exc).__name__}); remove its 'auth_token' key "
-                "yourself") from None
-        if report is not None:
-            report["legacy_stripped"] = str(legacy)
+    write_access_token(path, token)
     return token, path
 
 
-def rotate_access_token(*, environ=None, report: dict[str, object] | None = None):
+def rotate_access_token(*, environ=None):
     """Replace the access token in the secrets store. Returns (new token, path written).
 
     The caller never prints the token: it names the path (`config.SECRETS_FILE`, key
-    `TOKEN_KEY`). A legacy store next to the source that still holds a token has that key
-    removed (its other keys kept, `report["legacy_stripped"]`); when it cannot be, nothing is
-    written. Sign-in codes minted under the old token stop verifying wherever the new one is in
+    `TOKEN_KEY`). Sign-in codes minted under the old token stop verifying wherever the new one is in
     force (they are HMACs keyed with it). Refused while `REFORGE_TOKEN` is set: the environment
     wins over the file, so a new value there would change nothing. Does not touch the token in
     this process's memory (`rotate_live` does)."""
@@ -595,7 +558,7 @@ def rotate_access_token(*, environ=None, report: dict[str, object] | None = None
 
     env = os.environ if environ is None else environ
     with secrets_lock(config.SECRETS_FILE.parent):
-        return _rotate_file_locked(env, report)
+        return _rotate_file_locked(env)
 
 
 def swap_token(new: str) -> None:
@@ -613,8 +576,7 @@ def swap_token(new: str) -> None:
 
 
 def rotate_live(presented: str, recorded_generation: int | None, *, environ=None,
-                on_swap: Callable[[], object] | None = None,
-                report: dict[str, object] | None = None):
+                on_swap: Callable[[], object] | None = None):
     """Rotate in a running server, as one step under `secrets_lock`: check that the caller's
     token is still the one in force (`StaleCredential` otherwise, nothing written), write the
     store, swap the token in memory, then `on_swap()` (revoke sessions, forget used codes).
@@ -628,7 +590,7 @@ def rotate_live(presented: str, recorded_generation: int | None, *, environ=None
         if (recorded_generation is None or recorded_generation != _generation
                 or not _same(presented, getattr(config, "AUTH_TOKEN", "") or "")):
             raise StaleCredential("the access token this request carried was replaced")
-        token, path = _rotate_file_locked(env, report)
+        token, path = _rotate_file_locked(env)
         swap_token(token)
         del token
         result = on_swap() if on_swap is not None else None

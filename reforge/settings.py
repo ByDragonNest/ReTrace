@@ -2,19 +2,25 @@
 
 Precedence, lowest to highest:
 
-    1. safe defaults          - the field defaults in `Settings` below, all fail-closed
-    2. legacy USER SETTINGS   - one-time migration out of reforge/config.py (see `migrate_legacy`)
-    3. settings file          - STATE_ROOT/settings.json, written by `Settings.save()`
-    4. environment            - REFORGE_<FIELD>, plus the historical aliases
-    5. deployment profile     - a hardening pass that can only tighten, never relax
+    1. defaults               - the field defaults in `Settings` below: the ONLY place a default
+                                value is written (batch 27: `config.py` holds none)
+    2. settings file          - CONFIG_DIR/settings.json, written by `Settings.save()`
+    3. environment            - REFORGE_<FIELD>, plus the historical aliases
+    4. deployment profile     - a hardening pass that can only tighten, never relax
 
 Secrets are deliberately NOT part of this model. Provider keys and the access token live in the
-secrets store under STATE_ROOT (`config.save_secrets`) and must never be written into a settings
-file that an operator might copy, diff or attach to a support bundle.
+secrets store in the config directory (`secret_store`) and must never be written into a settings
+file that an operator might copy, diff or attach to a support bundle: `Settings.save` refuses a
+value that looks like a credential (`secret_store.looks_like_a_secret`).
 
 Why this module exists: configuration used to be the source file `reforge/config.py`, rewritten
-in place by `persist_to_file()` at runtime. That made every install a divergent fork, made
-upgrades overwrite customer settings, and made a packaged or read-only install impossible.
+in place by `persist_to_file()` at runtime, then a "legacy block" in that tracked file that was
+the live configuration of any install without a settings file. That made every install a
+divergent fork, and let a key typed into a tracked file be committed.
+
+Every field also carries what the Settings view shows (`FIELD_META`: group, label, one help
+line, whether a restart is needed, whether it is advanced) and the API's view of it
+(`API_READ_ONLY`, `schema`).
 """
 from __future__ import annotations
 
@@ -41,10 +47,10 @@ Provider = Literal["auto", "anthropic", "openrouter", "local", "none"]
 SafetyMode = Literal["safe", "assisted", "autonomous"]
 Profile = Literal["workstation", "team"]
 
-# Safety-relevant settings are never carried forward by the legacy migration. An install that was
-# running fully autonomous with no workspace confinement must not silently stay that way across
-# an upgrade whose entire purpose is to close that gap. The operator re-grants, explicitly.
-NEVER_MIGRATED = frozenset({
+# The safety settings: a configuration that cannot be read in full never applies one of them in
+# the direction that relaxes the shipped posture (`validate_per_field`, `_relaxes`). (They were
+# also the settings the retired legacy-block migration never carried forward.)
+SAFETY_SETTINGS = frozenset({
     "safety_mode", "allow_outside_workspace", "auth_required", "auth_trust_localhost",
     "operating_profile", "unmanifested_risk_floor", "cors_allow_origins", "external_roots",
     "approval_timeout_minutes", "allowed_hosts", "openrouter_data_policy", "allow_unbounded_runs",
@@ -140,7 +146,15 @@ class Settings(BaseModel):
                     "configuration that still says `enterprise` is read as `team`.")
 
     # ---- LLM provider ----------------------------------------------------------------------
-    llm_provider: Provider = "auto"
+    llm_provider: Provider = Field(
+        "local",
+        description="Which model provider ReTrace calls. `local`: the OpenAI-compatible server at "
+                    "local_base_url (Ollama, LM Studio, llama.cpp). `anthropic`, `openrouter`: a "
+                    "cloud API, with its key in the secrets store or the environment. `auto`: "
+                    "Anthropic if its key is set, else OpenRouter if its key is in the secrets "
+                    "store, else the local endpoint. `none`: no model (deterministic analysis "
+                    "only). The default is `local`: what an install without a settings file has "
+                    "always run on (it was the value of the retired config.py block).")
     anthropic_model: str = "claude-sonnet-4-5"
     local_base_url: str = "http://127.0.0.1:11434/v1"
     local_model_hosts: list[str] = Field(
@@ -164,7 +178,6 @@ class Settings(BaseModel):
     # Sized for a 16 GB Apple-silicon laptop: an 8B Q4 model plus a 16k-token KV cache stays
     # around 7-8 GB. A 14B model at 16k context needs about 12 GB. Re-decide on eval numbers.
     local_model: str = "qwen3:8b"
-    local_api_key: str = "ollama"          # placeholder; most local servers ignore it
     local_num_ctx: int = Field(16384, ge=512)
     local_stream: bool = False
     local_max_tools: int = Field(6, ge=1)
@@ -175,7 +188,7 @@ class Settings(BaseModel):
         description="The model OpenRouter is asked for, as OpenRouter names it (`author/slug`, "
                     "e.g. `anthropic/claude-sonnet-4.5`, `qwen/qwen3-30b-a3b`). Used when "
                     "llm_provider is `openrouter`. The API key is a secret: it lives in the "
-                    "secrets store or OPENROUTER_API_KEY, never in this file.")
+                    "secrets store or OPENROUTER_API_KEY, never in a settings file.")
     openrouter_data_policy: Literal["zdr", "deny_data_collection", "account_default"] = Field(
         "zdr",
         description="Which OpenRouter providers may serve a request. `zdr` (default, the "
@@ -678,7 +691,7 @@ class Settings(BaseModel):
             raise ValueError("; ".join(problems))
         return normalise_binding(v)
 
-    def role_binding_problems(self, profile: str | None = None) -> list[str]:
+    def role_binding_problems(self, profile: str | None = None, cfg=None) -> list[str]:
         """Why the install's model binding does not hold under `profile` (default: the
         operating profile), from `role_models.validate`; [] when it does.
 
@@ -687,14 +700,15 @@ class Settings(BaseModel):
         the profile does not permit, a turn refuses a binding that mixes families outside
         hybrid (`role_models.mixing_problem`), and a fallback of the other family is never used;
         a write through the API, and a change of the provider, its model or the local endpoint
-        under a binding, is refused at once (`config.apply_runtime`)."""
+        under a binding, is refused at once (`config.plan_runtime`, which passes the candidate's own
+        view of the facade as `cfg`)."""
         return role_binding_check(self.role_models, self.role_fallbacks,
-                                  profile or self.operating_profile)[0]
+                                  profile or self.operating_profile, cfg=cfg)[0]
 
-    def role_binding_warnings(self, profile: str | None = None) -> list[str]:
+    def role_binding_warnings(self, profile: str | None = None, cfg=None) -> list[str]:
         """`role_models.warnings` for the install's binding (non-blocking notes)."""
         return role_binding_check(self.role_models, self.role_fallbacks,
-                                  profile or self.operating_profile)[1]
+                                  profile or self.operating_profile, cfg=cfg)[1]
 
     def local_model_hosts_warning(self) -> str:
         """"" unless a declared network is broad (see `broad_model_hosts`). A workstation keeps
@@ -832,9 +846,9 @@ class Settings(BaseModel):
         return "compact" if provider == "local" else "full"
 
     # -------------------------------------------------------------------------- persistence
-    def save(self, state_root: Path, changes: dict[str, Any] | None = None,
+    def save(self, config_dir: Path, changes: dict[str, Any] | None = None,
              environ: dict[str, str] | None = None) -> Path:
-        """Write to STATE_ROOT/settings.json. Never touches the source tree.
+        """Write to CONFIG_DIR/settings.json (0600). Never touches the source tree.
 
         Writes what the operator set, not every field. It used to dump the whole effective
         object, which put the shipped (workstation, permissive) defaults, values that came from
@@ -845,8 +859,13 @@ class Settings(BaseModel):
         `changes`: exactly these keys are written over the file's current content. Without it,
         the keys written are the ones in which this object differs from what the file and the
         environment already give, less any that the rest of the write produces by itself (a value
-        the profile forces, for instance)."""
-        path = Path(state_root) / SETTINGS_FILENAME
+        the profile forces, for instance).
+
+        Refuses (ValueError, naming the keys, never the values) a file that would hold a value
+        that looks like a credential (`secret_shaped_keys`): a key pasted into an ordinary field,
+        a URL with `user:password@`, a token. Keys belong in the secrets store. Nothing is
+        written then."""
+        path = Path(config_dir) / SETTINGS_FILENAME
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             existing = read_settings_file(path) if settings_file_present(path) else {}
@@ -857,6 +876,9 @@ class Settings(BaseModel):
             payload = {**existing, **changes}
         else:
             payload = self._minimal_file(existing, environ)
+        refused = secret_shaped_keys(payload)
+        if refused:
+            raise ValueError(secret_refusal(refused))
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         # Atomic: a crash mid-write must not leave a truncated file, which `load` cannot read
         # (and ReTrace refuses to start on a file it cannot parse: `SettingsFileUnreadable`).
@@ -888,7 +910,7 @@ class Settings(BaseModel):
         def simulate(file_values: dict[str, Any]) -> dict[str, Any]:
             token = _QUIET.set(True)
             try:
-                s, _n, _d = resolve_layers({}, file_values, env_values, [], environ=environ,
+                s, _n, _d = resolve_layers(file_values, env_values, [], environ=environ,
                                            quiet=True)
             finally:
                 _QUIET.reset(token)
@@ -1012,9 +1034,10 @@ def role_reads_code(role: dict[str, Any] | None) -> bool:
 
 
 def role_binding_check(bindings: Any, fallbacks: Any, profile: str,
-                       project: Any = None) -> tuple[list[str], list[str]]:
+                       project: Any = None, cfg=None) -> tuple[list[str], list[str]]:
     """(errors, warnings) of a binding under `profile`, from `role_models.validate` and
-    `role_models.warnings`; `project`'s analyst library roles are roles it may name. An empty
+    `role_models.warnings`, read against `cfg` (default: the facade in force); `project`'s
+    analyst library roles are roles it may name. An empty
     binding holds under every profile. Fails closed: when the check itself fails, a non-empty
     binding is an error."""
     bindings = bindings if isinstance(bindings, dict) else {}
@@ -1024,9 +1047,9 @@ def role_binding_check(bindings: Any, fallbacks: Any, profile: str,
     try:
         with _rm.roles_of(project):
             errors = [str(e) for e in _rm.validate(dict(bindings), dict(fallbacks),
-                                                   str(profile)) or []]
+                                                   str(profile), cfg) or []]
             notes = [str(w) for w in _rm.warnings(dict(bindings), dict(fallbacks),
-                                                  str(profile)) or []]
+                                                  str(profile), cfg) or []]
     except Exception as exc:  # noqa: BLE001 - a check that fails must not pass the binding
         log.warning("role binding check failed: %s", type(exc).__name__)
         return [f"the model binding could not be checked ({type(exc).__name__})"], []
@@ -1244,62 +1267,14 @@ def env_overrides(environ: dict[str, str] | None = None) -> tuple[dict[str, Any]
     return out, problems
 
 
-# ------------------------------------------------------------------------------ legacy layer
-def read_legacy_block(config_path: Path) -> dict[str, Any]:
-    """Parse the literals in the USER SETTINGS block of a legacy reforge/config.py.
-
-    Uses `ast` on the source text - the file is never imported or executed, and only plain
-    literals are accepted, so a config.py carrying anything else contributes nothing.
-    """
-    import ast
-
-    try:
-        text = config_path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
-    start = text.find("USER SETTINGS")
-    end = text.find("END USER SETTINGS")
-    if start == -1 or end == -1 or end <= start:
-        return {}
-    block = text[start:end]
-    try:
-        tree = ast.parse("\n".join(block.splitlines()[1:]))
-    except SyntaxError:
-        return {}
-
-    legacy_to_field = {f.upper(): f for f in Settings.model_fields}
-    # Legacy names that differ from the new field names.
-    legacy_to_field.update({
-        "WORKSPACE_DIR_SETTING": "workspace_dir",
-        "KNOWLEDGE_DIR_SETTING": "knowledge_dir",
-    })
-    out: dict[str, Any] = {}
-    for node in tree.body:
-        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-            continue
-        target = node.targets[0]
-        if not isinstance(target, ast.Name):
-            continue
-        field = legacy_to_field.get(target.id)
-        if not field or field in NEVER_MIGRATED:
-            continue
-        try:
-            out[field] = ast.literal_eval(node.value)
-        except (ValueError, SyntaxError):
-            continue
-    return out
-
-
 # ------------------------------------------------------------------------------ loader
-def load(state_root: Path, legacy_config: Path | None = None,
-         environ: dict[str, str] | None = None) -> tuple[Settings, list[str]]:
+def load(config_dir: Path, environ: dict[str, str] | None = None) -> tuple[Settings, list[str]]:
     """Build the effective Settings from all layers. Returns (settings, notes)."""
-    settings, notes, _dropped = load_report(state_root, legacy_config=legacy_config,
-                                            environ=environ)
+    settings, notes, _dropped = load_report(config_dir, environ=environ)
     return settings, notes
 
 
-def load_report(state_root: Path, legacy_config: Path | None = None,
+def load_report(config_dir: Path,
                 environ: dict[str, str] | None = None) -> tuple[Settings, list[str], list[str]]:
     """`load`, plus the configured keys that could not be read (`validate_per_field`). `config`
     uses it to know that a configured spend ceiling was lost.
@@ -1308,41 +1283,37 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
     readable JSON object: ReTrace refuses to start rather than run on a configuration nobody chose
     (owner decision Q4)."""
     notes: list[str] = []
-    legacy_values: dict[str, Any] = {}
     file_values: dict[str, Any] = {}
 
-    settings_file = Path(state_root) / SETTINGS_FILENAME
-    present = settings_file_present(settings_file)
-    if not present and legacy_config and legacy_config.is_file():
-        legacy = read_legacy_block(legacy_config)
-        defaults = Settings()
-        carried = {k: v for k, v in legacy.items()
-                   if getattr(defaults, k, object()) != v}
-        if carried:
-            legacy_values.update(carried)
-            notes.append(
-                "migrated from the legacy USER SETTINGS block in "
-                f"{legacy_config.name}: {', '.join(sorted(carried))}. "
-                f"Safety settings were NOT carried over ({', '.join(sorted(NEVER_MIGRATED))}) "
-                "and are back at their fail-closed defaults.")
-
-    if present:
+    settings_file = Path(config_dir) / SETTINGS_FILENAME
+    if settings_file_present(settings_file):
         file_values = read_settings_file(settings_file)
 
     env_values, env_problems = env_overrides(environ)
     notes.extend(env_problems)
     # Unknown keys (a stale settings file from an older version) must not take the app down.
-    unknown = sorted((set(legacy_values) | set(file_values)) - set(Settings.model_fields))
+    unknown = sorted(set(file_values) - set(Settings.model_fields))
     if unknown:
         notes.append(f"ignored unknown settings: {', '.join(unknown)}")
-    return resolve_layers(legacy_values, file_values, env_values, notes, environ=environ)
+        if "local_api_key" in unknown:
+            notes.append("local_api_key is a secret now, not a setting: set it in Settings > "
+                         "Models & keys (the secrets store) or REFORGE_LOCAL_API_KEY, and remove "
+                         "it from the settings file")
+    shaped = secret_shaped_keys({k: v for k, v in file_values.items() if k not in unknown})
+    if shaped:
+        # Read all the same (the operator wrote it), but said: the next save refuses the file.
+        notes.append(f"the settings file holds values that look like credentials "
+                     f"({', '.join(shaped)}); keys belong in the secrets store, and the next "
+                     "save refuses the file until they are removed")
+    return resolve_layers(file_values, env_values, notes, environ=environ)
 
 
-def resolve_layers(legacy_values: dict[str, Any], file_values: dict[str, Any],
+def resolve_layers(file_values: dict[str, Any],
                    env_values: dict[str, Any], notes: list[str], *,
                    environ: dict[str, str] | None = None,
                    quiet: bool = False) -> tuple[Settings, list[str], list[str]]:
-    """The effective Settings from the three configuration layers, lowest first. Returns
+    """The effective Settings from the configuration layers above the defaults, lowest first.
+    Returns
     (settings, notes, dropped keys). `quiet` keeps warnings off the log (a simulation by `save`).
     """
     # An environment value that could not even be converted (`REFORGE_PROJECT_BUDGET_USD=ten`)
@@ -1357,8 +1328,7 @@ def resolve_layers(legacy_values: dict[str, Any], file_values: dict[str, Any],
     # most restrictive value: a lower layer may hold a permissive default written by an older
     # `save` that wrote every field, and an operator who set the value in the environment wanted
     # it to win over the file.
-    layers = [("the legacy USER SETTINGS block", legacy_values),
-              ("the settings file", file_values),
+    layers = [("the settings file", file_values),
               ("the environment", env_values)]
     values: dict[str, Any] = {}
     source: dict[str, str] = {}
@@ -1410,8 +1380,8 @@ def resolve_layers(legacy_values: dict[str, Any], file_values: dict[str, Any],
 def settings_file_present(path: Path) -> bool:
     """Whether a settings file is there to read. Anything at the path that is not a readable
     regular file (a directory left by a container bind mount, a dangling symlink) is
-    `SettingsFileUnreadable`, not "no file": starting on the defaults, or migrating the legacy
-    block, would run the install on a configuration nobody chose."""
+    `SettingsFileUnreadable`, not "no file": starting on the defaults would run the install on a
+    configuration nobody chose."""
     path = Path(path)
     if not os.path.lexists(path):
         return False
@@ -1464,7 +1434,7 @@ def budget_unreadable_message(dropped: list[str]) -> str:
             "model call that is not on your own compute is refused")
 
 
-# The direction in which each safety setting relaxes the posture (see NEVER_MIGRATED).
+# The direction in which each safety setting relaxes the posture (see SAFETY_SETTINGS).
 _SAFETY_RANK = {"safe": 0, "assisted": 1, "autonomous": 2}
 # What may leave the machine: higher is more permissive.
 _EGRESS_RANK = {"offline_deterministic": 0, "local_only": 1, "hybrid": 2, "frontier": 3}
@@ -1548,7 +1518,7 @@ def validate_per_field(values: dict[str, Any], notes: list[str], *,
     was lost.
 
     When anything was dropped (here, or before: `already_dropped`), a safety setting
-    (NEVER_MIGRATED) that would RELAX the shipped posture is dropped too: a configuration that is
+    (SAFETY_SETTINGS) that would RELAX the shipped posture is dropped too: a configuration that is
     partly wrong does not get to apply a partial relaxation (an extra CORS origin or external root
     included). A setting that tightens it is kept. Returns (settings, dropped keys)."""
     from pydantic import ValidationError
@@ -1608,7 +1578,7 @@ def validate_per_field(values: dict[str, Any], notes: list[str], *,
         return fail_closed_settings(), sorted(set(dropped) | set(values))
     if dropped or already_dropped:
         defaults = Settings()
-        relaxing = sorted(f for f in NEVER_MIGRATED
+        relaxing = sorted(f for f in SAFETY_SETTINGS
                           if f in values and _relaxes(f, values[f], getattr(defaults, f)))
         if relaxing:
             warn(f"invalid configuration: the safety settings {', '.join(relaxing)} are back at "
@@ -1618,3 +1588,434 @@ def validate_per_field(values: dict[str, Any], notes: list[str], *,
                 values.pop(f, None)
             settings = Settings(**values)
     return settings, dropped
+
+
+# ------------------------------------------------------------------------------ secrets refused
+def secret_shaped_keys(values: dict[str, Any]) -> list[str]:
+    """The keys of `values` whose value, or any string inside it, looks like a credential
+    (`secret_store.looks_like_a_secret`): a known key shape, or a value the outbound redaction
+    would change. Names only. What `Settings.save` and the settings API refuse."""
+    from . import secret_store
+
+    return secret_store.secret_shaped_paths(values)
+
+
+def secret_refusal(keys: list[str]) -> str:
+    """The message for a settings write refused because of `keys`. Never quotes a value."""
+    return (f"{', '.join(keys)}: the value looks like a credential (an API key, a token, a "
+            "password or a URL with one in it). Settings never hold secrets: set provider keys "
+            "in Settings > Models & keys (the secrets store), and remove credentials from URLs.")
+
+
+# ------------------------------------------------------------------------------ the Settings view
+#: Groups, in the order the Settings view shows them.
+GROUPS = ("models", "profile", "safety", "analysis", "tools", "reports", "access", "advanced")
+
+#: Fields the settings API never writes: what decides who reaches ReTrace (authentication,
+#: identity, the browser origins and host names, the bind address), which folders it reads
+#: (workspace, external roots, the knowledge library) and where the optional graph mirror sends
+#: project data. A browser session, or script running in the SPA's origin, must not be able to
+#: widen those and keep the change. They are set in settings.json, the environment or with
+#: `retrace config set`, and shown read-only.
+API_READ_ONLY = frozenset({
+    "auth_required", "auth_trust_localhost", "identity_provider", "oidc_issuer",
+    "oidc_audience", "oidc_jwks_url", "oidc_roles_claim", "oidc_role_map", "oidc_default_role",
+    "oidc_jwks_ttl_s", "cors_allow_origins", "allowed_hosts", "rate_limit_per_minute", "host",
+    "port", "reload", "api_docs", "workspace_dir", "allow_outside_workspace", "external_roots",
+    "knowledge_dir", "neo4j_enabled", "neo4j_uri", "neo4j_user", "neo4j_database", "ui_lang",
+})
+
+_R, _A = "restart", "advanced"
+
+#: field -> (group, label, help, flags). Every field has an entry (a test keeps it so): a new
+#: setting must say where it is shown and what it does. `restart`: read only at start.
+#: `advanced`: folded away by default.
+FIELD_META: dict[str, tuple[str, str, str, frozenset]] = {
+    # -- models & keys
+    "llm_provider": ("models", "Model provider",
+                     "Which model ReTrace calls: local server, Anthropic, OpenRouter, auto or none.",
+                     frozenset()),
+    "anthropic_model": ("models", "Anthropic model",
+                        "Model id sent to Anthropic, for example claude-sonnet-4-5.", frozenset()),
+    "openrouter_model": ("models", "OpenRouter model",
+                         "Model id as OpenRouter names it (author/slug), for example "
+                         "qwen/qwen3-30b-a3b.", frozenset()),
+    "openrouter_data_policy": ("models", "OpenRouter data policy",
+                               "Which OpenRouter providers may serve a request; zdr is the "
+                               "strictest.", frozenset()),
+    "openrouter_context_tokens": ("models", "OpenRouter context window",
+                                  "Tokens assumed for the OpenRouter model until its endpoint "
+                                  "list is read.", frozenset({_A})),
+    "local_base_url": ("models", "Local model URL",
+                       "OpenAI-compatible endpoint of the local server, for example "
+                       "http://127.0.0.1:11434/v1.", frozenset()),
+    "local_model": ("models", "Local model", "Model name the local server serves, for example "
+                    "qwen3:8b.", frozenset()),
+    "local_model_hosts": ("models", "Lab model hosts",
+                          "Hosts besides loopback that count as local (host names, addresses or "
+                          "CIDR networks).", frozenset({_A})),
+    "local_num_ctx": ("models", "Local context window",
+                      "Context window requested from Ollama, in tokens.", frozenset()),
+    "local_temperature": ("models", "Local temperature",
+                          "Sampling temperature for the local model; lower is steadier.",
+                          frozenset({_A})),
+    "local_keep_alive": ("models", "Local keep-alive",
+                         "How long Ollama keeps the model loaded between steps, for example 30m.",
+                         frozenset({_A})),
+    "local_stream": ("models", "Stream local replies",
+                     "Stream replies from the local server (off detects tool calls more "
+                     "reliably).", frozenset({_A})),
+    "local_max_tools": ("models", "Local tool menu size",
+                        "Most tools offered to a compact-profile model per step.",
+                        frozenset({_A})),
+    "local_timeout_s": ("models", "Local request timeout",
+                        "Seconds one request to the local model may take.", frozenset({_A})),
+    "llm_timeout_s": ("models", "Cloud request timeout",
+                      "Seconds one request to a cloud provider may take.", frozenset({_A})),
+    "llm_max_retries": ("models", "Cloud retries",
+                        "Retries on transport errors and 429/5xx answers.", frozenset({_A})),
+    "max_tokens": ("models", "Reply token limit", "Most tokens one model reply may use.",
+                   frozenset({_A})),
+    "cloud_context_tokens": ("models", "Cloud context window",
+                             "Context window of the cloud model, in tokens.", frozenset({_A})),
+    "prompt_profile": ("models", "Prompt profile",
+                       "Full prompt for large models, compact for small ones; auto picks by "
+                       "provider.", frozenset()),
+    "role_models": ("models", "Model per role",
+                    "The model each team role runs on; edited in Team & models.",
+                    frozenset({_A})),
+    "role_fallbacks": ("models", "Fallback per role",
+                       "The model a role retries on once when its own fails; edited in Team & "
+                       "models.", frozenset({_A})),
+    # -- operating profile
+    "operating_profile": ("profile", "Operating profile",
+                          "What may leave this machine when a model is called.", frozenset()),
+    "deployment_profile": ("profile", "Deployment profile",
+                           "workstation is one analyst; team is a shared install and forces the "
+                           "hardened posture.", frozenset()),
+    "project_budget_usd": ("profile", "Spend ceiling per project (USD)",
+                           "Estimated model spend a project may reach; 0 means unlimited.",
+                           frozenset()),
+    # -- safety & approvals
+    "safety_mode": ("safety", "Safety mode",
+                    "safe gates every action, assisted gates the dangerous ones, autonomous "
+                    "asks for nothing.", frozenset()),
+    "approval_timeout_minutes": ("safety", "Approval timeout",
+                                 "Minutes an approval request waits before it expires unrun.",
+                                 frozenset()),
+    "unmanifested_risk_floor": ("safety", "Risk floor for unreviewed tools",
+                                "Least risk class of a tool whose server ships no manifest.",
+                                frozenset()),
+    "allow_unisolated_execution": ("safety", "Allow unisolated execution",
+                                   "Let work that asks for isolation run in the ReTrace process "
+                                   "when none is available.", frozenset()),
+    "allow_unbounded_runs": ("safety", "Allow runs without a time limit",
+                             "Let max_run_minutes=0 stand without a spend ceiling "
+                             "(workstation only).", frozenset({_A})),
+    # -- analysis
+    "agent_mode": ("analysis", "Agent mode",
+                   "single runs one agent; team runs a lead that delegates to role agents.",
+                   frozenset()),
+    "finding_authority": ("analysis", "Finding authority",
+                          "Who decides a finding's status and severity: the model or the "
+                          "deterministic gate.", frozenset()),
+    "max_agent_steps": ("analysis", "Steps per turn",
+                        "Model steps one agent turn may take; 0 means no limit.", frozenset()),
+    "team_role_max_steps": ("analysis", "Steps per team role",
+                            "Steps every team role may take per task; empty keeps each role's "
+                            "own limit.", frozenset()),
+    "max_run_minutes": ("analysis", "Time limit per run",
+                        "Minutes one analysis turn may run; 0 needs a spend ceiling.",
+                        frozenset()),
+    "repeat_call_limit": ("analysis", "Repeated call limit",
+                          "Identical tool calls allowed in a turn before they are blocked.",
+                          frozenset({_A})),
+    "loop_stall_limit": ("analysis", "Stall limit",
+                         "Steps without progress before a turn ends.", frozenset({_A})),
+    "tool_result_max_chars": ("analysis", "Tool result shown to the model",
+                              "Most characters of one tool result put in the model's context.",
+                              frozenset({_A})),
+    "preload_queries": ("analysis", "Preloaded tool queries",
+                        "Tool searches run at the start of an investigation.", frozenset({_A})),
+    "cost_aware_tool_loading": ("analysis", "Load tools by intent",
+                                "Load only the tools the message needs instead of the broad "
+                                "preload.", frozenset({_A})),
+    "intent_tool_budget": ("analysis", "Tools per intent",
+                           "Most tools loaded for one detected intent.", frozenset({_A})),
+    "static_analysis_timeout_s": ("analysis", "Static pass deadline",
+                                  "Seconds the offline static pass may spend on one target.",
+                                  frozenset({_A})),
+    "static_analysis_max_memory_mb": ("analysis", "Static pass memory cap",
+                                      "Memory cap of the static pass process, in MB (0: none).",
+                                      frozenset({_A})),
+    "static_analysis_max_parallel": ("analysis", "Static passes at once",
+                                     "How many offline static passes run at the same time.",
+                                     frozenset({_A, _R})),
+    # -- tools (MCP servers)
+    "tool_call_timeout": ("tools", "Tool call timeout",
+                          "Seconds one MCP tool call may take.", frozenset()),
+    "tool_output_max_chars": ("tools", "Tool output cap",
+                              "Most characters kept from one tool output.", frozenset()),
+    "tool_breaker_threshold": ("tools", "Failures before a server pauses",
+                               "Consecutive failures that open a server's circuit breaker.",
+                               frozenset({_A})),
+    "tool_breaker_cooldown": ("tools", "Breaker cool-down",
+                              "Seconds a paused server waits before the next attempt.",
+                              frozenset({_A})),
+    # -- reports
+    "analyst_name": ("reports", "Analyst name",
+                     "Printed in the report next to your decisions on findings.", frozenset()),
+    "report_use_llm_enrichment": ("reports", "Model-written narrative",
+                                  "Add a model-written paragraph to the deterministic report.",
+                                  frozenset()),
+    "retention_days": ("reports", "Project retention",
+                       "Days after the last update before a project is hidden; 0 keeps "
+                       "everything.", frozenset({_R})),
+    "backup_retention_count": ("reports", "Backups kept",
+                               "Pre-migration database backups kept.", frozenset({_A})),
+    # -- access
+    "auth_required": ("access", "Require authentication",
+                      "Protect the API with the access token or a signed-in session.",
+                      frozenset({_R})),
+    "auth_trust_localhost": ("access", "Trust loopback",
+                             "Let local processes reach the API without a credential "
+                             "(workstation only).", frozenset({_R})),
+    "identity_provider": ("access", "Identity provider",
+                          "local for one analyst; oidc_bearer for a shared install.",
+                          frozenset({_R})),
+    "oidc_issuer": ("access", "OIDC issuer", "Issuer URL of the identity provider.",
+                    frozenset({_A})),
+    "oidc_audience": ("access", "OIDC audience", "Audience a bearer token must carry.",
+                      frozenset({_A})),
+    "oidc_jwks_url": ("access", "OIDC key set URL",
+                      "Where the provider's signing keys are; empty discovers it.",
+                      frozenset({_A})),
+    "oidc_roles_claim": ("access", "OIDC roles claim",
+                         "Claim holding the caller's groups, dotted for nested.",
+                         frozenset({_A})),
+    "oidc_role_map": ("access", "OIDC role map", "Provider groups mapped to ReTrace roles.",
+                      frozenset({_A})),
+    "oidc_default_role": ("access", "OIDC default role",
+                          "Role for a caller whose groups map to nothing; empty grants nothing.",
+                          frozenset({_A})),
+    "oidc_jwks_ttl_s": ("access", "OIDC key cache lifetime",
+                        "Seconds a fetched key set is trusted before it is fetched again.",
+                        frozenset({_A})),
+    "cors_allow_origins": ("access", "Allowed browser origins",
+                           "Extra origins allowed to call the API; empty is same-origin only.",
+                           frozenset({_R})),
+    "allowed_hosts": ("access", "Allowed host names",
+                      "Extra names a browser may use to reach ReTrace (reverse proxy, tunnel).",
+                      frozenset()),
+    "rate_limit_per_minute": ("access", "Requests per minute",
+                              "Per-client API requests per minute; 0 disables the limit.",
+                              frozenset({_A})),
+    "workspace_dir": ("access", "Workspace folder",
+                      "Where uploaded samples are kept, relative to the state folder or "
+                      "absolute.", frozenset({_A})),
+    "allow_outside_workspace": ("access", "Allow files outside the workspace",
+                                "Reach any file except a deny-list; prefer external roots.",
+                                frozenset()),
+    "external_roots": ("access", "External roots",
+                       "Absolute folders, besides the workspace, whose files may be analysed.",
+                       frozenset()),
+    # -- advanced
+    "max_upload_bytes": ("advanced", "Largest upload", "Largest single upload, in bytes.",
+                         frozenset()),
+    "max_artifacts_per_project": ("advanced", "Files per project",
+                                  "Most files one project may hold.", frozenset()),
+    "max_project_bytes": ("advanced", "Bytes per project",
+                          "Most bytes one project may hold on disk.", frozenset()),
+    "min_free_disk_bytes": ("advanced", "Free disk kept",
+                            "Headroom an upload may not eat into, in bytes.", frozenset()),
+    "log_format": ("advanced", "Log format", "text for a terminal, json for a log collector.",
+                   frozenset({_R})),
+    "verbose": ("advanced", "Verbose logging", "Log at DEBUG, with full tool arguments.",
+                frozenset({_R})),
+    "log_level": ("advanced", "Log level", "Log level when verbose logging is off.",
+                  frozenset({_R})),
+    "api_docs": ("advanced", "Interactive API pages",
+                 "Serve /docs and /redoc (development only; unauthenticated).",
+                 frozenset({_R, _A})),
+    "neo4j_enabled": ("advanced", "Neo4j mirror", "Mirror the evidence graph into Neo4j.",
+                      frozenset({_A})),
+    "neo4j_uri": ("advanced", "Neo4j URI", "Bolt URI of the Neo4j server.", frozenset({_A})),
+    "neo4j_user": ("advanced", "Neo4j user", "User name for Neo4j; the password is a secret.",
+                   frozenset({_A})),
+    "neo4j_database": ("advanced", "Neo4j database", "Database name in Neo4j.",
+                       frozenset({_A})),
+    "host": ("advanced", "Listen address", "Address the web server binds to.",
+             frozenset({_R})),
+    "port": ("advanced", "Port", "Port the web server listens on.", frozenset({_R})),
+    "reload": ("advanced", "Auto-reload", "Reload the server when code changes (development).",
+               frozenset({_R, _A})),
+    "knowledge_dir": ("advanced", "Knowledge folder",
+                      "Folder of reference documents for consult_methodology.",
+                      frozenset({_R, _A})),
+    "ui_lang": ("advanced", "Language", "ReTrace is English only.", frozenset({_A})),
+}
+
+
+def _field_type(annotation: Any) -> tuple[str, list[str] | None, bool]:
+    """(type, enum values, nullable) of a field annotation, as the schema states it."""
+    import typing
+
+    nullable = False
+    args = typing.get_args(annotation)
+    if typing.get_origin(annotation) in (typing.Union, getattr(__import__("types"), "UnionType",
+                                                                 None)) and type(None) in args:
+        nullable = True
+        annotation = next(a for a in args if a is not type(None))
+    if typing.get_origin(annotation) is Literal:
+        return "str", [str(a) for a in typing.get_args(annotation)], nullable
+    if annotation is bool:
+        return "bool", None, nullable
+    if annotation is int:
+        return "int", None, nullable
+    if annotation is float:
+        return "float", None, nullable
+    if annotation == list[str]:
+        return "list", None, nullable
+    if annotation == dict[str, str]:
+        return "dict", None, nullable
+    return "str", None, nullable
+
+
+def _bounds(field_info: Any) -> tuple[Any, Any]:
+    low = high = None
+    for m in field_info.metadata:
+        if hasattr(m, "ge"):
+            low = m.ge
+        if hasattr(m, "le"):
+            high = m.le
+    return low, high
+
+
+#: The fields the deployment profile's hardening and the run bound can force
+#: (`Settings._harden_for_profile`, `Settings._bound_runs`).
+PROFILE_FORCED = frozenset({"auth_required", "auth_trust_localhost", "allow_outside_workspace",
+                            "safety_mode", "allow_unisolated_execution", "allow_unbounded_runs",
+                            "local_model_hosts", "operating_profile", "max_run_minutes"})
+
+
+def env_var_for(field: str, environ: dict[str, str] | None = None) -> str:
+    """The environment variable that sets `field` in this process, or "" (REFORGE_<FIELD>, or a
+    historical alias)."""
+    env = os.environ if environ is None else environ
+    key = f"REFORGE_{field.upper()}"
+    if key in env:
+        return key
+    for alias, name in _ENV_ALIASES.items():
+        if name == field and alias in env:
+            return alias
+    return ""
+
+
+def field_sources(effective: Settings, config_dir: Path,
+                  environ: dict[str, str] | None = None) -> dict[str, str]:
+    """Where each field's value comes from: `env` (a REFORGE_* variable), `profile` (forced by
+    the deployment profile's hardening or the run bound, whatever was configured), `file` (the
+    settings file) or `default`. Read fresh from the file; an unreadable file counts as empty
+    here (the start-up already refused it)."""
+    try:
+        path = Path(config_dir) / SETTINGS_FILENAME
+        file_values = read_settings_file(path) if settings_file_present(path) else {}
+    except SettingsFileUnreadable:
+        file_values = {}
+    env_values, _problems = env_overrides(environ)
+    defaults = Settings.model_construct().model_dump(mode="json")
+    configured = {**defaults,
+                  **{k: v for k, v in file_values.items() if k in Settings.model_fields},
+                  **env_values}
+    token = _QUIET.set(True)
+    try:
+        hardened = Settings(**configured).model_dump(mode="json")
+    except Exception:  # noqa: BLE001 - a candidate that does not validate: no profile claim
+        hardened = None
+    finally:
+        _QUIET.reset(token)
+    out: dict[str, str] = {}
+    current = effective.model_dump(mode="json")
+    for field in Settings.model_fields:
+        if env_var_for(field, environ) and field in env_values:
+            out[field] = "env"
+        elif (field in PROFILE_FORCED and hardened is not None
+              and hardened.get(field) != _configured_json(field, configured.get(field))
+              and current.get(field) == hardened.get(field)):
+            out[field] = "profile"
+        elif field in file_values:
+            out[field] = "file"
+        else:
+            out[field] = "default"
+    return out
+
+
+def _configured_json(field: str, value: Any) -> Any:
+    """A configured value as the validated object would state it, before any hardening."""
+    if field == "local_model_hosts":
+        return normalise_model_hosts(value)[0]
+    return json.loads(json.dumps(value, default=str))
+
+
+def value_relaxes(field: str, value: Any, than: Any) -> bool:
+    """Whether `value` for `field` lets ReTrace do more, or send more off the machine, than
+    `than`: the safety settings (`_relaxes`), plus the settings whose widening the Settings view
+    marks and the preview asks a confirmation for."""
+    if field in SAFETY_SETTINGS:
+        return _relaxes(field, value, than)
+    if field == "allow_unisolated_execution":
+        return bool(value) and not bool(than)
+    if field == "deployment_profile":
+        return value == "workstation" and than != "workstation"
+    if field == "local_model_hosts":
+        before = set(than or [])
+        return any(v not in before for v in (value or []))
+    if field == "api_docs":
+        return bool(value) and not bool(than)
+    if field == "llm_provider":
+        cloud = {"anthropic", "openrouter", "auto"}
+        return value in cloud and than not in cloud
+    return False
+
+
+def schema(effective: Settings, config_dir: Path,
+           environ: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """`GET /api/settings/schema`: one entry per field, in group order. `relaxes`: the value in
+    force is more permissive than the shipped default (`value_relaxes`). `writable`: the API
+    accepts a change (not `API_READ_ONLY`, and not set by the environment). A value that looks
+    like a credential (written by hand into the file or the environment: the writer refuses
+    them) is never shown: `value` is None and `withheld` is True."""
+    defaults = Settings.model_construct().model_dump(mode="json")
+    current = effective.model_dump(mode="json")
+    sources = field_sources(effective, config_dir, environ)
+    withheld = set(secret_shaped_keys(current))
+    rows: list[dict[str, Any]] = []
+    for field, info in Settings.model_fields.items():
+        group, label, help_line, flags = FIELD_META[field]
+        kind, enum, nullable = _field_type(info.annotation)
+        low, high = _bounds(info)
+        row: dict[str, Any] = {
+            "key": field, "group": group, "label": label, "help": help_line,
+            "type": kind, "default": defaults[field], "value": current[field],
+            "source": sources[field],
+            "relaxes": value_relaxes(field, current[field], defaults[field]),
+            "restart": _R in flags, "advanced": _A in flags,
+            "writable": field not in API_READ_ONLY and sources[field] != "env",
+        }
+        if enum is not None:
+            row["enum"] = enum
+        if low is not None:
+            row["min"] = low
+        if high is not None:
+            row["max"] = high
+        if nullable:
+            row["nullable"] = True
+        # The variable that sets it: the one in use when the environment sets it (a historical
+        # alias included), else the one that would.
+        row["env_var"] = env_var_for(field, environ) or f"REFORGE_{field.upper()}"
+        if field in withheld:
+            row["value"], row["withheld"] = None, True
+        rows.append(row)
+    order = {g: i for i, g in enumerate(GROUPS)}
+    rows.sort(key=lambda r: order[r["group"]])
+    return rows

@@ -479,14 +479,17 @@ async def lifespan(app: FastAPI):
         except Exception as exc:              # noqa: BLE001 - never block startup on retention
             _log.error("retention sweep failed: %s", exc)
 
-    drift = config.legacy_drift()
-    if drift:
-        # Names only: a value can be a URL with credentials or a lab host's name, and this line
-        # reaches the support bundle. `retrace config show` prints the active values.
-        _log.warning(
-            "reforge/config.py still carries legacy values that are NOT active: %s. "
-            "Settings now live in %s; edit them there or via the Settings UI.",
-            ", ".join(sorted(drift)), config.SETTINGS_FILE)
+    _log.info("Settings and keys are kept in %s (the config directory).", config.CONFIG_DIR)
+    try:
+        from . import git_guard
+
+        if git_guard.hook_active(config.ROOT) is False:
+            # Read from git's configuration only; ReTrace never changes it.
+            _log.warning("The commit guard is not active in this checkout: a key or a state "
+                         "file could be committed. Enable it once with: %s",
+                         git_guard.HOOK_COMMAND)
+    except Exception as exc:              # noqa: BLE001 - never block startup on this check
+        _log.debug("commit guard check failed: %s", type(exc).__name__)
     yield
     try:
         # Counts a flood left unreported are written, not lost with the process.
@@ -2945,30 +2948,6 @@ async def analyze(body: AnalyzeIn, request: Request):
     return await asyncio.to_thread(static_analysis.analyze_bounded, resolved)
 
 
-class SettingsIn(BaseModel):
-    provider: str | None = None            # auto | anthropic | openrouter | local | none
-    anthropic_model: str | None = None
-    anthropic_api_key: str | None = None
-    openrouter_model: str | None = None
-    openrouter_api_key: str | None = None  # a secret: secrets store, never echoed
-    openrouter_data_policy: str | None = None   # zdr | deny_data_collection | account_default
-    prompt_profile: str | None = None      # auto | full | compact
-    max_agent_steps: int | None = None     # 0 = no limit
-    team_role_max_steps: int | None = None  # 0 = no limit, -1 = each role's own
-    max_run_minutes: int | None = None     # 0 = no time limit (needs a spend ceiling)
-    local_model: str | None = None
-    local_base_url: str | None = None
-    local_model_hosts: list[str] | None = None   # lab hosts that count as local (normalised)
-    require_approval: bool | None = None   # legacy toggle; can only tighten (see config.apply_runtime)
-    safety_mode: str | None = None         # safe | assisted | autonomous
-    deployment_profile: str | None = None  # workstation | team
-    analyst_name: str | None = Field(None, max_length=120)  # printed next to review decisions
-    # A model per role (ADR 0009): {key: reference}; checked against the install's profile.
-    role_models: dict[str, str] | None = None
-    role_fallbacks: dict[str, str] | None = None
-    persist: bool = False                  # save to STATE_ROOT/settings.json (secrets -> secrets store)
-
-
 @app.post("/api/local-assist")
 async def local_assist(body: LocalAssistIn, request: Request):
     """Short, local-only LLM helper for UI sections.
@@ -3017,70 +2996,345 @@ async def local_assist(body: LocalAssistIn, request: Request):
         raise HTTPException(502, f"local LLM error: {exc}")
 
 
+class SettingsIn(BaseModel):
+    """A settings change, flat: `{<schema key>: value, ..., "persist": bool}` (the keys of
+    `GET /api/settings/schema`; the historical `provider` is read as `llm_provider`). A key
+    absent from the body is not changed; null clears a field that can be empty. `persist`:
+    false keeps the change until the next restart, true also saves it in the config directory's
+    settings.json. Values are validated by `Settings`, field by field, so every refusal names its
+    key. Provider keys are not settings: `PUT /api/secrets/{name}`."""
+    model_config = {"extra": "allow"}
+
+    persist: bool = False
+
+
+#: Most settings one request may change (there are fewer than 100 fields).
+_SETTINGS_MAX_KEYS = 128
+_KEY_SHAPE = re.compile(r"[a-z_]{1,64}")
+
+
+def _keyed(key: str, message: str) -> str:
+    """`"<key>: <message>"`, the shape the Settings view matches to its field."""
+    message = str(message)
+    return message if message.startswith(f"{key}:") else f"{key}: {message}"
+
+
+def _body_values(body: SettingsIn) -> dict[str, Any]:
+    """The keys the request sent, with their values (null included: it clears)."""
+    return dict(body.model_extra or {})
+
+
+def _settings_changes(body: SettingsIn) -> tuple[dict[str, Any], list[str]]:
+    """(changes as sent, problems) of a settings request. Every key must be a known setting
+    the API may change, not set to another value by the environment, not a provider key, and
+    hold nothing shaped like a credential; null only for a field that can be empty. One
+    problem per key, `"<key>: <message>"`, never quoting a value."""
+    from . import secret_store
+    from . import settings as _settings
+
+    raw = _body_values(body)
+    if len(raw) > _SETTINGS_MAX_KEYS:
+        return {}, [f"settings: too many settings in one request (at most {_SETTINGS_MAX_KEYS})"]
+    fields = _settings.Settings.model_fields
+    in_force = config.SETTINGS.model_dump(mode="json")
+    problems: list[str] = []
+    named: dict[str, str] = {}
+    for key, value in raw.items():
+        shown = key if _KEY_SHAPE.fullmatch(key) else "(a key outside the schema)"
+        if key in secret_store.NAMES:
+            problems.append(f"{key}: a provider key is not a setting; set it with "
+                            f"PUT /api/secrets/{key}")
+            continue
+        if key == "require_approval":           # the legacy toggle (config.runtime_update)
+            named[key] = key
+            continue
+        field = "llm_provider" if key == "provider" else key
+        if field not in fields:
+            problems.append(f"{shown}: unknown setting")
+            continue
+        if field in _settings.API_READ_ONLY:
+            problems.append(f"{key}: not changed through the API; set it in settings.json, the "
+                            "environment or with `retrace config set`")
+            continue
+        variable = _settings.env_var_for(field)
+        if variable:
+            try:
+                same = _settings._configured_json(field, value) == in_force.get(field)
+            except Exception:  # noqa: BLE001 - a value that cannot be compared is a change
+                same = False
+            if not same:
+                # A form that sends the value in force back unchanged is not asking to override
+                # the environment; any other value is refused.
+                problems.append(f"{key}: set by the environment ({variable}); change it there")
+            continue
+        if value is None and not _settings._field_type(fields[field].annotation)[2]:
+            problems.append(f"{key}: this setting cannot be cleared; send a value")
+            continue
+        if _settings.secret_shaped_keys({key: value}):
+            problems.append(_keyed(key, _settings.secret_refusal([key])))
+            continue
+        named[key] = field
+    if problems:
+        return {}, problems
+    return {k: raw[k] for k in named}, []
+
+
+def _settings_invalid(messages: list[str]) -> APIError:
+    """422 `{"detail": ["<key>: <message>", ...]}` beside the uniform envelope (batch 27)."""
+    listed = [str(m)[:500] for m in messages if str(m)][:50] or ["settings: invalid settings"]
+    exc = APIError("invalid_settings", "invalid settings: " + "; ".join(listed)[:2000],
+                   status=422)
+    exc.top_detail = True
+    exc.detail_list = listed
+    return exc
+
+
+def _validation_messages(exc, changed: list[str]) -> list[str]:
+    """A pydantic error as `"<key>: <message>"` items, never quoting the input. An error that
+    belongs to no single field (a rule across fields) is given the changed key when there is
+    one, else `settings`."""
+    fallback = changed[0] if len(changed) == 1 else "settings"
+    out: list[str] = []
+    try:
+        items = exc.errors(include_input=False, include_url=False)
+    except Exception:  # noqa: BLE001
+        items = []
+    for item in items:
+        loc = [str(p) for p in (item.get("loc") or ())]
+        key = loc[0] if loc else fallback
+        out.append(f"{key}: {item.get('msg', 'invalid')}")
+    return out or [f"{fallback}: {type(exc).__name__}"]
+
+
+def _binding_messages(messages: list[str], update: dict[str, Any]) -> list[str]:
+    """Model-binding refusals keyed for the Settings view (`role_models` or `role_fallbacks`)."""
+    sent = [k for k in ("role_models", "role_fallbacks") if k in update]
+    key = sent[0] if len(sent) == 1 else "role_models"
+    return [m if m.startswith(("role_models", "role_fallbacks")) else _keyed(key, m)
+            for m in messages]
+
+
+def _plan_settings(body: SettingsIn):
+    """(update as field names, candidate Settings) for a request, or the 422 that refuses it."""
+    from pydantic import ValidationError
+
+    changes, problems = _settings_changes(body)
+    if problems:
+        raise _settings_invalid(problems)
+    update = config.runtime_update(changes, none_clears=True)
+    try:
+        candidate = config.plan_runtime(
+            update,
+            # Under local_only, a new endpoint that every call would refuse is refused here,
+            # with the reason, instead of failing every turn later.
+            refuse_unusable_endpoint=("local_base_url" in update
+                                      or "local_model_hosts" in update))
+    except config.RoleBindingRejected as exc:
+        # The model binding: one message per problem (batch 24 contract §2), keyed.
+        error = _model_settings_invalid(_binding_messages(exc.messages, update))
+        raise error from None
+    except ValidationError as exc:
+        # Field and reason only, never the rejected input: a URL can carry credentials.
+        raise _settings_invalid(_validation_messages(exc, sorted(update))) from None
+    except ValueError as exc:
+        message = str(exc)
+        if ":" not in message.split(" ", 1)[0]:
+            hosts = "local_model_hosts" if "local_model_hosts" in update else "local_base_url"
+            message = _keyed(hosts, message)
+        raise _settings_invalid([message]) from None
+    return update, candidate
+
+
+def _relaxed_keys(update: dict[str, Any], before, after) -> list[str]:
+    from . import settings as _settings
+    return sorted(k for k in update if k in _settings.Settings.model_fields
+                  and _settings.value_relaxes(k, getattr(after, k), getattr(before, k)))
+
+
 @app.get("/api/settings")
 async def get_settings(request: Request):
     require(request, Permission.SETTINGS_READ)
     return config.current_settings()
 
 
+@app.get("/api/settings/schema")
+async def settings_schema(request: Request):
+    """Every setting, with what the Settings view shows of it (batch 27 contract)."""
+    require(request, Permission.SETTINGS_READ)
+    from . import settings as _settings
+    return _settings.schema(config.SETTINGS, config.CONFIG_DIR)
+
+
+@app.post("/api/settings/preview")
+async def settings_preview(body: SettingsIn, request: Request):
+    """What a change would do, without doing it: `{changes, errors, warnings}`. Nothing is
+    written and nothing is put in force, not even for an instant (`config.facade_view`)."""
+    require(request, Permission.SETTINGS_READ)
+    from . import settings as _settings
+    before = config.SETTINGS
+    try:
+        update, candidate = _plan_settings(body)
+    except APIError as exc:
+        listed = getattr(exc, "detail_list", None) or [exc.message]
+        return {"changes": [], "errors": list(listed), "warnings": []}
+    current = before.model_dump(mode="json")
+    after = candidate.model_dump(mode="json")
+    # A value in force that looks like a credential (written by hand: the writer refuses them)
+    # is never shown back, as in the schema.
+    hidden = set(_settings.secret_shaped_keys(current))
+    changes = [{"key": k, "from": None if k in hidden else current[k], "to": after[k],
+                "relaxes": _settings.value_relaxes(k, after[k], current[k])}
+               for k in _settings.Settings.model_fields if current[k] != after[k]]
+    warnings: list[str] = []
+    for key in update:
+        if key in after and after[key] != _settings._configured_json(key, update[key]) \
+                and key in _settings.PROFILE_FORCED:
+            warnings.append(f"{key}: the {candidate.deployment_profile} profile keeps it at "
+                            f"{after[key]!r}")
+    restart = sorted(c["key"] for c in changes
+                     if "restart" in _settings.FIELD_META[c["key"]][3])
+    if restart:
+        warnings.append(f"takes effect after a restart: {', '.join(restart)}")
+    warnings.extend(candidate.role_binding_warnings(cfg=config.facade_view(candidate)))
+    hosts = candidate.local_model_hosts_warning()
+    if hosts:
+        warnings.append(hosts)
+    endpoint = candidate.local_endpoint_problem()
+    if endpoint and candidate.resolve_provider(bool(config.ANTHROPIC_API_KEY)) == "local":
+        warnings.append(endpoint)
+    return {"changes": changes, "errors": [], "warnings": warnings}
+
+
 @app.post("/api/settings")
 async def update_settings(body: SettingsIn, request: Request):
     actor = require(request, Permission.SETTINGS_WRITE)
-    audit.record("settings.write", principal=actor,
-                 changed=sorted(k for k, v in body.model_dump().items()
-                                if v is not None
-                                and k not in ("anthropic_api_key", "openrouter_api_key")),
-                 safety_mode=body.safety_mode, persist=body.persist,
-                 **_binding_audit(body.role_models, body.role_fallbacks,
-                                  config.SETTINGS.role_models, config.SETTINGS.role_fallbacks))
-    try:
-        config.apply_runtime(
-            provider=body.provider, anthropic_model=body.anthropic_model,
-            anthropic_api_key=body.anthropic_api_key, local_model=body.local_model,
-            local_base_url=body.local_base_url, require_approval=body.require_approval,
-            safety_mode=body.safety_mode, deployment_profile=body.deployment_profile,
-            local_model_hosts=body.local_model_hosts, analyst_name=body.analyst_name,
-            openrouter_model=body.openrouter_model, openrouter_api_key=body.openrouter_api_key,
-            openrouter_data_policy=body.openrouter_data_policy,
-            prompt_profile=body.prompt_profile, max_agent_steps=body.max_agent_steps,
-            team_role_max_steps=body.team_role_max_steps, max_run_minutes=body.max_run_minutes,
-            role_models=body.role_models, role_fallbacks=body.role_fallbacks,
-            # Under local_only, a new endpoint that every call would refuse is refused here,
-            # with the reason, instead of failing every turn later.
-            refuse_unusable_endpoint=(body.local_base_url is not None
-                                      or body.local_model_hosts is not None))
-    except config.RoleBindingRejected as exc:
-        # The model binding: one message per problem, for the settings screen (contract §2).
-        raise _model_settings_invalid(exc.messages) from None
-    except Exception as exc:        # validation rejected the change; keep the running settings
-        # Field and reason only, never the rejected input: a URL can carry credentials.
-        from pydantic import ValidationError
+    before = config.SETTINGS
+    sent = _body_values(body)
+    asked = sorted(k for k in sent if _KEY_SHAPE.fullmatch(k))
 
-        from .settings import describe_errors
-        detail = describe_errors(exc) if isinstance(exc, ValidationError) else str(exc)
-        raise HTTPException(400, f"invalid settings: {detail}")
+    def _audit(outcome: str, relaxed: list[str]) -> None:
+        # Names only, never a value (a URL can carry credentials, a key never rides here).
+        safety = sent.get("safety_mode")
+        detail = _binding_audit(sent.get("role_models"), sent.get("role_fallbacks"),
+                                before.role_models, before.role_fallbacks)
+        if relaxed:
+            detail.update(relaxation=True, relaxed=relaxed,
+                          authorised_by=Permission.SETTINGS_WRITE.value)
+        audit.record("settings.write", principal=actor, outcome=outcome, changed=asked,
+                     safety_mode=safety if isinstance(safety, str) else None,
+                     persist=body.persist, **detail)
+
+    try:
+        update, candidate = _plan_settings(body)
+    except APIError:
+        _audit("refused", [])
+        raise
+    _audit("ok", _relaxed_keys(update, before, candidate))
+    config.SETTINGS = candidate
+    config._export()
     llm.reset()
     if body.persist:
-        vals = {k: v for k, v in {
-            "provider": body.provider, "anthropic_model": body.anthropic_model,
-            "anthropic_api_key": body.anthropic_api_key, "local_model": body.local_model,
-            "local_base_url": body.local_base_url, "safety_mode": body.safety_mode,
-            "local_model_hosts": body.local_model_hosts,
-            "deployment_profile": body.deployment_profile,
-            "analyst_name": body.analyst_name, "openrouter_model": body.openrouter_model,
-            "openrouter_api_key": body.openrouter_api_key,
-            "openrouter_data_policy": body.openrouter_data_policy,
-            "prompt_profile": body.prompt_profile, "max_agent_steps": body.max_agent_steps,
-            "team_role_max_steps": body.team_role_max_steps,
-            "max_run_minutes": body.max_run_minutes, "role_models": body.role_models,
-            "role_fallbacks": body.role_fallbacks}.items() if v is not None}
         try:
-            # Off the event loop: it writes the settings file and, for a provider key, the
-            # secrets store under its lock (`auth.secrets_lock`, bounded wait).
-            await asyncio.to_thread(config.persist_settings, vals)
+            # Off the event loop: it writes the settings file atomically in the config
+            # directory, refusing a value that looks like a credential. The change is already
+            # in force; this saves it.
+            await asyncio.to_thread(config.persist_settings, {})
         except Exception as exc:
             return {**config.current_settings(), "persist_error": str(exc)}
     return config.current_settings()
+
+
+# ---------------------------------------------------------------- provider keys (batch 27)
+class SecretIn(BaseModel):
+    value: str = Field(..., max_length=4096)
+
+
+def _secret_name(name: str) -> str:
+    from . import secret_store
+    try:
+        return secret_store.check_name(name)
+    except secret_store.SecretRefused as exc:
+        raise APIError("unknown_secret", str(exc), status=404) from None
+
+
+@app.get("/api/secrets")
+async def get_secrets(request: Request):
+    """`{name: {set, source}}` for the closed list of provider keys. Never a value, never a
+    fragment of one."""
+    require(request, Permission.SETTINGS_READ)
+    return config.secrets_status()
+
+
+@app.put("/api/secrets/{name}")
+async def put_secret(name: str, body: SecretIn, request: Request):
+    """Store one provider key in the config directory's secrets store (session-only
+    `settings:write`). The answer is the key's status; the audit records the name and the
+    outcome only."""
+    actor = require(request, Permission.SETTINGS_WRITE)
+    name = _secret_name(name)
+    from . import secret_store
+    try:
+        await asyncio.to_thread(config.put_secret, name, body.value)
+    except secret_store.SecretRefused as exc:
+        audit.record("secret.write", principal=actor, outcome="refused", secret=name)
+        raise APIError("invalid_secret", str(exc), status=422) from None
+    except secret_store.StoreUnavailable as exc:
+        audit.record("secret.write", principal=actor, outcome="failed", secret=name)
+        raise APIError("secrets_store_unavailable", str(exc), status=503) from None
+    audit.record("secret.write", principal=actor, outcome="ok", secret=name)
+    llm.reset()
+    return {name: config.secrets_status()[name]}
+
+
+@app.delete("/api/secrets/{name}")
+async def delete_secret(name: str, request: Request):
+    actor = require(request, Permission.SETTINGS_WRITE)
+    name = _secret_name(name)
+    from . import secret_store
+    try:
+        held = await asyncio.to_thread(config.delete_secret, name)
+    except secret_store.StoreUnavailable as exc:
+        audit.record("secret.delete", principal=actor, outcome="failed", secret=name)
+        raise APIError("secrets_store_unavailable", str(exc), status=503) from None
+    except Exception as exc:  # noqa: BLE001 - auth.SecretsUnreadable from the read
+        audit.record("secret.delete", principal=actor, outcome="failed", secret=name)
+        raise APIError("secrets_store_unavailable",
+                       f"the secrets store could not be read ({type(exc).__name__})",
+                       status=503) from None
+    audit.record("secret.delete", principal=actor, outcome="ok" if held else "absent",
+                 secret=name)
+    llm.reset()
+    return {name: config.secrets_status()[name]}
+
+
+@app.post("/api/secrets/{name}/test")
+async def test_secret(name: str, request: Request):
+    """One provider call that carries no target data (a model listing, or the key's own
+    record), through the egress gateway with purpose `server_probe`. `{ok, detail}`; never
+    the key."""
+    actor = require(request, Permission.SETTINGS_WRITE)
+    name = _secret_name(name)
+    from . import secret_store
+    result = await secret_store.probe(name, config)
+    audit.record("secret.test", principal=actor, outcome="ok" if result["ok"] else "failed",
+                 secret=name)
+    return result
+
+
+@app.get("/api/settings/security")
+async def settings_security(request: Request):
+    """Where settings and keys are stored, and whether the commit guard is on (read from git's
+    configuration; ReTrace never changes it)."""
+    require(request, Permission.SETTINGS_READ)
+    from . import git_guard
+    try:
+        mode = f"{os.stat(config.SECRETS_FILE).st_mode & 0o777:04o}"
+    except OSError:
+        mode = None
+    active = await asyncio.to_thread(git_guard.hook_active, config.ROOT)
+    return {"config_dir": str(config.CONFIG_DIR), "secrets_file_mode": mode,
+            "in_source_tree": bool(config.CONFIG_IN_SOURCE_TREE),
+            "hook_active": active, "hook_command": git_guard.HOOK_COMMAND}
 
 
 # ---------------------------------------------------------------- model per role (batch 24)

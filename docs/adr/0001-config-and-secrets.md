@@ -67,3 +67,60 @@ Delivered in `reforge/settings.py` (typed model, layering, profile hardening) wi
   page explaining the one-time sign-in link (`?login=`, single-use, 10 minutes, printed on stdout
   at start, from `retrace login` or from `POST /api/auth/sign-in-code`) and sets no cookie, since
   a permanent token in a URL reaches browser history, proxy logs and `Referer` headers.
+
+## Amendment (batch 27, 2026-12-17): configuration out of the source tree
+
+**Context.** Decision 2 put every mutable file under `STATE_ROOT`, and `STATE_ROOT` is the source
+checkout when ReTrace runs from one without `REFORGE_STATE_DIR`. So `settings.json` and
+`.reforge_secrets.json` sat in a folder git tracks, kept out of commits by `.gitignore` alone;
+the repository has twice been re-created from a folder that had lost that file. `config.py` still
+carried the `USER SETTINGS` block of literals (read by `read_legacy_block`, drift reported by
+`legacy_drift`), a file people edit, commit and paste.
+
+**Decision.**
+
+1. **A config directory, separate from the state directory.** `settings.json` and the secrets
+   store live in `CONFIG_DIR`: `REFORGE_CONFIG_DIR`, else `REFORGE_STATE_DIR`, else the per-user
+   folder, *even for a source checkout*. The folder is 0700 and both files 0600. The state (the
+   database, projects, audit trail, harness token) stays where decision 2 put it.
+2. **`config.py` is code only.** The legacy block, `read_legacy_block`, `legacy_drift`, the
+   automatic move of typed keys and the legacy migration are removed. Defaults live in one place,
+   the `Settings` field defaults. The effective configuration of an install without a
+   `settings.json` is unchanged except `llm_provider`, whose default is now `local` (what the
+   legacy block gave every such install), and `local_api_key`, which is a secret now.
+3. **One-time move.** At import, before either file is read, `config_move` moves an older
+   install's files from the state directory into the config directory: copied to a 0600
+   temporary file, linked into place without replacing anything, the folder fsynced, the
+   original removed. When both copies exist, the config directory's is kept and the other is named
+   in a warning. A symbolic link is never followed. A read-only source leaves a copy and a warning.
+   An unreadable source stops the start (starting without it would mint a new token and drop the
+   keys). Concurrent starts are serialised by the store's lock. Contents are never logged. The
+   older "read the old secrets path, write the new one" fallback is gone: the move is the only
+   migration.
+4. **A closed list of provider keys.** `anthropic_api_key`, `openrouter_api_key`,
+   `local_api_key`: the environment variable wins, then the store. The API reports
+   `{set, source}` and nothing else. The masked tails are removed, because a fragment narrows a
+   brute force and identifies a key across logs. Writes go through the existing atomic, locked
+   store (`auth.secrets_lock`, `auth.atomic_write_json`). `PUT /api/secrets/{name}` is
+   `settings:write`, session-only. The audit records the name and the outcome. The connection
+   test sends no target data and goes through the egress gateway with purpose `server_probe`.
+   The access token and `neo4j_password` stay in the store but are not in the API's list.
+5. **`settings.json` never holds a secret.** The writer refuses a value that matches a known key
+   shape, or that the outbound redaction would change, in any field and anywhere inside a list or
+   an object. The refusal names the field, never the value. The API also refuses the fields that
+   widen access, paths or egress (`API_READ_ONLY`) and the fields an environment variable sets.
+6. **A commit guard, opt-in and read-only to ReTrace.** `.githooks/pre-commit` (POSIX sh) refuses
+   staged secrets stores, settings files, databases, `.env*`, `*.pem`, `*.key`, the harness token,
+   and added lines shaped like a known credential. `scripts/install_git_hooks.sh` sets
+   `core.hooksPath .githooks`. ReTrace only reads that value (Settings, Security section, and a
+   start-up warning). It never writes git configuration.
+
+**Consequences.** A source checkout no longer holds anything a user configured, so `git add -A`
+cannot publish a key even with `.gitignore` gone. Backups must include the config directory as
+well as the state directory (`retrace check` names both). An install that relied on `auto`
+through a `settings.json` without `llm_provider` now resolves to `local` and must name its cloud
+provider. A store already present in the per-user folder takes precedence over a checkout's copy,
+which is left in place with a warning.
+
+**Not changed.** The harness token stays in the state directory (`servers/retrace_mcp.py` finds
+it there), and is refused by the commit guard. Moving it to the config directory is a follow-up.

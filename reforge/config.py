@@ -1,169 +1,42 @@
-"""ReTrace settings - compatibility facade over reforge/settings.py.
+"""ReTrace configuration: the facade every module reads as `config.X`. Code only.
 
-Configuration now lives in a typed, validated, layered model (`reforge.settings.Settings`):
+No user value lives in this file (batch 27, ADR 0001 amendment). It used to carry a "legacy USER
+SETTINGS" block that was the live configuration of any install without a settings file, so a key
+typed there could be committed before ReTrace ever moved it. The defaults now live only in the
+field defaults of `reforge.settings.Settings`; what the operator sets lives in the CONFIG
+directory, outside the source tree:
 
-    safe defaults -> legacy block below -> STATE_ROOT/settings.json -> REFORGE_* env -> profile
+    field defaults -> CONFIG_DIR/settings.json -> REFORGE_* environment -> deployment profile
 
-This module re-exports every setting under its historical UPPER_CASE name so the ~40 modules that
-read `config.X` keep working unchanged. It is a facade: assigning to these names at runtime affects
-only this process. Use `apply_runtime()` to change settings, and `persist_settings()` to save them.
+CONFIG_DIR (`state_root.default_config_dir`) is REFORGE_CONFIG_DIR, else REFORGE_STATE_DIR, else
+the per-user data folder, even for a source checkout. It holds `settings.json` and the secrets
+store (folder 0700, files 0600). Provider keys come from that store or from the environment
+(`secret_store`), never from a file git tracks. The state (database, projects, workspaces) stays
+in STATE_ROOT, as before. A settings file or secrets store an earlier version left in STATE_ROOT
+is moved once, at import (`config_move`).
 
-THE BLOCK BELOW IS LEGACY. It is read ONCE, on an install that has no settings file yet, and its
-values are migrated into STATE_ROOT/settings.json. After that it is ignored - a mismatch is
-reported at startup by `legacy_drift()`. Editing it is no longer how you configure ReTrace.
-Safety settings are deliberately never migrated; see settings.NEVER_MIGRATED and
-docs/adr/0001-config-and-secrets.md.
+This module re-exports every setting under its historical UPPER_CASE name, so the modules that
+read `config.X` keep working. Assigning to these names affects only this process: use
+`apply_runtime()` to change settings and `persist_settings()` to save them.
 """
 import json
 import logging
 import os as _os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+from . import secret_store as _secret_store
 from . import settings as _settings_mod
 
 _log = logging.getLogger("reforge.config")
 
-# ==================== USER SETTINGS (LEGACY - migrated once) ====================
-# ------- LLM provider -------------------------------------------------
-# "auto"      : Anthropic if ANTHROPIC_API_KEY is set, else OpenRouter if its key is in the secrets
-#               store, else local if LOCAL_BASE_URL is set, else "none" (offline static analysis)
-# "anthropic" : force cloud   "openrouter" : OpenRouter   "local" : force local   "none" : no LLM
-LLM_PROVIDER = "local"
-
-# Cloud (Anthropic). LEAVE THIS EMPTY. Put the key in the Settings UI (saved to the git-ignored
-# .reforge_secrets.json) or in the ANTHROPIC_API_KEY env var. If you ever type a key here, at the
-# next start it is auto-moved to .reforge_secrets.json and this literal is blanked, so a tracked
-# config.py never contains a secret.
-ANTHROPIC_API_KEY = ""
-ANTHROPIC_MODEL = "claude-sonnet-4-5"   # see https://docs.claude.com/en/docs/about-claude/models
-
-# Local LLM (Ollama / LM Studio / llama.cpp — OpenAI-compatible endpoint)
-LOCAL_BASE_URL = "http://127.0.0.1:11434/v1"
-LOCAL_MODEL = "qwen3:8b"         # fits 16 GB; e.g. "qwen2.5:14b" with more memory
-LOCAL_API_KEY = "ollama"                # most local servers ignore this
-LOCAL_NUM_CTX = 16384                   # context window passed to Ollama
-LOCAL_STREAM = False                    # False = more reliable tool-call detection (recommended)
-LOCAL_MAX_TOOLS = 6                     # max MCP tools exposed per step (avoids context overflow)
-
-# ------- generation ---------------------------------------------------
-MAX_TOKENS = 4096
-LLM_TIMEOUT_S: int = 120          # overridden from Settings by _export(), like everything above
-LLM_MAX_RETRIES: int = 2
-LOCAL_TIMEOUT_S: int = 600
-MAX_AGENT_STEPS = 40
-# Semi-autonomous gate: if True, state-changing actions (run/write/patch/delete) wait for human
-# approval in the UI. Set False for a fully autonomous run with no confirmation prompts.
-REQUIRE_APPROVAL = False
-# Anti-loop guards (matter most with weak local models that repeat themselves):
-# block an identical tool call after this many repeats in a turn, and end the turn after
-# this many consecutive steps that produce no new finding and no new unique tool call.
-REPEAT_CALL_LIMIT = 3
-LOOP_STALL_LIMIT = 3
-# Local context window (Ollama num_ctx). Ollama otherwise defaults to a small window
-# (~4096) regardless of the model, which makes long multi-step analyses fall apart.
-# Raise this as far as your model + hardware allow.
-LOCAL_NUM_CTX = 16384
-# Lower temperature = more reliable tool calls and less rambling (faster + more accurate
-# for analysis). Keep the model resident between steps to avoid reload latency.
-LOCAL_TEMPERATURE = 0.2
-LOCAL_KEEP_ALIVE = "30m"
-# Cap each tool result fed back into the model history (full output still goes to the logs),
-# to keep the context window from filling up across many steps.
-TOOL_RESULT_MAX_CHARS = 6000
-# Context window of the cloud model (tokens): what the agent's history view is fitted to
-# (reforge/llm_context.py). A local model's is LOCAL_NUM_CTX, or what the server serves.
-CLOUD_CONTEXT_TOKENS = 200000
-# Tools preloaded at the start of every investigation so the agent can act immediately
-# without spending a turn on search_tools. Keep this focused — too many tools confuse
-# small models and bloat the prompt. Empty the list to restore pure lazy retrieval.
-PRELOAD_QUERIES = ["decompile function", "list functions", "cross references xref",
-                   "list imports", "strings"]
-
-# ------- intent-based (cost-aware) tool loading ----------------------
-# When True (default), the agent loads only the tools relevant to the detected intent of each
-# message (e.g. uploading a Procmon XML loads the procmon tools; mentioning x64dbg loads the
-# debugger tools). This avoids wasting tokens/credits on tools you won't use. search_tools is
-# always available as a fallback, so the model can pull in anything not preloaded.
-#   False -> legacy behaviour: load the broad PRELOAD_QUERIES set on the first turn.
-COST_AWARE_TOOL_LOADING = True
-# Max tools retrieved per intent query (small keeps the prompt lean for local models).
-INTENT_TOOL_BUDGET = 2
-
-# ------- report generation -------------------------------------------
-# Reports are ALWAYS built deterministically from the findings/evidence (no LLM needed for the
-# structure, numbers, severity bands, CVSS or tables). This flag only controls an OPTIONAL extra
-# narrative paragraph written by the LLM and appended to the deterministic report.
-#   False -> 100% static/deterministic report (recommended; reproducible, no tokens, no network).
-#   True  -> deterministic report + an LLM-written narrative section (requires a configured LLM).
-REPORT_USE_LLM_ENRICHMENT = False
-FINDING_AUTHORITY = "llm"          # llm | deterministic (see settings.finding_authority)
-ANALYST_NAME = ""                  # printed next to an analyst's decision (settings.analyst_name)
-AGENT_MODE = "single"              # single | team
-
-# ------- safety / autonomy -------------------------------------------
-# Risk posture of the agent. "safe" gates every non-read action; "assisted" gates the
-# dangerous classes (dynamic execution, write/patch, network, sensitive reads); "autonomous"
-# runs with no confirmation prompts. DEFAULT is "assisted" (was fully autonomous before).
-SAFETY_MODE = "autonomous"     # "safe" | "assisted" | "autonomous"
-
-# ------- language -----------------------------------------------------
-# Language the agent answers in. ReTrace is English-only.
-UI_LANG = "en"
-
-# ------- local API access control ------------------------------------
-# A random token protects the /api endpoints. Loopback requests are trusted by default so the
-# local browser works with zero friction; set AUTH_TRUST_LOCALHOST=False to require the token
-# even locally. The token is read from env REFORGE_TOKEN, else a local secrets file, else
-# generated on first start (printed once in the logs).
-AUTH_REQUIRED = True
-AUTH_TRUST_LOCALHOST = True
-
-# ------- workspace / safe paths --------------------------------------
-# Files analyzed by ReTrace are resolved safely (no traversal). If ALLOW_OUTSIDE_WORKSPACE is
-# False, only files inside WORKSPACE_DIR may be analyzed. Default True preserves the workflow of
-# pointing at binaries already present on the RE machine.
-WORKSPACE_DIR_SETTING = "workspace"
-ALLOW_OUTSIDE_WORKSPACE = True
-
-# ------- MCP tool execution limits -----------------------------------
-TOOL_CALL_TIMEOUT = 120        # seconds; a hanging tool returns a timeout error instead of blocking
-TOOL_OUTPUT_MAX_CHARS = 200000 # hard cap on a single tool output before it is truncated (safety)
-TOOL_BREAKER_THRESHOLD = 4     # consecutive failures before a server is short-circuited
-TOOL_BREAKER_COOLDOWN = 60     # seconds the breaker stays open before the next attempt
-
-# ------- logging ------------------------------------------------------
-VERBOSE = False          # True -> DEBUG (full tool args/results in the terminal)
-LOG_LEVEL = "INFO"       # used when VERBOSE is False
-
-# ------- Neo4j (OPTIONAL graph backend) -------------------------------
-# ReTrace's evidence graph is self-contained in per-project SQLite and works with zero external
-# services. Neo4j is OPT-IN: when enabled and reachable, the graph is mirrored into Neo4j so you
-# can explore it with Cypher / Neo4j Browser. The in-app Evidence Graph keeps using SQLite as the
-# source of truth; Neo4j is an additional store + external explorer, never required.
-NEO4J_ENABLED = False
-NEO4J_URI = "bolt://127.0.0.1:7687"
-NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = ""
-NEO4J_DATABASE = "neo4j"
-
-# ------- web server ---------------------------------------------------
-HOST = "127.0.0.1"
-PORT = 8000
-RELOAD = False
-
-# ------- paths --------------------------------------------------------
-# Reference PDFs/notes for consult_methodology. Relative to the project root,
-# or an absolute path (e.g. r"C:\\vulnresearch-books").
-KNOWLEDGE_DIR_SETTING = "knowledge"
-# ========================== END USER SETTINGS =========================
-
 ROOT = Path(__file__).resolve().parent.parent
 
 
-# All MUTABLE run-time state (project DB, project/session JSON, jobs, analyzed samples, the
-# settings file, the secrets store and derived caches) lives under STATE_ROOT, chosen by
-# `state_root.default_state_root` (shared with servers/retrace_mcp.py):
+# All MUTABLE run-time state (project DB, project/session JSON, jobs, analyzed samples and derived
+# caches) lives under STATE_ROOT, chosen by `state_root.default_state_root` (shared with
+# servers/retrace_mcp.py):
 #   1. REFORGE_STATE_DIR, when set (the test suite sets it; so may a service unit);
 #   2. ROOT, when the code runs from a source checkout (`pyproject.toml` and `reforge/` there):
 #      the historical default, so an existing checkout keeps its data where it is;
@@ -172,6 +45,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Code is read from ROOT; outside a source checkout nothing is ever written there. Every folder
 # ReTrace creates under STATE_ROOT is 0700 and every state file 0600 (`state_perms`). State an
 # earlier version left at ROOT is reported at start (`state_root.legacy_state_at`), not moved.
+from . import config_move as _config_move  # noqa: E402
 from . import state_perms as _state_perms  # noqa: E402 - needs only the standard library
 from . import state_root as _state_root  # noqa: E402 - needs only the standard library
 
@@ -179,7 +53,7 @@ _is_source_checkout = _state_root.is_source_checkout
 _user_data_dir = _state_root.user_data_dir
 _default_state_root = _state_root.default_state_root
 
-_state_env = _os.environ.get("REFORGE_STATE_DIR")
+_state_env = _os.environ.get(_state_root.STATE_ENV)
 STATE_ROOT = _default_state_root(_state_env, ROOT)
 if not STATE_ROOT.exists():
     # Created here: ReTrace's own, so marked (`state_perms.tighten_state` narrows only a marked
@@ -215,60 +89,47 @@ PROJECTS_DIR = _state_perms.private_dir(STATE_ROOT / "projects")
 PROJECTS_DB = STATE_ROOT / "reforge.db"
 JOBS_DIR = _state_perms.private_dir(STATE_ROOT / "jobs")
 SERVERS_STATE_FILE = STATE_ROOT / "servers_state.json"
-SETTINGS_FILE = STATE_ROOT / _settings_mod.SETTINGS_FILENAME
 
-# ---- secrets: never in source, and never inside the source tree -------------------------
-# Secrets live under STATE_ROOT, NOT under ROOT. Writing a credential next to the code
-# contaminated every release artifact built from a working copy, and broke read-only installs:
-# the write failed inside a bare `except: pass`, so a fresh token was minted on every start and
-# the previous one silently stopped working. See docs/adr/0001-config-and-secrets.md.
-SECRETS_FILE = STATE_ROOT / ".reforge_secrets.json"
-# Installs predating that change keep the file next to the source. It is read once so an existing
-# token or provider key keeps working; everything is written forward to the new location.
-LEGACY_SECRETS_FILE = ROOT / ".reforge_secrets.json"
+# ---- the config directory: settings and secrets, never in the source tree -------------------
+CONFIG_DIR = _state_root.default_config_dir(_os.environ.get(_state_root.CONFIG_ENV), _state_env)
+_config_dir_is_root = _state_root.is_inside(ROOT, CONFIG_DIR) and _state_root.is_inside(
+    CONFIG_DIR, ROOT)
+_state_perms.private_dir(CONFIG_DIR, tighten=not _config_dir_is_root)
+#: The config directory is inside a source checkout: only REFORGE_CONFIG_DIR or REFORGE_STATE_DIR
+#: pointed there can do that. Said at start and in the Settings "Security" section.
+CONFIG_IN_SOURCE_TREE = _is_source_checkout(ROOT) and _state_root.is_inside(CONFIG_DIR, ROOT)
+if CONFIG_IN_SOURCE_TREE:
+    _log.warning("The config directory %s is inside the source checkout %s: settings and keys "
+                 "there are one `git add` away from a commit. Point REFORGE_CONFIG_DIR at a "
+                 "folder outside it.", CONFIG_DIR, ROOT)
+SETTINGS_FILE = CONFIG_DIR / _settings_mod.SETTINGS_FILENAME
+SECRETS_FILE = _secret_store.store_path(CONFIG_DIR)
+
+# A settings file or secrets store an earlier version kept in STATE_ROOT (the source checkout
+# itself, for a checkout) is moved here once. Raises `config_move.MoveRefused` (a SystemExit)
+# when one exists and cannot be read.
+CONFIG_MOVED = _config_move.move_into_config_dir(STATE_ROOT, CONFIG_DIR)
 
 
 def _load_secrets() -> dict[str, Any]:
-    """Read the secrets store, preferring the state-dir location over the legacy source-tree one.
-
-    The legacy file is read only when there is no state-dir store (missing, or empty). A
-    state-dir store that exists but cannot be read raises `auth.SecretsUnreadable`: falling back
-    to the older copy would bring back a token that was rotated away, and starting on an empty
-    store would mint a new token and drop the provider keys (batch 13 review). An unreadable
-    legacy file is skipped with a warning, as before."""
-    from . import auth as _auth
-
-    state = _auth.read_secrets_file(SECRETS_FILE, nofollow=False)
-    if state is not None:
-        return state
-    try:
-        return _auth.read_secrets_file(LEGACY_SECRETS_FILE, nofollow=False) or {}
-    except _auth.SecretsUnreadable as exc:
-        _log.warning("ignoring the legacy secrets store: %s", exc)
-        return {}
+    """The secrets store in the config directory ({} when there is none). Raises
+    `auth.SecretsUnreadable` when it exists and cannot be read: starting on an empty store would
+    mint a new token and drop the provider keys (batch 13 review). A link is not followed."""
+    return _secret_store.read(CONFIG_DIR)
 
 
 def save_secrets(values: dict[str, Any]) -> None:
-    """Merge+write secrets under STATE_ROOT with restrictive permissions.
+    """Merge `values` into the secrets store (`secret_store.update`: atomic, 0600, under
+    `auth.secrets_lock` with a bounded wait; a store that cannot be read is never overwritten).
 
-    Never writes into the source tree, and never raises: a failure to persist must not take the
-    application down, but it is logged rather than swallowed so a read-only state directory is
-    visible to the operator instead of silently rotating the token on every start. Written the
-    way a token rotation writes (`auth.atomic_write_json`: temporary file, fsync, rename, 0600)
-    under the same lock (`auth.secrets_lock`), so a rotation and this never interleave. A store
-    that exists but cannot be read is not overwritten, and a lock held by another process past
-    `auth.SECRETS_LOCK_TIMEOUT_S` fails the write (logged) instead of waiting forever.
-    """
-    from . import auth as _auth
-
+    Never raises: a failure to persist must not take the application down, but it is logged
+    (the path and the reason, never a value) so a read-only config directory is visible instead
+    of silently rotating the token on every start."""
     try:
-        with _auth.secrets_lock(SECRETS_FILE.parent):
-            cur = dict(_load_secrets())
-            cur.update({k: v for k, v in values.items() if v is not None})
-            _auth.atomic_write_json(SECRETS_FILE, cur)
-    except (OSError, _auth.SecretsUnreadable, _auth.SecretsBusy) as exc:
-        _log.error("could not persist secrets to %s (%s) - credentials will not survive a restart",
-                   SECRETS_FILE, exc)
+        _secret_store.update(CONFIG_DIR, values)
+    except _secret_store.StoreUnavailable as exc:
+        _log.error("could not persist secrets (%s) - credentials will not survive a restart",
+                   exc)
 
 
 try:
@@ -279,44 +140,124 @@ except Exception as _exc:  # auth.SecretsUnreadable: refuse to start, like an un
     raise SystemExit(f"ReTrace: the secrets store cannot be read ({_exc}). Fix or move it.")
 
 
-def _warn_if_key_is_a_source_literal() -> None:
-    """Copy a key typed directly into the legacy block into the secrets store, and say so.
+# ---- the facade: every name below is assigned by `_export()` (or `_apply_secrets()`) -------
+# Declared, not assigned, so `config.X` stays statically resolvable without a literal default
+# anywhere in this file.
+ANTHROPIC_API_KEY: str
+OPENROUTER_API_KEY: str
+OPENROUTER_KEY_IN_STORE: bool
+LOCAL_API_KEY: str
+NEO4J_PASSWORD: str
+DEPLOYMENT_PROFILE: str
+PROVIDER_SETTING: str
+LLM_PROVIDER: str
+ANTHROPIC_MODEL: str
+DEFAULT_MODEL: str
+LOCAL_BASE_URL: str
+LOCAL_MODEL_HOSTS: list
+LOCAL_MODEL: str
+LOCAL_NUM_CTX: int
+LOCAL_STREAM: bool
+LOCAL_MAX_TOOLS: int
+LOCAL_TEMPERATURE: float
+LOCAL_KEEP_ALIVE: str
+OPENROUTER_MODEL: str
+OPENROUTER_DATA_POLICY: str
+OPENROUTER_CONTEXT_TOKENS: int
+PROMPT_PROFILE: str
+TEAM_ROLE_MAX_STEPS: Any
+MAX_RUN_MINUTES: int
+MAX_TOKENS: int
+MAX_AGENT_STEPS: int
+REPEAT_CALL_LIMIT: int
+LOOP_STALL_LIMIT: int
+TOOL_RESULT_MAX_CHARS: int
+CLOUD_CONTEXT_TOKENS: int
+LLM_TIMEOUT_S: int
+LLM_MAX_RETRIES: int
+LOCAL_TIMEOUT_S: int
+PRELOAD_QUERIES: list
+COST_AWARE_TOOL_LOADING: bool
+INTENT_TOOL_BUDGET: int
+REPORT_USE_LLM_ENRICHMENT: bool
+FINDING_AUTHORITY: str
+ANALYST_NAME: str
+AGENT_MODE: str
+SAFETY_MODE: str
+REQUIRE_APPROVAL: bool
+UI_LANG: str
+AUTH_REQUIRED: bool
+AUTH_TRUST_LOCALHOST: bool
+OPERATING_PROFILE: str
+ROLE_MODELS: dict
+ROLE_FALLBACKS: dict
+PROJECT_BUDGET_USD: float
+RETENTION_DAYS: int
+BACKUP_RETENTION_COUNT: int
+IDENTITY_PROVIDER: str
+OIDC_ISSUER: str
+OIDC_AUDIENCE: str
+OIDC_JWKS_URL: str
+OIDC_ROLES_CLAIM: str
+OIDC_ROLE_MAP: dict
+OIDC_DEFAULT_ROLE: str
+OIDC_JWKS_TTL_S: int
+CORS_ALLOW_ORIGINS: list
+ALLOWED_HOSTS: list
+RATE_LIMIT_PER_MINUTE: int
+ALLOW_OUTSIDE_WORKSPACE: bool
+EXTERNAL_ROOTS: list
+WORKSPACE_DIR_SETTING: str
+MAX_UPLOAD_BYTES: int
+MAX_ARTIFACTS_PER_PROJECT: int
+MAX_PROJECT_BYTES: int
+MIN_FREE_DISK_BYTES: int
+ALLOW_UNISOLATED_EXECUTION: bool
+APPROVAL_TIMEOUT_MINUTES: int
+UNMANIFESTED_RISK_FLOOR: str
+TOOL_CALL_TIMEOUT: int
+TOOL_OUTPUT_MAX_CHARS: int
+TOOL_BREAKER_THRESHOLD: int
+TOOL_BREAKER_COOLDOWN: int
+LOG_FORMAT: str
+VERBOSE: bool
+API_DOCS: bool
+LOG_LEVEL: str
+NEO4J_ENABLED: bool
+NEO4J_URI: str
+NEO4J_USER: str
+NEO4J_DATABASE: str
+HOST: str
+PORT: int
+RELOAD: bool
+KNOWLEDGE_DIR_SETTING: str
+KNOWLEDGE_DIR: Path
+WORKSPACE_DIR: Path
 
-    This used to rewrite reforge/config.py in place to blank the literal. It no longer does: an
-    application must not modify its own source. A packaged, read-only or signed install cannot be
-    rewritten, and an install that rewrites itself cannot be verified or upgraded cleanly.
 
-    The literal is copied, not moved. Only the operator can decide whether the working copy is
-    safe to edit, and only they can rotate the key. Idempotent: silent once the literals are empty.
-    """
-    found = {k: v for k, v in (("anthropic_api_key", ANTHROPIC_API_KEY),) if v}
-    if not found:
-        return
-    save_secrets(found)
-    _log.warning(
-        "A provider key is written as a literal in %s (%s). It has been copied into the secrets "
-        "store; clear the literal in the source file, then revoke the key at the provider and "
-        "issue a new one.", Path(__file__).name, ", ".join(sorted(found)))
-
-
-_warn_if_key_is_a_source_literal()
-
-# env > secrets store > legacy literal. Keys are never written back to source.
-ANTHROPIC_API_KEY = _os.environ.get("ANTHROPIC_API_KEY") or _secrets.get("anthropic_api_key") or ANTHROPIC_API_KEY
-# OpenRouter's key, like Anthropic's: env > secrets store. It has no literal in the legacy block
-# (there was never one to migrate), so it is never in a source file at all.
-OPENROUTER_API_KEY = (_os.environ.get("OPENROUTER_API_KEY") or _secrets.get("openrouter_api_key")
+def _apply_secrets(stored: dict[str, Any]) -> None:
+    """Publish the secrets in force (environment first, then the store) under their facade
+    names. Re-run after every write of a provider key (`put_secret`, `delete_secret`)."""
+    global _secrets, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, OPENROUTER_KEY_IN_STORE
+    global LOCAL_API_KEY, NEO4J_PASSWORD
+    _secrets = dict(stored or {})
+    ANTHROPIC_API_KEY = _secret_store.effective("anthropic_api_key", _secrets)
+    OPENROUTER_API_KEY = _secret_store.effective("openrouter_api_key", _secrets)
+    # Whether the key was given to ReTrace (the secrets store, through Settings). Only then does
+    # `auto` pick OpenRouter: an OPENROUTER_API_KEY exported in the shell for another tool must
+    # not route this install's requests to a third party. From the environment alone it is used
+    # with llm_provider=openrouter set explicitly.
+    OPENROUTER_KEY_IN_STORE = bool(_secrets.get("openrouter_api_key"))
+    LOCAL_API_KEY = (_secret_store.effective("local_api_key", _secrets)
+                     or _secret_store.LOCAL_KEY_PLACEHOLDER)
+    NEO4J_PASSWORD = (_os.environ.get("REFORGE_NEO4J_PASSWORD") or _secrets.get("neo4j_password")
                       or "")
-# Whether the key was given to ReTrace (the secrets store, through Settings). Only then does
-# `auto` pick OpenRouter: an OPENROUTER_API_KEY exported in the shell for another tool must not
-# route this install's requests to a third party. From the environment alone it is used with
-# llm_provider=openrouter set explicitly.
-OPENROUTER_KEY_IN_STORE = bool(_secrets.get("openrouter_api_key"))
-NEO4J_PASSWORD = _os.environ.get("REFORGE_NEO4J_PASSWORD") or _secrets.get("neo4j_password") or ""
+
+
+_apply_secrets(_secrets)
 
 # ---------------------------------------------------------------- the typed settings object
-SETTINGS, SETTINGS_NOTES, SETTINGS_DROPPED = _settings_mod.load_report(
-    STATE_ROOT, legacy_config=Path(__file__))
+SETTINGS, SETTINGS_NOTES, SETTINGS_DROPPED = _settings_mod.load_report(CONFIG_DIR)
 for _note in SETTINGS_NOTES:
     _log.info("settings: %s", _note)
 
@@ -334,15 +275,13 @@ def _openrouter_for_auto() -> bool:
     return bool(OPENROUTER_API_KEY) and OPENROUTER_KEY_IN_STORE
 
 
-def _export() -> None:
-    """Publish the settings object under the historical UPPER_CASE module names.
-
-    One place where the mapping lives, re-run after every runtime change, so the facade can never
-    drift from the object it is a facade over.
-    """
-    s = SETTINGS
-    g = globals()
-    g.update(
+def _facade(s) -> dict[str, Any]:
+    """The UPPER_CASE names a settings object publishes. One place where the mapping lives, so
+    the facade can never drift from the object it is a facade over, and so a candidate can be
+    checked through the same names before it is put in force (`facade_view`)."""
+    knowledge = Path(s.knowledge_dir)
+    workspace = Path(s.workspace_dir)
+    return dict(
         DEPLOYMENT_PROFILE=s.deployment_profile,
         PROVIDER_SETTING=s.llm_provider,
         LLM_PROVIDER=s.resolve_provider(bool(ANTHROPIC_API_KEY), _openrouter_for_auto()),
@@ -351,7 +290,6 @@ def _export() -> None:
         LOCAL_BASE_URL=s.local_base_url,
         LOCAL_MODEL_HOSTS=list(s.local_model_hosts),
         LOCAL_MODEL=s.local_model,
-        LOCAL_API_KEY=s.local_api_key,
         LOCAL_NUM_CTX=s.local_num_ctx,
         LOCAL_STREAM=s.local_stream,
         LOCAL_MAX_TOOLS=s.local_max_tools,
@@ -427,13 +365,28 @@ def _export() -> None:
         PORT=s.port,
         RELOAD=s.reload,
         KNOWLEDGE_DIR_SETTING=s.knowledge_dir,
+        KNOWLEDGE_DIR=knowledge if knowledge.is_absolute() else (ROOT / s.knowledge_dir),
+        WORKSPACE_DIR=workspace if workspace.is_absolute() else (STATE_ROOT / s.workspace_dir),
     )
-    _kd = Path(s.knowledge_dir)
-    g["KNOWLEDGE_DIR"] = _kd if _kd.is_absolute() else (ROOT / s.knowledge_dir)
-    _wd = Path(s.workspace_dir)
-    g["WORKSPACE_DIR"] = _wd if _wd.is_absolute() else (STATE_ROOT / s.workspace_dir)
+
+
+def facade_view(s) -> SimpleNamespace:
+    """A read-only stand-in for this module as it would read with `s` in force: the facade
+    names, `SETTINGS`, and the secrets in force. What a candidate change is checked against
+    (`role_models.validate`, the preview) without putting it in force, even for an instant."""
+    return SimpleNamespace(**_facade(s), SETTINGS=s, ANTHROPIC_API_KEY=ANTHROPIC_API_KEY,
+                           OPENROUTER_API_KEY=OPENROUTER_API_KEY, LOCAL_API_KEY=LOCAL_API_KEY,
+                           OPENROUTER_KEY_IN_STORE=OPENROUTER_KEY_IN_STORE,
+                           STATE_ROOT=STATE_ROOT, ROOT=ROOT)
+
+
+def _export() -> None:
+    """Publish the settings object under the historical UPPER_CASE module names. Re-run after
+    every runtime change."""
+    s = SETTINGS
+    globals().update(_facade(s))
     # Created 0700; an existing folder (the operator may have chosen it) is left as it is.
-    _state_perms.private_dir(g["WORKSPACE_DIR"], tighten=False)
+    _state_perms.private_dir(WORKSPACE_DIR, tighten=False)
     _oidc_changed(s)
 
 
@@ -463,48 +416,6 @@ def _oidc_changed(s) -> None:
         return
     identity_providers._reset_caches()
 
-
-# Facade surface for the names that have no literal in the legacy block above. _export() assigns
-# all of them; declaring them here keeps `config.X` statically resolvable (and keeps a linter or
-# type checker able to see the module's real public surface).
-DEPLOYMENT_PROFILE: str = SETTINGS.deployment_profile
-PROVIDER_SETTING: str = SETTINGS.llm_provider
-DEFAULT_MODEL: str = SETTINGS.anthropic_model
-WORKSPACE_DIR: Path = STATE_ROOT / SETTINGS.workspace_dir
-KNOWLEDGE_DIR: Path = ROOT / SETTINGS.knowledge_dir
-MAX_UPLOAD_BYTES: int = SETTINGS.max_upload_bytes
-MAX_ARTIFACTS_PER_PROJECT: int = SETTINGS.max_artifacts_per_project
-MAX_PROJECT_BYTES: int = SETTINGS.max_project_bytes
-MIN_FREE_DISK_BYTES: int = SETTINGS.min_free_disk_bytes
-EXTERNAL_ROOTS: list = list(SETTINGS.external_roots)
-LOCAL_MODEL_HOSTS: list = list(SETTINGS.local_model_hosts)
-UNMANIFESTED_RISK_FLOOR: str = SETTINGS.unmanifested_risk_floor
-ALLOW_UNISOLATED_EXECUTION: bool = SETTINGS.allow_unisolated_execution
-APPROVAL_TIMEOUT_MINUTES: int = SETTINGS.approval_timeout_minutes
-LOG_FORMAT: str = SETTINGS.log_format
-CORS_ALLOW_ORIGINS: list = list(SETTINGS.cors_allow_origins)
-ALLOWED_HOSTS: list = list(SETTINGS.allowed_hosts)
-RATE_LIMIT_PER_MINUTE: int = SETTINGS.rate_limit_per_minute
-OPERATING_PROFILE: str = SETTINGS.operating_profile
-ROLE_MODELS: dict = dict(SETTINGS.role_models)
-ROLE_FALLBACKS: dict = dict(SETTINGS.role_fallbacks)
-PROJECT_BUDGET_USD: float = SETTINGS.project_budget_usd
-RETENTION_DAYS: int = SETTINGS.retention_days
-BACKUP_RETENTION_COUNT: int = SETTINGS.backup_retention_count
-IDENTITY_PROVIDER: str = SETTINGS.identity_provider
-OIDC_ISSUER: str = SETTINGS.oidc_issuer
-OIDC_AUDIENCE: str = SETTINGS.oidc_audience
-OIDC_JWKS_URL: str = SETTINGS.oidc_jwks_url
-OIDC_ROLES_CLAIM: str = SETTINGS.oidc_roles_claim
-OIDC_ROLE_MAP: dict = dict(SETTINGS.oidc_role_map)
-OIDC_DEFAULT_ROLE: str = SETTINGS.oidc_default_role
-OIDC_JWKS_TTL_S: int = SETTINGS.oidc_jwks_ttl_s
-OPENROUTER_MODEL: str = SETTINGS.openrouter_model
-OPENROUTER_DATA_POLICY: str = SETTINGS.openrouter_data_policy
-PROMPT_PROFILE: str = SETTINGS.prompt_profile
-TEAM_ROLE_MAX_STEPS: int = SETTINGS.team_role_max_steps
-OPENROUTER_CONTEXT_TOKENS: int = SETTINGS.openrouter_context_tokens
-MAX_RUN_MINUTES: int = SETTINGS.max_run_minutes
 
 _export()
 
@@ -537,137 +448,53 @@ def auth_token_location() -> str:
     """Where the access token in force can be read, for the startup log. Never the value."""
     if _os.environ.get("REFORGE_TOKEN"):
         return "the REFORGE_TOKEN environment variable"
-    for path in (SECRETS_FILE, LEGACY_SECRETS_FILE):
-        try:
-            if path.is_file() and json.loads(path.read_text(encoding="utf-8")).get(
-                    "auth_token") == AUTH_TOKEN:
-                return f"{path} (key 'auth_token')"
-        except Exception:  # noqa: BLE001
-            continue
     return f"{SECRETS_FILE} (key 'auth_token')"
 
 
-def legacy_drift() -> dict[str, Any]:
-    """Legacy-block values that no longer match the active settings.
-
-    The block is only read on first start. Without this, editing it afterwards would silently do
-    nothing - the classic configuration footgun. The server reports the result at startup.
-    """
-    legacy = _settings_mod.read_legacy_block(Path(__file__))
-    return {k: {"in_config_py": v, "active": getattr(SETTINGS, k)}
-            for k, v in legacy.items()
-            if k in _settings_mod.Settings.model_fields and getattr(SETTINGS, k) != v}
+# ---------------------------------------------------------------- provider keys (batch 27)
+def secrets_status() -> dict[str, dict[str, Any]]:
+    """`GET /api/secrets`: `{name: {set, source}}` for the closed list of provider keys."""
+    return _secret_store.status(_secrets)
 
 
-def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
-                  local_model=None, local_base_url=None, require_approval=None,
-                  safety_mode=None, deployment_profile=None, local_model_hosts=None,
-                  refuse_unusable_endpoint: bool = False, analyst_name=None,
-                  openrouter_model=None, openrouter_api_key=None, openrouter_data_policy=None,
-                  prompt_profile=None, max_agent_steps=None, team_role_max_steps=None,
-                  max_run_minutes=None, role_models=None, role_fallbacks=None) -> None:
-    """Update settings for the running process. Validation and profile hardening still apply.
-
-    `refuse_unusable_endpoint`: raise ValueError, and keep the running settings, when the change
-    leaves a local model endpoint the `local_only` profile would refuse at every call.
-
-    `role_models` / `role_fallbacks` (ADR 0009): raise `RoleBindingRejected`, and keep the running
-    settings, when the binding is out of shape or does not hold under the install's operating
-    profile (`role_models.validate`: D1 mixing, D4 fallback family, cloud under local_only).
-    The same check runs when the provider, a model, `local_base_url`, `local_model_hosts` or the
-    deployment profile changes under a binding: the change is refused if the binding would no
-    longer hold.
-    """
-    global SETTINGS, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, OPENROUTER_KEY_IN_STORE
-    if anthropic_api_key is not None:
-        ANTHROPIC_API_KEY = anthropic_api_key
-    if openrouter_api_key is not None:
-        # Given through Settings: the key the secrets store holds from now on (persist_settings).
-        OPENROUTER_API_KEY = openrouter_api_key
-        OPENROUTER_KEY_IN_STORE = bool(openrouter_api_key)
-    update: dict[str, Any] = {}
-    for name, value in (("openrouter_model", openrouter_model),
-                        ("openrouter_data_policy", openrouter_data_policy),
-                        ("prompt_profile", prompt_profile),
-                        ("max_agent_steps", max_agent_steps),
-                        ("team_role_max_steps", team_role_max_steps),
-                        ("max_run_minutes", max_run_minutes),
-                        ("role_models", role_models),
-                        ("role_fallbacks", role_fallbacks)):
-        if value is not None:
-            update[name] = value
-    for name in ("role_models", "role_fallbacks"):
-        if name in update:
-            shape = _settings_mod.binding_problems(update[name], name)
-            if shape:
-                raise RoleBindingRejected(shape)
-    if update.get("team_role_max_steps") == -1:
-        update["team_role_max_steps"] = None      # back to each role's own limit
-    if provider is not None:
-        update["llm_provider"] = provider
-    if anthropic_model is not None:
-        update["anthropic_model"] = anthropic_model
-    if local_model is not None:
-        update["local_model"] = local_model
-    if local_base_url is not None:
-        update["local_base_url"] = local_base_url
-    if local_model_hosts is not None:
-        update["local_model_hosts"] = local_model_hosts
-    if deployment_profile is not None:
-        update["deployment_profile"] = deployment_profile
-    if safety_mode is not None:
-        update["safety_mode"] = safety_mode
-    if analyst_name is not None:
-        update["analyst_name"] = analyst_name
-    if require_approval is not None:
-        # Legacy toggle. It can only tighten: turning the gate OFF now requires asking for
-        # safety_mode="autonomous" explicitly, so a stale `require_approval: false` in an old
-        # client payload cannot quietly disable the approval gate.
-        if require_approval:
-            if update.get("safety_mode", SETTINGS.safety_mode) == "autonomous":
-                update["safety_mode"] = "assisted"
-        else:
-            _log.warning("require_approval=False ignored: set safety_mode='autonomous' explicitly "
-                         "to run with no approval gate.")
-    if update:
-        # model_copy() skips validation, so the candidate is re-validated and only assigned on
-        # success. Validating in place would leave a rejected value applied when the constructor
-        # raised, which is exactly how a bad settings change becomes a silent relaxation.
-        candidate = _settings_mod.Settings(
-            **{**SETTINGS.model_dump(), **update})
-        if refuse_unusable_endpoint and candidate.operating_profile == "local_only":
-            problem = candidate.local_endpoint_problem()
-            if problem:
-                raise ValueError(problem)
-        if local_model_hosts is not None and candidate.deployment_profile != "workstation":
-            from .settings import broad_model_hosts, normalise_model_hosts
-            broad = broad_model_hosts(normalise_model_hosts(local_model_hosts)[0])
-            if broad:
-                raise ValueError(
-                    f"local_model_hosts: {', '.join(broad)} is a broad or public network, refused "
-                    f"on a {candidate.deployment_profile} install. Declare the lab machines "
-                    "themselves, or a private range of /16 (IPv6 /48) or narrower.")
-        previous = SETTINGS
-        SETTINGS = candidate
-        _export()
-        if _BINDING_INPUTS & set(update) and (candidate.role_models or candidate.role_fallbacks):
-            # The binding is checked as it would run: a new binding, or a new provider, model or
-            # local endpoint under the one in force, can make it mix families (D1) or send a
-            # role off the machine. Checked on the exported configuration, then undone.
-            errors = candidate.role_binding_problems()
-            if errors:
-                SETTINGS = previous
-                _export()
-                raise RoleBindingRejected(errors)
+def _reload_secrets() -> None:
+    """Re-read the store and put the keys in force: the facade names, `auto`'s resolution and
+    the LLM clients built with the old key (`llm.reset`)."""
+    try:
+        stored = _load_secrets()
+    except Exception as exc:  # noqa: BLE001 - auth.SecretsUnreadable: keep what is in force
+        _log.error("the secrets store could not be read back (%s); the keys in force are kept",
+                   exc)
         return
+    _apply_secrets(stored)
     _export()
+    try:
+        from . import llm
+        llm.reset()
+    except Exception as exc:  # noqa: BLE001 - never fail a key write on a client cache
+        _log.warning("LLM clients could not be reset after a key change: %s", type(exc).__name__)
 
 
-#: The settings a model binding's classes depend on: a change of any of them re-checks the
-#: install's binding (`apply_runtime`).
-_BINDING_INPUTS = frozenset({"role_models", "role_fallbacks", "llm_provider", "anthropic_model",
-                             "local_model", "openrouter_model", "local_base_url",
-                             "local_model_hosts", "deployment_profile"})
+def put_secret(name: str, value: str) -> None:
+    """Store one provider key in the config directory's secrets store and put it in force.
+    `secret_store.SecretRefused` for a name outside the closed list or a value of the wrong
+    shape, `secret_store.StoreUnavailable` when the store cannot be written. Never logs the
+    value."""
+    _secret_store.put(CONFIG_DIR, name, value)
+    _reload_secrets()
+
+
+def delete_secret(name: str) -> bool:
+    """Remove one provider key from the store; returns whether it held one. A key that comes
+    from the environment stays in force (the environment wins)."""
+    held = _secret_store.delete(CONFIG_DIR, name)
+    _reload_secrets()
+    return held
+
+
+# ---------------------------------------------------------------- runtime changes
+#: Names `apply_runtime` and `persist_settings` accept that are not field names.
+_ALIASES = {"provider": "llm_provider"}
 
 
 class RoleBindingRejected(ValueError):
@@ -679,64 +506,139 @@ class RoleBindingRejected(ValueError):
         super().__init__("; ".join(self.messages))
 
 
-def persist_settings(values: dict[str, Any]) -> Path:
-    """Save settings to STATE_ROOT/settings.json. Secrets are routed to the secrets store.
+#: The settings a model binding's classes depend on: a change of any of them re-checks the
+#: install's binding (`plan_runtime`).
+_BINDING_INPUTS = frozenset({"role_models", "role_fallbacks", "llm_provider", "anthropic_model",
+                             "local_model", "openrouter_model", "local_base_url",
+                             "local_model_hosts", "deployment_profile"})
 
-    Replaces the old persist_to_file(), which rewrote this source file with regex substitutions.
-    """
-    secret_map = {"anthropic_api_key": "anthropic_api_key",
-                  "openrouter_api_key": "openrouter_api_key"}
-    secrets_out = {dst: values[src] for src, dst in secret_map.items()
-                   if values.get(src) is not None}
-    if secrets_out:
-        save_secrets(secrets_out)
 
-    keymap = {"provider": "llm_provider", "anthropic_model": "anthropic_model",
-              "local_model": "local_model", "local_base_url": "local_base_url",
-              "local_model_hosts": "local_model_hosts",
-              "safety_mode": "safety_mode", "ui_lang": "ui_lang",
-              "deployment_profile": "deployment_profile", "analyst_name": "analyst_name",
-              "openrouter_model": "openrouter_model",
-              "openrouter_data_policy": "openrouter_data_policy",
-              "prompt_profile": "prompt_profile", "max_agent_steps": "max_agent_steps",
-              "team_role_max_steps": "team_role_max_steps", "max_run_minutes": "max_run_minutes",
-              "role_models": "role_models", "role_fallbacks": "role_fallbacks"}
-    update = {keymap[k]: v for k, v in values.items() if k in keymap and v is not None}
+def runtime_update(values: dict[str, Any], *, none_clears: bool = False) -> dict[str, Any]:
+    """A change as field names: aliases mapped (`provider`), the older clients'
+    `team_role_max_steps=-1` read as "unset", and the legacy `require_approval` toggle, which can
+    only tighten (turning the gate off needs `safety_mode="autonomous"` by name, so a stale
+    `require_approval: false` from an old client cannot quietly disable it).
+
+    None: "not changed" for the keyword callers (`apply_runtime`, `persist_settings`), whose
+    absent parameters are None; with `none_clears` (the settings API, where an absent key is
+    the "not changed" and null is sent on purpose) it clears the field, which `Settings` refuses
+    for a field that cannot be empty."""
+    update: dict[str, Any] = {}
+    require_approval = None
+    for key, value in values.items():
+        if value is None and (not none_clears or key == "require_approval"):
+            continue
+        if key == "require_approval":
+            require_approval = value
+            continue
+        update[_ALIASES.get(key, key)] = value
+    if update.get("team_role_max_steps") == -1:
+        update["team_role_max_steps"] = None      # back to each role's own limit
+    if require_approval is not None:
+        if require_approval:
+            if update.get("safety_mode", SETTINGS.safety_mode) == "autonomous":
+                update["safety_mode"] = "assisted"
+        else:
+            _log.warning("require_approval=False ignored: set safety_mode='autonomous' explicitly "
+                         "to run with no approval gate.")
+    return update
+
+
+def plan_runtime(update: dict[str, Any], *, refuse_unusable_endpoint: bool = False):
+    """The settings object `update` (field names, `runtime_update`) would put in force,
+    validated and checked, without putting it in force. Raises pydantic's ValidationError,
+    ValueError (an unusable endpoint, a broad network) or RoleBindingRejected.
+
+    `refuse_unusable_endpoint`: refuse a change that leaves a local model endpoint the
+    `local_only` profile would refuse at every call.
+
+    `role_models` / `role_fallbacks` (ADR 0009): refused when the binding is out of shape or does
+    not hold under the install's operating profile (`role_models.validate`: D1 mixing, D4
+    fallback family, cloud under local_only). The same check runs when the provider, a model,
+    `local_base_url`, `local_model_hosts` or the deployment profile changes under a binding. The
+    check reads the candidate through `facade_view`, so nothing is ever in force unchecked."""
+    unknown = sorted(k for k in update if k not in _settings_mod.Settings.model_fields)
+    if unknown:
+        raise ValueError(f"unknown settings: {', '.join(unknown)}")
+    for name in ("role_models", "role_fallbacks"):
+        if name in update:
+            shape = _settings_mod.binding_problems(update[name], name)
+            if shape:
+                raise RoleBindingRejected(shape)
+    # model_copy() skips validation, so the candidate is built and validated whole. Validating
+    # in place would leave a rejected value applied when the constructor raised, which is
+    # exactly how a bad settings change becomes a silent relaxation.
+    candidate = _settings_mod.Settings(**{**SETTINGS.model_dump(), **update})
+    if refuse_unusable_endpoint and candidate.operating_profile == "local_only":
+        problem = candidate.local_endpoint_problem()
+        if problem:
+            raise ValueError(problem)
+    if "local_model_hosts" in update and candidate.deployment_profile != "workstation":
+        from .settings import broad_model_hosts, normalise_model_hosts
+        broad = broad_model_hosts(normalise_model_hosts(update["local_model_hosts"])[0])
+        if broad:
+            raise ValueError(
+                f"local_model_hosts: {', '.join(broad)} is a broad or public network, refused "
+                f"on a {candidate.deployment_profile} install. Declare the lab machines "
+                "themselves, or a private range of /16 (IPv6 /48) or narrower.")
+    if _BINDING_INPUTS & set(update) and (candidate.role_models or candidate.role_fallbacks):
+        errors = candidate.role_binding_problems(cfg=facade_view(candidate))
+        if errors:
+            raise RoleBindingRejected(errors)
+    return candidate
+
+
+def apply_runtime(provider=None, anthropic_model=None, local_model=None, local_base_url=None,
+                  require_approval=None, safety_mode=None, deployment_profile=None,
+                  local_model_hosts=None, refuse_unusable_endpoint: bool = False,
+                  analyst_name=None, openrouter_model=None, openrouter_data_policy=None,
+                  prompt_profile=None, max_agent_steps=None, team_role_max_steps=None,
+                  max_run_minutes=None, role_models=None, role_fallbacks=None,
+                  **fields: Any) -> None:
+    """Update settings for the running process (`plan_runtime`, then put in force). Any field
+    can be passed by name in `fields`; the named parameters are the historical ones. Provider
+    keys are not settings: `put_secret`."""
+    values = dict(provider=provider, anthropic_model=anthropic_model, local_model=local_model,
+                  local_base_url=local_base_url, require_approval=require_approval,
+                  safety_mode=safety_mode, deployment_profile=deployment_profile,
+                  local_model_hosts=local_model_hosts, analyst_name=analyst_name,
+                  openrouter_model=openrouter_model,
+                  openrouter_data_policy=openrouter_data_policy, prompt_profile=prompt_profile,
+                  max_agent_steps=max_agent_steps, team_role_max_steps=team_role_max_steps,
+                  max_run_minutes=max_run_minutes, role_models=role_models,
+                  role_fallbacks=role_fallbacks, **fields)
+    _refuse_keys(values)
+    _put_in_force(runtime_update(values), refuse_unusable_endpoint=refuse_unusable_endpoint)
+
+
+def _refuse_keys(values: dict[str, Any]) -> None:
+    secret = sorted(k for k in values if k in _secret_store.NAMES and values[k] is not None)
+    if secret:
+        raise ValueError(f"{', '.join(secret)}: a provider key is not a setting; it is set "
+                         "through the secrets store (PUT /api/secrets/{name}), never in "
+                         "settings.json")
+
+
+def _put_in_force(update: dict[str, Any], *, refuse_unusable_endpoint: bool = False) -> None:
+    global SETTINGS
     if update:
-        apply_runtime(**{k: v for k, v in values.items()
-                         if k in ("provider", "anthropic_model", "local_model",
-                                  "local_base_url", "local_model_hosts", "safety_mode",
-                                  "deployment_profile", "analyst_name", "openrouter_model",
-                                  "openrouter_data_policy", "prompt_profile",
-                                  "max_agent_steps", "team_role_max_steps",
-                                  "max_run_minutes", "role_models", "role_fallbacks")})
-        if "analyst_name" in update:
-            update["analyst_name"] = SETTINGS.analyst_name      # the validated one-line form
-        if "local_model_hosts" in update:
-            # model_copy() does not validate: keep the normalised list apply_runtime produced.
-            update["local_model_hosts"] = list(SETTINGS.local_model_hosts)
-        if "team_role_max_steps" in update:
-            update["team_role_max_steps"] = SETTINGS.team_role_max_steps   # -1 read as unset
-        if "max_run_minutes" in update:
-            update["max_run_minutes"] = SETTINGS.max_run_minutes   # as validation left it
-        for name in ("role_models", "role_fallbacks"):
-            if name in update:
-                update[name] = dict(getattr(SETTINGS, name))       # the normalised binding
-        globals()["SETTINGS"] = SETTINGS.model_copy(update=update)
-        _export()
-    return SETTINGS.save(STATE_ROOT)
+        SETTINGS = plan_runtime(update, refuse_unusable_endpoint=refuse_unusable_endpoint)
+    _export()
 
 
-def persist_to_file(values: dict[str, str]) -> None:
-    """DEPRECATED alias for persist_settings(). Kept so an older client keeps working."""
-    _log.warning("persist_to_file() is deprecated; use persist_settings()")
-    persist_settings(values)
+def persist_settings(values: dict[str, Any]) -> Path:
+    """Apply `values` (field names, or the historical `provider`) and save the settings file in
+    the config directory. Never writes the source tree, and never a secret: a provider key is
+    refused (ValueError) and so is any value that looks like one (`Settings.save`)."""
+    _refuse_keys(values)
+    _put_in_force(runtime_update(values))
+    return SETTINGS.save(CONFIG_DIR)
 
 
 def current_settings() -> dict[str, Any]:
     """What the UI and /api/settings report. Read from the validated object, not the mirrored
-    globals, so the reported posture can never drift from the one actually in force."""
-    from .redact import mask
+    globals, so the reported posture can never drift from the one actually in force. Provider
+    keys appear as booleans only: no fragment of a key, ever."""
     s = SETTINGS
     return {
         "deployment_profile": s.deployment_profile,
@@ -744,12 +646,10 @@ def current_settings() -> dict[str, Any]:
         "provider_resolved": s.resolve_provider(bool(ANTHROPIC_API_KEY), _openrouter_for_auto()),
         "anthropic_model": s.anthropic_model,
         "has_anthropic_key": bool(ANTHROPIC_API_KEY),
-        "anthropic_key_masked": mask(ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else "",
         "openrouter_model": s.openrouter_model,
         "has_openrouter_key": bool(OPENROUTER_API_KEY),
         # False for a key from the environment only: `auto` does not pick OpenRouter for it.
         "openrouter_key_in_store": bool(OPENROUTER_API_KEY) and OPENROUTER_KEY_IN_STORE,
-        "openrouter_key_masked": mask(OPENROUTER_API_KEY) if OPENROUTER_API_KEY else "",
         "openrouter_data_policy": s.openrouter_data_policy,
         "prompt_profile": s.prompt_profile,
         # 0 = no limit (`settings.max_agent_steps`).
@@ -785,6 +685,8 @@ def current_settings() -> dict[str, Any]:
         # Why the MCP server catalogue was refused (its permissions), "" when it was not.
         "mcp_catalogue_problem": SERVERS_CONFIG_PROBLEM,
     }
+
+
 
 
 def model_for(provider: str | None) -> str:

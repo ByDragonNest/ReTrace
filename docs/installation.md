@@ -58,8 +58,10 @@ environment with.
 
 ## Where state lives
 
-Everything mutable — project database, projects, sessions, jobs, uploaded samples, the settings
-file, the secrets store and derived caches — lives in the state directory, chosen in this order:
+Everything mutable — project database, projects, sessions, jobs, uploaded samples, the audit
+trail and derived caches — lives in the state directory. The settings file and the secrets store
+live in the config directory instead (next chapter), which is never the source tree. The state
+directory is chosen in this order:
 
 1. `REFORGE_STATE_DIR`, when it is set;
 2. the source checkout itself, when ReTrace runs from one (a folder holding `pyproject.toml` and
@@ -98,8 +100,6 @@ workstation logs a SECURITY warning and the `team` profile refuses to start.
 
 ```
 $REFORGE_STATE_DIR/
-├── settings.json            # typed settings (the Settings UI writes here)
-├── .reforge_secrets.json    # access token + provider keys, chmod 600
 ├── .reforge_harness_token   # the external harness's token (retrace_mcp), chmod 600
 ├── .retrace-state           # marks a state folder ReTrace created
 ├── reforge.db               # project database, 0600
@@ -113,11 +113,135 @@ $REFORGE_STATE_DIR/
 ReTrace never writes inside its own installation directory. The test suite asserts it
 (`tests/test_packaging_and_state.py`), so a read-only or signed install works.
 
+## Configuration: settings and keys
+
+ReTrace keeps two files of configuration, both in the **config directory**:
+
+| file | holds | mode |
+|---|---|---|
+| `settings.json` | the settings you changed (only those; never the defaults) | 0600 |
+| `.reforge_secrets.json` | the access token and the provider keys | 0600 |
+
+The config directory is chosen in this order:
+
+1. `REFORGE_CONFIG_DIR`, when it is set;
+2. `REFORGE_STATE_DIR`, when it is set (one folder for everything, as before);
+3. otherwise the per-user folder: `~/Library/Application Support/ReTrace` on macOS,
+   `%LOCALAPPDATA%\ReTrace` on Windows, `$XDG_DATA_HOME/retrace` (or `~/.local/share/retrace`)
+   elsewhere. **This holds for a source checkout too**: a checkout keeps its database and
+   projects where they are, but its settings and keys live outside it, where `git add` cannot
+   reach them.
+
+The folder is 0700 and both files 0600, whatever the umask. `retrace check` prints the config
+directory in use; so does the log at start, and the Settings view's Security section. When the
+config directory still resolves inside the source tree (you pointed `REFORGE_CONFIG_DIR` or
+`REFORGE_STATE_DIR` there), the log says so at every start.
+
+`reforge/config.py` is code only. It holds no value you can edit: no defaults (those are the
+field defaults of the `Settings` model in `reforge/settings.py`), no keys, no block to migrate.
+A change to it is a change to ReTrace, never to your install.
+
+### Where a value comes from
+
+Each setting is read from these layers; a later layer wins:
+
+1. the default (`Settings` in `reforge/settings.py`);
+2. `settings.json` in the config directory;
+3. a `REFORGE_<FIELD>` environment variable (for example `REFORGE_MAX_AGENT_STEPS=40`);
+4. the deployment profile: `team` forces the settings it hardens, whatever the layers below say.
+
+`GET /api/settings/schema` (and the Settings view built on it) shows, for every setting, its
+group, label, help, type, bounds or choices, default, value in force, and **source**: `default`,
+`file`, `env` or `profile`. A setting the environment sets cannot be changed from the browser
+(change the variable); one the profile forces shows the forced value and why.
+
+Settings that widen access, paths or egress (`auth_*`, `identity_provider`, `oidc_*`,
+`cors_allow_origins`, `allowed_hosts`, `rate_limit_per_minute`, `host`, `port`, `reload`,
+`api_docs`, `workspace_dir`, `allow_outside_workspace`, `external_roots`, `knowledge_dir`,
+`neo4j_*`) are read-only through the API: set them in `settings.json`, the environment, or with
+`retrace config set`, from a shell on the machine. Everything else can be changed from the
+Settings view, which first asks `POST /api/settings/preview` what the change does (which values
+move, which of them relax the posture, what takes effect only after a restart) and writes
+nothing until you save.
+
+### Provider keys
+
+Three keys, and only these: `anthropic_api_key`, `openrouter_api_key`, `local_api_key` (a bearer
+token for a local or lab model server that wants one). Each is read from, in order:
+
+1. its environment variable: `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`,
+   `REFORGE_LOCAL_API_KEY` (the environment wins);
+2. the secrets store, `.reforge_secrets.json` in the config directory.
+
+Set a key in the Settings view (`PUT /api/secrets/{name}`, administrator only, from a signed-in
+browser or with the access token; loopback trust and the external harness are refused). The
+value is checked (no whitespace, printable ASCII, at most 512 characters, an Anthropic key is not
+accepted as the OpenRouter one and the reverse), written atomically under the store's lock, and
+put in force at once. ReTrace never shows a key back, not even its last characters: the API
+answers `{set, source}` for each name (`source` is `store`, `env` or none), the audit trail
+records the name and the outcome only, and the log never holds a value. **Test** makes one request
+that carries no project data (Anthropic: the model list; OpenRouter: the key's own record; local:
+the server's model list) through the egress gateway, with purpose `server_probe`; it is recorded in
+the egress ledger and refused where the operating profile refuses the provider (a cloud key under
+`local_only`). The answer is `{ok, detail}`, built from the HTTP status, never from what the
+provider sent.
+
+When no local key is set, the local provider sends the placeholder `ollama`, which local servers
+ignore.
+
+`settings.json` never holds a secret. The writer (the Settings view, `retrace config set`, a
+persisted API change) refuses any value that looks like one: a known key shape, a URL with
+`user:password@`, `token=`, a bearer header, a long hex or base64 run, in any field and anywhere
+inside a list or an object. The refusal names the field, never the value. A `settings.json` that
+already holds such a value (written by hand) is read, and the log names the field so you can move
+the value to the store and rotate the key.
+
+### Moving an older install's files (once, at start)
+
+Up to batch 26 both files lived in the state directory, which for a source checkout is the
+checkout itself. At its first start, ReTrace moves them into the config directory:
+
+* a file in the old folder, when the config directory has none, is copied into a temporary file
+  there (0600, fsynced), linked into place without replacing anything, then the original is
+  removed. The log names both paths, never the content;
+* **both present**: the config directory's copy is kept and used; the old one is left alone and
+  named in a warning. Check it, then delete it. (An empty file in the config directory counts as
+  none.)
+* a **symbolic link** at the old path is never followed: the log says to move the real file
+  yourself (0600) or to set `REFORGE_CONFIG_DIR` to the folder that holds it;
+* an old folder that cannot be written (read-only): the file is copied, the original stays, and
+  the log says to remove it;
+* an old file that exists but cannot be read (permissions, not a regular file, implausibly large)
+  stops the start with one line naming the file: starting without it would mint a new access
+  token and lose the provider keys.
+
+Two ReTrace processes starting at once take turns on the store's lock; when an older ReTrace is
+still running on the old store, the start waits for its lock (5 seconds) and then refuses.
+
+### The commit guard
+
+A source checkout ships a git pre-commit hook, `.githooks/pre-commit` (POSIX `sh`, nothing to
+install). It refuses a commit that stages the secrets store, a `settings.json`, a database
+(`*.db*`, `*.sqlite*`), an `.env*`, `*.pem` or `*.key` file, the harness token, or added content
+shaped like a known credential (Anthropic, OpenRouter, OpenAI, GitHub, GitLab, Slack, AWS,
+Google, Stripe, private-key blocks, JSON Web Tokens). It reads what is staged
+(`git diff --cached`), never your working tree, and prints the path, the kind and the line
+numbers, never the value. Git never runs a hook from a repository by itself, so turn it on once
+per clone:
+
+```bash
+sh scripts/install_git_hooks.sh        # sets core.hooksPath .githooks in this clone
+```
+
+The only way past it is git's own `git commit --no-verify`. ReTrace reads `core.hooksPath` to show
+whether the guard is on (Settings → Security, and a warning at start when it is off); it never
+changes your git configuration. To turn it off: `git config --unset core.hooksPath`.
+
 ## First start
 
 ```
 Profile: workstation | safety=assisted (approval gate ON) | workspace=… | external paths=False
-Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
+Auth enabled. The access token (…x7Qd) is in <config dir>/.reforge_secrets.json (key 'auth_token');
 REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed on the
 terminal, or run `retrace login` for a new one.
 Harness token (for servers/retrace_mcp.py) is in <state dir>/.reforge_harness_token.
@@ -127,9 +251,8 @@ Harness token (for servers/retrace_mcp.py) is in <state dir>/.reforge_harness_to
   Run `retrace login` for a new one.
 ```
 
-Neither token is ever logged: read the access token from the file the line names (an older
-install may keep it in `.reforge_secrets.json` next to the source; the line names whichever file
-holds it). The sign-in link is the one deliberate exception to "secrets are never logged", and a
+Neither token is ever logged: read the access token from the file the line names. The sign-in
+link is the one deliberate exception to "secrets are never logged", and a
 narrow one: it is printed once, with `print`, never through the logger, so it is not in the log,
 the support bundle or the audit trail. Standard output is not private, though: uvicorn's access
 log goes there too, so a service manager (launchd, systemd/journald), `docker logs` or
@@ -153,11 +276,11 @@ and replace the token (`retrace rotate-token`, below). Scripts and the CLI keep 
 in the `X-Reforge-Token` header, which is unchanged.
 
 **Replacing the access token.** `retrace rotate-token` writes a new token to
-`<state dir>/.reforge_secrets.json` (key `auth_token`) and prints where it is, never the value:
+`<config dir>/.reforge_secrets.json` (key `auth_token`) and prints where it is, never the value:
 read it from that file, as on the first start. The file is rewritten atomically (a temporary
 file created 0600, fsynced, renamed over it) and the provider keys and other secrets in it are
 kept. Every write of the store (a rotation, a provider key saved from Settings) holds one lock,
-in the process and on the state directory, so two writers never interleave. Run with `sudo` in a
+in the process and on the config directory, so two writers never interleave. Run with `sudo` in a
 state directory you own, the file keeps your ownership instead of becoming root's. A ReTrace
 that is already running keeps accepting the old token until you **restart** it; the restart also
 signs every browser out (sessions live in memory), so run `retrace login` afterwards. A ReTrace
@@ -166,14 +289,12 @@ links made with the old token stop working wherever the new one is in force: the
 it. The rotation is in the audit trail (`auth.token_rotated`), without the value. It is refused
 while `REFORGE_TOKEN` is set in the shell you run it from: change the variable instead.
 
-An install that still keeps an old `.reforge_secrets.json` next to the source: the rotation copies
-its other keys into the state directory and removes `auth_token` from the old file (its other
-keys stay); when it cannot write there, it refuses and changes nothing. A store in the state
-directory that exists but cannot be read (not JSON, not a regular file) is never replaced by the
-old copy or by an empty one: ReTrace refuses to start until you fix or move it. An empty file
-counts as no store.
+A store that exists but cannot be read (not JSON, not a regular file) is never replaced by an
+empty one: ReTrace refuses to start until you fix or move it. An empty file counts as no store.
+(An older install's store next to the source is moved into the config directory at start; see
+"Moving an older install's files".)
 
-The store's lock is a file of its own, `<state dir>/.reforge_secrets.json.lock` (mode 0600,
+The store's lock is a file of its own, `<config dir>/.reforge_secrets.json.lock` (mode 0600,
 owned by the account that runs ReTrace; a link, or one another account owns, is refused). A
 writer waits at most 5 seconds for it: past that, `rotate-token` and the live route refuse (the
 route answers 503) and saving a provider key logs an error; nothing is written half-way. Saving
@@ -315,9 +436,9 @@ The `retrace` console script is the whole automation surface besides the API:
 | command | what it does |
 |---|---|
 | `retrace` / `retrace serve [--host H] [--port P]` | start the API and the SPA |
-| `retrace config show` | the effective settings as JSON, secrets masked |
-| `retrace config set KEY VALUE` | validate one setting through the same model the server uses and persist it to `settings.json` in the state directory |
-| `retrace check` | import the app and report profile, state directory, settings file and route count — the thing to run after an upgrade |
+| `retrace config show` | the effective settings as JSON, and for each provider key whether it is set and where from (never a value) |
+| `retrace config set KEY VALUE` | validate one setting through the same model the server uses and persist it to `settings.json` in the config directory |
+| `retrace check` | import the app and report profile, state directory, config directory, settings file and route count — the thing to run after an upgrade |
 | `retrace login [--open]` | print (and open) a one-time browser sign-in link (a single-use code, not the token) |
 | `retrace harness-token [path\|rotate]` | print where the external harness's token is, or replace it; never prints the token |
 | `retrace rotate-token` | replace the access token in the secrets store (atomic, 0600, other secrets kept); never prints it; restart ReTrace to apply |
@@ -639,8 +760,9 @@ ollama pull qwen3:8b
 ```
 
 then set `llm_provider=local`, `local_model=qwen3:8b` and leave `local_base_url` at
-`http://127.0.0.1:11434/v1` (the Settings panel or `retrace config set`). `local_api_key` is a
-placeholder most local servers ignore.
+`http://127.0.0.1:11434/v1` (the Settings panel or `retrace config set`). A server that wants a
+bearer token gets `local_api_key` from the secrets store (or `REFORGE_LOCAL_API_KEY`); without
+one, ReTrace sends the placeholder `ollama`, which most local servers ignore.
 
 **Context window (`local_num_ctx`, default 16384).** A local agent step is about 4,500 tokens
 and grows with the investigation, so the window the server really uses matters: a prompt longer
@@ -974,8 +1096,8 @@ recorded in the egress ledger, and refused under `local_only` and `offline_deter
 `hybrid` a cloud model sees metadata and findings only: decompilations, disassembly, strings
 dumps and raw bytes stay local, and the tools that produce them are not offered to it.
 
-1. Put the key in Settings → OpenRouter (it is saved to the secrets store, never to
-   `settings.json`). An `OPENROUTER_API_KEY` in the environment is used only when
+1. Put the key in the Settings view's provider keys (`PUT /api/secrets/openrouter_api_key`: it
+   is saved to the secrets store in the config directory, never to `settings.json`). An `OPENROUTER_API_KEY` in the environment is used only when
    `llm_provider = "openrouter"` is set explicitly: `auto` never picks OpenRouter from a key it
    merely finds in the environment.
 2. Set `llm_provider = "openrouter"` (or leave `auto`: it picks Anthropic when its key is set,
@@ -1711,13 +1833,20 @@ with the current version and the message says to reload and re-apply.
 3. `pip install --upgrade retrace`
 4. Start it and read the banner.
 
-Settings live in `$REFORGE_STATE_DIR/settings.json` and are not touched by an upgrade. If you are
-coming from a build that predates the typed settings, the `USER SETTINGS` block in
-`reforge/config.py` is migrated **once** and then ignored; a later mismatch is reported at startup.
+Settings and keys live in the config directory and are not touched by an upgrade. Back it up
+with the state directory (`retrace check` names both).
 
-**Safety settings are deliberately not migrated.** An install running with the approval gate off
-and no workspace confinement goes back to the fail-closed defaults, and you re-grant explicitly.
-This is the one intentional breaking change in the P0 series.
+**Upgrading past batch 27.** `settings.json` and `.reforge_secrets.json` move from the state
+directory into the config directory at the first start (see "Moving an older install's files").
+For a source checkout without `REFORGE_STATE_DIR` that is the per-user folder, outside the
+checkout. `reforge/config.py` no longer carries a `USER SETTINGS` block: values you edited there
+were migrated into `settings.json` by an earlier start, and are not read any more. Set any you
+still need in the Settings view or with `retrace config set`; safety settings were never migrated
+and are not now. A settings file without `llm_provider` now resolves to `local` (it was `auto`,
+which picked a cloud provider when its key was set): name the cloud provider explicitly. A
+`local_api_key` left in `settings.json` is ignored with a note in the log; put it in the secrets
+store. The masked key tails (`anthropic_key_masked`, `openrouter_key_masked`) are gone from
+`GET /api/settings`: `GET /api/secrets` says whether each key is set.
 
 **Upgrading past W25-3.** An install that uses `identity_provider=oidc_bearer` with no
 `oidc_audience` refuses every bearer token (503, "oidc_audience is not configured") until the

@@ -79,6 +79,7 @@ def api(tmp_path, monkeypatch, restored):
     from reforge.server import app
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)          # settings.json lives here
     with TestClient(app) as c:
         c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
         yield c
@@ -162,9 +163,9 @@ def test_an_unreadable_binding_fails_closed_to_inherit(tmp_path):
 
 
 def test_a_cloud_binding_is_a_relaxation_never_applied_from_a_partly_unreadable_file(tmp_path):
-    """NEVER_MIGRATED + `_relaxes`: one unreadable field drops a binding that adds the cloud;
+    """SAFETY_SETTINGS + `_relaxes`: one unreadable field drops a binding that adds the cloud;
     a binding that keeps every role local is kept."""
-    assert {"role_models", "role_fallbacks"} <= settings_mod.NEVER_MIGRATED
+    assert {"role_models", "role_fallbacks"} <= settings_mod.SAFETY_SETTINGS
     assert settings_mod._relaxes("role_models", {"lead": "anthropic:x"}, {})
     assert settings_mod._relaxes("role_fallbacks", {"*": "openrouter:a/b"}, {})
     assert not settings_mod._relaxes("role_models", {"lead": "local:qwen3:8b"}, {})

@@ -58,7 +58,7 @@ def store(tmp_path, monkeypatch):
     os.chmod(secrets_file, 0o644)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
     monkeypatch.setattr(config, "SECRETS_FILE", secrets_file)
-    monkeypatch.setattr(config, "LEGACY_SECRETS_FILE", tmp_path / "legacy" / ".reforge_secrets.json")
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(config, "AUTH_TOKEN", old)
     monkeypatch.setattr(config, "AUTH_REQUIRED", True)
     monkeypatch.delenv(auth.TOKEN_ENV, raising=False)
@@ -134,59 +134,7 @@ def test_a_token_from_the_environment_is_not_rotated_in_the_file(store):
     assert store.read_bytes() == before
 
 
-def test_a_legacy_store_is_carried_forward_and_its_token_removed(store):
-    legacy = config.LEGACY_SECRETS_FILE
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text(store.read_text(encoding="utf-8"), encoding="utf-8")
-    store.unlink()
-    report = {}
-    new, _path = auth.rotate_access_token(environ={}, report=report)
-    data = _stored(store)
-    ok = data["auth_token"] == new
-    assert ok
-    assert {k: data[k] for k in OTHER_SECRETS} == OTHER_SECRETS
-    left = _stored(legacy)
-    assert "auth_token" not in left, "the legacy file still holds the previous token"
-    assert {k: left[k] for k in OTHER_SECRETS} == OTHER_SECRETS, "legacy keys were lost"
-    assert report["legacy_stripped"] == str(legacy)
-
-
-def test_an_empty_state_store_with_a_legacy_one_keeps_the_provider_keys(store, capsys):
-    """Reviewer's PoC 5: a 0-byte state file used to make the next start fall back to the
-    legacy file while the rotation wrote a store without the provider keys."""
-    legacy = config.LEGACY_SECRETS_FILE
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text(store.read_text(encoding="utf-8"), encoding="utf-8")
-    store.write_text("", encoding="utf-8")
-    assert "anthropic_api_key" in config._load_secrets()
-    assert cli.main(["rotate-token"]) == 0
-    capsys.readouterr()
-    after = config._load_secrets()
-    assert {k: after.get(k) for k in OTHER_SECRETS} == OTHER_SECRETS
-    ok = after["auth_token"] == _stored(store)["auth_token"]
-    assert ok
-
-
-@pytest.mark.skipif(os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-                    reason="POSIX modes, not as root")
-def test_a_legacy_store_that_cannot_be_cleaned_refuses_the_rotation(store):
-    legacy = config.LEGACY_SECRETS_FILE
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text(store.read_text(encoding="utf-8"), encoding="utf-8")
-    before, legacy_before = store.read_bytes(), legacy.read_bytes()
-    legacy.parent.chmod(0o500)
-    try:
-        with pytest.raises(auth.RotationRefused, match="older location"):
-            auth.rotate_access_token(environ={})
-    finally:
-        legacy.parent.chmod(0o700)
-    assert store.read_bytes() == before and legacy.read_bytes() == legacy_before
-
-
-def test_an_unreadable_state_store_never_falls_back_to_the_legacy_one(store):
-    legacy = config.LEGACY_SECRETS_FILE
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text(store.read_text(encoding="utf-8"), encoding="utf-8")
+def test_an_unreadable_store_is_refused_and_never_overwritten(store):
     store.write_text("{truncated", encoding="utf-8")
     with pytest.raises(auth.SecretsUnreadable):
         config._load_secrets()
@@ -610,11 +558,11 @@ def test_concurrent_rotations_leave_memory_and_file_in_step(server, monkeypatch)
     calls = {"n": 0}
     lock = threading.Lock()
 
-    def slow_first(path, token, *, legacy=None):
+    def slow_first(path, token):
         with lock:
             calls["n"] += 1
             n = calls["n"]
-        real(path, token, legacy=legacy)
+        real(path, token)
         if n == 1:
             time.sleep(0.05)
 
@@ -643,8 +591,8 @@ def test_save_secrets_racing_a_rotation_keeps_both(server, monkeypatch):
     real = auth.write_access_token
     written = threading.Event()
 
-    def write_then_pause(path, token, *, legacy=None):
-        real(path, token, legacy=legacy)
+    def write_then_pause(path, token):
+        real(path, token)
         written.set()
         time.sleep(0.1)                        # still inside the rotation
 
@@ -737,12 +685,10 @@ def test_a_stream_whose_credential_holds_keeps_going(server, monkeypatch):
 
 
 # --------------------------------------------------------------------------- CLI branches
-def test_the_command_notes_a_cleaned_legacy_file_and_authentication_off(store, capsys,
-                                                                        monkeypatch):
-    """The reviewer's CLI PoC."""
-    legacy = config.LEGACY_SECRETS_FILE
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text(store.read_text(encoding="utf-8"), encoding="utf-8")
+def test_the_command_notes_authentication_off_and_prints_no_token(store, capsys,
+                                                                   monkeypatch):
+    """The reviewer's CLI PoC. (Batch 27: the legacy-file half is gone with the legacy store,
+    which is moved into the config directory at start, `config_move`.)"""
     old = config.AUTH_TOKEN
     monkeypatch.setattr(config, "AUTH_REQUIRED", False)
     assert cli.main(["rotate-token"]) == 0
@@ -751,10 +697,8 @@ def test_the_command_notes_a_cleaned_legacy_file_and_authentication_off(store, c
     new = _stored(store)["auth_token"]
     ok = _absent(new, text) and _absent(old, text)
     assert ok, "a token was printed"
-    assert "older location" in out.err and str(legacy) in out.err
     assert "authentication is off" in out.err
     assert auth.TOKEN_ENV in out.out, "the REFORGE_TOKEN caveat is missing"
-    assert "auth_token" not in _stored(legacy)
 
 
 # --------------------------------------------------------------------------- the secrets lock

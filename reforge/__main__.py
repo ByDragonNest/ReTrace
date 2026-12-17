@@ -2,8 +2,8 @@
 
     retrace                       start the API and the SPA (same as `retrace serve`)
     retrace serve [--host H] [--port P]
-    retrace config show           the effective settings, secrets masked, as JSON
-    retrace config set KEY VALUE  validate and persist one setting to STATE_ROOT/settings.json
+    retrace config show           the effective settings as JSON (keys: set or not, never a value)
+    retrace config set KEY VALUE  validate and persist one setting to CONFIG_DIR/settings.json
     retrace check                 import the app, report the profile and the state directory
     retrace login [--open]        print (and open) a one-time browser sign-in link
     retrace harness-token [path|rotate]   where the external harness's token is, or replace it
@@ -23,7 +23,10 @@ import json
 import sys
 from typing import Any
 
-_SECRET_FIELDS = {"anthropic_api_key", "openrouter_api_key", "local_api_key"}
+from . import secret_store as _secret_store     # standard library only at import: no settings
+
+#: The provider keys: secrets, never settings (`secret_store.NAMES`, the closed list).
+_SECRET_FIELDS = frozenset(_secret_store.NAMES)
 
 
 def _parse_value(raw: str) -> Any:
@@ -56,10 +59,9 @@ def cmd_config_show(args: argparse.Namespace) -> int:
     from .model_gateway import display_url
 
     payload = config.SETTINGS.model_dump(mode="json")
-    for key in _SECRET_FIELDS:
-        if payload.get(key):
-            payload[key] = "***"
     payload["local_base_url"] = display_url(payload.get("local_base_url", ""))
+    # Provider keys are not settings: whether each is set, and where from, never a value.
+    payload["_secrets"] = config.secrets_status()
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
@@ -70,8 +72,8 @@ def cmd_config_set(args: argparse.Namespace) -> int:
 
     key = args.key.strip().lower()
     if key in _SECRET_FIELDS:
-        print(f"refusing to store the secret '{key}' in settings.json; use the secrets store",
-              file=sys.stderr)
+        print(f"refusing to store the secret '{key}' in settings.json; use the secrets store "
+              "(Settings > Models & keys, or the environment variable)", file=sys.stderr)
         return 2
     if key not in settings_mod.Settings.model_fields:
         print(f"unknown setting '{key}'. `retrace config show` lists the valid ones.", file=sys.stderr)
@@ -91,7 +93,7 @@ def cmd_config_set(args: argparse.Namespace) -> int:
     # now). Refused here with the model's message, instead of being saved and then dropped at
     # the next load.
     try:
-        in_force, _notes, _dropped = settings_mod.load_report(config.STATE_ROOT)
+        in_force, _notes, _dropped = settings_mod.load_report(config.CONFIG_DIR)
     except (Exception, SystemExit):  # an unreadable file: `save` below says so
         in_force = None
     if in_force is not None:
@@ -104,11 +106,11 @@ def cmd_config_set(args: argparse.Namespace) -> int:
         finally:
             settings_mod._QUIET.reset(quiet)
     try:
-        path = settings_mod.Settings().save(config.STATE_ROOT, changes={key: value})
+        path = settings_mod.Settings().save(config.CONFIG_DIR, changes={key: value})
     except ValueError as exc:
         print(f"not saved: {exc}", file=sys.stderr)
         return 2
-    effective_settings, _notes, _dropped = settings_mod.load_report(config.STATE_ROOT)
+    effective_settings, _notes, _dropped = settings_mod.load_report(config.CONFIG_DIR)
     effective = getattr(effective_settings, key)
     note = ""
     if effective != value:
@@ -200,15 +202,13 @@ def _rotate_token_file(*, fallback: bool = False) -> int:
     from . import audit, auth, config
     from .identity import LOCAL_OPERATOR
 
-    report: dict = {}
     try:
-        token, path = auth.rotate_access_token(report=report)
+        token, path = auth.rotate_access_token()
     except (OSError, auth.RotationRefused, auth.SecretsBusy) as exc:
         print(f"not rotated: {exc}", file=sys.stderr)
         return 2
     audit.record("auth.token_rotated", principal=LOCAL_OPERATOR, outcome="ok", via="cli",
-                 location=str(path), takes_effect="at the next restart",
-                 legacy_cleaned=bool(report.get("legacy_stripped")))
+                 location=str(path), takes_effect="at the next restart")
     tail = auth.masked(token)
     del token
     if fallback:
@@ -224,10 +224,6 @@ def _rotate_token_file(*, fallback: bool = False) -> int:
           "token, whatever the file says: change the variable there.\n"
           "Update scripts that send the X-Reforge-Token header. The harness token "
           "(`retrace harness-token`) is separate and unchanged.")
-    if report.get("legacy_stripped"):
-        print(f"note: the previous token was also removed from {report['legacy_stripped']} (an "
-              "older location next to the source); its other keys were kept there and copied "
-              f"to {path}.", file=sys.stderr)
     if not config.AUTH_REQUIRED:
         print("note: authentication is off (auth_required=false); the token takes effect when "
               "it is turned on.", file=sys.stderr)
@@ -545,6 +541,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"retrace {getattr(__import__('reforge'), '__version__', '?')}")
     print(f"profile: {s.deployment_profile} | safety: {s.safety_mode} | egress: {s.operating_profile}")
     print(f"state dir: {config.STATE_ROOT}")
+    print(f"config dir: {config.CONFIG_DIR}")
     print(f"settings file: {config.SETTINGS_FILE} ({'present' if config.SETTINGS_FILE.exists() else 'defaults'})")
     print(f"routes: {len(server.app.routes)}")
     import asyncio as _asyncio
