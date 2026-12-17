@@ -6576,7 +6576,9 @@ const WRAP_NOTE_MAX = 500;
 /* What the debugger check read, in words (agent._debugger_probe and the batch-21 exit states). */
 const PAUSE_STATE_TEXT = {paused:"x64dbg reports the debuggee paused", running:"x64dbg reports the debuggee running",
   no_debuggee:"x64dbg reports no debuggee", terminated:"x64dbg reports the debuggee has terminated",
-  unknown:"x64dbg state unknown", not_checked:"not checked", unavailable:"no debugger available"};
+  terminated_confirmed:"ReTrace confirmed the process ended", timeout:"the wait timed out",
+  unrecognised:"x64dbg state not recognised", unknown:"x64dbg state unknown",
+  unchecked:"ReTrace could not check the claimed exit", not_checked:"not checked"};
 function pauseRoleTitle(role){
   const r=String(role || "");
   return r ? r.charAt(0).toUpperCase()+r.slice(1) : "The agent";

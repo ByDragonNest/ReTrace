@@ -57,7 +57,7 @@ SHAPES = {
     "not_run": "the delegate result of a refused delegation starts with \"Not run: the operator has not "
                "confirmed\" (unconfirmed) or \"Not run: the operator ended the analysis\" (wrapping_up); "
                "a role item's `reason` says the same",
-    "states": "escalation states: paused, running, no_debuggee, terminated, unknown, not_checked, unavailable",
+    "states": "escalation states: exactly session.PAUSE_STATES",
     "pending_after_turn": "no pause_cleared event: on `done` the UI reads pending once from GET /api/projects/{pid}",
     "tool_result": "error_line (redacted, <= 160) and failed_in_turn are on the tool_result of a failed "
                    "approved call",
@@ -367,8 +367,9 @@ def test_the_streak_and_escalation_words():
 process.stdout.write(JSON.stringify({
   three: pauseStatesText(["no_debuggee", "no_debuggee", "no_debuggee"]),
   mixed: pauseStatesText(["no_debuggee", "unknown", "unknown", "weird<b>state"]),
-  all: ["paused", "running", "no_debuggee", "terminated", "unknown", "not_checked", "unavailable"].map(v=>pauseStatesText([v])),
-  gone: pauseStatesText(["not_needed", "unchecked", "alive"]),
+  all: ["paused", "running", "no_debuggee", "terminated", "unknown", "not_checked"].map(v=>pauseStatesText([v])),
+  keys: Object.keys(PAUSE_STATE_TEXT).sort(),
+  gone: pauseStatesText(["not_needed", "unavailable", "alive"]),
   ord: [1, 2, 3, 4, 11, 12, 13, 21, 22, 23].map(pauseOrdinal),
   who: [pauseRoleTitle("dynamic"), pauseRoleTitle(null)]}));
 """)
@@ -376,8 +377,10 @@ process.stdout.write(JSON.stringify({
     assert out["mixed"] == "x64dbg reports no debuggee; x64dbg state unknown ×2; weirdbstate"
     assert out["all"] == ["x64dbg reports the debuggee paused", "x64dbg reports the debuggee running",
                           "x64dbg reports no debuggee", "x64dbg reports the debuggee has terminated",
-                          "x64dbg state unknown", "not checked", "no debugger available"]
-    assert out["gone"] == "not_needed; unchecked; alive", "words the backend does not report are not mapped"
+                          "x64dbg state unknown", "not checked"]
+    from reforge.session import PAUSE_STATES
+    assert out["keys"] == sorted(PAUSE_STATES), "the UI maps exactly the words the streak can carry"
+    assert out["gone"] == "not_needed; unavailable; alive", "words the backend does not report are not mapped"
     assert out["ord"] == ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd"]
     assert out["who"] == ["Dynamic", "The agent"]
     esc_item = _fn("escalationItem")
