@@ -815,16 +815,22 @@ def _judge_open_binary(binary: str, real: str, fh, point: str
 
 def file_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
     """(device, inode, size, mtime, ctime) of a stat: a replaced file has another inode, a file
-    rewritten in place another size, mtime or ctime (ctime cannot be set back by the writer)."""
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    rewritten in place another size, mtime or ctime (ctime cannot be set back by the writer).
+    On Windows ctime is 0: there `st_ctime` is the creation time (deprecated since Python 3.12,
+    and changing meaning), not a change time, so it adds nothing a writer could not also set."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, 0 if IS_WIN else st.st_ctime_ns)
 
 
 def unchanged(path: str, key: tuple[int, int, int, int, int] | None) -> bool:
-    """Whether `path` is still the file `key` was taken from."""
+    """Whether `path` is still the file `key` was taken from. The path is opened as the checks
+    opened it (`_open_binary`: no final link followed, no FIFO blocking) and its fstat compared,
+    like with like: every key is taken from an fstat, and on Windows `os.stat` by path and
+    `fstat` of a handle disagree, so a path stat refused every spawn there."""
     if key is None or not path:
         return False
     try:
-        return file_key(os.stat(path)) == key
+        with _open_binary(path) as fh:
+            return file_key(os.fstat(fh.fileno())) == tuple(key)
     except (OSError, ValueError):
         return False
 
@@ -834,8 +840,9 @@ def _still_the_checked_binary(binary: str, key) -> None:
     each run: the window between the check and the run shrinks to the exec itself."""
     if not unchanged(binary, key):
         raise ToolError(f"refused: {binary} changed after it was checked (another file, or the "
-                        "same file rewritten); nothing was run. Run the call again; if this "
-                        "repeats, something is replacing files in the target folder.")
+                        "same file rewritten); nothing was run. Calling again will not help: "
+                        "something is replacing files in the target folder. Tell the operator: "
+                        "the target folder should be one only they can write.")
 
 
 # --------------------------------------------------------------------------- code signatures
