@@ -6894,6 +6894,7 @@ const PLAN_NOTE_MAX = 500;
    `expired` names the time limit the listing gives (`plan_minutes`) once it has been read. */
 const PLAN_END_REASONS = {
   budget: "the run budget was spent",
+  wrap_up: "the operator ended the analysis",
   expired: "its time ran out",
   revoked: "it was revoked",
   target_changed: "the debugger loaded a different file from the one the plan was approved for",
