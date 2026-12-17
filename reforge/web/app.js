@@ -476,7 +476,121 @@ function safeHref(url){
   if(!m || /["<>`\\|]/.test(url) || (m[1] && +m[1] > 65535)) return null;
   return esc(url);
 }
-const scrollDown = () => stream.scrollTop = stream.scrollHeight;
+/* ---------- following the stream (batch 29) ----------
+   The view follows new content only while the analyst is at the bottom: "pinned", within
+   FOLLOW_PIN_PX of it. Scrolling up unpins; reaching the bottom again re-pins. Unpinned, nothing
+   moves. New content raises a count on the jump button above the composer ("↓ 12 new", or
+   "↓ Decision waiting · 12 new" when an approval, a pause or a plan arrived), announced once per
+   unpinned stretch. What is on screen stays on screen when something above it changes size (a
+   block that collapses, a header that gains a line): the first visible element's offset is
+   recorded and restored after every change, by hand, because Safari ignores overflow-anchor
+   (switched off on #stream, so no browser adds its own adjustment on top). Sending, resuming and
+   opening a project always follow (followForce). `el`: the element that is new or has new
+   content, counted once; `decision`: it waits for the analyst. */
+const FOLLOW_PIN_PX = 48;
+const FOLLOW_JUMP_MS = 1200;
+const follow = {pinned:true, seen:new WeakSet(), count:0, decision:false, announced:false,
+  anchor:null, anchorTop:0, jumpUntil:0};
+function followAtBottom(){ return stream.scrollHeight - stream.scrollTop - stream.clientHeight <= FOLLOW_PIN_PX; }
+function scrollDown(el, decision){
+  if(follow.pinned){ stream.scrollTop = stream.scrollHeight; return; }
+  if(el && !follow.seen.has(el)){ follow.seen.add(el); follow.count++; }
+  if(decision) follow.decision = true;
+  followPaint();
+}
+/* At the bottom again: nothing is new, the button goes, the next stretch is announced afresh. */
+function followPin(){
+  follow.pinned = true; follow.seen = new WeakSet(); follow.count = 0;
+  follow.decision = false; follow.announced = false; follow.anchor = null;
+  followPaint();
+}
+function followUnpin(){
+  follow.pinned = false; follow.jumpUntil = 0;
+  followAnchorPick();
+}
+/* A send, a resume, a project opened: always to the bottom. */
+function followForce(){
+  followPin();
+  stream.scrollTop = stream.scrollHeight;
+}
+function followPaint(){
+  const btn = $("#streamJump");
+  const show = !follow.pinned && (follow.count > 0 || follow.decision);
+  btn.hidden = !show;
+  if(!show) return;
+  const n = follow.count, msgs = `${n} new message${n===1?"":"s"}`;
+  btn.classList.toggle("is-decision", follow.decision);
+  btn.querySelector(".sj-text").textContent = follow.decision ? `Decision waiting · ${n} new` : `${n} new`;
+  btn.setAttribute("aria-label", follow.decision ? `Decision waiting, ${msgs}` : msgs);
+  if(!follow.announced){
+    follow.announced = true;
+    $("#streamLive").textContent = "New messages below";
+  }
+}
+/* The first element in view, as deep as a run block's own parts and the cards in its body. */
+function followAnchorPick(){
+  const top = stream.getBoundingClientRect().top + 1;
+  let el = null;
+  for(const c of stream.children){ if(c.getBoundingClientRect().bottom > top){ el = c; break; } }
+  if(el && el.classList.contains("run-block")){
+    for(const c of el.querySelectorAll(":scope > *, :scope > .run-body > *")){
+      if(c.classList.contains("run-body")) continue;
+      const r = c.getBoundingClientRect();
+      if(r.height && r.bottom > top){ el = c; break; }
+    }
+  }
+  follow.anchor = el;
+  follow.anchorTop = el ? el.getBoundingClientRect().top : 0;
+}
+/* After any change in the stream: put the anchor back where it was. */
+function followRestore(){
+  if(follow.pinned) return;
+  const a = follow.anchor;
+  if(!a || !a.isConnected || !a.getClientRects().length){ followAnchorPick(); return; }
+  const d = a.getBoundingClientRect().top - follow.anchorTop;
+  if(Math.abs(d) >= 1) stream.scrollTop += d;
+}
+/* The first card still waiting for an answer, by its safe button: Deny on an approval or a
+   plan, Resume on a pause, the connection check on an escalation. */
+function followDecisionTarget(){
+  return stream.querySelector(".approval-card .ap-deny:not([disabled]), .plan-card .plan-deny:not([disabled]), "+
+    ".reload-wait:not([data-settled]) .rw-resume:not([disabled]), .pause-escalated:not([data-settled]) .esc-check");
+}
+/* The button, or End in the stream: to the bottom, pinned, and focus where the next action is. */
+function followJump(){
+  const target = follow.decision ? followDecisionTarget() : null;
+  const smooth = !target && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  followPin();
+  follow.jumpUntil = smooth ? performance.now() + FOLLOW_JUMP_MS : 0;
+  stream.scrollTo({top:stream.scrollHeight, behavior:smooth ? "smooth" : "auto"});
+  if(target){ target.focus(); return; }
+  const input = $("#input");
+  (input.disabled ? stream : input).focus({preventScroll:true});
+}
+stream.addEventListener("scroll", ()=>{
+  if(follow.jumpUntil > performance.now()){
+    if(followAtBottom()) follow.jumpUntil = 0;
+    return;
+  }
+  const was = follow.pinned;
+  follow.pinned = followAtBottom();
+  if(follow.pinned){ if(!was) followPin(); }
+  else followAnchorPick();
+}, {passive:true});
+/* Intent to read up unpins at once, before a frame paints more text and scrolls back down. */
+stream.addEventListener("wheel", (e)=>{ if(e.deltaY < 0 && stream.scrollTop > 0) followUnpin(); }, {passive:true});
+stream.addEventListener("keydown", (e)=>{
+  const t = e.target;
+  if(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;
+  if(e.key === "End" && !e.ctrlKey && !e.metaKey && !e.altKey){ e.preventDefault(); followJump(); return; }
+  if((e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") && stream.scrollTop > 0) followUnpin();
+});
+$("#streamJump").addEventListener("click", followJump);
+/* The stream's box changes (the status line, the pause line, a taller composer): pinned stays at
+   the bottom. */
+new ResizeObserver(()=>{ if(follow.pinned) stream.scrollTop = stream.scrollHeight; }).observe(stream);
+new MutationObserver(followRestore).observe(stream, {childList:true, subtree:true, characterData:true,
+  attributes:true, attributeFilter:["hidden", "class", "open"]});
 const EMPTY_HTML = `<div class="empty" id="empty"><div class="eyebrow">reverse engineering · agent</div>`+
   `<h1>Ready to investigate.</h1><p>Open or create a project, set the target binary (static analysis starts on its own) and describe what to audit.</p></div>`;
 const clearEmpty = () => { const e=$("#empty"); if(e) e.remove(); };
@@ -668,11 +782,16 @@ function renderCostBadge(){
   badge.innerHTML = `<span class="cost-who">${esc(b.text)}</span>` + (b.cost ? `&nbsp;<b>${esc(b.cost)}</b>` : "");
   badge.title = b.title;
   const panel=$("#usagePanel");
-  if(panel && !panel.hidden) panel.innerHTML=usagePanelHtml(usageLast);
+  if(panel && !panel.hidden){
+    // Repainted on every call: focus on its Close button stays there.
+    const had=panel.contains(document.activeElement);
+    panel.innerHTML=usagePanelHtml(usageLast, usageLastCall);
+    if(had) panel.querySelector("[data-usage-close]").focus();
+  }
 }
 /* Model use by role: the lead, each team role, a single agent, or a call made outside the agent
    loop (summary.by_role), lead first, with who answered, calls, tokens and cost. */
-function usagePanelHtml(summary){
+function usagePanelHtml(summary, last){
   summary=summary||{};
   const nf="en-US", n=(v)=>usageNum(v).toLocaleString(nf);
   const roles=Object.entries(summary.by_role||{}).filter(([, r])=>r && typeof r==="object")
@@ -689,6 +808,8 @@ function usagePanelHtml(summary){
     `<th scope="col">Provider · model</th><th scope="col">Calls</th><th scope="col">Input tokens</th>`+
     `<th scope="col">Output tokens</th><th scope="col">Cache (written / read)</th>`+
     `<th scope="col">Estimated cost</th></tr></thead><tbody>${rows}</tbody></table>`+
+    // Each " · " part keeps together when the line wraps.
+    (last ? `<p class="usage-last">${usageLastCallText(last).split(" · ").map(t=>`<span>${esc(t)}</span>`).join(" · ")}</p>` : "")+
     `<p class="faint-note">Project total: ${esc(usageCostText(summary))}. Costs are estimates; `+
     `a call with no price is counted, never added as $0.</p>`;
 }
@@ -697,7 +818,7 @@ function toggleUsagePanel(open){
   const show=open==null ? panel.hidden : !!open;
   panel.hidden=!show;
   badge.setAttribute("aria-expanded", String(show));
-  if(show){ panel.innerHTML=usagePanelHtml(usageLast); const c=panel.querySelector("[data-usage-close]"); if(c) c.focus(); }
+  if(show){ panel.innerHTML=usagePanelHtml(usageLast, usageLastCall); const c=panel.querySelector("[data-usage-close]"); if(c) c.focus(); }
   else badge.focus();
 }
 {
@@ -708,23 +829,43 @@ function toggleUsagePanel(open){
     p.addEventListener("keydown", (e)=>{ if(e.key==="Escape") toggleUsagePanel(false); });
   }
 }
+/* The last model call this tab saw (a `usage` event's `last`), for the usage panel's "Last call:"
+   line. Per-call costs stay out of the stream (batch 29): about 300 notes in one team run buried
+   everything else, and each pulled the view down. The badge is live; the panel has the detail. */
+let usageLastCall = null;
 function renderUsage(summary, last){
   usageLast = summary || {};
+  if(last) usageLastCall = last;
   renderCostBadge();
-  // A call its fallback answered (D4): said once, and marked on the running role's block.
-  const fbFrom = last && last.fallback_from ? usageFallbackFrom(last.fallback_from) : "";
-  if(fbFrom){
-    addNote(`Fallback used: ${fbFrom} failed; ${usageWho(last.provider, last.model)} answered.`);
-    if(runLive && last.role && runLive.role===String(last.role)){
-      runLive.fbLive=fbFrom; runPaint(runLive);
-    }
-  }
-  if(last && last.estimated_cost_usd!=null){
-    const nf = "en-US";
-    const u=last.usage||{};
-    const {who, how}=costLabel(last);
-    addNote(`${who}: ${fmtUsd(last.estimated_cost_usd)} ${how} (${Number(u.input_tokens||0).toLocaleString(nf)} input tokens, ${Number(u.output_tokens||0).toLocaleString(nf)} output tokens). Project total: ${usageCostText(usageLast)}.`);
-  }
+  if(!last) return;
+  const live = !!(runLive && last.role && runLive.role===String(last.role));
+  if(live) runCountCall(runLive, last);
+  // A call its fallback answered (D4): marked on the running role's block, or said once in the
+  // stream when no role block is live.
+  const fbFrom = last.fallback_from ? usageFallbackFrom(last.fallback_from) : "";
+  if(fbFrom && live) runLive.fbLive=fbFrom;
+  else if(fbFrom) addNote(`Fallback used: ${fbFrom} failed; ${usageWho(last.provider, last.model)} answered.`);
+  if(live) runPaint(runLive);
+  pauseSinceCall(last);
+}
+/* hh:mm:ss (or hh:mm) of a server time in seconds, on this computer's clock. */
+function clockText(ts, seconds){
+  const d=new Date(Number(ts)*1000);
+  if(!Number.isFinite(d.getTime())) return "time not recorded";
+  const p=(n)=>String(n).padStart(2,"0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}`+(seconds===false ? "" : `:${p(d.getSeconds())}`);
+}
+/* "Last call: dynamic · OpenRouter · moonshotai/kimi-k2 · $0.0042 as reported by OpenRouter ·
+   12,345 input / 678 output tokens · 14:03:22", from a usage row. */
+function usageLastCallText(last){
+  const nf="en-US", u=last.usage||{};
+  const {who, how}=costLabel(last);
+  const cost=last.estimated_cost_usd!=null ? `${fmtUsd(last.estimated_cost_usd)} ${how}`
+    : last.cost_note==="local_compute" ? "not priced (your own compute)" : "not priced";
+  const role=usageName(last.role);
+  return `Last call: ${role==="single" ? "agent" : role || "role not recorded"} · ${who} · ${cost} · `+
+    `${usageNum(u.input_tokens).toLocaleString(nf)} input / ${usageNum(u.output_tokens).toLocaleString(nf)} output tokens · `+
+    `${clockText(last.ts)}`;
 }
 
 /* ---------- tabs ---------- */
@@ -868,11 +1009,13 @@ function setIdle(){
   const sb=$("#status"); if(sb){ sb.classList.remove("busy"); sb.hidden=true; }
   const st=$("#statusText"); if(st) st.textContent="Ready";
   enable(true); const stop=$("#stopBtn"); if(stop) stop.hidden=true;
+  wrapPaint();
 }
 function setBusy(text){
   const sb=$("#status"); if(sb){ sb.hidden=false; sb.classList.add("busy"); }
   const st=$("#statusText"); if(st) st.textContent=text||"Working\u2026";
   enable(false); const stop=$("#stopBtn"); if(stop) stop.hidden=false;
+  wrapPaint();
 }
 async function resyncTurnState(id){
   try{
@@ -999,7 +1142,7 @@ function appendDelta(text){
   // layout. The element is captured so the last frame still paints after the turn has ended.
   if(_deltaRenderPending===el) return;
   _deltaRenderPending=el;
-  const paint=()=>{ _deltaRenderPending=null; el.querySelector(".body").innerHTML=md(el.dataset.raw,{chat:true}); scrollDown(); };
+  const paint=()=>{ _deltaRenderPending=null; el.querySelector(".body").innerHTML=md(el.dataset.raw,{chat:true}); scrollDown(el); };
   if(document.hidden) setTimeout(paint,80); else requestAnimationFrame(paint);
 }
 /* When the assistant cites an evidence ID, make it reachable. The pattern is deterministic
@@ -1024,14 +1167,22 @@ function linkifyEvidence(html){
   }).join("");
 }
 
-function addMsg(role,text){
+/* `final`: the wrap-up's summary ({source: "model"|"retrace"}, batch 29), labelled as such and
+   by who wrote it: the lead (or the agent), or ReTrace from the project record when the model
+   did not answer. */
+function addMsg(role,text,final){
   clearEmpty(); endAssistant();
-  const d=document.createElement("div"); d.className="msg "+role;
+  const d=document.createElement("div");
+  d.className="msg "+role+(final ? " final-summary" : "")+(final && final.source==="retrace" ? " fs-retrace" : "");
+  const label=final ? `<p class="fs-label"><span class="fs-title">Final summary</span><span class="fs-who">`+
+      (final.source==="retrace" ? "Written by ReTrace from the project record (the model did not answer)"
+        : `Written by the ${currentAgentMode==="team" ? "lead" : "agent"} AI model, with no tools.`)+`</span></p>` : "";
+  if(final) d.setAttribute("aria-label", "Final summary");
   d.innerHTML = role==="assistant"
-    ? `<div class="body md">${linkifyEvidence(md(text,{chat:true}))}</div>`
+    ? `${label}<div class="body md">${linkifyEvidence(md(text,{chat:true}))}</div>`
     : `<div class="body">${esc(text)}</div><button class="msg-resend" type="button" title="Send this message again" aria-label="Send this message again">${icon("refresh","ic ic-sm")}</button>`;
   if(role==="user") d.dataset.text=text;
-  (role==="user" ? stream : chatSink()).appendChild(d); scrollDown();
+  (role==="user" ? stream : chatSink()).appendChild(d); scrollDown(d);
 }
 // Resend is a plain re-send: same text, current mode, a new turn. Refused while a turn runs.
 document.addEventListener("click",(e)=>{
@@ -1062,7 +1213,7 @@ document.addEventListener("click",(e)=>{
 function addNote(text,cls,fromRun){
   clearEmpty();
   const n=document.createElement("div"); n.className="note"+(cls?" "+cls:""); n.textContent=text;
-  (fromRun ? chatSink() : stream).appendChild(n); scrollDown(); return n;
+  (fromRun ? chatSink() : stream).appendChild(n); scrollDown(n); return n;
 }
 const cards={};
 /* Where a knowledge passage comes from, from the index's `builtin` flag (W4-1), never from its
@@ -1099,7 +1250,7 @@ function addKnowledge(e){
     `</div>`;
   card.querySelector(".tool-head").onclick=()=>card.classList.toggle("open");
   card.title=refs;
-  chatSink().appendChild(card); scrollDown(); return card;
+  chatSink().appendChild(card); scrollDown(card); return card;
 }
 /* A tool call. In team mode (`e.role`, W3-8) the card goes in the role's run block, labelled
    with the role that ran it; a card that is no role's is remembered apart (`cards.lastPlain`),
@@ -1115,7 +1266,7 @@ function addTool(e){
     `<div class="tool-args">${esc(JSON.stringify(e.args,null,2))}</div><div class="tool-out"></div>`;
   card.querySelector(".tool-head").onclick=()=>card.classList.toggle("open");
   if(!run && e.tool_call_id) card.dataset.callId=String(e.tool_call_id);
-  (run ? runBody(run) : stream).appendChild(card); scrollDown(); cards.last=card;
+  (run ? runBody(run) : stream).appendChild(card); scrollDown(card); cards.last=card;
   if(run){
     run.lastCard=card;
     if(run.tools!=null) run.tools++;     // a count it never knew (a block opened late) stays unknown
@@ -1196,7 +1347,7 @@ function runCreate(o){
       `<span class="run-role">${esc(label.name)}</span>`+
       (label.given ? `<span class="run-given">“${esc(label.given)}”</span>` : "")+
       `<span class="egress-badge run-class" hidden></span><span class="run-fb" hidden></span>`+
-      `<span class="run-meta"></span><span class="run-found" hidden></span></button>`+
+      `<span class="run-meta"></span><span class="run-spend" hidden></span><span class="run-found" hidden></span></button>`+
     `<p class="run-usage" hidden></p>`+
     `<div class="run-brief" hidden><div class="run-label">Task from the lead`+
       `<span class="run-who">Written by the lead AI model.</span></div>`+
@@ -1209,7 +1360,7 @@ function runCreate(o){
   const run={el, role:String(o.role ?? ""), name:label.name, call:o.call ? String(o.call) : "",
     status:o.status||"running", resume:!!o.resume, tools:o.restored ? null : 0, found:0,
     foundOwn:true, duration:null, budget:false, summary:null, endText:"", waiting:false, usage:null,
-    fbLive:"", lastCard:null, brief:""};
+    fbLive:"", lastCard:null, brief:"", calls:0, cost:0, unpriced:0, restored:!!o.restored};
   el.__run=run;
   el.querySelector(".run-head").addEventListener("click", ()=>runSetOpen(run, el.querySelector(".run-body").hidden));
   el.querySelector(".run-more").addEventListener("click", ()=>{
@@ -1259,7 +1410,8 @@ function runPaint(run){
   el.dataset.status=run.status;
   el.classList.toggle("run-attn", waiting);
   el.classList.toggle("run-done", run.status!=="running");
-  const parts=[RUN_STATUS[waiting ? "waiting" : run.status] || run.status];
+  // A paused delegation closed by Stop and summarise (batch 29) is not resumable any more.
+  const parts=[run.closed ? "paused, then closed by you" : RUN_STATUS[waiting ? "waiting" : run.status] || run.status];
   if(run.resume) parts.push("resumed");
   if(run.tools!=null) parts.push(`${run.tools} tool call${run.tools===1?"":"s"}`);
   if(run.duration!=null) parts.push(runDuration(run.duration));
@@ -1271,6 +1423,11 @@ function runPaint(run){
   found.hidden=!(run.found>0);
   found.textContent=`+${run.found} finding${run.found===1?"":"s"}`+(run.foundOwn ? "" : " while this role ran");
   found.title=run.foundOwn ? "Findings this role recorded" : "Findings added to the project while this role ran";
+  // While the role runs: its model calls and their cost so far (the usage events); at role_end
+  // the report's usage line below replaces it.
+  const spend=el.querySelector(".run-spend");
+  spend.hidden=!(run.status==="running" && run.calls>0);
+  spend.textContent=spend.hidden ? "" : runSpendText(run);
   const usage=el.querySelector(".run-usage");
   usage.hidden=!run.usage;
   usage.textContent=run.usage ? runUsageText(run.usage) : "";
@@ -1370,7 +1527,7 @@ function runStart(e){
   stream.appendChild(run.el);
   runLive=run;
   if(runDelegate) runDelegate.started=true;
-  runPaint(run); runSetOpen(run, true); scrollDown();
+  runPaint(run); runSetOpen(run, true); scrollDown(run.el);
   return run;
 }
 /* The block a tagged event belongs to: the running one, or (an event that arrives with no block
@@ -1409,8 +1566,18 @@ function runEnd(e){
   runFromReport(run, e);
   run.waiting=!!run.el.querySelector(".reload-wait:not([data-settled])");
   runSetBrief(run, e.task);
-  runPaint(run); runSetOpen(run, run.status==="paused");
+  // A block the analyst is reading inside (unpinned, its body on screen) stays open: folding it
+  // would take away the text under their eyes. One above the view folds; followRestore keeps
+  // what is on screen where it was.
+  runPaint(run); runSetOpen(run, run.status==="paused" || runReadingInside(run));
   scrollDown();
+}
+function runReadingInside(run){
+  if(follow.pinned) return false;
+  const body=runBody(run);
+  if(body.hidden) return false;
+  const r=body.getBoundingClientRect(), v=stream.getBoundingClientRect();
+  return r.bottom > v.top && r.top < v.bottom;
 }
 /* The numbers and the result a report (role_end) or a transcript item carries. */
 function runFromReport(run, r){
@@ -1434,6 +1601,18 @@ function runUsageText(r){
   return [usageModelsText(r.models), `${n(calls)} model call${calls===1?"":"s"}`,
     `${n(r.input_tokens)} in / ${n(r.output_tokens)} out / ${n(r.cache_creation_input_tokens)} written / `+
     `${n(r.cache_read_input_tokens)} read cache tokens`, usageCostText(r)].join(" · ");
+}
+/* A model call the running role made (a usage event tagged with its name). */
+function runCountCall(run, last){
+  run.calls++;
+  const c=Number(last.estimated_cost_usd);
+  if(last.estimated_cost_usd!=null && Number.isFinite(c)) run.cost+=c; else run.unpriced++;
+}
+/* "4 calls · $0.0123 so far": a block drawn after a reload counts from then on, and says so. */
+function runSpendText(run){
+  const priced=run.calls-run.unpriced, since=run.restored ? " since this page loaded" : " so far";
+  if(!priced) return `${usageCalls(run.calls)}${since}, not priced`;
+  return `${usageCalls(run.calls)} · ${fmtUsd(run.cost)}${since}`+(run.unpriced ? ` (${run.unpriced} not priced)` : "");
 }
 /* The egress class a role's model ran in and whether its fallback answered, from its report:
    the report's own class first, then the server's binding for the role when it names a model
@@ -1486,7 +1665,7 @@ function runDelegateResult(e){
   run.status="not_run";
   run.endText=RUN_NOT_RUN[runNotRunReason(e.text, d.role)];
   runNote(run, "No tools were run.");
-  runPaint(run); runSetOpen(run, false); scrollDown();
+  runPaint(run); runSetOpen(run, false); scrollDown(run.el);
 }
 /* A transcript role item (server._role_items), after a reload. */
 const RUN_ITEM_STATUS = new Set(["finished","paused","stopped","running","not_run"]);
@@ -5517,6 +5696,19 @@ function showFindingsTab(name, focus){
   });
 }
 
+/* Tools loaded for the model: in the running role's block, folded, as part of what it did; a
+   stream note only when no role runs (a single agent, the turn's start). */
+function toolsLoaded(e){
+  const names=e.tools;
+  const text=`Loaded ${e.count} tools`+(names.length ? ": "+names.join(", ") : "");
+  if(!runLive){ addNote(text, undefined, true); return; }
+  const d=document.createElement("details");
+  d.className="run-tools";
+  d.innerHTML=`<summary>Loaded ${esc(String(e.count))} tool${Number(e.count)===1?"":"s"}</summary><p class="run-tools-list"></p>`;
+  d.querySelector(".run-tools-list").textContent=names.join(", ") || "none";
+  runBody(runLive).appendChild(d);
+}
+
 /* ---------- SSE ---------- */
 function handle(e){
   // After a reload, the stream replays what it held: role events already in the restored run
@@ -5529,13 +5721,13 @@ function handle(e){
       if(fresh && currentAssistant && replayBefore(e)) currentAssistant.dataset.replayed="1";
       break; }
     case "assistant_end": replayEnd(e); rgFinishAnswer(); endAssistant(); break;
-    case "assistant": addMsg("assistant",e.text); rgCaptureAnswerFull(e.text); rgFinishAnswer(); break;
+    case "assistant": addMsg("assistant",e.text,e.final_summary ? {source:e.source} : null); rgCaptureAnswerFull(e.text); rgFinishAnswer(); break;
     case "note": addNote(e.text, undefined, true); break;
     case "role_start": runStart(e); break;
     case "role_end": runEnd(e); break;
     case "agent_mode": agentModeFromTurn(e.mode); break;
     case "static_done": addNote(`Static analysis complete: ${e.summary||""}`,"static"); refreshAfterStatic(); break;
-    case "tools_loaded": addNote(`Loaded ${e.count} tools`+(e.tools&&e.tools.length?": "+e.tools.join(", "):""), undefined, true); break;
+    case "tools_loaded": toolsLoaded(e); break;
     case "consult": addKnowledge(e); break;
     case "ctx_warning": addNote(`Context at ${Math.round(e.pct*100)}% of ${e.ctx} tokens — truncation is possible.`,"warn",true); break;
     // A new or changed finding, or new evidence, changes the engine's review: the next case file
@@ -5546,6 +5738,7 @@ function handle(e){
     case "usage": renderUsage(e.summary, e.last); break;
     case "tool_call": {
       if(e.meta){endAssistant(); if(e.tool==="delegate") runDelegateCall(e); break;}
+      pauseSinceTool(e);
       // A call the transcript drew still running: its card, not a second one.
       const known=toolCardFor(e, true);
       if(known){
@@ -5564,15 +5757,17 @@ function handle(e){
       const own=toolCardFor(e, false);
       if(e.meta){ if(e.tool==="delegate") runDelegateResult(e); else if(own) toolFill(own, e); break; }
       if(!own && toolReplayed(e)) break;
-      // The result of a call the analyst approved: only now may its card say "executed".
-      decisionToolResult(e);
       // A card the transcript drew is counted already.
       if(!(own && own.dataset.restored)) setTcount((parseInt($("#tcount").textContent,10)||0)+1);
       if($("#view-toollog") && $("#view-toollog").classList.contains("active")) loadToollog();
       // A result goes to the card of its call; without an id, a role's result to that role's
       // last card (a background job may have added one since), any other to the last card
       // that is no role's.
-      const card=runResultCard(e); if(!card) break;
+      const card=runResultCard(e);
+      // The result of a call the analyst approved: only now may its card say "executed", and
+      // a failure links to this card ([Show output]).
+      decisionToolResult(e, card);
+      if(!card) break;
       toolFill(card, e);
       break;
     }
@@ -5581,7 +5776,11 @@ function handle(e){
       e.decision==="approve" ? "approved" : (e.decision==="deny" ? "denied" : "gone"), {server:true}); break;
     case "approval_expired": expireApproval(e); break;
     case "mode": if(["auto","static","dynamic"].includes(e.mode)) setMode(e.mode); break;
-    case "awaiting_reload": setPendingReload(e, false); break;
+    case "awaiting_reload": setPendingReload(e, false); pauseStreakFetch(); break;
+    // `pause_kind`, as on awaiting_reload: an event's own `kind` is its type (Session.emit).
+    case "pause_escalated": setEscalation({role:e.role, kind:e.pause_kind, count:e.count, states:e.states, at:eventTime(e)}, false); break;
+    case "wrap_up_started": wrapStarted(e); break;
+    case "wrap_up_done": wrapDone(); break;
     case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text;
       // The spinner follows the turn: a status event that is not busy (plan_decided, plan_ended)
       // does not stop it while the turn still runs (Stop is shown from setBusy to setIdle).
@@ -5592,8 +5791,10 @@ function handle(e){
     case "error": runClose("failed"); runDelegate=null; addMsg("assistant",e.text); setIdle(); break;
     case "stopped": if(e.turn_cancelled!==false) runClose("stopped"); addNote("Turn stopped.","warn"); decisionsTurnOver(e.turn_cancelled!==false, eventTime(e)); planTurnOver(); setIdle(); break;
     case "user_message": {
-      // A new turn answers the pause the last one ended on, whoever sent it (W3-5).
-      clearPendingReload("resumed", eventTime(e));
+      // Only a resume answers the pause (owner decision Q2), whoever sent it (W3-5): the resume
+      // button's message or a typed done / reloaded / ok / continue / resume. Any other text is
+      // an instruction to the lead, and the request stays open.
+      if(pauseResumes(e.text)) clearPendingReload("resumed", eventTime(e));
       // The sending tab drew its bubble before the POST and expects exactly one echo of that
       // text; every other tab draws it. Comparing with the last visible bubble was wrong: a
       // resend of the same text looked like "already drawn" everywhere.
@@ -5615,23 +5816,31 @@ function renderReloadWait(e){
   const action=e.pause_kind==="operator_action";
   const card=document.createElement("div");
   card.className="reload-wait";
+  // Which streak a card belongs to (batch 29): its role, kind and time.
+  card.dataset.role=String(e.role || "");
+  card.dataset.kind=action ? "operator_action" : "process_ended";
+  card.dataset.at=String(Number(e.requested_at || e.ts || 0));
   card.innerHTML=`<div class="rw-icon">${icon("alert","ic ic-lg")}</div><div class="rw-body">`+
-    `<strong>${action?"Waiting for you to act":"Waiting for the binary to be reloaded"}</strong>`+
+    `<span class="rw-title"><strong>${action?"Waiting for you to act":"Waiting for the binary to be reloaded"}</strong>`+
+    `<span class="badge rw-asked" hidden></span></span>`+
     `<span class="rw-restored" hidden><span class="badge ap-restored">Restored after reload</span></span>`+
     `<span>Requested by: ${esc(pauseWho(e))}</span>`+
     (!action&&e.verified===false?`<span><span class="badge badge-gate">Exit not confirmed by the debugger</span></span>`:"")+
     `<span>Written by the model: ${esc(e.reason||(action?"The operator must act.":"The process has terminated."))}</span>`+
     (e.next_plan?`<span class="rw-plan">The model's plan ${action?"afterwards":"on reload"}: ${esc(e.next_plan)}</span>`:"")+
+    `<div class="rw-streak" hidden></div>`+
     `<span class="rw-hint">${esc(pauseHint(e))}</span>`+
     `<span class="rw-status" hidden></span>`+
-    `<span class="rw-actions"><button class="btn-sm rw-resume" type="button">${esc(resumeLabel(e))}</button></span>`+
+    `<span class="rw-actions"><button class="btn-sm rw-resume" type="button">${esc(resumeLabel(e))}</button>`+
+      `<button class="btn-sm btn-ghost rw-wrap" type="button" aria-haspopup="dialog" aria-controls="wrapPop">Stop and summarise</button></span>`+
     `</div>`;
   card.querySelector(".rw-resume").addEventListener("click", resumeFromPause);
+  card.querySelector(".rw-wrap").addEventListener("click", (ev)=>openWrapUp(ev.currentTarget));
   // A role's pause goes in its run block (W3-8), also when restored after a reload.
   const run=typeof runPauseHost==="function" ? runPauseHost(e) : null;
   (run ? runBody(run) : stream).appendChild(card);
   if(run) runPauseShown(run);
-  scrollDown();
+  scrollDown(card, true);
   return card;
 }
 /* ---------- approval gate ----------
@@ -5869,7 +6078,7 @@ function renderApproval(e, opts){
   if(opts.drawer) return card;
   // Not `cards.last`: that stays the call's tool card, which its result is written into. A
   // role's card goes in its running block (W3-8).
-  (typeof runSinkFor==="function" ? runSinkFor(e.role) : stream).appendChild(card); scrollDown();
+  (typeof runSinkFor==="function" ? runSinkFor(e.role) : stream).appendChild(card); scrollDown(card, true);
   // Deny holds focus: an accidental Enter must never authorize a state-changing action.
   if(!opts.restored) bar.querySelector(".ap-deny").focus({preventScroll:true});
   return card;
@@ -5893,7 +6102,7 @@ const DECISION_SIGN_IN = "Not sent: approving or denying needs this browser sign
 const APPROVAL_OUTCOMES = {
   approved:   ["yes",  "check", "Approved: running…"],
   executed:   ["yes",  "check", "Approved: executed"],
-  failed:     ["fail", "x",     "Approved: failed (see output)"],
+  failed:     ["fail", "x",     "Approved · failed"],
   unfinished: ["no",   "x",     "Approved: no result arrived before the turn ended"],
   denied:     ["no",   "x",     "Denied: not executed"],
   expired:    ["no",   "x",     "Expired: nobody answered in time, so the action was not run"],
@@ -5909,8 +6118,12 @@ function decisionsFresh(){
   // running: {id, tool} approved and waiting for its tool_result; reloadClosedAt: when the last
   // pause shown was closed (an event for it, replayed, does not bring it back); announced: what
   // the live region has already said.
+  // escalation: the pause streak ReTrace stopped (batch 29) or null; since: what the role did
+  // after its last pause was resumed ({role, steps, tools}); lastPause: {role, kind} of the last
+  // pause resumed; failures: id -> {line, count, card} of an approved call that failed.
   return {approvals:new Map(), reload:null, settled:new Map(), inferred:new Set(), seen:new Map(),
-    running:null, reloadClosedAt:0, announced:new Set()};
+    running:null, reloadClosedAt:0, announced:new Set(), escalation:null, since:null, lastPause:null,
+    failures:new Map()};
 }
 let decisions = decisionsFresh();
 
@@ -5921,9 +6134,9 @@ function resumeLabel(e){
 }
 /* What the analyst has to do before resuming, the same on both copies of a pause. */
 function pauseHint(e){
-  if(e && e.pause_kind==="operator_action") return "Do the steps above, then send a message (e.g. «done») to continue.";
+  if(e && e.pause_kind==="operator_action") return `Do the steps above, then press "I've done these steps, resume" (or type done).`;
   return (e && e.verified===false ? "Check the process in x64dbg first. " : "")+
-    "Reload the target in x64dbg and send a message (e.g. «reloaded») to continue.";
+    `Reload the target in x64dbg, then press "I've reloaded the target, resume" (or type reloaded).`;
 }
 /* An event's server time, or null (an event without one is never taken as later news). */
 function eventTime(e){ const t=Number(e && e.ts); return Number.isFinite(t) && t>0 ? t : null; }
@@ -5983,13 +6196,47 @@ function paintApproval(id){
 }
 function markApprovalCard(id, outcome){
   const card=approvalCards(id).chat; if(!card) return;
-  const [cls, ic, text]=APPROVAL_OUTCOMES[outcome];
+  const [cls, ic]=APPROVAL_OUTCOMES[outcome];
   card.querySelector(".ap-actions")?.remove();
   card.querySelector(".ap-status")?.remove();
   let res=card.querySelector(".ap-resolved");
   if(!res){ res=document.createElement("div"); card.appendChild(res); }
   res.className="ap-resolved "+cls;
-  res.innerHTML=icon(ic)+esc(text);
+  const failed=outcome==="failed" && decisions.failures.get(id);
+  res.innerHTML=`<span class="ap-res-line">${icon(ic)}<span>${failed ? approvalFailedHtml(failed) : esc(approvalOutcomeText(id, outcome))}</span></span>`+
+    (failed && failed.card ? `<button class="btn-sm ap-show-output" type="button">Show output</button>` : "");
+  if(failed && failed.card) res.querySelector(".ap-show-output").addEventListener("click", ()=>approvalShowOutput(id));
+  card.querySelector(".ap-res-next")?.remove();
+  if(failed){
+    const next=document.createElement("p");
+    next.className="ap-res-next";
+    next.textContent="The model was told the call failed and decides the next step.";
+    card.appendChild(next);
+  }
+}
+/* An outcome in words. A failed approved call says what failed (the result's first line, which
+   the server redacts and caps) and how often that tool failed in this turn. */
+function approvalOutcomeText(id, outcome){
+  const base=APPROVAL_OUTCOMES[outcome][2];
+  const f=outcome==="failed" ? decisions.failures.get(id) : null;
+  if(!f) return base;
+  return `${base}: ${f.line}`+(f.count>=2 ? ` (failed ${f.count} times in this turn)` : "");
+}
+/* The same words on the card: the error line in mono. */
+function approvalFailedHtml(f){
+  return `${esc(APPROVAL_OUTCOMES.failed[2])}: <code class="ap-res-err">${esc(f.line)}</code>`+
+    (f.count>=2 ? ` (failed ${f.count} times in this turn)` : "");
+}
+/* [Show output]: the run block and the tool card open, the result in view and focused. */
+function approvalShowOutput(id){
+  const f=decisions.failures.get(id); if(!f || !f.card.isConnected) return;
+  const block=f.card.closest(".run-block");
+  if(block && block.__run) runSetOpen(block.__run, true);
+  f.card.classList.add("open");
+  const out=f.card.querySelector(".tool-out");
+  out.tabIndex=-1;
+  out.scrollIntoView({block:"center"});
+  out.focus({preventScroll:true});
 }
 /* opts.server: the server said so (approval_resolved, approval_expired), which overrides what
    this tab only inferred. opts.inferred: this tab's guess (a refused answer, a stale list). */
@@ -6011,17 +6258,19 @@ function settleApproval(id, outcome, opts){
   markApprovalCard(id, outcome);
   const drawer=$("#decisionDrawer"), notice=$("#decisionNotice");
   if(drawer && !drawer.hidden && notice && req){
-    notice.textContent=`${decisionLabel(req).replace(/^Decision needed: /, "")}: ${APPROVAL_OUTCOMES[outcome][2]}`;
+    notice.textContent=`${decisionLabel(req).replace(/^Decision needed: /, "")}: ${approvalOutcomeText(id, outcome)}`;
     notice.hidden=false;
   }
   renderDecisionSignals();
 }
 /* The result of the call the analyst approved last. Calls run one at a time, so the next result
    for that tool is its result. */
-function decisionToolResult(e){
+function decisionToolResult(e, card){
   const r=decisions.running;
   if(!r || !e || String(e.tool||"")!==r.tool) return;
   decisions.running=null;
+  // The server sends `error_line` and `failed_in_turn` with a failed approved call (batch 29).
+  if(e.is_error) decisions.failures.set(r.id, {line:visibleText(e.error_line), count:Number(e.failed_in_turn), card:card || null});
   settleApproval(r.id, e.is_error ? "failed" : "executed");
 }
 /* The one way to answer an approval, from the chat card or from the drawer: api(), the same
@@ -6065,10 +6314,17 @@ function setPendingReload(e, restored){
   }
   if(at<=decisions.reloadClosedAt) return;          // answered or closed here already
   const r={e, restored:!!restored, at, key:"r:"+at, sending:false, note:""};
+  // What the role did since its last pause was resumed, for this card's streak line; and when
+  // that pause was the same role and kind, the announcement waits for the streak (pauseStreakFetch).
+  const role=String(e.role || ""), kind=e.pause_kind==="operator_action" ? "operator_action" : "process_ended";
+  const lp=decisions.lastPause;
+  r.since=decisions.since && decisions.since.role===role ? decisions.since : null;
+  r.deferAnnounce=!restored && !!lp && lp.role===role && lp.kind===kind;
+  decisions.since=null;
   decisions.reload=r;
   r.card=renderReloadWait(e);
   const label=r.card.querySelector(".rw-restored"); if(label) label.hidden=!restored;
-  announceDecision(r.key, `Decision needed: ${pauseWho(e)} is paused`);
+  if(!r.deferAnnounce) announceDecision(r.key, `Decision needed: ${pauseWho(e)} is paused`);
   renderDecisionSignals();
 }
 /* `before`: the server time of the event that ends the pause (a new turn's message, a Stop). A
@@ -6078,15 +6334,22 @@ function clearPendingReload(why, before){
   if(before!=null && !(r.at<before)) return;
   decisions.reload=null;
   decisions.reloadClosedAt=Math.max(decisions.reloadClosedAt, r.at);
+  // What the role does after a resume is counted for the next card of its streak.
+  if(why==="resumed"){
+    decisions.lastPause={role:String(r.e.role || ""), kind:r.e.pause_kind==="operator_action" ? "operator_action" : "process_ended"};
+    decisions.since={role:decisions.lastPause.role, steps:0, tools:[]};
+  }
   const card=r.card;
   if(card){
     card.dataset.settled="1";
+    if(why==="resumed") card.dataset.resumedAt=String(before!=null ? before : Date.now()/1000);
     card.querySelector(".rw-actions")?.remove();
     const st=card.querySelector(".rw-status");
     if(st){
       st.hidden=false;
       st.textContent = why==="resumed" ? "Resumed: a new turn started."
         : why==="stopped" ? "No longer waiting: the turn was stopped."
+        : why==="closed" ? WRAP_CLOSED
         : why==="replaced" ? "Replaced by a newer pause." : "No longer waiting.";
     }
     if(typeof runPauseSettled==="function") runPauseSettled(card);
@@ -6105,6 +6368,7 @@ function pauseDecisionItem(e){
   const reason=e.reason || (action ? "The operator must act." : "The process has terminated.");
   el.innerHTML=`<div class="ap-head"><span class="ap-flag">${icon("alert","ic ic-lg")}</span>`+
     `<span class="ap-title">${esc(`Action needed: ${who} is paused`)}</span>`+
+    `<span class="badge rw-asked" hidden></span>`+
     (!action&&e.verified===false ? `<span class="badge badge-gate">Exit not confirmed by the debugger</span>` : "")+
     `</div>`+
     `<p class="pause-reason">${esc(`Written by the model: ${visibleText(reason)}`)}</p>`+
@@ -6113,8 +6377,10 @@ function pauseDecisionItem(e){
       `${esc(e.role ? "The task the lead AI model gave this role." : "The message that started this run.")}</p>` : "")+
     `<p class="pause-hint">${esc(pauseHint(e))}</p>`+
     `<p class="ap-status" hidden></p>`+
-    `<div class="ap-actions"><button class="ap-btn solid-btn rw-resume" type="button">${esc(resumeLabel(e))}</button></div>`;
+    `<div class="ap-actions"><button class="ap-btn ghost-btn rw-wrap" type="button" aria-haspopup="dialog" aria-controls="wrapPop">Stop and summarise</button>`+
+      `<button class="ap-btn solid-btn rw-resume" type="button">${esc(resumeLabel(e))}</button></div>`;
   el.querySelector(".rw-resume").addEventListener("click", resumeFromPause);
+  el.querySelector(".rw-wrap").addEventListener("click", ()=>openWrapUp($("#wrapBtn")));
   return el;
 }
 function paintReload(){
@@ -6124,6 +6390,8 @@ function paintReload(){
   const text=r.sending ? "Sending…" : r.note;
   for(const el of [r.card, item]){
     if(!el) continue;
+    const asked=el.querySelector(".rw-asked");
+    if(asked){ asked.hidden=!r.streak; asked.textContent=r.streak ? `Asked ${r.streak.count} times` : ""; }
     el.querySelectorAll(".rw-resume").forEach(b=>{ b.disabled=r.sending; });
     const st=el.querySelector(".rw-status, .ap-status");
     if(st){ st.textContent=text; st.hidden=!text; }
@@ -6139,7 +6407,7 @@ async function resumeFromPause(){
   }
   r.sending=true; r.note=""; paintReload();
   const drawer=$("#decisionDrawer"); if(drawer && !drawer.hidden) closeModal(drawer);
-  const sent=await sendMessage(resumeText(r.e));
+  const sent=await sendMessage(resumeText(r.e), {resume:true});
   if(sessionId!==pid || decisions.reload!==r) return;
   if(sent){ clearPendingReload("resumed"); return; }
   r.sending=false; r.note="The message was not sent. Try again."; paintReload();
@@ -6177,10 +6445,16 @@ function reconcilePending(pending, busy){
   const pause=pending.reload;
   if(pause && typeof pause==="object") setPendingReload(pause, true);
   else if(!busy && decisions.reload && !decisions.reload.sending) clearPendingReload("gone");
+  // The pause streak (batch 29): its count on the card, or the escalation once it reached the cap.
+  const streak=pending.pause_streak || null;
+  if(decisions.reload) pauseStreakApply(decisions.reload, streak);
+  if(streak && streak.count>=PAUSE_CAP && !decisions.reload)
+    setEscalation({role:streak.role, kind:streak.kind, count:streak.count, states:streak.states, at:Number(streak.last_at)}, true);
+  else if(decisions.escalation && !(streak && streak.count>=PAUSE_CAP)) clearEscalation("gone");
 }
 
 function renderDecisionSignals(){
-  const n=decisions.approvals.size + (decisions.reload ? 1 : 0)
+  const n=decisions.approvals.size + (decisions.reload ? 1 : 0) + (decisions.escalation ? 1 : 0)
     + planPendingCount();   // runtime plans (ADR 0008)
   const pill=$("#decisionPill"), text=$("#decisionPillText"), badge=$("#chatBadge");
   if(text) text.textContent=`Waiting for you · ${n}`;
@@ -6193,6 +6467,8 @@ function renderDecisionSignals(){
   }
   document.title=(n ? `(${n}) ` : "")+DECISION_TITLE;
   syncDecisionDrawer();
+  paintPauseLine();
+  wrapPaint();
 }
 /* The drawer's list, newest first, kept in place (not rebuilt) so focus and an open "Full
    arguments" survive an update. */
@@ -6205,6 +6481,10 @@ function syncDecisionDrawer(){
   if(decisions.reload){
     const r=decisions.reload;
     items.push({key:r.key, at:r.at, build:()=>pauseDecisionItem(r.e)});
+  }
+  if(decisions.escalation){
+    const x=decisions.escalation;
+    items.push({key:x.key, at:x.at, build:()=>escalationItem(x, true)});
   }
   items.push(...planDecisionItems());
   items.sort((a,b)=>b.at-a.at);
@@ -6227,6 +6507,7 @@ function syncDecisionDrawer(){
   if(empty) empty.hidden=items.length>0;
   for(const id of decisions.approvals.keys()) paintApproval(id);
   paintReload();
+  paintEscalation();
   const drawer=$("#decisionDrawer");
   if(lostFocus && drawer && !drawer.hidden){
     const next=list.querySelector(".ap-deny:not([disabled])") || $("#closeDecisions");
@@ -6247,6 +6528,349 @@ function openDecisionDrawer(){
 }
 $("#decisionPill")?.addEventListener("click", openDecisionDrawer);
 $("#closeDecisions")?.addEventListener("click", ()=>closeModal($("#decisionDrawer")));
+
+/* ---------- pauses that repeat, text during a pause, stop and summarise (batch 29) ----------
+   One run had the same "load the target" card ten times, each resume a new delegation that
+   paused again with nothing changed. The server now keeps a pause streak (`pending.pause_streak`:
+   {role, kind, count, first_at, last_at, states, requests:[{at, text}]}) and stops asking at the
+   third identical request (`pause_escalated`). Here: one live card per streak, with "Asked N
+   times", when, what the role did since the last request, and the earlier requests folded; the
+   earlier cards fold to one line each. At the cap the escalation card replaces it, with what the
+   debugger check read each time and three ways out. The pill counts one either way.
+
+   While a pause is open, typed text is an instruction to the lead (owner decision Q2), not a
+   confirmation: the line above the composer says so. Only the resume button, or a message that is
+   exactly done / reloaded / ok / continue / resume, resumes.
+
+   Stop and summarise ends the analysis whatever the models want: POST .../wrap_up cancels the
+   step, closes every paused delegation, withdraws the approvals and asks the lead (or the agent)
+   for one final summary with no tools. Plain Stop keeps paused work resumable. */
+const PAUSE_CAP = 3;
+const PAUSE_RESUME_WORDS = new Set(["done", "reloaded", "ok", "continue", "resume"]);
+const WRAP_CLOSED = "Closed: you ended the analysis.";
+const WRAP_NOTE_MAX = 500;
+/* What the debugger check read, in words (agent._debugger_probe and the batch-21 exit states). */
+const PAUSE_STATE_TEXT = {no_debuggee:"x64dbg reports no debuggee", terminated:"x64dbg reports the debuggee has terminated",
+  alive:"x64dbg reports the debuggee running", unknown:"x64dbg state unknown", unavailable:"no debugger available",
+  unchecked:"not checked", not_needed:"no check needed"};
+/* Whether a user_message answers the open pause: the resume button's own text (resumeText), or
+   a typed word of Q2, compared trimmed, lowercased and without surrounding punctuation. */
+function pauseResumes(text){
+  const r=decisions.reload, t=String(text ?? "");
+  if(r && t===resumeText(r.e)) return true;
+  return PAUSE_RESUME_WORDS.has(t.trim().toLowerCase().replace(/^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$/gu, ""));
+}
+function pauseRoleTitle(role){
+  const r=String(role || "");
+  return r ? r.charAt(0).toUpperCase()+r.slice(1) : "The agent";
+}
+function pauseOrdinal(n){
+  const k=n%100;
+  return n+(k>=11 && k<=13 ? "th" : ({1:"st", 2:"nd", 3:"rd"})[n%10] || "th");
+}
+/* The role's model calls and tool calls after its pause was resumed (usage and tool_call events). */
+function pauseSinceCall(last){
+  const s=decisions.since;
+  if(s && String(last.role || "")===(s.role || "single")) s.steps++;
+}
+function pauseSinceTool(e){
+  const s=decisions.since;
+  if(s && String(e.role || "")===s.role) s.tools.push(String(e.tool || "").split("__").pop());
+}
+/* A live pause arrived: its streak is in the project's pending list, read once. */
+async function pauseStreakFetch(){
+  const r=decisions.reload, pid=sessionId;
+  if(!r || r.restored || !pid) return;
+  let p=null;
+  try{ p=await api(`/api/projects/${pid}`); }catch(err){ /* the card stands without its count */ }
+  if(sessionId!==pid || decisions.reload!==r) return;
+  pauseStreakApply(r, p && p.pending ? p.pending.pause_streak : null);
+  if(r.deferAnnounce){
+    r.deferAnnounce=false;
+    announceDecision(r.key, r.streak ? `${pauseRoleTitle(r.e.role)} asked again (${pauseOrdinal(r.streak.count)} time)`
+      : `Decision needed: ${pauseWho(r.e)} is paused`);
+  }
+}
+/* The streak on the live card: badge, when, since, earlier requests; earlier cards folded. */
+function pauseStreakApply(r, st){
+  const kind=r.e.pause_kind==="operator_action" ? "operator_action" : "process_ended";
+  if(!st || st.count<2 || String(st.role || "")!==String(r.e.role || "") || st.kind!==kind){ r.streak=null; paintReload(); return; }
+  r.streak=st;
+  const card=r.card, box=card.querySelector(".rw-streak");
+  const s=r.since;
+  const since=s ? `${s.steps} model step${s.steps===1?"":"s"}, ${s.tools.length} tool call${s.tools.length===1?"":"s"}`+
+    (s.tools.length ? ` (${[...new Set(s.tools)].join(", ")})` : "")+"; nothing new recorded." : "nothing new recorded.";
+  const earlier=st.requests.filter(q=>Number(q.at)<r.at);
+  box.hidden=false;
+  box.innerHTML=`<span class="rw-when">First asked ${esc(clockText(st.first_at, false))} · last ${esc(clockText(st.last_at, false))}</span>`+
+    `<span class="rw-since">Since the last request: ${esc(since)}</span>`+
+    (earlier.length ? `<details class="rw-earlier"><summary>Earlier requests (${earlier.length})</summary><ol>`+
+      earlier.map(q=>`<li><span class="rw-at">${esc(clockText(q.at, false))}</span><span class="rw-said">${esc(visibleText(q.text))}</span></li>`).join("")+
+      `</ol></details>` : "");
+  pauseFoldEarlier(card, Number(st.first_at));
+  paintReload();
+}
+/* Each earlier card of the streak to one line, with a way to the live one: those requested since
+   the streak's first request, or (`limit`) the last few of the same role and kind. */
+function pauseFoldEarlier(live, since, limit){
+  const same=[...stream.querySelectorAll(".reload-wait[data-settled]")]
+    .filter(c=>c!==live && c.dataset.role===live.dataset.role && c.dataset.kind===live.dataset.kind && Number(c.dataset.at)>=since);
+  for(const c of limit==null ? same : same.slice(-limit)){
+    if(c.classList.contains("rw-folded")) continue;
+    const at=Number(c.dataset.resumedAt);
+    c.classList.add("rw-folded");
+    c.innerHTML=`<span class="rw-icon">${icon("alert")}</span><span class="rw-line">`+
+      `${at ? `Paused, resumed at ${esc(clockText(at, false))}` : "Paused, then resumed"}; `+
+      `<button class="btn-link rw-goto" type="button">asked again below</button></span>`;
+    c.querySelector(".rw-goto").addEventListener("click", ()=>pauseGoLive(live));
+  }
+}
+function pauseGoLive(card){
+  if(!card.isConnected) return;
+  card.scrollIntoView({block:"center"});
+  const b=card.querySelector(".rw-resume:not([disabled]), .esc-check");
+  (b || card).focus({preventScroll:true});
+}
+/* "x64dbg reports no debuggee ×3; x64dbg state unknown": the states in order, repeats grouped. */
+function pauseStatesText(states){
+  const runs=[];
+  for(const v of states){
+    const k=String(v).replace(/[^a-z_]/g, "").slice(0, 40);
+    const last=runs[runs.length-1];
+    if(last && last.k===k) last.n++; else runs.push({k, n:1});
+  }
+  return runs.map(x=>(PAUSE_STATE_TEXT[x.k] || x.k)+(x.n>1 ? ` ×${x.n}` : "")).join("; ");
+}
+/* The escalation, from pause_escalated or a restored streak at the cap: {role, kind, count,
+   states, at}. */
+function setEscalation(e, restored){
+  const at=e.at || Date.now()/1000;
+  const cur=decisions.escalation;
+  if(cur && cur.role===String(e.role || "") && cur.kind===e.kind) return;
+  if(cur) clearEscalation("replaced");
+  const x={e, role:String(e.role || ""), kind:e.kind, at, key:"x:"+at, restored:!!restored, sending:false, note:""};
+  decisions.escalation=x;
+  x.card=escalationItem(x, false);
+  const run=runPauseHost({role:x.role});
+  (run ? runBody(run) : stream).appendChild(x.card);
+  pauseFoldEarlier(x.card, 0, Math.max(0, e.count-1));
+  scrollDown(x.card, true);
+  announceDecision(x.key, `${pauseRoleTitle(x.role)} is stuck: asked you ${e.count} times`);
+  renderDecisionSignals();
+}
+/* The escalation card, in the chat or (drawer) in the decision drawer: the same words and actions. */
+function escalationItem(x, drawer){
+  const e=x.e, who=pauseRoleTitle(x.role), what=x.kind==="process_ended" ? "load the target" : "act";
+  const el=document.createElement("div");
+  el.className="pause-escalated";
+  el.dataset.role=x.role; el.dataset.kind=x.kind; el.dataset.at=String(x.at);
+  el.setAttribute("role", "group");
+  el.setAttribute("aria-label", `${who} is stuck`);
+  const states=e.states;
+  el.innerHTML=`<div class="rw-icon">${icon("alert","ic ic-lg")}</div><div class="rw-body">`+
+    `<strong>${esc(`${who} is stuck: asked you ${e.count} times to ${what}, nothing changed.`)}</strong>`+
+    (x.restored && !drawer ? `<span><span class="badge ap-restored">Restored after reload</span></span>` : "")+
+    (x.kind==="process_ended"
+      ? `<span>Each time, ReTrace's debugger check read: <span class="esc-states">${esc(states.length ? pauseStatesText(states) : "nothing recorded")}</span>.</span>`+
+        `<span>This usually means ReTrace cannot read the debugger's state, not that a step was missed.</span>`
+      : `<span>Each time you answered, nothing new was recorded.</span>`)+
+    `<span class="rw-status" role="status" hidden></span>`+
+    `<span class="rw-actions"><button class="btn-sm esc-check" type="button">Check the debugger connection</button>`+
+      `<button class="btn-sm esc-retry" type="button">Try once more</button>`+
+      `<button class="btn-sm esc-wrap" type="button" aria-haspopup="dialog" aria-controls="wrapPop">Stop and summarise</button></span>`+
+    `</div>`;
+  el.querySelector(".esc-check").addEventListener("click", ()=>{
+    const d=$("#decisionDrawer"); if(!d.hidden) closeModal(d);
+    switchTab("servers");
+  });
+  el.querySelector(".esc-retry").addEventListener("click", pauseRetry);
+  el.querySelector(".esc-wrap").addEventListener("click", (ev)=>openWrapUp(drawer ? $("#wrapBtn") : ev.currentTarget));
+  return el;
+}
+function paintEscalation(){
+  const x=decisions.escalation; if(!x) return;
+  const item=[...$("#decisionList").children].find(c=>c.dataset.decisionKey===x.key);
+  for(const el of [x.card, item]){
+    if(!el) continue;
+    el.querySelectorAll(".rw-actions button").forEach(b=>{ b.disabled=x.sending; });
+    const st=el.querySelector(".rw-status");
+    st.textContent=x.sending ? "Sending…" : x.note; st.hidden=!st.textContent;
+  }
+}
+function clearEscalation(why){
+  const x=decisions.escalation; if(!x) return;
+  decisions.escalation=null;
+  const card=x.card;
+  card.dataset.settled="1";
+  card.querySelector(".rw-actions").remove();
+  const st=card.querySelector(".rw-status");
+  st.hidden=false;
+  st.textContent = why==="retry" ? `Trying once more: ${x.role || "the agent"} resumes. One more identical request escalates again at once.`
+    : why==="closed" ? WRAP_CLOSED : "No longer stuck: the server no longer holds this request.";
+  renderDecisionSignals();
+}
+/* [Try once more]: the server clears the block, sets the streak back to 2 and resumes the role once. */
+async function pauseRetry(){
+  const x=decisions.escalation, pid=sessionId;
+  if(!x || x.sending || !pid) return;
+  x.sending=true; x.note=""; paintEscalation();
+  try{ await api(`/api/projects/${pid}/pause/retry`, {method:"POST"}); }
+  catch(err){
+    if(sessionId!==pid || decisions.escalation!==x) return;
+    x.sending=false;
+    x.note=`Not retried: ${err instanceof ApiError && err.status===0 ? "the server did not answer" : apiErrorText(err)}. Try again.`;
+    paintEscalation();
+    return;
+  }
+  if(sessionId!==pid) return;
+  const d=$("#decisionDrawer"); if(!d.hidden) closeModal(d);
+  clearEscalation("retry");
+  followForce();
+  setBusy("Resuming…");
+}
+/* The line above the composer while a pause is open. */
+function paintPauseLine(){
+  const line=$("#pauseLine"), r=decisions.reload;
+  line.hidden=!r;
+  if(!r){ line.textContent=""; return; }
+  const to=r.e.role ? "the lead" : "the agent";
+  line.innerHTML=`${icon("alert","ic ic-sm")}<span>${esc(`${pauseRoleTitle(r.e.role)} is paused. A message here goes to ${to} as an instruction; the request stays open. To continue, press `)}`+
+    `<button class="btn-link pl-resume" type="button">"${esc(resumeLabel(r.e))}"</button>. To end, use `+
+    `<button class="btn-link pl-wrap" type="button" aria-haspopup="dialog" aria-controls="wrapPop">Stop and summarise</button>.</span>`;
+  line.querySelector(".pl-resume").disabled=r.sending;
+}
+
+/* ---- stop and summarise ---- */
+const wrap = {running:false, sending:false, opener:null};
+/* The roles whose latest delegation is paused and not closed, and the open pause's own. */
+function wrapPausedRoles(){
+  const last=new Map();
+  for(const el of stream.querySelectorAll(".run-block")) if(el.__run) last.set(el.__run.role, el.__run);
+  const roles=[...last.values()].filter(r=>r.status==="paused" && !r.closed).map(r=>r.name);
+  const r=decisions.reload;
+  if(r) roles.push(r.e.role ? String(r.e.role) : "agent");
+  return [...new Set(roles)];
+}
+/* The top bar: Stop and summarise next to Stop while a turn runs, and alone while the project is
+   idle with paused work or an escalation (Stop is hidden then). Not during the wrap-up itself. */
+function wrapPaint(){
+  const stop=$("#stopBtn"), btn=$("#wrapBtn");
+  const paused=!!decisions.escalation || wrapPausedRoles().length>0;
+  btn.hidden=!sessionId || wrap.running || (stop.hidden && !paused);
+  btn.classList.toggle("is-alone", stop.hidden);
+  if(btn.hidden && !$("#wrapPop").hidden) wrapClose(false);
+}
+/* The popover's sentence: what will happen, with the numbers this tab can see. */
+function wrapSummaryText(){
+  const roles=wrapPausedRoles(), k=decisions.approvals.size, n=roles.length;
+  const parts=[];
+  if(!$("#stopBtn").hidden) parts.push("stops the running step");
+  if(n) parts.push(`closes ${n} paused or pending delegation${n===1?"":"s"} (${roles.join(", ")})`);
+  if(k) parts.push(`withdraws ${k} open approval${k===1?"":"s"}`);
+  parts.push(`asks the ${currentAgentMode==="team" ? "lead" : "agent"} for one final summary with no tools`);
+  const list=parts.length>1 ? parts.slice(0, -1).join(", ")+", and "+parts[parts.length-1] : parts[0];
+  return `ReTrace ${list}. Nothing else runs.`;
+}
+function openWrapUp(opener){
+  if(!sessionId) return;
+  const d=$("#decisionDrawer"); if(!d.hidden) closeModal(d);
+  const pop=$("#wrapPop");
+  wrap.opener=opener || $("#wrapBtn");
+  $("#wrapText").textContent=wrapSummaryText();
+  $("#wrapErr").hidden=true; $("#wrapErr").textContent="";
+  wrapPaintSending();
+  pop.hidden=false;
+  $("#wrapBtn").setAttribute("aria-expanded", "true");
+  wrapCount();
+  $("#wrapNote").focus();
+}
+function wrapClose(restore){
+  $("#wrapPop").hidden=true;
+  $("#wrapBtn").setAttribute("aria-expanded", "false");
+  const o=wrap.opener; wrap.opener=null;
+  if(restore && o && o.isConnected && !o.hidden && !o.disabled) o.focus();
+  else if(restore) $("#input").disabled ? stream.focus() : $("#input").focus();
+}
+function wrapCount(){
+  const n=$("#wrapNote").value.length;
+  $("#wrapCount").textContent=`${n} / ${WRAP_NOTE_MAX}`;
+}
+function wrapPaintSending(){
+  const ok=$("#wrapGo");
+  ok.disabled=wrap.sending;
+  ok.textContent=wrap.sending ? "Stopping…" : "Stop and summarise";
+  $("#wrapCancel").disabled=wrap.sending;
+}
+async function confirmWrapUp(){
+  const pid=sessionId;
+  if(!pid || wrap.sending) return;
+  const note=$("#wrapNote").value.trim().slice(0, WRAP_NOTE_MAX);
+  wrap.sending=true; wrapPaintSending();
+  $("#wrapErr").hidden=true;
+  try{ await api(`/api/projects/${pid}/wrap_up`, {json:note ? {note} : {}}); }
+  catch(err){
+    wrap.sending=false;
+    if(sessionId!==pid) return;
+    wrapPaintSending();
+    const why=err instanceof ApiError && err.code==="wrap_up_running" ? "a final summary is already being written"
+      : err instanceof ApiError && err.status===0 ? "the server did not answer" : apiErrorText(err);
+    const box=$("#wrapErr"); box.textContent=`Not stopped: ${why}. Try again.`; box.hidden=false;
+    return;
+  }
+  wrap.sending=false;
+  if(sessionId!==pid) return;
+  wrapPaintSending();
+  $("#wrapNote").value="";
+  wrapClose(false);
+  wrapRunning();
+  followForce();
+  stream.focus({preventScroll:true});
+}
+function wrapRunning(){
+  wrap.running=true;
+  setBusy("Writing the final summary (no tools)…");
+}
+/* wrap_up_started {closed: [roles], withdrawn: n}: the delegations it closed settle. */
+function wrapStarted(e){
+  wrapRunning();
+  clearPendingReload("closed");
+  clearEscalation("closed");
+  const closed=new Set(e.closed.map(String));
+  const last=new Map();
+  for(const el of stream.querySelectorAll(".run-block")) if(el.__run) last.set(el.__run.role, el.__run);
+  for(const run of last.values()){
+    if(run.status!=="paused" || run.closed || !closed.has(run.role)) continue;
+    run.closed=true;
+    // Said once: on its pause card when the card was still open, else on the block.
+    const card=run.el.querySelector(".reload-wait .rw-status");
+    if(!card || card.textContent!==WRAP_CLOSED) runNote(run, WRAP_CLOSED);
+    runPaint(run);
+  }
+  wrapPaint();
+}
+function wrapDone(){
+  wrap.running=false;
+  setIdle();
+}
+{
+  $("#wrapBtn").addEventListener("click", (ev)=>{ $("#wrapPop").hidden ? openWrapUp(ev.currentTarget) : wrapClose(true); });
+  $("#wrapGo").addEventListener("click", confirmWrapUp);
+  $("#wrapCancel").addEventListener("click", ()=>wrapClose(true));
+  $("#wrapNote").addEventListener("input", wrapCount);
+  $("#wrapPop").addEventListener("keydown", (ev)=>{
+    if(ev.key==="Escape"){ ev.preventDefault(); if(!wrap.sending) wrapClose(true); return; }
+    if(ev.key==="Enter" && !ev.shiftKey && !ev.isComposing && ev.target.tagName!=="BUTTON"){ ev.preventDefault(); confirmWrapUp(); }
+  });
+  document.addEventListener("mousedown", (ev)=>{
+    const pop=$("#wrapPop");
+    if(pop.hidden || wrap.sending || pop.contains(ev.target) || ev.target.closest("#wrapBtn, .rw-wrap, .esc-wrap, .pl-wrap")) return;
+    wrapClose(false);
+  });
+  $("#pauseLine").addEventListener("click", (ev)=>{
+    if(ev.target.closest(".pl-resume")) resumeFromPause();
+    else if(ev.target.closest(".pl-wrap")) openWrapUp(ev.target.closest(".pl-wrap"));
+  });
+}
 
 /* ---------- runtime plans (ADR 0008, batch 25) ----------
    In `assisted` mode the model can propose one bounded runtime check of one lead instead of a card
@@ -6817,7 +7441,7 @@ function renderPlanCard(id){
   bar.querySelector(".plan-deny").addEventListener("click", () => decidePlan(id, "deny"));
   bar.querySelector(".plan-approve").addEventListener("click", () => decidePlan(id, "approve"));
   runSinkFor(st.role).appendChild(card);
-  scrollDown();
+  scrollDown(card, true);
   // Deny holds focus, as on every approval card: an accidental Enter never approves.
   if(!st.restored) bar.querySelector(".plan-deny").focus({preventScroll: true});
   return card;
@@ -6915,7 +7539,7 @@ function planGoto(id){
 })();
 
 /* ---------- projects ---------- */
-function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null; cards.lastPlain=null; runLive=null; runDelegate=null; }
+function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null; cards.lastPlain=null; runLive=null; runDelegate=null; usageLastCall=null; followPin(); }
 /* A project that could not be opened never leaves a mixed state behind (the rail naming one
    project while the session, the event stream and the data are another's, so the next upload or
    chat would land in the wrong one). Either the project already open stays fully selected, or no
@@ -7024,7 +7648,7 @@ async function openProject(id){
   let liveRun=null, liveAt=-1;
   for(const [idx, it] of items.entries()){
     if(it.t==="user"){ addMsg("user",it.text); lastUserText=it.text; }
-    else if(it.t==="assistant") addMsg("assistant",it.text);
+    else if(it.t==="assistant") addMsg("assistant",it.text,it.final_summary ? {source:it.source} : null);
     else if(it.t==="tool") restoreTool(it);
     else if(it.t==="role" && typeof runRestore==="function"){
       const r=runRestore(it);
@@ -7038,6 +7662,8 @@ async function openProject(id){
   if(typeof reconcilePending==="function") reconcilePending(p.pending, !!p.busy);
   // The runtime plan running, or waiting for a decision, survives a reload (ADR 0008).
   planRestore(id);
+  // The transcript replayed: one jump to its end.
+  followForce();
   leadsData = p.leads||[];
   (p.findings||[]).forEach(f=>addFinding(f,true)); renderFindings();
   if(typeof loadLocated==="function") loadLocated(true);
@@ -7259,14 +7885,15 @@ function agentModeFromTurn(mode){
 let lastUserText = "";
 let pendingEcho = null;   // the user_message event this tab expects back for its own send
 /* Resolves to whether the server accepted the message (a turn started). */
-async function sendMessage(text){
+/* `opts.resume`: the pause's resume button (batch 29); a typed message never sets it. */
+async function sendMessage(text, opts){
   if(!text||!sessionId) return false;
-  switchTab("chat"); clearEmpty(); addMsg("user",text); lastUserText=text; pendingEcho=text;
+  switchTab("chat"); clearEmpty(); followForce(); addMsg("user",text); lastUserText=text; pendingEcho=text;
   setBusy("Sending\u2026");
   let r;
   try{
     // A mode only when the analyst picked one here (W3-8): null lets the project's apply.
-    r=await fetch("/api/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:sessionId,text,agent_mode:agentModeChosen?currentAgentMode:null,llm_route:null})});
+    r=await fetch("/api/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:sessionId,text,agent_mode:agentModeChosen?currentAgentMode:null,llm_route:null,resume:!!(opts && opts.resume)})});
   }catch(e){ pendingEcho=null; addNote("Could not reach the server: "+(e.message||e),"warn"); setIdle(); return false; }
   if(!r.ok){
     // The envelope carries a code and a message; 409 is "a turn is still running".

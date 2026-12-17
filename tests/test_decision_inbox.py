@@ -648,11 +648,14 @@ def test_nothing_says_executed_before_the_result():
     assert "the action was executed" not in APP and "Approved — " not in APP
     outcomes = _const("APPROVAL_OUTCOMES")
     assert '"Approved: running…"' in outcomes and '"Denied: not executed"' in outcomes
-    assert '"Approved: executed"' in outcomes and '"Approved: failed (see output)"' in outcomes
+    # Batch 29: a failed approved call says what failed (approvalOutcomeText adds the error line
+    # and the count; tests/test_ui_batch29.py), never "see output" with nowhere to look.
+    assert '"Approved: executed"' in outcomes and '"Approved · failed"' in outcomes
+    assert "see output" not in APP
     decide = _fn("decideApproval")
     assert '"approved"' in decide and '"executed"' not in decide
     assert '"executed"' in _fn("decisionToolResult")
-    assert "decisionToolResult(e);" in APP[APP.index('case "tool_result": {'):]
+    assert "decisionToolResult(e, card);" in APP[APP.index('case "tool_result": {'):]
 
 
 def test_the_drawer_reuses_the_api_client_and_guards_against_a_project_switch():
@@ -762,6 +765,11 @@ function renderReloadWait(e){
   return c;
 }
 function syncDecisionDrawer(){}
+// Batch 29 (tests/test_ui_batch29.py): the line above the composer, the top bar's Stop and
+// summarise, the pause streak and its escalation.
+function paintPauseLine(){} function wrapPaint(){}
+function pauseStreakApply(){} function setEscalation(){} function clearEscalation(){}
+const PAUSE_CAP = 3;
 // The runtime plans (app.js, tested in test_ui_batch25) count in the pill and the drawer: none here.
 function planPendingCount(){ return 0; }
 function planDecisionItems(){ return []; }
