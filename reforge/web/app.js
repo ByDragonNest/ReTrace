@@ -264,7 +264,7 @@ function apiErrorHtml(what, err){
    text in index.html: there is no start-up pass that rewrites it, so the two cannot drift apart. */
 const I18N = {
   en: {
-    "banner.noLlm":"No LLM configured - set it from the settings panel. Offline static analysis still works.",
+    "banner.noLlm":"No LLM configured: choose a provider in Settings, Models & keys. Offline static analysis still works.",
     "banner.llmUnreachable":"Local LLM configured ({model}) but {url} is not reachable - start the local server (Ollama: open the app or run `ollama serve`), then retry. Offline static analysis still works.",
     "banner.llmProblem":"Local LLM at {url}: {error}",
     "common.close":"Close","common.full":"Full","common.loading":"Loading...",
@@ -749,6 +749,7 @@ function switchTab(name){
   if(name==="graph") loadGraph();
   if(name==="playbooks") loadPlaybooks();
   if(name==="library") loadLibrary();
+  if(name==="settings") loadSettings();
   if(name==="imports") loadImports();
   if(name==="artifacts") loadArtifacts();
   // Per-module playbook launcher: views whose id matches a playbook module key get a dropdown+Run.
@@ -4476,7 +4477,7 @@ function reviewFormHtml(f){
   const danger=d==="reject"||d==="uncite";
   return `<form class="rv-form" id="rvForm" data-decision="${esc(d)}" novalidate>
     <p class="rv-consequence">${esc(rvConsequence(f, d))}</p>
-    ${_reviewerName===""&&d!=="uncite"&&d!=="recite"?`<p class="rv-noname" role="note">No name is set: this decision will be recorded under your sign-in id only. Set <strong>Your name</strong> in Settings so the report says who judged this finding.</p>`:""}
+    ${_reviewerName===""&&d!=="uncite"&&d!=="recite"?`<p class="rv-noname" role="note">No name is set: this decision will be recorded under your sign-in id only. Set <strong>Your name</strong> in <button class="btn-link" type="button" data-open-settings="reports" data-settings-key="analyst_name">Settings</button> so the report says who judged this finding.</p>`:""}
     <label class="rv-label" for="rvReason">Reason</label>
     <textarea id="rvReason" class="field-in rv-reason" rows="3" maxlength="2000"
       placeholder="Why? This text appears in the report next to the decision."${_rv.busy?" disabled":""}>${esc(_rv.text)}</textarea>
@@ -7739,11 +7740,11 @@ function mbScopeHtml(st){
   const single = st.single && MB_FAMILY[st.single.provider] ? usageWho(st.single.provider, st.single.model) : "no model (provider none)";
   const prof = (x) => `<span class="mb-prof" data-profile="${esc(x)}">${esc(MB_PROFILE_SHORT[x] || x || "?")}</span>`;
   const inherit = `<p class="mb-line"><span class="mb-line-k">Inherit ends at</span><span class="mono">${esc(single)}</span>`+
-    `<span class="faint-note">the install's model, chosen in Settings</span></p>`;
+    `<span class="faint-note">the install's model, chosen in <button class="btn-link" type="button" data-open-settings="models">Settings</button></span></p>`;
   if(st.tab !== "project"){
     return `<p class="mb-line"><span class="mb-line-k">Egress profile</span>${prof(ip)}`+
       `<span>${esc(ip ? `${ip}: ${MB_PROFILE_TEXT[ip] || "unknown profile"}` : "not reported")}</span>`+
-      `<span class="faint-note">set in the settings file; a project can override it</span></p>` + inherit;
+      `<span class="faint-note">set in <button class="btn-link" type="button" data-open-settings="profile">Settings</button>; a project can override it</span></p>` + inherit;
   }
   const p = st.project, dis = !p.override || busy ? " disabled" : "";
   const src = st.ms && st.ms.effective && st.ms.effective.source && typeof st.ms.effective.source === "object" ? st.ms.effective.source : null;
@@ -8011,7 +8012,7 @@ async function refreshModelChip(pid){
   renderModelChip();
   runRepaintAll();
 }
-/* Team & models wiring: the chip, the Settings button, the screen's tabs, fields and buttons. */
+/* Team & models wiring: the chip, the link in the Settings view, the screen's tabs, fields and buttons. */
 {
   const chip = $("#modelChip");
   if(chip) chip.addEventListener("click", () => openTeamModels(sessionId ? "project" : "install"));
@@ -8538,7 +8539,8 @@ function libEditorHtml(st, d){
         esc("The MCP servers whose tools this role may use. Only the servers configured on this install are offered."), errs.servers)+
       libField(st, "libSteps", "Step limit", f, "max_steps",
         `<input id="libSteps" class="field-in mono lib-steps" type="number" min="1" max="${st.limits.max_steps_max}" step="1" inputmode="numeric" value="${esc(f.max_steps)}" placeholder="${st.limits.max_steps_default}" aria-describedby="libStepsH libStepsE"${inv("max_steps")}>`,
-        esc(`Model steps for one delegated task, 1 to ${st.limits.max_steps_max}. Empty: ${st.limits.max_steps_default}. The team role limit in Settings replaces it when set.`), errs.max_steps)+
+        esc(`Model steps for one delegated task, 1 to ${st.limits.max_steps_max}. Empty: ${st.limits.max_steps_default}. The team role limit in `)+
+        `<button class="btn-link" type="button" data-open-settings="analysis" data-settings-key="team_role_max_steps">Settings</button>` + esc(" replaces it when set."), errs.max_steps)+
       libChecks("libSkills", "Skills", libSkillNames(st), f.skills, skillNotes,
         esc("Skills this role may load, besides those that name it and those that name no role."), errs.skills)+
       `<p class="lib-models">${icon("info")}<span>No model here: a role's model is bound in Team &amp; models, never in its text.</span>`+
@@ -8861,104 +8863,823 @@ async function openLibrary(newKind){
     });
   }
   const open = $("#openLibrary");
-  if(open) open.addEventListener("click", () => { $("#settingsModal").hidden = true; openLibrary(); });
+  if(open) open.addEventListener("click", () => openLibrary());
 }
 
-/* ---------- settings ---------- */
-/* "Local model hosts": lab machines that count as local for the local model. Built here, next to
-   the base URL, so the LAN setup is visible where the URL is typed. */
-function ensureLocalHostsField(){
-  if($("#setLocalHosts")) return;
-  const url=$("#setLocalUrl"); if(!url) return;
-  const field=document.createElement("div"); field.className="field";
-  field.innerHTML=`<label for="setLocalHosts">Local model hosts</label>`+
-    `<input id="setLocalHosts" placeholder="gpu-box.lan, 10.20.0.0/24">`+
-    `<span class="faint-note">${esc("Lab machines you control that count as local. Any other non-loopback URL is egress; requests to a listed host are still redacted.")}</span>`;
-  url.closest(".field").after(field);
+/* ---------- settings (batch 27) ----------
+   The Settings view. Every setting the server describes in GET /api/settings/schema sits in the
+   section its `group` names, with its control, its default, where its value comes from (`env`
+   is read-only and names its variable, `profile` is explained), whether its value relaxes the
+   shipped posture and whether it needs a restart. The provider and the operating profile are
+   cards; widening the profile asks first.
+
+   Changes are collected in `pending` and counted in the bar at the bottom. Save sends them to
+   POST /api/settings/preview first: a relaxation, a warning or an error opens the review, and a
+   relaxation needs an explicit confirm there. The server is the judge: the messages of a 422 (or
+   of the preview) appear on the fields they name, `key: message`.
+
+   Keys never enter this state. Each is a password input that is never prefilled: its value is
+   read once, the input is cleared, and it goes to PUT /api/secrets/{name}. The view shows only
+   what GET /api/secrets says of a key, {set, source}, never any part of it. */
+const SET_GROUPS = ["models", "profile", "safety", "analysis", "tools", "reports", "access", "advanced"];
+/* The sub-navigation's sections: the groups, the two links and Security. */
+const SET_SECTIONS = ["models", "profile", "team", "safety", "analysis", "tools", "reports", "access", "library", "security", "advanced"];
+/* What the search matches in the sections that hold no fields. */
+const SET_SECTION_TEXT = {
+  team:"team & models model per role fallback project override",
+  library:"library skills roles versions",
+  security:"security config folder settings file secrets file mode commit guard git hook pre-commit"};
+/* The two settings drawn as cards instead of field rows, and where. */
+const SET_CARDS = {llm_provider:"setProviders", operating_profile:"setProfiles"};
+const SET_PROVIDER = {
+  auto:{name:"Auto", needs:"Anthropic when its key is set, else OpenRouter when its key is saved, else the local model."},
+  anthropic:{name:"Anthropic", needs:"An API key and a model. Requests leave this machine.", egress:"cloud",
+    secret:"anthropic_api_key", prefix:"anthropic_"},
+  openrouter:{name:"OpenRouter", needs:"An API key, a model and a data policy. Requests leave this machine.", egress:"cloud",
+    secret:"openrouter_api_key", prefix:"openrouter_"},
+  local:{name:"Local", needs:"An Ollama or OpenAI-compatible endpoint and a model. Most local servers need no key.", egress:"local",
+    secret:"local_api_key", prefix:"local_"},
+  none:{name:"None", needs:"No model: offline static analysis and the deterministic engine only."}};
+const SET_PROFILE = {
+  offline_deterministic:{name:"Offline", line:"Nothing leaves this machine: no model is called at all."},
+  local_only:{name:"Local only", line:"Nothing leaves this machine: models run here or on a lab host you declared."},
+  hybrid:{name:"Hybrid", line:"Minimised, redacted context may reach a cloud provider; raw bytes and decompiled code stay here."},
+  frontier:{name:"Frontier", line:"Cloud models may receive decompiled code and tool output, redacted and recorded in the ledger."}};
+/* Narrowest first: a choice further right widens what may leave the machine. */
+const SET_PROFILE_RANK = ["offline_deterministic", "local_only", "hybrid", "frontier"];
+/* The egress tone of each profile, as the model chip draws it. */
+const SET_PROFILE_EGRESS = {offline_deterministic:"local", local_only:"local", hybrid:"cloud", frontier:"cloud"};
+const SET_MODEL_EXAMPLES = {
+  anthropic_model:["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+  openrouter_model:["anthropic/claude-sonnet-4.5", "deepseek/deepseek-chat-v3.1", "qwen/qwen3-coder", "openai/gpt-oss-120b"],
+  local_model:["qwen3:8b", "qwen3:14b", "gpt-oss:20b"]};
+const SET_KEY_WORD = {store:"Key saved", env:"Key from environment", none:"No key"};
+const SET_KEY_HELP = {
+  store:"Saved in the secrets file of the config folder. It is never shown again: paste a new one to replace it.",
+  env:"Read from the environment, which wins over a saved key. Change or unset the variable there, then restart.",
+  none:"Paste the key: it goes to the secrets file of the config folder, never to the settings file."};
+const SET_PROFILE_SOURCE = "Set by the deployment profile: on a team install it overrides the saved value.";
+let _set = null;
+
+function setFresh(){
+  return {loading:true, loadErrors:[], fields:[], byKey:{}, settings:null, secrets:null, security:null,
+    pending:{}, errors:{}, local:{}, general:[], query:"", showAdvanced:false, persist:true,
+    keyMsg:{}, keyBusy:{}, busy:false, review:null, confirmed:false, msg:null, problemsHtml:null, ready:null};
 }
-function showEndpointProblem(problem, prefix, budgetProblem){
-  const parts=[];
-  if(prefix) parts.push(prefix);
-  if(problem) parts.push(`Local model endpoint: ${problem}`);
-  if(budgetProblem) parts.push(`Spend ceiling: ${budgetProblem}`);
-  $("#setMsg").textContent=parts.join(" - ");
+const setSame = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function setValue(st, f){ return Object.hasOwn(st.pending, f.key) ? st.pending[f.key] : f.value; }
+function setChanged(st, f){ return !setSame(setValue(st, f), f.default); }
+function setEnvVar(f){ return "REFORGE_" + f.key.toUpperCase(); }
+function setReadOnly(f){ return f.source === "env"; }
+function setPlural(n, word){ return `${n} ${word}${n === 1 ? "" : "s"}`; }
+/* A value as the diff and the default line show it. */
+function setValText(v){
+  if(v === null) return "(none)";
+  if(typeof v === "string") return v === "" ? '""' : v;
+  return JSON.stringify(v);
 }
-/* "Your name": printed in the report next to each decision on a finding (W3-2). Built here, at
-   the top of the settings, like the local hosts field. */
-function ensureAnalystNameField(){
-  if($("#setAnalystName")) return;
-  const body=$("#settingsModal") && $("#settingsModal").querySelector(".modal-body");
-  if(!body) return;
-  const sec=document.createElement("div"); sec.className="set-section";
-  sec.innerHTML=`<h3>Your name</h3><div class="field"><label for="setAnalystName">Name</label>`+
-    `<input id="setAnalystName" maxlength="120" autocomplete="name" placeholder="e.g. Jane Rossi"></div>`+
-    `<span class="faint-note">${esc("Printed in the report next to each decision you record on a finding (Reviewed by <name>).")}</span>`;
-  body.prepend(sec);
+function setQuery(st){ return st.query.trim().toLowerCase(); }
+function setMatches(f, q){ return [f.label, f.help, f.key].some(s => String(s).toLowerCase().includes(q)); }
+/* A field is listed when it matches the search; with no search, unless it is advanced and the
+   advanced fields are hidden. A value off its default, an unsaved change or an error is never
+   hidden. */
+function setShown(st, f){
+  const q = setQuery(st);
+  if(q) return setMatches(f, q);
+  return !f.advanced || st.showAdvanced || f.group === "advanced" || setChanged(st, f) ||
+    Object.hasOwn(st.pending, f.key) || !!st.errors[f.key] || !!st.local[f.key];
 }
-// A run with no step limit is ended only by the model, the analyst and the guards: say so.
-function stepsWarning(budget){
-  const n=v=>{const t=String(v??"").trim(); return t===""?null:Number(t);};
-  const off=[n($("#setMaxSteps").value), n($("#setRoleSteps").value)].some(v=>v===0);
-  const noTime=n($("#setRunMinutes").value)===0;
-  const w=$("#setStepsWarn"); w.hidden=!(off||noTime);
-  w.textContent=(off?"With no step limit, runs continue until the model stops, the time limit or the budget ends them, or you stop them.":"")
-    +(noTime?(budget>0?" No time limit: the spend ceiling is what ends a run.":" No time limit needs a spend ceiling (project_budget_usd); without one the time limit stays at 240 minutes."):"")
-    +((off||noTime)&&!(budget>0)?" No spend ceiling is set: set project_budget_usd.":"");
+function setGroupFields(st, g){ return st.fields.filter(f => f.group === g && !SET_CARDS[f.key]); }
+function setKeyShown(st, p){
+  const q = setQuery(st), P = SET_PROVIDER[p];
+  return !q || `${P.name} api key secret ${P.secret}`.toLowerCase().includes(q);
 }
-let _setBudget=0;
-$("#setMaxSteps").addEventListener("input",()=>stepsWarning(_setBudget));
-$("#setRoleSteps").addEventListener("input",()=>stepsWarning(_setBudget));
-$("#setRunMinutes").addEventListener("input",()=>stepsWarning(_setBudget));
-$("#settingsBtn").addEventListener("click",async()=>{
-  const s=await (await fetch("/api/settings")).json();
-  ensureLocalHostsField();
-  ensureAnalystNameField();
-  $("#setAnalystName").value=s.analyst_name||"";
-  $("#setLocalHosts").value=(s.local_model_hosts||[]).join(", ");
-  const r=document.querySelector(`input[name=prov][value="${s.provider_setting}"]`); if(r) r.checked=true;
-  $("#setLocalModel").value=s.local_model||""; $("#setLocalUrl").value=s.local_base_url||"";
-  $("#setAnthModel").value=s.anthropic_model||""; $("#setAnthKey").value="";
-  $("#setAnthKey").placeholder=s.has_anthropic_key?(s.anthropic_key_masked||"•••• (set)"):"sk-ant-…";
-  $("#setOrModel").value=s.openrouter_model||""; $("#setOrKey").value="";
-  $("#setOrKey").placeholder=s.has_openrouter_key?(s.openrouter_key_masked||"•••• (set)"):"sk-or-…";
-  $("#setOrPolicy").value=s.openrouter_data_policy||"zdr"; $("#setPromptProfile").value=s.prompt_profile||"auto";
-  $("#setMaxSteps").value=s.max_agent_steps??""; $("#setRoleSteps").value=s.team_role_max_steps??"";
-  $("#setRunMinutes").value=s.max_run_minutes??"";
-  _setBudget=Number(s.project_budget_usd)||0; stepsWarning(_setBudget);
-  const sm=document.querySelector(`input[name=safety][value="${s.safety_mode||"assisted"}"]`); if(sm) sm.checked=true;
-  showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning].filter(Boolean).join(" "), "", s.project_budget_problem); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
-});
-$("#closeSettings").addEventListener("click",()=>$("#settingsModal").hidden=true);
-$("#closeSettings2").addEventListener("click",()=>$("#settingsModal").hidden=true);
-$("#saveSettings").addEventListener("click",async()=>{
-  const prov=document.querySelector("input[name=prov]:checked"); const key=$("#setAnthKey").value;
-  const safety=document.querySelector("input[name=safety]:checked");
-  const body={provider:prov?prov.value:null,local_model:$("#setLocalModel").value.trim()||null,
-    local_base_url:$("#setLocalUrl").value.trim()||null,anthropic_model:$("#setAnthModel").value.trim()||null,
-    anthropic_api_key:key||null,safety_mode:safety?safety.value:null,persist:$("#setPersist").checked,
-    local_model_hosts:$("#setLocalHosts")?$("#setLocalHosts").value.split(",").map(h=>h.trim()).filter(Boolean):null,
-    analyst_name:$("#setAnalystName")?$("#setAnalystName").value.trim():null,
-    openrouter_model:$("#setOrModel").value.trim()||null,openrouter_api_key:$("#setOrKey").value||null,
-    openrouter_data_policy:$("#setOrPolicy").value||null,prompt_profile:$("#setPromptProfile").value||null,
-    max_agent_steps:$("#setMaxSteps").value.trim()===""?null:Number($("#setMaxSteps").value),
-    team_role_max_steps:$("#setRoleSteps").value.trim()===""?-1:Number($("#setRoleSteps").value),
-    max_run_minutes:$("#setRunMinutes").value.trim()===""?null:Number($("#setRunMinutes").value)};
-  $("#saveSettings").textContent="Applying…"; $("#saveSettings").disabled=true;
-  try{ const resp=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-    const r=await resp.json().catch(()=>({}));
-    if(!resp.ok){   // refused (e.g. an endpoint local_only would refuse): the running settings are kept
-      $("#setMsg").textContent="Not applied: "+((r.error&&r.error.message)||r.detail||("HTTP "+resp.status)); return;
+
+/* ---- one field */
+function setDotHtml(st, f){
+  return setChanged(st, f) ? `<span class="set-dot" title="Changed from default"><span class="sr-only">Changed from default.</span></span>` : "";
+}
+function setMarksHtml(st, f){
+  const m = [];
+  if(f.source === "env") m.push(`<span class="badge set-src set-src-env" title="${esc(`Set by the environment variable ${setEnvVar(f)}: read-only here`)}">${icon("lock")}env: ${esc(setEnvVar(f))}</span>`);
+  else if(f.source === "file") m.push(`<span class="badge set-src" title="Saved in the settings file">file</span>`);
+  else if(f.source === "profile") m.push(`<span class="badge set-src set-src-prof" title="${esc(SET_PROFILE_SOURCE)}">profile</span>`);
+  if(f.relaxes) m.push(`<span class="badge set-relax" title="More permissive than the shipped default">relaxes</span>`);
+  if(f.restart) m.push(`<span class="badge set-restart" title="Takes effect after ReTrace restarts">restart</span>`);
+  if(Object.hasOwn(st.pending, f.key)) m.push(`<span class="badge set-unsaved">unsaved</span>`);
+  return m.join("");
+}
+function setResetHtml(st, f){
+  if(!setChanged(st, f) || setReadOnly(f)) return "";
+  return `<button class="set-reset" type="button" data-set-reset="${esc(f.key)}" aria-label="${esc(`Reset ${f.label} to its default`)}" `+
+    `title="${esc(`Reset to the default: ${setValText(f.default)}`)}">${icon("undo")}Reset</button>`;
+}
+function setErrHtml(st, f){
+  const list = [...(st.errors[f.key] || []), ...(st.local[f.key] ? [st.local[f.key].err] : [])];
+  return list.map(m => `<span>${esc(m)}</span>`).join("");
+}
+/* A short choice (three options or fewer, each a short word) is a segmented control; the rest a select. */
+function setSeg(f){ return !!f.enum && f.enum.length <= 3 && f.enum.every(o => String(o).length <= 12); }
+function setControlHtml(st, f){
+  const k = esc(f.key), id = `setI-${k}`, v = setValue(st, f), dis = setReadOnly(f) ? " disabled" : "";
+  const attrs = ` data-set-key="${k}" aria-describedby="setH-${k} setE-${k}"`+
+    (st.errors[f.key] || st.local[f.key] ? ' aria-invalid="true"' : "") + dis;
+  if(f.type === "bool"){
+    return `<button id="${id}" class="set-sw" type="button" role="switch" aria-checked="${v ? "true" : "false"}"${attrs}>`+
+      `<span class="set-sw-track" aria-hidden="true"><span class="set-sw-knob"></span></span><span class="set-sw-word">${v ? "On" : "Off"}</span></button>`;
+  }
+  if(setSeg(f)){
+    return `<div class="seg set-seg" role="radiogroup" aria-labelledby="setL-${k}">`+
+      f.enum.map((o, i) => `<label><input type="radio" name="${id}" value="${esc(o)}"${i === 0 ? ` id="${id}"` : ""}${o === v ? " checked" : ""}${attrs}><span>${esc(o)}</span></label>`).join("")+
+      `</div>`;
+  }
+  if(f.enum){
+    return `<select id="${id}" class="field-in mono set-in"${attrs}>`+
+      f.enum.map(o => `<option value="${esc(o)}"${o === v ? " selected" : ""}>${esc(o)}</option>`).join("") + `</select>`;
+  }
+  if(f.type === "int" || f.type === "float"){
+    return `<input id="${id}" class="field-in mono set-in set-num" type="number" step="${f.type === "int" ? "1" : "any"}" `+
+      `inputmode="${f.type === "int" ? "numeric" : "decimal"}"${"min" in f ? ` min="${esc(f.min)}"` : ""}${"max" in f ? ` max="${esc(f.max)}"` : ""} `+
+      `value="${esc(v ?? "")}"${attrs}>`;
+  }
+  if(f.type === "list"){
+    return `<input id="${id}" class="field-in mono set-in" type="text" autocomplete="off" spellcheck="false" placeholder="comma-separated" `+
+      `value="${esc(v.join(", "))}"${attrs}>`;
+  }
+  if(f.type === "dict"){
+    const text = st.local[f.key] ? st.local[f.key].raw : JSON.stringify(v, null, 1);
+    return `<textarea id="${id}" class="field-in mono set-in set-dict" rows="3" spellcheck="false"${attrs}>${esc(text)}</textarea>`;
+  }
+  const ex = SET_MODEL_EXAMPLES[f.key];
+  return `<input id="${id}" class="field-in mono set-in" type="text" autocomplete="off" spellcheck="false" value="${esc(v)}"`+
+    (ex ? ` list="setDl-${k}"` : "") + `${attrs}>` +
+    (ex ? `<datalist id="setDl-${k}">${ex.map(x => `<option value="${esc(x)}"></option>`).join("")}</datalist>` : "");
+}
+function setRangeText(f){
+  if(!("min" in f) && !("max" in f)) return "";
+  return "min" in f && "max" in f ? `${f.min} to ${f.max}` : "min" in f ? `at least ${f.min}` : `at most ${f.max}`;
+}
+function setRowClass(st, f){
+  return "set-f" + (setChanged(st, f) ? " is-changed" : "") + (Object.hasOwn(st.pending, f.key) ? " is-pending" : "")+
+    (setReadOnly(f) ? " is-ro" : "") + (st.errors[f.key] || st.local[f.key] ? " has-err" : "");
+}
+function setFieldHtml(st, f){
+  const k = esc(f.key), range = setRangeText(f), ex = SET_MODEL_EXAMPLES[f.key];
+  const label = setSeg(f) && f.type !== "bool" ? `<span class="set-f-l" id="setL-${k}">${esc(f.label)}</span>`
+    : `<label class="set-f-l" id="setL-${k}" for="setI-${k}">${esc(f.label)}</label>`;
+  const note = f.source === "env" ? `<span class="set-f-note">Read-only: set by ${esc(setEnvVar(f))} in the environment. Change or unset it there, then restart.</span>`
+    : f.source === "profile" ? `<span class="set-f-note">${esc(SET_PROFILE_SOURCE)}</span>` : "";
+  return `<div class="${setRowClass(st, f)}" id="setF-${k}" data-key="${k}">`+
+    `<div class="set-f-main">`+
+      `<div class="set-f-head"><span class="set-dot-slot" id="setD-${k}">${setDotHtml(st, f)}</span>${label}<span class="set-marks" id="setM-${k}">${setMarksHtml(st, f)}</span></div>`+
+      `<p class="set-f-help" id="setH-${k}">${esc(f.help)}${ex ? ` <span class="set-f-ex">e.g. ${ex.map(x => `<code>${esc(x)}</code>`).join(", ")}</span>` : ""}${note}</p>`+
+      `<p class="set-f-meta"><code class="set-f-key">${k}</code><span>default <code>${esc(setValText(f.default))}</code></span>${range ? `<span>${esc(range)}</span>` : ""}</p>`+
+    `</div>`+
+    `<div class="set-f-ctl"><span class="set-ctl" id="setC-${k}">${setControlHtml(st, f)}</span><span class="set-x" id="setX-${k}">${setResetHtml(st, f)}</span></div>`+
+    `<p class="set-f-err" id="setE-${k}">${setErrHtml(st, f)}</p>`+
+  `</div>`;
+}
+
+/* ---- the cards: the provider and the operating profile */
+function setKeyStatus(st, name){
+  const s = st.secrets[name];
+  return s.set ? s.source : "none";
+}
+function setCardsHtml(st, key){
+  const f = st.byKey[key];
+  if(!f) return "";
+  const v = setValue(st, f), ro = setReadOnly(f);
+  return f.enum.map(o => {
+    const on = o === v, k = esc(key), d = `setCD-${k}-${esc(o)}`;
+    let name, line, egress = "", extra = "";
+    if(key === "llm_provider"){
+      const P = SET_PROVIDER[o];
+      name = P.name; line = P.needs;
+      if(P.egress) egress = `<span class="egress-badge" data-class="${P.egress}">${P.egress}</span>`;
+      if(P.secret && st.secrets){
+        const s = setKeyStatus(st, P.secret);
+        extra = `<span class="set-card-k" data-src="${s}">${icon(s === "none" ? "x" : "key")}${SET_KEY_WORD[s]}</span>`;
+      }
+    } else {
+      name = SET_PROFILE[o].name; line = SET_PROFILE[o].line;
+      egress = `<span class="egress-badge" data-class="${SET_PROFILE_EGRESS[o]}">${esc(o)}</span>`;
     }
-    _reviewerAsked=false; _reviewerName=null;      // the name decisions are recorded under may have changed
-    const model=r.provider_resolved==="local"?r.local_model:r.provider_resolved==="openrouter"?r.openrouter_model
-      :r.provider_resolved==="anthropic"?r.anthropic_model:"";
-    renderModel(r.provider_resolved,model); renderSafety(r.safety_mode); $("#llmBanner").hidden=r.provider_resolved!=="none"?true:false;
-    if(r.persist_error) $("#setMsg").textContent="Error: "+r.persist_error;
-    else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning].filter(Boolean).join(" "),
-                             body.persist?"Applied and saved":"Applied", r.project_budget_problem);
-  } catch(e){ $("#setMsg").textContent="Error: "+e; }
-  finally{ $("#saveSettings").textContent="Apply"; $("#saveSettings").disabled=false; }
-});
+    return `<div class="set-card${on ? " is-on" : ""}${o === f.value ? " is-saved" : ""}" id="setCard-${k}-${esc(o)}" role="radio" `+
+      `aria-checked="${on ? "true" : "false"}" tabindex="${on ? "0" : "-1"}" aria-describedby="${d}" data-set-card="${k}" data-value="${esc(o)}"`+
+      `${ro ? ' aria-disabled="true"' : ""}>`+
+      `<span class="set-card-h"><span class="set-card-mark" aria-hidden="true"></span><span class="set-card-name">${esc(name)}</span>${egress}</span>`+
+      `<span class="set-card-d" id="${d}">${esc(line)}</span>`+
+      `<span class="set-card-foot">${extra}${o === f.value ? `<span class="set-card-tag">in force</span>` : ""}</span>`+
+    `</div>`;
+  }).join("");
+}
+/* The line above a card set: the key, its markers, reset, and the server's messages. */
+function setCardMetaHtml(st, key){
+  const f = st.byKey[key];
+  if(!f) return "";
+  const k = esc(key);
+  return `<span class="set-dot-slot" id="setD-${k}">${setDotHtml(st, f)}</span><code class="set-f-key">${k}</code>`+
+    `<span class="set-marks" id="setM-${k}">${setMarksHtml(st, f)}</span><span class="set-x" id="setX-${k}">${setResetHtml(st, f)}</span>`+
+    `<span class="set-f-err" id="setE-${k}">${setErrHtml(st, f)}</span>`;
+}
+
+/* ---- Models & keys: a block per provider (its key, then its fields), then the rest */
+function setKeyHtml(st, p){
+  const n = SET_PROVIDER[p].secret, src = setKeyStatus(st, n), msg = st.keyMsg[n], busy = st.keyBusy[n];
+  const env = src === "env", help = p === "local" && src === "none" ? "Most local servers ignore the key; set one only if yours asks for it." : SET_KEY_HELP[src];
+  const ph = env ? "Set in the environment" : src === "store" ? "Paste a new key to replace it" : "Paste the key";
+  const off = busy ? " disabled" : "";
+  return `<div class="set-key" id="setK-${n}">`+
+    `<div class="set-f-main">`+
+      `<div class="set-f-head"><label class="set-f-l" for="setKI-${n}">API key</label>`+
+        `<span class="set-key-st" data-src="${src}">${icon(src === "none" ? "x" : "key")}${SET_KEY_WORD[src]}</span></div>`+
+      `<p class="set-f-help" id="setKH-${n}">${esc(help)}</p>`+
+      `<p class="set-f-meta"><code class="set-f-key">${n}</code></p>`+
+    `</div>`+
+    `<div class="set-key-ctl">`+
+      `<input id="setKI-${n}" class="field-in mono" type="password" autocomplete="new-password" spellcheck="false" `+
+        `placeholder="${ph}" aria-describedby="setKH-${n} setKM-${n}"${env || busy ? " disabled" : ""}>`+
+      `<div class="set-key-btns">`+
+        `<button class="btn-sm" type="button" data-set-secret="save" data-name="${n}"${env || busy ? " disabled" : ""}>${icon("key")}${busy === "save" ? "Saving…" : src === "store" ? "Replace" : "Save key"}</button>`+
+        `<button class="btn-sm" type="button" data-set-secret="remove" data-name="${n}"${src !== "store" || busy ? " disabled" : ""}>Remove</button>`+
+        `<button class="btn-sm" type="button" data-set-secret="test" data-name="${n}"${off}>${busy === "test" ? "Testing…" : "Test connection"}</button>`+
+      `</div>`+
+    `</div>`+
+    `<p class="set-key-msg${msg ? " is-" + msg.kind : ""}" id="setKM-${n}" role="status">${msg ? esc(msg.text) : ""}</p>`+
+  `</div>`;
+}
+function setModelsHtml(st){
+  const fs = setGroupFields(st, "models"), used = new Set(), inForce = st.settings ? st.settings.provider_resolved : "";
+  let html = "";
+  for(const p of ["anthropic", "openrouter", "local"]){
+    const P = SET_PROVIDER[p], own = fs.filter(f => f.key.startsWith(P.prefix));
+    own.forEach(f => used.add(f.key));
+    const shown = own.filter(f => setShown(st, f)), key = !!st.secrets && setKeyShown(st, p);
+    if(!shown.length && !key) continue;
+    html += `<div class="set-block set-prov" id="setProv-${p}">`+
+      `<div class="set-block-h"><span class="set-block-t">${esc(P.name)}</span><span class="egress-badge" data-class="${P.egress}">${P.egress}</span>`+
+        (p === inForce ? `<span class="badge badge-ok">in use</span>` : "") + `</div>`+
+      (key ? setKeyHtml(st, p) : "") + shown.map(f => setFieldHtml(st, f)).join("") + `</div>`;
+  }
+  const rest = fs.filter(f => !used.has(f.key) && setShown(st, f));
+  if(rest.length){
+    html += `<div class="set-block"><div class="set-block-h"><span class="set-block-t">Model behaviour</span></div>`+
+      rest.map(f => setFieldHtml(st, f)).join("") + `</div>`;
+  }
+  return html;
+}
+
+/* A run with no step limit is ended only by the model, the analyst and the guards: say so. */
+function setStepsText(st){
+  const v = (k) => st.byKey[k] ? setValue(st, st.byKey[k]) : null;
+  const off = [v("max_agent_steps"), v("team_role_max_steps")].some(x => x === 0);
+  const noTime = v("max_run_minutes") === 0, budget = Number(v("project_budget_usd")) || 0;
+  return ((off ? "With no step limit, runs continue until the model stops, the time limit or the budget ends them, or you stop them." : "")+
+    (noTime ? (budget > 0 ? " No time limit: the spend ceiling is what ends a run."
+      : " No time limit needs a spend ceiling (project_budget_usd); without one the time limit stays at 240 minutes.") : "")+
+    ((off || noTime) && !(budget > 0) ? " No spend ceiling is set: set project_budget_usd." : "")).trim();
+}
+function setGroupHtml(st, g){
+  if(g === "models") return setModelsHtml(st);
+  const html = setGroupFields(st, g).filter(f => setShown(st, f)).map(f => setFieldHtml(st, f)).join("");
+  const steps = st.byKey.max_agent_steps && st.byKey.max_agent_steps.group === g;
+  if(!html) return "";
+  const text = steps ? setStepsText(st) : "";
+  return (steps ? `<p id="setStepsNote" class="set-note set-note-warn" role="status"${text ? "" : " hidden"}>${icon("alert")}<span>${esc(text)}</span></p>` : "")+
+    `<div class="set-block">${html}</div>`;
+}
+
+/* ---- Security: where the settings and keys live, and the commit guard */
+function setSecurityHtml(st){
+  const s = st.security;
+  if(!s) return "";
+  const where = s.in_source_tree
+    ? `<span class="badge badge-deny">${icon("alert")}inside the source folder</span>`
+    : `<span class="badge badge-ok">${icon("check")}outside the source folder</span>`;
+  const guard = s.hook_active === true
+    ? `<span class="badge badge-ok">${icon("check")}active</span><span class="set-sec-note">git refuses a commit that stages the settings, the secrets file, a database or key-shaped text.</span>`
+    : s.hook_active === false
+      ? `<span class="badge badge-gate">${icon("alert")}not active</span><span class="set-sec-note">Run this once in the repository so git refuses a commit that carries a key or a settings file:</span>`+
+        `<span class="set-cmd"><code id="setHookCmd">${esc(s.hook_command)}</code><button class="btn-sm" type="button" data-set-copy="hook">${icon("copy")}Copy</button></span>`
+      : `<span class="badge set-src">not a git checkout</span><span class="set-sec-note">This install is not a source checkout: there is no commit to guard.</span>`;
+  return `<dl class="set-dl">`+
+    `<dt>Config folder</dt><dd><code>${esc(s.config_dir)}</code>${where}</dd>`+
+    (st.settings ? `<dt>Settings file</dt><dd><code>${esc(st.settings.settings_file)}</code></dd>` : "")+
+    `<dt>Secrets file mode</dt><dd><code>${esc(s.secrets_file_mode)}</code><span class="set-sec-note">readable by your user only</span></dd>`+
+    `<dt>Commit guard</dt><dd class="set-guard">${guard}</dd>`+
+  `</dl>`;
+}
+
+/* ---- what the server reported wrong with the running configuration, and what did not load */
+function setProblemsHtml(st){
+  const s = st.settings, items = [];
+  if(s){
+    if(s.local_endpoint_problem) items.push(["Local model endpoint", s.local_endpoint_problem]);
+    if(s.local_model_hosts_warning) items.push(["Local model hosts", s.local_model_hosts_warning]);
+    if(s.project_budget_problem) items.push(["Spend ceiling", s.project_budget_problem]);
+    if(s.settings_unreadable.length) items.push(["Unreadable settings", `These configured settings could not be read and run on their defaults: ${s.settings_unreadable.join(", ")}.`]);
+    if(s.mcp_catalogue_problem) items.push(["MCP server catalogue", s.mcp_catalogue_problem]);
+  }
+  return st.loadErrors.map(x => apiErrorHtml(x.what, x.err)).join("")+
+    (items.length ? `<ul class="set-problem-list">${items.map(([k, v]) => `<li><strong>${esc(k)}</strong><span>${esc(v)}</span></li>`).join("")}</ul>` : "");
+}
+
+/* ---- painting */
+function setPaintNav(st){
+  const q = setQuery(st);
+  for(const g of SET_SECTIONS){
+    const n = $("#setN-" + g);
+    if(!n) continue;
+    if(q){
+      // Fields that match, plus the key rows in Models & keys and a matching section of its own.
+      const hits = SET_GROUPS.includes(g)
+        ? st.fields.filter(f => f.group === g && setMatches(f, q)).length+
+          (g === "models" && st.secrets ? ["anthropic", "openrouter", "local"].filter(p => setKeyShown(st, p)).length : 0)
+        : Number(`${g} ${SET_SECTION_TEXT[g]}`.includes(q));
+      n.innerHTML = hits ? `${hits}<span class="sr-only"> matching</span>` : "";
+    } else {
+      const p = Object.keys(st.pending).filter(k => st.byKey[k].group === g).length;
+      n.innerHTML = p ? `${p}<span class="sr-only"> unsaved</span>` : "";
+    }
+    n.classList.toggle("is-pending", !q && !!n.innerHTML);
+  }
+}
+function setPaintBar(st){
+  const keys = Object.keys(st.pending), n = keys.length;
+  const restart = keys.filter(k => st.byKey[k].restart).length, refused = Object.keys(st.errors).length;
+  $("#setBar").hidden = !n;
+  $("#setBarN").innerHTML = `<strong>${esc(setPlural(n, "change"))}</strong>`+
+    (restart ? `<span>${restart} need${restart === 1 ? "s" : ""} a restart</span>` : "")+
+    (refused ? `<span class="set-bar-err">${esc(setPlural(refused, "field"))} refused</span>` : "");
+  $("#setPersist").checked = !st.persist;
+  for(const id of ["setReview", "setDiscard", "saveSettings", "setPersist"]) $("#" + id).disabled = st.busy;
+  $("#saveSettings").innerHTML = icon("check") + (st.busy ? "Saving…" : "Save");
+  const badge = $("#setNavBadge");
+  badge.hidden = !n; badge.textContent = String(n);
+}
+/* The last message, in a live region: written only when it changes, so it is announced once. */
+function setPaintMsg(st){
+  const m = $("#setMsg"), text = st.msg ? st.msg.text : "";
+  if(m.textContent !== text) m.textContent = text;
+  m.className = "set-msg" + (st.msg ? " is-" + st.msg.kind : "");
+}
+function setPaintHead(st){
+  $("#setWhere").innerHTML = st.security
+    ? `${icon("lock")}<span>Settings and keys are stored in <code>${esc(st.security.config_dir)}</code></span>` : "";
+  setPaintMsg(st);
+  // An alert region: redrawn only when what it says changes, not on every keystroke in the filter.
+  const pr = $("#setProblems"), html = setProblemsHtml(st);
+  if(html !== st.problemsHtml){ pr.innerHTML = html; st.problemsHtml = html; }
+  pr.hidden = !html;
+}
+function setRender(){
+  const st = _set;
+  if(!st) return;
+  setPaintHead(st);
+  const q = setQuery(st);
+  let any = false;
+  for(const g of SET_SECTIONS){
+    const sec = $("#setSec-" + g);
+    let shown;
+    if(g === "team" || g === "library" || g === "security"){
+      shown = !q || `${g} ${SET_SECTION_TEXT[g]}`.includes(q);
+      if(g === "security") $("#setSecurity").innerHTML = setSecurityHtml(st);
+    } else {
+      const html = st.loading && !st.fields.length ? (g === "models" ? `<p class="set-loading" aria-busy="true">Loading the settings…</p>` : "") : setGroupHtml(st, g);
+      $("#setG-" + g).innerHTML = html;
+      let cards = false;
+      if(g === "models" || g === "profile"){
+        const key = g === "models" ? "llm_provider" : "operating_profile", f = st.byKey[key];
+        cards = !!f && (!q || setMatches(f, q) || (g === "models" && ["provider", "auto", "none"].some(w => w.includes(q))));
+        $("#" + SET_CARDS[key]).innerHTML = cards ? setCardsHtml(st, key) : "";
+        $(g === "models" ? "#setProvMeta" : "#setProfMeta").innerHTML = cards ? setCardMetaHtml(st, key) : "";
+        $(g === "models" ? "#setProvBlock" : "#setProfBlock").hidden = !cards;
+      }
+      shown = !q || !!html || cards;
+    }
+    sec.hidden = !shown;
+    any = any || shown;
+  }
+  const none = $("#setNone");
+  none.hidden = any;
+  none.textContent = any ? "" : `No setting matches “${st.query.trim()}”. Press Escape in the filter to see every setting.`;
+  setPaintNav(st);
+  setPaintBar(st);
+}
+/* After a change to one field: its row's markers, reset and errors, without redrawing the input
+   the analyst is typing in (`control` redraws it, for a switch or a reset). */
+function setPaintField(st, key, control){
+  const f = st.byKey[key];
+  if(SET_CARDS[key]){ setRender(); return; }
+  const row = document.getElementById("setF-" + key);
+  if(row){
+    row.className = setRowClass(st, f);
+    document.getElementById("setD-" + key).innerHTML = setDotHtml(st, f);
+    document.getElementById("setM-" + key).innerHTML = setMarksHtml(st, f);
+    document.getElementById("setX-" + key).innerHTML = setResetHtml(st, f);
+    document.getElementById("setE-" + key).innerHTML = setErrHtml(st, f);
+    if(control) document.getElementById("setC-" + key).innerHTML = setControlHtml(st, f);
+  }
+  const note = document.getElementById("setStepsNote");
+  if(note){ const t = setStepsText(st); note.hidden = !t; note.innerHTML = icon("alert") + `<span>${esc(t)}</span>`; }
+  setPaintMsg(st);
+  setPaintNav(st);
+  setPaintBar(st);
+}
+
+/* ---- loading */
+async function loadSettings(){
+  if(!_set){ _set = setFresh(); setMarkNav("models"); }
+  _set.ready = setReload(_set);
+  await _set.ready;
+}
+async function setReload(st){
+  st.loading = true;
+  setRender();
+  const [schema, settings, secrets, security] = await Promise.allSettled([api("/api/settings/schema"), api("/api/settings"),
+    api("/api/secrets"), api("/api/settings/security")]);
+  if(_set !== st) return;
+  st.loadErrors = [];
+  if(schema.status === "fulfilled"){
+    st.fields = schema.value;
+    st.byKey = Object.fromEntries(st.fields.map(f => [f.key, f]));
+    // A change the server now holds, or to a setting it no longer describes, is no longer pending.
+    for(const k of Object.keys(st.pending)) if(!st.byKey[k] || setSame(st.pending[k], st.byKey[k].value)) delete st.pending[k];
+  } else st.loadErrors.push({what:"The settings could not be read.", err:schema.reason});
+  if(settings.status === "fulfilled") st.settings = settings.value;
+  else st.loadErrors.push({what:"The running configuration could not be read.", err:settings.reason});
+  if(secrets.status === "fulfilled") st.secrets = secrets.value;
+  else st.loadErrors.push({what:"The key status could not be read.", err:secrets.reason});
+  if(security.status === "fulfilled") st.security = security.value;
+  else st.loadErrors.push({what:"Where the settings are stored could not be read.", err:security.reason});
+  st.loading = false;
+  setRender();
+}
+
+/* ---- entry points: the left navigation, the gear, the palette and the links in other screens */
+async function openSettings(section, key){
+  switchTab("settings");
+  await _set.ready;
+  if(key) setFocusField(key);
+  else if(section) setGo(section);
+}
+function setGo(section){
+  const st = _set;
+  if(st.query && $("#setSec-" + section).hidden){ st.query = ""; $("#setSearch").value = ""; setRender(); }
+  if(section === "advanced" && !st.showAdvanced){ st.showAdvanced = true; $("#setAdvanced").checked = true; setRender(); }
+  $("#setSec-" + section).scrollIntoView({block:"start"});
+  $("#setH-" + section).focus({preventScroll:true});
+  setMarkNav(section);
+}
+function setMarkNav(section){
+  document.querySelectorAll("[data-set-go]").forEach(b => {
+    if(b.dataset.setGo === section) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
+  });
+}
+function setFocusField(key){
+  const st = _set, f = st.byKey[key];
+  if(!f) return;
+  if(st.query){ st.query = ""; $("#setSearch").value = ""; }
+  if(f.advanced && !st.showAdvanced){ st.showAdvanced = true; $("#setAdvanced").checked = true; }
+  setRender();
+  const row = document.getElementById("setF-" + key) || document.getElementById("setSec-" + f.group);
+  row.scrollIntoView({block:"center"});
+  const ctl = document.getElementById("setI-" + key) || document.getElementById("setH-" + f.group);
+  ctl.focus({preventScroll:true});
+}
+
+/* ---- editing */
+/* An input's text as the value the server takes; `err` when it cannot be one. */
+function setParse(f, raw){
+  if(f.enum) return {v:raw};
+  if(f.type === "int" || f.type === "float"){
+    const t = String(raw).trim();
+    if(t === "") return {v:null};
+    const n = Number(t);
+    return Number.isFinite(n) ? {v:n} : {err:"Not a number."};
+  }
+  if(f.type === "list") return {v:String(raw).split(",").map(x => x.trim()).filter(Boolean)};
+  if(f.type === "dict"){
+    try{
+      const o = JSON.parse(raw);
+      if(o && typeof o === "object" && !Array.isArray(o)) return {v:o};
+    }catch(e){ /* below */ }
+    return {err:"Not a JSON object, e.g. {\"static\": \"local:qwen3:14b\"}."};
+  }
+  return {v:String(raw).trim()};
+}
+function setPut(st, f, v){
+  if(setSame(v, f.value)) delete st.pending[f.key]; else st.pending[f.key] = v;
+  delete st.errors[f.key];
+  st.msg = null;
+}
+function setEdit(key, raw){
+  const st = _set, f = st.byKey[key];
+  if(setReadOnly(f)) return;
+  const r = setParse(f, raw);
+  if(r.err){ st.local[key] = {err:r.err, raw}; delete st.pending[key]; }
+  else { delete st.local[key]; setPut(st, f, r.v); }
+  setPaintField(st, key, false);
+}
+function setToggle(key){
+  const st = _set, f = st.byKey[key];
+  if(setReadOnly(f)) return;
+  setPut(st, f, !setValue(st, f));
+  setPaintField(st, key, true);
+  document.getElementById("setI-" + key).focus();
+}
+function setReset(key){
+  const st = _set, f = st.byKey[key];
+  delete st.local[key];
+  setPut(st, f, f.default);
+  setPaintField(st, key, true);
+  const ctl = SET_CARDS[key] ? document.getElementById(`setCard-${key}-${f.default}`) : document.getElementById("setI-" + key);
+  if(ctl) ctl.focus();
+}
+/* A card: the provider, or the operating profile, where widening asks first. */
+function setChoose(key, value){
+  const st = _set, f = st.byKey[key];
+  if(setReadOnly(f)) return false;
+  const from = setValue(st, f);
+  if(value === from) return true;
+  if(key === "operating_profile" && SET_PROFILE_RANK.indexOf(value) > SET_PROFILE_RANK.indexOf(from) &&
+     !confirm(`Widen the operating profile from ${from} to ${value}?\n\n${SET_PROFILE[value].line}`)) return false;
+  setPut(st, f, value);
+  setRender();
+  document.getElementById(`setCard-${key}-${value}`).focus();
+  return true;
+}
+function setSearch(q){
+  _set.query = q;
+  setRender();
+}
+function setShowAdvanced(on){
+  _set.showAdvanced = on;
+  setRender();
+}
+function setDiscard(){
+  const st = _set, n = Object.keys(st.pending).length;
+  if(n && !confirm(`Discard ${setPlural(n, "unsaved change")}?`)) return;
+  st.pending = {}; st.errors = {}; st.local = {}; st.general = [];
+  st.msg = n ? {kind:"ok", text:`${setPlural(n, "change")} discarded.`} : null;
+  setRender();
+}
+
+/* ---- saving: preview, review, commit */
+function setBody(st){ return {...st.pending, persist:st.persist}; }
+/* The server's messages, `key: message`, on the fields they name; the rest above the view. */
+function setMapErrors(st, msgs){
+  st.errors = {}; st.general = [];
+  for(const m of msgs){
+    const s = String(m), i = s.indexOf(":"), k = i > 0 ? s.slice(0, i).split(".")[0].trim() : "";
+    if(st.byKey[k]) (st.errors[k] = st.errors[k] || []).push(s.slice(i + 1).trim());
+    else st.general.push(s);
+  }
+}
+function setFirstError(st){
+  const k = Object.keys(st.errors)[0] || Object.keys(st.local)[0];
+  if(k) setFocusField(k);
+}
+function setFail(st, e){
+  if(e instanceof ApiError && e.status === 422 && e.details.length){
+    setMapErrors(st, e.details);
+    const n = Object.keys(st.errors).length;
+    st.msg = {kind:"err", text:`Not saved: the server refused ${setPlural(n + st.general.length, "change")}.`+
+      (n ? " See the fields marked." : "") + (st.general.length ? " " + st.general.join(" ") : "")};
+  } else st.msg = {kind:"err", text:"Not saved: " + apiErrorText(e)};
+  setRender();
+  setFirstError(st);
+}
+async function setPreview(st){
+  st.busy = true; st.msg = null;
+  setPaintBar(st);
+  try{ st.review = await api("/api/settings/preview", {json:setBody(st)}); }
+  catch(e){ st.busy = false; setFail(st, e); return false; }
+  st.busy = false; st.confirmed = false;
+  setMapErrors(st, st.review.errors);
+  setRender();
+  return true;
+}
+/* Save: through the preview; the review opens for a relaxation, a warning or an error. */
+async function setSave(){
+  const st = _set;
+  if(!st || st.busy || !Object.keys(st.pending).length) return;
+  if(Object.keys(st.local).length){
+    st.msg = {kind:"err", text:"Correct the fields marked first."};
+    setPaintHead(st); setFirstError(st); return;
+  }
+  if(!await setPreview(st)) return;
+  const pv = st.review;
+  if(pv.errors.length || pv.warnings.length || pv.changes.some(c => c.relaxes)){ setOpenReview(); return; }
+  await setCommit(st);
+}
+/* Review: the preview, always shown. */
+async function setReviewChanges(){
+  const st = _set;
+  if(!st || st.busy || !Object.keys(st.pending).length) return;
+  if(await setPreview(st)) setOpenReview();
+}
+async function setCommit(st){
+  const keys = Object.keys(st.pending), restart = keys.filter(k => st.byKey[k].restart), persisted = st.persist;
+  st.busy = true;
+  setPaintBar(st);
+  let r;
+  try{ r = await api("/api/settings", {json:setBody(st)}); }
+  catch(e){ st.busy = false; setFail(st, e); return false; }
+  st.busy = false;
+  st.pending = {}; st.errors = {}; st.general = []; st.review = null;
+  setApplied(r);
+  st.msg = r.persist_error ? {kind:"err", text:`Applied, but not saved to the settings file: ${r.persist_error}`}
+    : {kind:"ok", text:`${setPlural(keys.length, "change")} ${persisted ? "saved" : "applied until restart"}.`+
+       (restart.length ? ` Restart ReTrace for ${restart.join(", ")} to take effect.` : "")};
+  await setReload(st);
+  return true;
+}
+/* What the rest of the page shows of the configuration, from POST /api/settings's answer. */
+function setApplied(r){
+  _reviewerAsked = false; _reviewerName = null;      // the name decisions are recorded under may have changed
+  // "none" names no model: the configured default is never called.
+  const model=r.provider_resolved==="local"?r.local_model:r.provider_resolved==="openrouter"?r.openrouter_model
+    :r.provider_resolved==="anthropic"?r.anthropic_model:"";
+  mbStatusProfile = String(r.operating_profile || "");
+  renderModel(r.provider_resolved, model);
+  renderSafety(r.safety_mode);
+  $("#llmBanner").hidden = r.provider_resolved !== "none";
+}
+function setReviewHtml(st){
+  const pv = st.review, label = (k) => st.byKey[k] ? st.byKey[k].label : k;
+  const rows = [...pv.changes].sort((a, b) => Number(b.relaxes) - Number(a.relaxes));
+  const relax = rows.filter(c => c.relaxes).length;
+  const list = (cls, head, items) => items.length
+    ? `<div class="mb-msgs ${cls}"><strong class="mb-msgs-h">${esc(head)}</strong><ul>${items.map(m => `<li>${esc(m)}</li>`).join("")}</ul></div>` : "";
+  return `<p class="set-rv-sum"><strong>${esc(setPlural(rows.length, "change"))}</strong>`+
+      `<span>${st.persist ? "saved to the settings file" : "applied until ReTrace restarts"}</span>`+
+      (relax ? `<span class="set-rv-relaxn">${esc(setPlural(relax, "relaxation"))}</span>` : "") + `</p>`+
+    list("mb-err", "The server refuses these changes:", pv.errors)+
+    list("mb-warn", "Warnings:", pv.warnings)+
+    (rows.length ? `<div class="tbl-wrap"><table class="tbl set-rv-tbl"><thead><tr><th scope="col">Setting</th><th scope="col">From</th><th scope="col">To</th><th scope="col"><span class="sr-only">Relaxes</span></th></tr></thead><tbody>`+
+      rows.map(c => `<tr class="${c.relaxes ? "is-relax" : ""}"><th scope="row"><span class="set-rv-l">${esc(label(c.key))}</span><code>${esc(c.key)}</code></th>`+
+        `<td><code class="set-v-from">${esc(setValText(c.from))}</code></td><td><code class="set-v-to">${esc(setValText(c.to))}</code></td>`+
+        `<td>${c.relaxes ? `<span class="badge set-relax">relaxes</span>` : ""}</td></tr>`).join("")+
+      `</tbody></table></div>` : `<p class="set-none">Nothing would change: the values are those in force.</p>`)+
+    (relax ? `<p class="set-rv-warn" role="note">${icon("alert")}<span>${relax === 1 ? "This change relaxes" : "These changes relax"} the posture: the agent may do or send more without asking you. Tick the box below to confirm.</span></p>` : "");
+}
+function setPaintReview(st){
+  const pv = st.review, relax = pv.changes.some(c => c.relaxes);
+  $("#setReviewBody").innerHTML = setReviewHtml(st);
+  $("#setConfirmWrap").hidden = !relax;
+  $("#setConfirm").checked = st.confirmed;
+  $("#setReviewSave").disabled = st.busy || !pv.changes.length || pv.errors.length > 0 || (relax && !st.confirmed);
+}
+function setOpenReview(){
+  const modal = $("#setReviewModal");
+  modal.__opener = document.activeElement;
+  setPaintReview(_set);
+  modal.hidden = false;
+  document.body.style.overflow = "hidden";
+  $("#setReviewBody").focus();
+}
+async function setConfirmSave(){
+  const st = _set;
+  if(!st.review || $("#setReviewSave").disabled) return;
+  closeModal($("#setReviewModal"));
+  await setCommit(st);
+}
+
+/* ---- keys: PUT, DELETE and test; the value is read once and the input cleared */
+function setKeyLabel(name){ return SET_PROVIDER[Object.keys(SET_PROVIDER).find(p => SET_PROVIDER[p].secret === name)].name; }
+function setKeyFail(e){ return e instanceof ApiError && e.details.length ? e.details.join(" ") : apiErrorText(e); }
+async function setKeyRefresh(st){
+  try{ st.secrets = await api("/api/secrets"); }
+  catch(e){ st.loadErrors.push({what:"The key status could not be read.", err:e}); }
+}
+async function setKeySave(name){
+  const st = _set, input = document.getElementById("setKI-" + name), value = input.value;
+  input.value = "";
+  if(!value){ st.keyMsg[name] = {kind:"err", text:"Paste the key first."}; setRender(); document.getElementById("setKI-" + name).focus(); return; }
+  st.keyBusy[name] = "save"; st.keyMsg[name] = null;
+  setRender();
+  try{
+    await api(`/api/secrets/${encodeURIComponent(name)}`, {method:"PUT", json:{value}});
+    st.keyMsg[name] = {kind:"ok", text:`${setKeyLabel(name)} key saved. It is not shown again.`};
+    await setKeyRefresh(st);
+  }catch(e){ st.keyMsg[name] = {kind:"err", text:"Not saved: " + setKeyFail(e)}; }
+  delete st.keyBusy[name];
+  setRender();
+}
+async function setKeyRemove(name){
+  const st = _set;
+  if(!confirm(`Remove the saved ${setKeyLabel(name)} key? Runs that need it stop working until a new key is saved.`)) return;
+  st.keyBusy[name] = "remove"; st.keyMsg[name] = null;
+  setRender();
+  try{
+    await api(`/api/secrets/${encodeURIComponent(name)}`, {method:"DELETE"});
+    st.keyMsg[name] = {kind:"ok", text:`${setKeyLabel(name)} key removed.`};
+    await setKeyRefresh(st);
+  }catch(e){ st.keyMsg[name] = {kind:"err", text:"Not removed: " + setKeyFail(e)}; }
+  delete st.keyBusy[name];
+  setRender();
+}
+async function setKeyTest(name){
+  const st = _set;
+  st.keyBusy[name] = "test"; st.keyMsg[name] = null;
+  setRender();
+  try{
+    const r = await api(`/api/secrets/${encodeURIComponent(name)}/test`, {method:"POST"});
+    st.keyMsg[name] = r.ok ? {kind:"ok", text:`Connection works: ${r.detail}`} : {kind:"err", text:`Connection failed: ${r.detail}`};
+  }catch(e){ st.keyMsg[name] = {kind:"err", text:"Not tested: " + setKeyFail(e)}; }
+  delete st.keyBusy[name];
+  setRender();
+}
+
+/* Settings wiring: the view's navigation, search, fields, cards, keys and bar; the review; the
+   shortcuts; and every way in (the gear, and a "Settings" link in another screen). */
+{
+  const view = $("#view-settings"), body = $("#setBody");
+  view.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-set-go],[data-set-link],[data-set-reset],[data-set-secret],[data-set-card],[data-set-copy],.set-sw");
+    if(!t || t.disabled || !_set) return;
+    if(t.dataset.setGo) setGo(t.dataset.setGo);
+    else if(t.dataset.setLink === "team") openTeamModels("install");
+    else if(t.dataset.setLink === "library") openLibrary();
+    else if(t.dataset.setReset) setReset(t.dataset.setReset);
+    else if(t.dataset.setSecret === "save") setKeySave(t.dataset.name);
+    else if(t.dataset.setSecret === "remove") setKeyRemove(t.dataset.name);
+    else if(t.dataset.setSecret === "test") setKeyTest(t.dataset.name);
+    else if(t.dataset.setCard) setChoose(t.dataset.setCard, t.dataset.value);
+    else if(t.dataset.setCopy){
+      navigator.clipboard.writeText(_set.security.hook_command).then(
+        () => { _set.msg = {kind:"ok", text:"Command copied."}; setPaintHead(_set); },
+        () => { _set.msg = {kind:"err", text:"Could not copy: select the command and copy it."}; setPaintHead(_set); });
+    }
+    else if(t.classList.contains("set-sw")) setToggle(t.dataset.setKey);
+  });
+  view.addEventListener("input", (e) => {
+    const t = e.target;
+    if(!_set) return;
+    if(t.id === "setSearch") setSearch(t.value);
+    else if(t.dataset.setKey && t.tagName !== "SELECT" && t.type !== "radio") setEdit(t.dataset.setKey, t.value);
+  });
+  view.addEventListener("change", (e) => {
+    const t = e.target;
+    if(!_set) return;
+    if(t.id === "setAdvanced") setShowAdvanced(t.checked);
+    else if(t.id === "setPersist"){ _set.persist = !t.checked; setPaintBar(_set); }
+    else if(t.dataset.setKey && (t.tagName === "SELECT" || t.type === "radio")) setEdit(t.dataset.setKey, t.value);
+  });
+  view.addEventListener("keydown", (e) => {
+    const t = e.target;
+    if(!_set) return;
+    if(t.id === "setSearch" && e.key === "Escape" && t.value){ e.preventDefault(); e.stopPropagation(); t.value = ""; setSearch(""); return; }
+    if(t.id && t.id.startsWith("setKI-") && e.key === "Enter"){ e.preventDefault(); setKeySave(t.id.slice(6)); return; }
+    if(!t.dataset.setCard) return;
+    if(e.key === " " || e.key === "Enter"){ e.preventDefault(); setChoose(t.dataset.setCard, t.dataset.value); return; }
+    if(!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const cards = [...t.parentElement.querySelectorAll("[data-set-card]")], i = cards.indexOf(t), n = cards.length;
+    const next = cards[e.key === "Home" ? 0 : e.key === "End" ? n - 1 : (i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : n - 1)) % n];
+    cards.forEach(c => c.setAttribute("tabindex", c === next ? "0" : "-1"));
+    next.focus();
+  });
+  // The section in view is the one marked in the sub-navigation.
+  body.addEventListener("scroll", () => {
+    let cur = SET_SECTIONS[0];
+    for(const g of SET_SECTIONS){
+      const sec = $("#setSec-" + g);
+      if(!sec.hidden && sec.offsetTop <= body.scrollTop + 24) cur = g;
+    }
+    setMarkNav(cur);
+  }, {passive:true});
+  $("#setReview").addEventListener("click", setReviewChanges);
+  $("#setDiscard").addEventListener("click", setDiscard);
+  $("#saveSettings").addEventListener("click", setSave);
+  $("#setReviewBack").addEventListener("click", () => closeModal($("#setReviewModal")));
+  $("#closeSetReview").addEventListener("click", () => closeModal($("#setReviewModal")));
+  $("#setReviewSave").addEventListener("click", setConfirmSave);
+  $("#setConfirm").addEventListener("change", (e) => { _set.confirmed = e.target.checked; setPaintReview(_set); });
+  $("#settingsBtn").addEventListener("click", () => openSettings());
+  /* "/" filters and Ctrl/Cmd+S saves while the view is open and no dialog has the keyboard. */
+  document.addEventListener("keydown", (e) => {
+    if(!view.classList.contains("active") || !_set) return;
+    if(document.querySelector(".modal:not([hidden])") || ($("#palette") && !$("#palette").hidden)) return;
+    if((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")){ e.preventDefault(); setSave(); return; }
+    const t = e.target;
+    if(e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;
+    e.preventDefault();
+    $("#setSearch").focus();
+  });
+  /* A "Settings" link anywhere (Team & models, the library editor, a case file): the view, at the
+     section or the field it names; a dialog it sits in closes first. */
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest("[data-open-settings]");
+    if(!t) return;
+    e.preventDefault();
+    const modal = t.closest(".modal");
+    if(modal) closeModal(modal);
+    openSettings(t.dataset.openSettings, t.dataset.settingsKey);
+  });
+}
 
 $("#themeToggle").addEventListener("click", toggleTheme);
 applyTheme(themePref);
