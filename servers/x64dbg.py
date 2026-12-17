@@ -432,7 +432,7 @@ def _parse_reply(text: str, repair: bool = False) -> Any:
     starts as a JSON array or object, the same text with every backslash that does not escape a
     quote doubled, then also one before a quote that ends a string (control characters allowed
     in strings, no key twice in an object); else the text. Every backslash, not only those that
-    start an invalid escape: `C:\Users\u22893\...` holds `\u2289`, a valid escape that would
+    start an invalid escape: `C:\Users\u2289a\...` holds `\u2289`, a valid escape that would
     turn the path into other text."""
     try:
         return json.loads(text)

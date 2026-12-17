@@ -294,12 +294,12 @@ def _owner_line(*args: str) -> str:
 def test_applied_at_the_system_breakpoint_with_the_entry_breakpoint_pending(bridge):
     server, start = bridge
     plugin = start(listed=OWNER_LIST)
-    line = '"C:\\Users\\u22893\\Desktop\\target.exe" a "b c"'
+    line = '"C:\\Users\\u2289a\\Desktop\\target.exe" a "b c"'
     _peb(plugin, line)
     text, err = _call(server, "SetDebuggeeCommandLine", {"args": ["a", "b c"]})
     assert not err, text
     assert _exec_bodies(plugin) == [
-        b'setcommandline "\\"C:\\\\Users\\\\u22893\\\\Desktop\\\\target.exe\\" a \\"b c\\""']
+        b'setcommandline "\\"C:\\\\Users\\\\u2289a\\\\Desktop\\\\target.exe\\" a \\"b c\\""']
     assert _exec_bodies(plugin) == [_quoted_rule_a(line).encode()]
     out = json.loads(text)
     assert out["applied"] is True and out["verified"] is True and "note" not in out

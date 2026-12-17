@@ -3,7 +3,7 @@
 The owner's first team run validated nothing at runtime. Three causes were in this bridge:
 
 * the plugin writes Windows paths into its JSON without escaping the backslashes
-  (`"path":"C:\\Users\\u22893\\Desktop\\target.exe"`), so the module list never parsed and every
+  (`"path":"C:\\Users\\u2289a\\Desktop\\target.exe"`), so the module list never parsed and every
   `image` was null;
 * the plugin reads the query without decoding %-escapes, and `requests` sent `$pid` as `%24pid`
   (x64dbg: "Failed to parse expression"; `1%2B1` evaluates to 1), so `pid` was null in every
@@ -40,12 +40,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 #: GetModuleList as the owner's plugin sent it, byte for byte but the names: single backslashes.
 MODULES = (rb'[{"name":"target.exe","base":"0x400000","size":"0x3f000","entry":"0x41102f",'
-           rb'"sectionCount":4,"path":"C:\Users\u22893\Desktop\target.exe"},'
+           rb'"sectionCount":4,"path":"C:\Users\u2289a\Desktop\target.exe"},'
            rb'{"name":"kernel32.dll","base":"0x77760000","size":"0xf0000","entry":"0x7777f8e0",'
            rb'"sectionCount":6,"path":"C:\Windows\SysWOW64\kernel32.dll"},'
            rb'{"name":"ntdll.dll","base":"0x77ab0000","size":"0x1a4000","entry":"0x0",'
            rb'"sectionCount":8,"path":"C:\Windows\SysWOW64\ntdll.dll"}]')
-IMAGE_PATH = "C:\\Users\\u22893\\Desktop\\target.exe"
+IMAGE_PATH = "C:\\Users\\u2289a\\Desktop\\target.exe"
 BASE, ENTRY = 0x400000, 0x41102F
 SYSTEM_BREAK = 0x77B61B53                 # ntdll's LdrpDoDebuggerBreak, where x64dbg first stops
 TLS1, TLS2, TLS3 = 0x401A00, 0x401B00, 0x401C00
