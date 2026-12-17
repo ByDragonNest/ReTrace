@@ -1535,14 +1535,27 @@ def _tool_summary(session: Session) -> list[str]:
 
 
 # ---------------------------------------------------------------- sections
+#: Beside the time of a report or an export taken while a turn runs (batch 28): in the owner's
+#: run the export and the report were taken a minute apart during the lead's last step, and their
+#: counts differed because a delegation was still running.
+RUNNING_NOTE = "generated while the analysis was running; counts may change"
+
+
+def generated_while_running(session: Any) -> bool:
+    """Whether a turn is running on the project now (`Session.busy`)."""
+    return bool(getattr(session, "busy", False))
+
+
 def _cover(session: Session, app_name: str) -> list[str]:
     today = time.strftime("%Y-%m-%d")
+    running = ([f"> **Draft:** {RUNNING_NOTE}."] if generated_while_running(session) else [])
     return [
         f"# {T['title']}",
         f"## {app_name}",
         "",
         f"> **{T['classif']}**",
         f"> **{T['date']}:** {today} · **{T['tool']}:** ReTrace",
+        *running,
         "",
         f"| | **{T['name']}** | **{T['role']}** |",
         "| --- | --- | --- |",
@@ -1916,6 +1929,7 @@ def reproducibility(session: Session) -> dict[str, Any]:
         "model_use": _model_use(session),
         "model_binding": model_binding(session),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "generated_while_running": generated_while_running(session),
     }
 
 
@@ -2082,15 +2096,12 @@ def _fallback_from_text(value: Any) -> str:
     return "not recorded"
 
 
-#: Why the failed call failed, as a fallback row records it (`agent.failure_reason`).
-_FALLBACK_REASON = _re.compile(r"HTTP [1-5][0-9]{2}|[A-Za-z_][A-Za-z0-9_]{0,63}")
-
-
 def _fallback_reason_text(value: Any) -> str:
     """Why the call a fallback answered failed (batch 28): an HTTP status or an exception class,
     never a provider's message; "not recorded" for a row written before it was kept."""
+    from . import llm_cost
     reason = value.get("reason") if isinstance(value, dict) else None
-    return reason if isinstance(reason, str) and _FALLBACK_REASON.fullmatch(reason) \
+    return reason if isinstance(reason, str) and llm_cost.FALLBACK_REASON.match(reason) \
         else "not recorded"
 
 
@@ -2264,7 +2275,8 @@ def _reproducibility_section(session: Session) -> list[str]:
           _row("Step limit per run", "; ".join(data.get("step_limits") or [])
                or "not recorded"),
           *_binding_rows(data.get("model_binding")),
-          f"| Generated | {data['generated_at']} |", ""]
+          f"| Generated | {data['generated_at']}"
+          f"{'; ' + RUNNING_NOTE if data.get('generated_while_running') else ''} |", ""]
     L += _model_use_table(data.get("model_use") or [])
     L += _binding_table(data.get("model_binding"))
     L += _fallbacks_table(data.get("model_binding"))

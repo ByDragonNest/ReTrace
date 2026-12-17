@@ -339,8 +339,10 @@ def _journal_int(value: Any) -> bool:
             and 0 <= value <= 10 ** 9)
 
 
-#: Why the call a fallback answered failed (`agent.failure_reason`): an HTTP status or a class name.
-_JOURNAL_REASON = re.compile(r"^(?:HTTP [1-5][0-9]{2}|[A-Za-z_][A-Za-z0-9_]{0,63})$")
+#: Why the call a fallback answered failed (`agent.failure_reason`): an HTTP status, or a class
+#: name reduced to ASCII letters, digits and `_` (any such name, so no row is ever dropped for
+#: it). The report reads it with the same pattern.
+FALLBACK_REASON = re.compile(r"\A(?:HTTP [1-5][0-9]{2}|[A-Za-z0-9_]{1,64})\Z")
 
 
 def _journal_fallback(raw: Any) -> bool:
@@ -350,7 +352,7 @@ def _journal_fallback(raw: Any) -> bool:
             and raw["provider"] in _JOURNAL_PROVIDERS
             and isinstance(raw["model"], str) and bool(_JOURNAL_MODEL.match(raw["model"]))
             and ("reason" not in raw
-                 or (isinstance(raw["reason"], str) and bool(_JOURNAL_REASON.match(raw["reason"])))))
+                 or (isinstance(raw["reason"], str) and bool(FALLBACK_REASON.match(raw["reason"])))))
 
 
 def journal_row(raw: Any) -> dict[str, Any] | None:

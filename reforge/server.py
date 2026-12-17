@@ -4063,9 +4063,11 @@ def _build_transcript(inp: dict, session, *, roles: bool = True, call_ids: bool 
 
 #: How the lead's `delegate` result starts when ReTrace did not run the role (`team.run_role`,
 #: `agent._dispatch`): the reason the SPA names on a "not run" block. Anything else unpaired
-#: (the repeat-call limit, a refusal to come) is "refused".
+#: (the repeat-call limit, a refusal to come) is "refused". "paused": a delegation made in the
+#: step after a pause (`team.PAUSED_NOT_RUN`, whose start this is: a test pins it).
 _NOT_RUN = (("Unknown role ", "unknown_role"),
-            ("delegate is only available in team mode.", "no_team"))
+            ("delegate is only available in team mode.", "no_team"),
+            ("Not run: the turn is paused for the operator", "paused"))
 #: A role name as the role files define them. Anything else the lead wrote is shown as what it
 #: is: an unknown role, its text redacted and quoted.
 _ROLE_NAME = re.compile(r"[a-z0-9_-]{1,64}")
