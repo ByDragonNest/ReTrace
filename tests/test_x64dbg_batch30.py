@@ -395,13 +395,59 @@ def _not_set(server, args) -> str:
     return text[len(prefix):]
 
 
-def test_after_the_entry_it_is_refused_and_nothing_is_sent(bridge):
+def test_with_no_entry_breakpoint_ever_listed_it_is_entry_unknown(bridge):
+    """Code S4: no entry breakpoint listed and cip not at the entry is either "the entry ran"
+    or "x64dbg sets no entry breakpoint" (its option off, entry not run yet). Restarting alone
+    would loop on the second, so the refusal names the option."""
     server, start = bridge
-    plugin = start(pending=())                             # the entry bp went, cip elsewhere
+    plugin = start(pending=())                             # none listed, cip at the system bp
     text = _not_set(server, ["a"])
+    assert text == ("Not set (entry_unknown): ReTrace cannot tell whether the entry point has "
+                    "run: x64dbg lists no pending entry breakpoint and the debuggee is not "
+                    "stopped at the entry. Ask the operator to turn on Options > Preferences > "
+                    "Events > Entry Breakpoint in x64dbg and restart the target.")
+    assert _exec_bodies(plugin) == []
+    plugin.runs = 1                                        # past the entry: still unknown
+    assert _not_set(server, ["a"]).startswith("Not set (entry_unknown): ")
+    assert _exec_bodies(plugin) == []
+
+
+def test_after_the_entry_it_is_refused_once_its_breakpoint_was_seen_and_is_gone(bridge):
+    """after_entry only when the entry is known to have run: this bridge saw x64dbg's one-shot
+    entry breakpoint pending in this process, and it is gone (x64dbg deletes it when hit)."""
+    server, start = bridge
+    plugin = start()                                       # the entry bp pending
+    _peb(plugin, _owner_line("a"))
+    assert server.SetDebuggeeCommandLine(["a"])["before_entry_basis"] == \
+        "entry_breakpoint_pending"
+    sent = _exec_bodies(plugin)
+    plugin.pending.clear()                                 # the entry ran; cip elsewhere
+    text = _not_set(server, ["b"])
     assert text.startswith("Not set (after_entry): the debuggee is past its entry point")
     assert "Ctrl+F2" in text and 'kind="operator_action"' in text
+    assert _exec_bodies(plugin) == sent, "nothing more sent"
+
+
+def test_after_a_run_past_the_entry_it_is_after_entry(bridge):
+    """The usual way: BreakAndInspect began with the entry breakpoint pending and ran past it."""
+    server, start = bridge
+    plugin = start(stops=[ENTRY, SINK])                    # it stops at the entry, then the sink
+    assert server.BreakAndInspect(hex(SINK))["passed_stops"]
+    assert plugin.pending == set()
+    assert _not_set(server, ["a"]).startswith("Not set (after_entry): ")
     assert _exec_bodies(plugin) == []
+
+
+def test_an_entry_breakpoint_seen_in_another_process_proves_nothing(bridge):
+    """Seen pending is a fact about one process: a restarted target (a new pid) whose list holds
+    no entry breakpoint is entry_unknown again, never after_entry."""
+    server, start = bridge
+    plugin = start()
+    _peb(plugin, _owner_line("a"))
+    server.SetDebuggeeCommandLine(["a"])
+    plugin.pending.clear()
+    plugin.replies["/Misc/ParseExpression?expression=$pid"] = b"0x2a54"
+    assert _not_set(server, ["a"]).startswith("Not set (entry_unknown): ")
 
 
 def test_with_no_entry_known_it_is_refused(bridge):
@@ -456,12 +502,24 @@ def test_a_command_over_1000_bytes_is_refused_and_1000_is_sent(bridge):
 
 
 @pytest.mark.parametrize("args", [['say "hi"'], ["caf\u00e9"], ["a\tb"], [""], ["a\nb"],
-                                  ["x"] * 33, ["x" * 901]])
-def test_the_schema_refuses_quotes_non_ascii_and_control_characters(bridge, args):
+                                  ["x"] * 33, ["x" * 901], ["a ;msg 1"], ["a;b"], [";"],
+                                  ["ok", "x;bpd 0x401000"]])
+def test_the_schema_refuses_quotes_semicolons_non_ascii_and_control_characters(bridge, args):
+    """Security M2: x64dbg ends a command at `;`, so an argument holding one could run a second
+    command; the schema refuses it before anything is sent (owner check 5 confirms on x64dbg)."""
     server, start = bridge
     plugin = start(listed=OWNER_LIST)
     _text, err = _call(server, "SetDebuggeeCommandLine", {"args": args})
     assert err and plugin.requests == []
+
+
+def test_the_characters_beside_the_semicolon_still_pass(bridge):
+    server, start = bridge
+    plugin = start(listed=OWNER_LIST)
+    args = ["a:b", "<in", "!x", "~#$%&'()*+,-./9:<=>?@Z[\\]^_`z{|}"]
+    _peb(plugin, _owner_line(*args))
+    text, err = _call(server, "SetDebuggeeCommandLine", {"args": args})
+    assert not err and json.loads(text)["verified"] is True
 
 
 def test_a_memory_reply_that_looks_like_a_number_is_still_hex(bridge):
@@ -471,11 +529,26 @@ def test_a_memory_reply_that_looks_like_a_number_is_still_hex(bridge):
     plugin = start(listed=OWNER_LIST)
     plugin.replies["/Memory/Read?addr=0x401000&size=2"] = b"4e00"
     assert server._vr_read_ptr(0x401000, 2) == 0x4E
+    plugin.replies["/Memory/Read?addr=0x401000&size=4"] = b"41424344"   # digits only
+    assert server.MemoryRead("0x401000", "4")["hex"] == "41424344"
     line = _owner_line("x" * (39 - len(_owner_line(""))))
     assert len(line.encode("utf-16le")) == 0x4E
     _peb(plugin, line)
     out = server.SetDebuggeeCommandLine([line.rsplit(" ", 1)[1]])
     assert out["verified"] is True
+
+
+@pytest.mark.parametrize("reply", [b"4142434", b"41 42 43 44", b"0x41424344", b"zz", b"[1]",
+                                   b"<html>busy</html>"])
+def test_a_memory_reply_that_is_not_hex_bytes_is_a_failure(bridge, reply):
+    """Security N2: a 200 reply that is not pure hex (two digits per byte) is a failure of the
+    bridge, never `hex`, and no pointer is read from it."""
+    server, start = bridge
+    plugin = start(listed=OWNER_LIST)
+    plugin.replies["/Memory/Read?addr=0x401000&size=4"] = reply
+    assert server.MemoryRead("0x401000", "4") == (
+        "Request failed: the plugin's Memory/Read reply is not hex bytes")
+    assert server._vr_read_ptr(0x401000, 4) is None
 
 
 def test_a_refused_command_says_so(bridge):

@@ -449,9 +449,12 @@ def test_memory_read_carries_state_region_and_the_bytes(x64, monkeypatch):
     assert out["hex"] == "41424344" and out["region"] == "not_image"
     assert out["debuggee"]["state"] == "paused"
     assert evidence.RUNTIME_SUCCESS[("x64dbg", "MemoryRead")](json.dumps(out))
-    # A plain hex reply of digits only reads as a JSON number in safe_get: it stays its text.
-    world.replies["Memory/Read"] = 41424344
-    assert x64.MemoryRead("0x2000000", "4")["hex"] == "41424344"
+    # safe_get hands Memory/Read on as its text, never as JSON (`_HEX_TEXT`; a reply of digits
+    # only stays hex: test_x64dbg_batch30). Anything but hex bytes is a failure, never `hex`.
+    for bad in (41424344, "4142434", "41 42", "0x4142", "hello", None):
+        world.replies["Memory/Read"] = bad
+        assert x64.MemoryRead("0x2000000", "4") == (
+            "Request failed: the plugin's Memory/Read reply is not hex bytes"), bad
     world.replies["Memory/Read"] = "Error 500: Failed to read memory"
     text, err = _mcp(x64, "MemoryRead", {"addr": "0x2000000", "size": "4"})
     assert err
