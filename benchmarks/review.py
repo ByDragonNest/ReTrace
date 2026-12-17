@@ -708,6 +708,7 @@ class _LedgerProject:
     """What `engine.ledger` reads of a project, without a stored project."""
 
     def __init__(self, target: Path, records: list[dict[str, Any]]):
+        from reforge import runtime_inputs
         from reforge.engine import intake
         self.id = ""
         self.target_path = str(target)
@@ -717,6 +718,7 @@ class _LedgerProject:
         self.ledger_outcomes: dict[str, dict[str, Any]] = {}
         self.investigation_log: list[dict[str, Any]] = []
         self.agent_runs: list[dict[str, Any]] = []
+        self.runtime_inputs = runtime_inputs.empty()
         self.findings = [intake.admit(dict(_LEDGER_FINDING), origin=intake.ORIGIN_LLM,
                                       known_evidence=records)[0]]
 

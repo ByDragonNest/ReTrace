@@ -155,6 +155,12 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
     # an outcome is the analyst's (`ledger.record(origin="human")`), never the harness's or
     # loopback trust's alone (checked in the handler).
     ("GET", "/api/projects/{pid}/ledger"): Permission.PROJECT_READ.value,
+    # Inputs at runtime (batch 30): the command line and staged files ReTrace gave the target,
+    # and one staged file as a download (the operator copies it to a remote debugger). Removing
+    # one changes what the next run reads, as starting a run does.
+    ("GET", "/api/projects/{pid}/runtime_inputs"): Permission.PROJECT_READ.value,
+    ("GET", "/api/projects/{pid}/staged_inputs/{name}"): Permission.PROJECT_READ.value,
+    ("DELETE", "/api/projects/{pid}/staged_inputs/{name}"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/projects/{pid}/ledger/{entry_id}"): Permission.FINDING_WRITE.value,
     # Deterministic fallback on demand (all leads, chosen leads, or one located call site), and
     # the team-mode role catalogue. Promoting records an analyzer's unjudged lead; it judges

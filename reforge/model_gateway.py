@@ -306,7 +306,7 @@ METADATA_OUTPUT_TOOLS = frozenset({
     "binary_diff", "add_finding", "attack_surface", "consult_methodology", "exploitability",
     "findings_review", "list_artifacts", "parse_artifact", "project_status", "record_dataflow",
     "review_leads", "search_tools", "settle_callsite", "vuln_checklist", "wait_for_reload",
-    "propose_runtime_plan",
+    "propose_runtime_plan", "stage_input_file",
     "workflow_status",
     "crypto_secrets_scan", "decode_ioctl_code", "device_access_check", "driver_attack_surface",
     "driver_imports_audit", "find_device_names", "find_installed_drivers", "list_ioctls",

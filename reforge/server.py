@@ -37,6 +37,7 @@ from . import artifact_overview as overview_mod
 from . import artifacts as artifacts_mod
 from . import leads as _leads
 from . import mcp_host as mcp_host_mod
+from . import runtime_inputs as _inputs
 from . import runtime_plan as _rplan
 from .identity import SESSION_ONLY as _SESSION_ONLY
 from .identity import Permission
@@ -4435,6 +4436,8 @@ async def load_project(pid: str, request: Request):
         # never seen a pending card, and a card carries the call's arguments (paths, client
         # data), the policy's reason and the lead model's brief.
         out["pending"] = s.pending_view()
+        # The inputs ReTrace gave the target (batch 30), so a reloaded tab shows the panel.
+        out["pending"]["runtime_inputs"] = agent.runtime_inputs_view(s, host)
         # Who wrote each finding and whether this caller may edit it (batch 22), so the SPA
         # does not guess; copies, the stored records are not touched. The harness's payload is
         # as it was.
@@ -5156,6 +5159,74 @@ async def list_plans(pid: str, request: Request):
     out = _rplan.listing(session)            # an expired plan ends here
     await _rplan.announce(session)           # the running turn still tells its model
     return out
+
+
+@app.get("/api/projects/{pid}/runtime_inputs")
+async def runtime_inputs_state(pid: str, request: Request):
+    """The inputs ReTrace gave the target at runtime (batch 30): the command line it set, the
+    files it staged in the run folder, the runs with each input set, the current set's id, where
+    a staged file lands (`reaches`), and the run folder and run copy's full paths."""
+    _actor, session = require_project(request, pid, Permission.PROJECT_READ)
+    return agent.runtime_inputs_view(session, host)
+
+
+def _staged_or_404(session, name: str) -> dict[str, Any]:
+    """A staged file's record, matched against the staged list only: `name` is never resolved
+    as a path."""
+    row = _inputs.staged_row(session, name)
+    if row is None:
+        raise APIError("not_staged", "ReTrace staged no file of this name in this project.", 404)
+    return row
+
+
+def _read_staged(session, name: str) -> bytes | None:
+    """A staged file's bytes from the project's run folder (a link is not followed), None when
+    it is not there."""
+    folder, _copy = artifacts_mod.run_paths(session)
+    if not folder:
+        return None
+    try:
+        fd = os.open(os.path.join(folder, name), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read(_inputs.STAGE_COPY_MAX + 1)
+
+
+@app.get("/api/projects/{pid}/staged_inputs/{name}")
+async def staged_input(pid: str, name: str, request: Request):
+    """Download a staged input file (batch 30), for the operator to copy beside the target on
+    the debugger's machine. Served as an attachment, never rendered."""
+    _actor, session = require_project(request, pid, Permission.PROJECT_READ)
+    row = _staged_or_404(session, name)
+    data = await asyncio.to_thread(_read_staged, session, row["name"])
+    if data is None:
+        raise APIError("not_staged", "The staged file is no longer in the run folder.", 404)
+    return Response(content=data, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{row["name"]}"',
+                             "X-Content-Type-Options": "nosniff"})
+
+
+@app.delete("/api/projects/{pid}/staged_inputs/{name}")
+async def remove_staged_input(pid: str, name: str, request: Request):
+    """The operator removes a staged input file (batch 30): off the record (persisted first),
+    then off the run folder, audited with `by: "operator"`."""
+    import copy
+    actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
+    row = _staged_or_404(session, name)
+    before = copy.deepcopy(session.runtime_inputs)
+    _inputs.drop_staged(session, row["name"])
+    detail = {"name": row["name"], "sha256": row["sha256"], "by": "operator"}
+
+    def restore() -> None:
+        session.runtime_inputs = before
+
+    _save_or_restore(session, restore, actor, pid, "runtime_input.removed", detail)
+    folder, _copy = artifacts_mod.run_paths(session)
+    await asyncio.to_thread(_inputs.unlink, Path(folder) if folder else None, row["name"])
+    audit.record("runtime_input.removed", principal=actor, project_id=pid, **detail)
+    await agent.emit_runtime_inputs(session, host)
+    return {"removed": row["name"]}
 
 
 def _narrowed_for_audit(narrowed: Any) -> dict[str, Any]:
