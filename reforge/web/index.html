@@ -214,6 +214,12 @@
        only, never the countdown. -->
   <section id="planStrip" class="plan-strip" aria-label="Runtime plan" hidden></section>
   <div id="planLive" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <!-- Runtime inputs (batch 30): the command line ReTrace set in the process paused in x64dbg,
+       the files staged in the run folder beside the run copy, and the run folder path. Folds to
+       one line; filled by app.js (inputsPaint); hidden until the project's state is read, and in
+       a static project with nothing staged. #inputsLive says what a copy or a remove did. -->
+  <section id="inputsPanel" class="inputs-panel" aria-label="Runtime inputs" hidden></section>
+  <div id="inputsLive" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <div class="content">
     <!-- ASSESSMENT (landing) -->
