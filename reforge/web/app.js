@@ -1042,6 +1042,8 @@ async function resyncTurnState(id){
     reconcilePending(p.pending, !!p.busy);
     // The runtime plans: the strip and any plan still waiting, as the server lists them.
     planRestore(id);
+    // The runtime inputs (batch 30), as the server holds them.
+    inputsRestore(id);
   }catch(e){ /* the next event will tell */ }
 }
 /* The project's event stream (server-sent events), read through the wrapped `fetch` rather than
@@ -5380,6 +5382,21 @@ function ledgerApiHtml(e){
   if(e.api) return `<span class="mono led-api">${esc(e.api)}</span>`;
   return `<span class="led-kind">${esc(e.kind === "lead" ? "lead" : "call site")}</span>`;
 }
+/* The inputs an entry was run with (batch 30, `inputs_tried`, newest first, at most 5): the input
+   set id, ReTrace's summary of it (the file names in it are the model's) and the outcome. */
+const LEDGER_TRIED_OUTCOME = {hit:"hit", ended:"ended before the breakpoint",
+  not_reached:"breakpoint not reached", other:"other"};
+function ledgerTriedHtml(e){
+  const rows = (e.inputs_tried || []).slice(0, 5);
+  if(!rows.length) return "";
+  return `<div class="led-tried"><span class="led-tried-k">Inputs tried</span>`+
+    `<ul class="led-tried-l" aria-label="${esc(`Inputs tried at ${e.id}`)}">`+
+    rows.map(r => `<li><code class="mono">${esc(visibleText(r.input_id))}</code>`+
+      `<span class="led-tried-sum">${esc(visibleText(r.summary))}</span>`+
+      `<span class="led-tried-out" data-outcome="${r.outcome==="hit" ? "hit" : "miss"}">${esc(LEDGER_TRIED_OUTCOME[r.outcome] || "other")}</span>`+
+      `<span class="led-tried-at mono">${esc(clockText(r.at, false))}</span></li>`).join("")+
+    `</ul></div>`;
+}
 function ledgerRowHtml(e){
   const open = _ledger.form && _ledger.form.id === e.id && _ledger.form.where === "table";
   return `<tr class="led-row${e.decided_by === "analyst" ? " led-analyst" : ""}" data-led-id="${esc(e.id)}">
@@ -5389,7 +5406,7 @@ function ledgerRowHtml(e){
     <td class="mono led-fn">${esc(e.function || "")}</td>
     <td>${ledgerFindingHtml(e)}</td>
     <td>${ledgerOutcomeHtml(e.outcome)}</td>
-    <td class="led-reason">${esc(e.reason || "")}</td>
+    <td class="led-reason">${esc(e.reason || "")}${ledgerTriedHtml(e)}</td>
     <td>${ledgerByHtml(e)}</td>
     <td class="led-act"><button class="btn-sm" type="button" data-led-set="${esc(e.id)}" data-led-where="table" aria-expanded="${open ? "true" : "false"}" aria-label="${esc("Set the outcome of " + e.id)}">Set outcome</button></td>
   </tr>${open ? `<tr class="led-form-row"><td colspan="9">${ledgerFormHtml(e)}</td></tr>` : ""}`;
@@ -5407,6 +5424,7 @@ function ledgerQueueRowHtml(e){
       <button class="btn-sm" type="button" data-led-set="${esc(e.id)}" data-led-where="${where}" aria-expanded="${open ? "true" : "false"}" aria-label="${esc("Set the outcome of " + e.id)}">Set outcome</button>
     </div>
     ${e.reason ? `<p class="led-q-reason">${esc(e.reason)}</p>` : ""}
+    ${ledgerTriedHtml(e)}
     ${open ? ledgerFormHtml(e) : ""}
   </li>`;
 }
@@ -5797,6 +5815,8 @@ function handle(e){
     case "pause_escalated": setEscalation({role:e.role, kind:e.pause_kind, count:e.count, states:e.states, at:eventTime(e)}, false); break;
     case "wrap_up_started": wrapStarted(e); break;
     case "wrap_up_done": wrapDone(); break;
+    // The command line, the staged files and the inputs tried changed (batch 30).
+    case "runtime_inputs": inputsApply(e); break;
     case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text;
       // The spinner follows the turn: a status event that is not busy (plan_decided, plan_ended)
       // does not stop it while the turn still runs (Stop is shown from setBusy to setIdle).
@@ -6023,9 +6043,14 @@ function renderApproval(e, opts){
   const level=(e.risk_level||"").toUpperCase();
   const tone=RISK_TONE[level]||"high";
   const ident=(e.target_identity && typeof e.target_identity==="object") ? e.target_identity : null;
-  const target=approvalTarget(e.args, ident && ident.run_file_arg);
-  const operation=approvalOperation(e.tool, e.args, ident && ident.run_file_arg);
-  const payloads=approvalPayloads(e.tool, e.args, e.payload_keys);
+  // A command line, breakpoints to disable or a staged file (batch 30): the card draws its own rows
+  // from `runtime_input`, so the generic payload rows (and, for a file, the Target row) would only
+  // repeat them.
+  const ri=e.runtime_input || null;
+  const target=ri && ri.kind==="staged_file" ? null : approvalTarget(e.args, ident && ident.run_file_arg);
+  const operation=ri ? inputsOperation(ri) : approvalOperation(e.tool, e.args, ident && ident.run_file_arg);
+  const payloads=ri ? [] : approvalPayloads(e.tool, e.args, e.payload_keys);
+  const consequence=ri && ri.kind==="command_line" ? INPUTS_CMD_CONSEQUENCE : e.consequence;
   const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
   const signer=approvalSigner(ident);
@@ -6034,6 +6059,7 @@ function renderApproval(e, opts){
   const card=document.createElement("div");
   card.className=`approval-card tone-${tone}`;
   if(e.approval_id) card.dataset.approvalId=String(e.approval_id);
+  if(ri) card.dataset.input=String(ri.kind);
   // In the chat the card interrupts (alertdialog); in the drawer, itself a dialog, it is a group.
   card.setAttribute("role", opts.drawer ? "group" : "alertdialog");
   // Fixed text: the model's argument values are read on the card, never spoken as its name.
@@ -6060,11 +6086,13 @@ function renderApproval(e, opts){
       ${signer?`<dt>Signed as</dt><dd>${esc(visibleText(signer))}<br><span class="ap-prov-note">Read from the file, not verified: anyone can sign with any name.</span></dd>`:""}
       ${target?`<dt>Target</dt><dd class="mono">${esc(visibleText(target.value))}</dd>`:""}
       <dt>Operation</dt><dd>${esc(capText(visibleText(operation), APPROVAL_OPERATION_MAX))}</dd>
+      ${ri ? inputsCardRowsHtml(ri) : ""}
       ${payloads.map(p=>`<dt>${esc(p.label)}</dt><dd class="mono ap-command">${p.long?`<strong>Long ${esc(p.label.toLowerCase())} (${p.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(visibleText(p.text))}</dd>`).join("")}
       ${prov?`<dt>Proposed by</dt><dd>${esc(prov.who)}<br><span class="ap-prov-note">${esc(prov.note)}</span></dd>`:""}
       ${e.reason?`<dt>Why approval is needed</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
-    ${e.consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(e.consequence)}</p>`:""}
+    ${ri ? inputsCardBlockHtml(ri) : ""}
+    ${consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(consequence)}</p>`:""}
     ${opts.drawer ? "" : planOutsideHtml()}
     ${expiresMin?`<p class="ap-prov-note">If nobody answers within ${expiresMin} minute${expiresMin===1?"":"s"}, the action is not run.</p>`:""}
     <details class="ap-args">
@@ -6466,6 +6494,8 @@ function reconcilePending(pending, busy){
   if(streak && streak.count>=PAUSE_CAP && !decisions.reload)
     setEscalation({role:streak.role, kind:streak.kind, count:streak.count, states:streak.states, at:Number(streak.last_at)}, true);
   else if(decisions.escalation && !(streak && streak.count>=PAUSE_CAP)) clearEscalation("gone");
+  // The runtime inputs (batch 30) ride in the pending state, so a reloaded tab has them.
+  if(pending.runtime_inputs) inputsApply(pending.runtime_inputs);
 }
 
 /* A turn ended: the server's pending list once, so a pause it cleared on its own (a retry, a
@@ -6928,8 +6958,10 @@ function plansFresh(){
   // cards: plan_id -> card state (planCardState); active: the running plan, or null; ended: the
   // last plan that ended {plan, reason}, shown on the strip until dismissed; confirming/revoking:
   // the strip's two-step revoke; minutes: the listing's `plan_minutes`, once read.
+  // inputId: the input set the next run uses, from the Runtime inputs state (batch 30), shown on
+  // the strip beside the run meter.
   return {cards:new Map(), active:null, ended:null, confirming:false, revoking:false, stripNote:"",
-    minutes:null, timer:null, refresh:null, sig:""};
+    minutes:null, timer:null, refresh:null, sig:"", inputId:""};
 }
 let plans = plansFresh();
 
@@ -6966,6 +6998,21 @@ function planNormalize(p){
     end_reason: p.end_reason ? String(p.end_reason) : "",
     decision: p.decision && typeof p.decision==="object" ? p.decision : null,
     plan_sha256: p.plan_sha256 ? String(p.plan_sha256) : "",
+    // The inputs the plan was proposed with (batch 30): they do not bind it.
+    inputs: p.inputs ? planInputsNormalize(p.inputs) : null,
+  };
+}
+/* `runtime_plan.view(plan).inputs`: {input_id, command_line: {args, verified} | null,
+   staged: [{name, size, sha256}]}. */
+function planInputsNormalize(inp){
+  const cl = inp.command_line;
+  return {
+    input_id: String(inp.input_id ?? ""),
+    command_line: cl
+      ? {args: planArr(cl.args).map(a => String(a ?? "")), verified: cl.verified===true ? true : (cl.verified===false ? false : null)}
+      : null,
+    staged: planArr(inp.staged)
+      .map(f => ({name: String(f.name ?? ""), size: Math.max(0, planInt(f.size, 0)), sha256: String(f.sha256 ?? "")})),
   };
 }
 /* A short, visible, escaped-at-render form of an id the server or a model wrote. */
@@ -7093,6 +7140,43 @@ function planFieldsetHtml(kind, legend, items, st){
   return `<fieldset class="plan-set"><legend>${esc(legend)} (${items.length})<span class="plan-hint">uncheck to drop</span></legend>`+
     items.map((it, i) => planKeepHtml(kind, i, it.text, it.extra, st.drop[kind].has(i), locked)).join("")+`</fieldset>`;
 }
+/* ---- inputs at runtime (batch 30), shared with the Runtime inputs panel ----
+   The arguments and file names are the model's: shown as data, with the invisible made visible. */
+/* "9 arguments; files: data.cfg, key.lic", or "none set by ReTrace". `args` null: x64dbg's own
+   command line. Raw; escaped where shown. */
+function inputsSummary(args, files){
+  const parts = [];
+  if(Array.isArray(args)) parts.push(`${args.length} argument${args.length===1?"":"s"}`);
+  if(files.length) parts.push("files: "+files.map(f => f.name).join(", "));
+  return parts.length ? parts.join("; ") : "none set by ReTrace";
+}
+/* What the read-back of a command line ReTrace set says. */
+function inputsVerifiedText(v){
+  return v===true ? "verified" : (v===false ? "x64dbg holds a different command line" : "not read back");
+}
+/* The arguments as chips, in order; [] clears them. */
+function inputsArgsHtml(args){
+  if(!args.length) return `<span class="inp-none">none: clears the arguments</span>`;
+  return `<span class="inp-args">${args.map(a => `<code class="inp-arg mono">${esc(visibleText(a))}</code>`).join("")}</span>`;
+}
+/* A SHA-256 cut to its first 12 characters, for a table or a line. */
+function inputsShaShort(sha){ return esc(visibleText(String(sha).slice(0, 12)))+"…"; }
+/* The plan card's Inputs row: what the plan was proposed with. */
+function planInputsHtml(inp){
+  const cl = inp.command_line, files = inp.staged;
+  const id = inp.input_id ? `<code class="plan-iid mono">${esc(planIdText(inp.input_id))}</code>` : "";
+  if(!cl && !files.length) return `<div class="plan-inputs">${id}<span class="plan-in-v">x64dbg's own command line, no staged files</span></div>`;
+  const cmd = cl
+    ? `${inputsArgsHtml(cl.args)}<span class="plan-in-st">${esc(inputsVerifiedText(cl.verified))}</span>`
+    : `<span class="plan-in-v">x64dbg's own</span>`;
+  const fl = files.length
+    ? files.map(f => `<span class="plan-in-file"><code class="mono">${esc(visibleText(f.name))}</code>`+
+        `<span class="plan-x">${esc(String(f.size))} bytes · ${inputsShaShort(f.sha256)}</span></span>`).join("")
+    : `<span class="plan-in-v">none</span>`;
+  return `<div class="plan-inputs">${id}`+
+    `<div class="plan-in-row"><span class="plan-in-k">Command line</span>${cmd}</div>`+
+    `<div class="plan-in-row"><span class="plan-in-k">Staged files</span>${fl}</div></div>`;
+}
 /* The card's markup. Everything a model or the server wrote goes through visibleText and esc. */
 function planCardHtml(st){
   const p = st.plan, dyn = planCardDyn(st);
@@ -7127,6 +7211,7 @@ function planCardHtml(st){
       ${p.runs_target
         ? `<dt>Run budget</dt><dd>Up to <strong class="mono">${esc(String(p.max_runs))}</strong> run${p.max_runs===1?"":"s"} of the target, ${esc(expText)}</dd>`
         : `<dt>Runs</dt><dd>None: no tool in this plan runs the target. Active ${esc(expText)}</dd>`}
+      ${p.inputs?`<dt>Inputs</dt><dd>${planInputsHtml(p.inputs)}<p class="plan-inputs-note">Changing an input later asks with its own card; this plan stays.</p></dd>`:""}
     </dl>
     ${runs_unisolated?`<p class="ap-consequence plan-unisolated"><strong>Unisolated:</strong> ${esc(visibleText(p.unisolated_reason))}. This one approval covers every run in the plan, up to the budget.</p>`:""}
     <div class="plan-bounds">
@@ -7167,6 +7252,8 @@ function planStripHtml(state, nowMs){
   const a = state.active, ended = state.ended;
   if(a){
     const left = planTimeLeft(a.expires_at, nowMs);
+    // The input set the next run uses; the plan's own until the Runtime inputs state is read.
+    const iid = state.inputId || (a.inputs ? a.inputs.input_id : "");
     const lead = a.finding_id ? `<span class="plan-s-lead">lead <button class="fd-ref mono" type="button" data-plan-open="${esc(a.finding_id)}" title="Open the lead's case file">${esc(planIdText(a.finding_id))}</button></span>` : "";
     const actions = state.confirming
       ? `<span class="plan-s-q">Revoke plan ${esc(planIdText(a.plan_id))}? Later debugger calls will each ask again.</span>`+
@@ -7175,6 +7262,7 @@ function planStripHtml(state, nowMs){
       : `<button class="btn-sm btn-err plan-revoke" type="button" aria-label="Revoke plan ${esc(planIdText(a.plan_id))}">Revoke</button>`;
     return `<span class="plan-kind">Plan active</span><code class="plan-id mono">${esc(planIdText(a.plan_id))}</code>${lead}`+
       `<span class="plan-s-runs">runs <strong class="mono">${a.runs_used}/${a.max_runs}</strong>${planMeterHtml(a.runs_used, a.max_runs)}</span>`+
+      (iid ? `<span class="plan-s-inputs" title="The input set the next run uses">inputs <code class="mono">${esc(planIdText(iid))}</code></span>` : "")+
       `<span class="plan-left mono" data-soon="${left.soon?1:0}">${esc(left.text)}</span>`+
       // After the last run the plan stays active for reads only.
       (a.max_runs && a.runs_used>=a.max_runs ? `<span class="plan-s-reads">run budget spent: reads only</span>` : "")+
@@ -7197,7 +7285,7 @@ function planPaintStrip(){
   box.hidden = !a && !ended;
   box.dataset.state = a ? "active" : (ended ? "ended" : "");
   const sig = JSON.stringify([a && [a.plan_id, a.runs_used, a.max_runs, a.expires_at, a.image_verified, a.finding_id],
-    ended && [ended.plan && ended.plan.plan_id, ended.reason], plans.confirming, plans.revoking, plans.stripNote]);
+    ended && [ended.plan && ended.plan.plan_id, ended.reason], plans.confirming, plans.revoking, plans.stripNote, plans.inputId]);
   if(sig===plans.sig){ planTick(); return; }
   const focused = document.activeElement && box.contains(document.activeElement)
     ? [...(document.activeElement.classList || [])].find(c => c.startsWith("plan-")) : null;
@@ -7548,6 +7636,357 @@ function planGoto(id){
   });
 })();
 
+/* ---------- runtime inputs (batch 30) ----------
+   What the target runs with: the command line ReTrace set in the process paused in x64dbg, and the
+   files staged in the project's run folder beside the run copy. Three approval cards (command
+   line, disable breakpoints, staged file) and one panel under the plan strip, fed by the
+   `runtime_inputs` event, `pending.runtime_inputs` and GET /api/projects/{pid}/runtime_inputs.
+
+   The arguments, file names, purposes, previews and module names are text a model wrote or the
+   target holds: each is shown as data with the invisible made visible (visibleText) and escaped
+   once, and framed as unverified where it is a claim. ReTrace's own paths (run folder, run copy)
+   are shown the same way, with a copy button: the operator pastes them into x64dbg's File > Open.
+
+   The main setup is ReTrace and x32dbg on the same Windows PC; a remote x64dbg (`reaches`
+   "operator") is the fallback, where the operator copies the files by hand. */
+
+/* What "Reaches the target" says, on the staged-file card and in the panel. */
+const INPUTS_REACHES = {
+  yes_x64dbg: ["ok",   "Yes: x64dbg runs the run copy from this folder."],
+  yes_frida:  ["ok",   "Yes: Frida starts the run copy in this folder."],
+  no:         ["gate", "No: x64dbg runs the target from another folder on this machine."],
+  operator:   ["gate", "x64dbg runs on another machine. After approving, download the file from Runtime inputs and copy it beside the target there."],
+  unknown:    ["none", "Not known yet: no debugger reading."],
+};
+/* The panel's head says the same in a few words, so it reads while folded. */
+const INPUTS_REACHES_CHIP = {
+  yes_x64dbg: "reaches the program (x64dbg)", yes_frida: "reaches the program (Frida)",
+  no: "x64dbg runs another copy", operator: "remote x64dbg: copy by hand", unknown: "no debugger reading",
+};
+const INPUTS_OPEN_RUN_COPY = "Open this file in x64dbg (File > Open) so the staged files reach the program.";
+const INPUTS_REMOTE_BANNER = "x64dbg runs on another machine. Copy these files beside the target there; ReTrace cannot put them there itself.";
+const INPUTS_EMPTY = "No inputs set. The target runs with x64dbg's own command line and no extra files.";
+const INPUTS_CMD_CONSEQUENCE = "Changes the command line of the process paused in x64dbg, before it starts. The program reads these arguments when it runs.";
+const INPUTS_SOURCE = {text: "Text written by the AI model", hex: "Bytes written by the AI model"};
+
+/* ---- shared pieces ---- */
+/* A copy button for a path or a hash: the text rides in data-copy, escaped once. */
+function copyBtnHtml(text, what){
+  const label = "Copy "+what;
+  return `<button class="btn-sm copy-btn" type="button" data-copy="${esc(text)}" aria-label="${esc(visibleText(label))}" title="${esc(visibleText(label))}">`+
+    `${icon("copy")}<span class="copy-l">Copy</span></button>`;
+}
+/* A path ReTrace holds, in mono, with its copy button. */
+function inputsPathHtml(path, what){
+  if(!path) return `<span class="inp-none">not known yet</span>`;
+  return `<span class="inp-path-line"><code class="inp-path mono">${esc(visibleText(path))}</code>${copyBtnHtml(path, what)}</span>`;
+}
+/* `reaches == "no"`: where the run copy is, so the operator can open it in x64dbg. */
+function inputsOpenRunCopyHtml(path){
+  return `<div class="inp-open" role="note">${icon("alert")}<div class="inp-open-b">`+
+    `<span>${esc(INPUTS_OPEN_RUN_COPY)}</span>${inputsPathHtml(path, "the run copy's path")}</div></div>`;
+}
+function inputsReachesHtml(reaches){
+  const [tone, text] = INPUTS_REACHES[reaches] || INPUTS_REACHES.unknown;
+  return `<span class="inp-reach" data-tone="${tone}">${esc(text)}</span>`;
+}
+
+/* ---- the approval cards (B7 `runtime_input`) ---- */
+/* The Operation row of a runtime-input card, in ReTrace's words. */
+function inputsOperation(ri){
+  if(ri.kind==="command_line") return "Set the command line of the program paused in x64dbg";
+  if(ri.kind==="disable_breakpoints"){
+    const n = planArr(ri.rows).length;
+    return `Disable ${n} breakpoint${n===1?"":"s"} in x64dbg`;
+  }
+  return `${ri.replaces ? "Replace" : "Write"} ${capText(visibleText(ri.name), 64)} in the project's run folder`;
+}
+/* The card's own rows, inside its <dl>. */
+function inputsCardRowsHtml(ri){
+  if(ri.kind==="command_line"){
+    const args = planArr(ri.args).map(a => String(a ?? ""));
+    const list = args.length
+      ? `<ol class="ap-argv" aria-label="${esc(`Arguments the program will read, in order (${args.length})`)}">`+
+        args.map((a, i) => `<li><span class="ap-argn mono">argv[${i+1}]</span><code class="inp-arg mono">${esc(visibleText(a))}</code></li>`).join("")+`</ol>`
+      : `<span class="inp-none">(none: clears the arguments)</span>`;
+    return `<dt>Program</dt><dd>the file x64dbg is debugging, as x64dbg names it</dd>`+
+      `<dt>Arguments</dt><dd>${list}<span class="ap-prov-note">Written by the AI model, not verified.</span></dd>`+
+      `<dt>Length</dt><dd><span class="mono">${esc(String(planInt(ri.length, 0)))}</span> characters</dd>`;
+  }
+  if(ri.kind==="staged_file"){
+    const src = ri.source==="artifact"
+      ? `Copy of artifact <code class="mono">${esc(visibleText(ri.artifact_id))}</code> (${esc(visibleText(ri.artifact_name))})`
+      : esc(INPUTS_SOURCE[ri.source] || INPUTS_SOURCE.text);
+    const rp = ri.replaces;
+    return `<dt>Name</dt><dd><code class="mono">${esc(visibleText(ri.name))}</code></dd>`+
+      `<dt>Size</dt><dd><span class="mono">${esc(String(planInt(ri.size, 0)))}</span> bytes</dd>`+
+      `<dt>SHA-256</dt><dd><code class="mono plan-sha">${esc(visibleText(ri.sha256))}</code></dd>`+
+      `<dt>Source</dt><dd>${src}</dd>`+
+      `<dt>Purpose</dt><dd><figure class="plan-hyp"><figcaption>Written by the AI model, not verified</figcaption><blockquote>${esc(visibleText(ri.purpose || "(none given)"))}</blockquote></figure></dd>`+
+      `<dt>Destination</dt><dd>The project's run folder, beside the run copy of the target.${ri.run_folder ? inputsPathHtml(ri.run_folder, "the run folder path") : ""}</dd>`+
+      (rp ? `<dt>Replaces</dt><dd>The file staged before under this name: <span class="mono">${esc(String(planInt(rp.size, 0)))}</span> bytes, SHA-256 <code class="mono plan-sha">${esc(visibleText(rp.sha256))}</code></dd>` : "")+
+      `<dt>Reaches the target</dt><dd>${inputsReachesHtml(ri.reaches)}${ri.reaches==="no" ? inputsOpenRunCopyHtml(ri.run_copy_path) : ""}</dd>`;
+  }
+  return "";
+}
+/* What follows the <dl>: the breakpoints' table, or the file's preview. */
+function inputsCardBlockHtml(ri){
+  if(ri.kind==="disable_breakpoints"){
+    const rows = planArr(ri.rows);
+    return `<div class="tbl-wrap ap-tbl-wrap"><table class="data-tbl ap-bp-tbl">`+
+      `<caption>Breakpoints to disable (${rows.length})</caption>`+
+      `<thead><tr><th scope="col">Address</th><th scope="col">Module</th><th scope="col">Type</th><th scope="col">Set by</th></tr></thead><tbody>`+
+      rows.map(r => `<tr${r.foreign ? ' class="ap-bp-foreign"' : ""}><td class="mono ap-bp-addr">${esc(visibleText(r.addr))}</td>`+
+        `<td class="mono">${esc(visibleText(r.module))}</td><td>${esc(visibleText(r.type))}</td>`+
+        `<td>${r.foreign ? "an earlier x64dbg session" : "this project"}</td></tr>`).join("")+
+      `</tbody></table></div>`+
+      `<p class="ap-prov-note">They stay in x64dbg's breakpoint list, disabled; you can turn them on again in x64dbg's Breakpoints tab.</p>`;
+  }
+  if(ri.kind==="staged_file"){
+    const hex = ri.preview_hex != null;
+    const body = hex ? inputsHexDump(ri.preview_hex) : String(ri.preview_text ?? "").replace(/\r\n/g, "\n");
+    const n = hex ? Math.floor(String(ri.preview_hex).length/2) : new TextEncoder().encode(String(ri.preview_text ?? "")).length;
+    const size = planInt(ri.size, 0);
+    const cap = ri.preview_cut ? `first ${n} of ${size} bytes` : `the whole file, ${size} bytes`;
+    return `<figure class="ap-preview-fig"><figcaption>Preview (${esc(cap)}), ${hex ? "as a hex dump" : "as text"}; written by the AI model</figcaption>`+
+      `<pre class="ap-preview mono" tabindex="0">${esc(visibleText(body))}</pre></figure>`;
+  }
+  return "";
+}
+/* Bytes as an offset / hex / ASCII dump, 16 to a line. */
+function inputsHexDump(hex){
+  const bytes = (String(hex).match(/[0-9a-fA-F]{2}/g) || []).map(h => parseInt(h, 16));
+  const lines = [];
+  for(let i = 0; i<bytes.length; i += 16){
+    const row = bytes.slice(i, i+16);
+    const hx = row.map(b => b.toString(16).padStart(2, "0")).join(" ").padEnd(47, " ");
+    const asc = row.map(b => b>=0x20 && b<0x7f ? String.fromCharCode(b) : ".").join("");
+    lines.push(`${i.toString(16).padStart(8, "0")}  ${hx}  |${asc}|`);
+  }
+  return lines.join("\n");
+}
+
+/* ---- the Runtime inputs panel ---- */
+function inputsFresh(){
+  let open = false;
+  try{ open = localStorage.getItem("reforge-inputs-open")==="1"; }catch(e){ /* private mode: folded */ }
+  // state: the server's (inputsNormalize) or null; confirm: the file name the Remove question is
+  // about; confirmErr: why the last remove failed; msg: a line under the table.
+  return {state:null, open, confirm:null, confirmErr:"", removing:false, msg:""};
+}
+let inputs = inputsFresh();
+
+/* The `runtime_inputs` event and GET answer (B6 state plus input_id, reaches, run_folder,
+   run_copy_path, debuggee_pid). */
+function inputsNormalize(s){
+  const cl = s.command_line;
+  return {
+    command_line: cl ? {args: planArr(cl.args).map(a => String(a ?? "")),
+      command_line: String(cl.command_line ?? ""), pid: cl.pid ?? null,
+      verified: cl.verified===true ? true : (cl.verified===false ? false : null),
+      set_at: Number(cl.set_at) || 0, role: String(cl.role ?? "")} : null,
+    staged: planArr(s.staged).map(f => ({name: String(f.name ?? ""),
+      size: Math.max(0, planInt(f.size, 0)), sha256: String(f.sha256 ?? ""), source: String(f.source ?? ""),
+      purpose: String(f.purpose ?? ""), staged_at: Number(f.staged_at) || 0, role: String(f.role ?? "")})),
+    input_id: String(s.input_id ?? ""),
+    reaches: String(s.reaches ?? "unknown"),
+    run_folder: String(s.run_folder ?? ""),
+    run_copy_path: String(s.run_copy_path ?? ""),
+    // The pid of the process the gate last read in x64dbg; null when there is no reading.
+    debuggee_pid: s.debuggee_pid ?? null,
+  };
+}
+/* The command line the next run reads: ReTrace's, when it set one in the process x64dbg holds now. */
+function inputsCmd(st){
+  const cl = st.command_line;
+  if(!cl) return {own: true, other: null};
+  if(st.debuggee_pid!=null && cl.pid!==st.debuggee_pid) return {own: true, other: cl};
+  return {own: false, cl};
+}
+function inputsShown(st){
+  return !!st && (currentMode!=="static" || st.staged.length>0 || !!st.command_line);
+}
+/* The panel's markup. `ui`: {open, confirm, confirmErr, removing, msg}; `pid`: for the routes. */
+function inputsPanelHtml(st, ui, pid){
+  const cmd = inputsCmd(st);
+  const files = st.staged;
+  const remote = st.reaches==="operator";
+  const sumArgs = cmd.own ? null : cmd.cl.args;
+  const [tone] = INPUTS_REACHES[st.reaches] || INPUTS_REACHES.unknown;
+  const head = `<div class="inp-head">`+
+    `<button class="inp-toggle" type="button" aria-expanded="${ui.open?"true":"false"}" aria-controls="inputsBody" data-inp-focus="toggle">`+
+      `${icon(ui.open ? "chevron-down" : "chevron-right")}<span class="inp-title">Runtime inputs</span>`+
+      (st.input_id ? `<code class="inp-id mono">${esc(planIdText(st.input_id))}</code>` : "")+
+      `<span class="inp-sum" title="${esc(visibleText(inputsSummary(sumArgs, files)))}">${esc(visibleText(inputsSummary(sumArgs, files)))}</span></button>`+
+    `<span class="inp-chip" data-tone="${tone}">${esc(INPUTS_REACHES_CHIP[st.reaches] || INPUTS_REACHES_CHIP.unknown)}</span>`+
+    `<span class="inp-folder"><span class="inp-k">Run folder</span>${inputsPathHtml(st.run_folder, "the run folder path")}</span>`+
+  `</div>`;
+  let body = "";
+  if(remote && files.length) body += `<p class="inp-banner" role="note">${icon("alert")}<span>${esc(INPUTS_REMOTE_BANNER)}</span></p>`;
+  if(st.reaches==="no") body += inputsOpenRunCopyHtml(st.run_copy_path);
+  if(cmd.own && !files.length){
+    body += `<p class="inp-empty">${esc(INPUTS_EMPTY)}</p>`;
+  }else{
+    const cl = cmd.cl;
+    body += `<dl class="inp-grid"><dt>Command line</dt><dd>`+
+      (cmd.own
+        ? `<span class="inp-st" data-tone="none">x64dbg's own (not set by ReTrace)</span>`+
+          (cmd.other ? `<span class="inp-note">ReTrace set one in process <span class="mono">${esc(String(cmd.other.pid))}</span>, which x64dbg no longer holds.</span>` : "")
+        : `${inputsArgsHtml(cl.args)}<span class="inp-note">set in process <span class="mono">${esc(String(cl.pid))}</span></span>`+
+          `<span class="inp-st" data-tone="${cl.verified===true ? "ok" : "gate"}">${esc(inputsVerifiedText(cl.verified))}</span>`)+
+      `</dd></dl>`;
+    body += files.length ? inputsTableHtml(files, ui, pid) : `<p class="inp-empty">No files staged in the run folder.</p>`;
+  }
+  if(ui.msg) body += `<p class="inp-msg" role="alert">${esc(ui.msg)}</p>`;
+  body += `<dl class="inp-grid"><dt>Reaches the target</dt><dd>${inputsReachesHtml(st.reaches)}</dd>`+
+    `<dt>Current input set</dt><dd>${st.input_id ? `<code class="mono">${esc(planIdText(st.input_id))}</code> ` : ""}`+
+    `<span class="inp-note">${esc(visibleText(inputsSummary(sumArgs, files)))}</span></dd></dl>`;
+  return head+`<div id="inputsBody" class="inp-body"${ui.open ? "" : " hidden"}>${body}</div>`;
+}
+/* Staged files: Name · Size · SHA-256 · Staged by · Download · Remove; the Remove question under its row. */
+function inputsTableHtml(files, ui, pid){
+  // A row's buttons carry its index in the list, never the name: the name is the model's text.
+  const rows = files.map((f, i) => {
+    const name = visibleText(f.name);
+    // A same-origin path of encoded parts: encodeURIComponent leaves no quote, angle bracket or ampersand.
+    const href = `/api/projects/${encodeURIComponent(pid)}/staged_inputs/${encodeURIComponent(f.name)}`;
+    const asking = ui.confirm===f.name;
+    const row = `<tr${asking ? ' class="inp-asking"' : ""}><td><code class="mono">${esc(name)}</code></td>`+
+      `<td class="num mono">${esc(String(f.size))}</td>`+
+      `<td><span class="inp-sha"><code class="mono" title="${esc(visibleText(f.sha256))}">${inputsShaShort(f.sha256)}</code>${copyBtnHtml(f.sha256, `the SHA-256 of ${f.name}`)}</span></td>`+
+      `<td>Staged by ${esc(visibleText(f.role || "an unnamed role"))} at <span class="mono">${esc(clockText(f.staged_at, false))}</span></td>`+
+      `<td><a class="btn-sm inp-dl" href="${href}" download="${esc(name)}" aria-label="${esc(`Download ${name}`)}" data-inp-focus="dl:${i}">${icon("download")}Download</a></td>`+
+      `<td><button class="btn-sm btn-err inp-rm" type="button" data-i="${i}" aria-label="${esc(`Remove ${name}`)}" aria-expanded="${asking?"true":"false"}" data-inp-focus="rm:${i}"${ui.removing ? " disabled" : ""}>Remove</button></td></tr>`;
+    if(!asking) return row;
+    return row+`<tr class="inp-confirm-row"><td colspan="6"><div class="inp-confirm" role="group" aria-label="${esc(`Remove ${name}`)}">`+
+      `<span class="inp-q">Remove <code class="mono">${esc(name)}</code> from the run folder? The next run will not have it.</span>`+
+      `<button class="btn-sm btn-err inp-rm-yes" type="button" data-inp-focus="rm-yes"${ui.removing ? " disabled" : ""}>${ui.removing ? "Removing…" : "Remove"}</button>`+
+      `<button class="btn-sm inp-rm-no" type="button" data-inp-focus="rm-no"${ui.removing ? " disabled" : ""}>Keep it</button>`+
+      (ui.confirmErr ? `<p class="inp-err" role="alert">${esc(ui.confirmErr)}</p>` : "")+
+      `</div></td></tr>`;
+  }).join("");
+  return `<div class="tbl-wrap inp-tbl-wrap"><table class="data-tbl inp-tbl"><caption>Staged files (${files.length})</caption>`+
+    `<thead><tr><th scope="col">Name</th><th scope="col" class="num">Size</th><th scope="col">SHA-256</th><th scope="col">Staged by</th>`+
+    `<th scope="col"><span class="sr-only">Download</span></th><th scope="col"><span class="sr-only">Remove</span></th></tr></thead>`+
+    `<tbody>${rows}</tbody></table></div>`;
+}
+/* Draw the panel; the focused control keeps focus across a repaint. */
+function inputsPaint(){
+  const box = $("#inputsPanel"); if(!box) return;
+  const st = inputs.state;
+  box.hidden = !inputsShown(st);
+  if(box.hidden){ box.innerHTML = ""; return; }
+  // A Remove question about a file the server no longer lists: its answer moves under the table.
+  if(inputs.confirm!=null && !st.staged.some(f => f.name===inputs.confirm)){
+    if(inputs.confirmErr) inputs.msg = inputs.confirmErr;
+    inputs.confirm = null; inputs.confirmErr = ""; inputs.removing = false;
+  }
+  const act = document.activeElement;
+  const key = act && box.contains(act) ? act.dataset.inpFocus : null;
+  box.dataset.reaches = st.reaches;
+  box.innerHTML = inputsPanelHtml(st, inputs, sessionId);
+  inputsFocus(key);
+}
+function inputsFocus(key){
+  if(!key) return;
+  const box = $("#inputsPanel");
+  const el = [...box.querySelectorAll("[data-inp-focus]")].find(e => e.dataset.inpFocus===key) || box.querySelector(".inp-toggle");
+  if(el) el.focus();
+}
+/* The server's state, from the event, the pending list or the route. */
+function inputsApply(s){
+  inputs.state = inputsNormalize(s);
+  plans.inputId = inputs.state.input_id;
+  planPaintStrip();
+  inputsPaint();
+}
+async function inputsRestore(pid){
+  pid = pid || sessionId;
+  if(!pid) return;
+  let j;
+  try{ j = await api(`/api/projects/${encodeURIComponent(pid)}/runtime_inputs`); }
+  catch(err){ return; }                       // no rights or no answer: api() said so; nothing changes
+  if(sessionId!==pid) return;
+  inputsApply(j);
+}
+function inputsReset(){
+  inputs = inputsFresh();
+  const box = $("#inputsPanel"); if(box){ box.innerHTML = ""; box.hidden = true; }
+}
+function inputsToggle(){
+  inputs.open = !inputs.open;
+  try{ localStorage.setItem("reforge-inputs-open", inputs.open ? "1" : "0"); }catch(e){ /* not kept */ }
+  inputsPaint();
+}
+function inputsAnnounce(text){ const live = $("#inputsLive"); if(live) live.textContent = text; }
+function inputsAskRemove(index){
+  const f = inputs.state.staged[Number(index)];
+  if(inputs.removing || !f) return;
+  const name = f.name;
+  inputs.confirm = name; inputs.confirmErr = ""; inputs.msg = "";
+  inputsPaint();
+  inputsFocus("rm-yes");
+}
+function inputsCancelRemove(){
+  if(inputs.removing || inputs.confirm==null) return;
+  const i = inputs.state.staged.findIndex(f => f.name===inputs.confirm);
+  inputs.confirm = null; inputs.confirmErr = "";
+  inputsPaint();
+  inputsFocus("rm:"+i);
+}
+/* DELETE …/staged_inputs/{name}, after the question. A 404: ReTrace has no such staged file. */
+async function inputsRemove(){
+  const pid = sessionId, name = inputs.confirm;
+  if(!pid || name==null || inputs.removing) return;
+  inputs.removing = true; inputs.confirmErr = "";
+  inputsPaint();
+  try{
+    await api(`/api/projects/${encodeURIComponent(pid)}/staged_inputs/${encodeURIComponent(name)}`, {method: "DELETE"});
+  }catch(err){
+    if(sessionId!==pid) return;
+    inputs.removing = false;
+    inputs.confirmErr = err instanceof ApiError && err.status===404
+      ? `Not removed: ReTrace has no staged file named ${visibleText(name)}. It was removed already, or the target changed.`
+      : "Not removed: "+(err instanceof ApiError ? apiErrorText(err) : "the API did not answer")+".";
+    inputsPaint();
+    inputsFocus("rm-no");
+    return;
+  }
+  if(sessionId!==pid) return;
+  inputs.removing = false; inputs.confirm = null;
+  inputsAnnounce(`Removed ${visibleText(name)} from the run folder.`);
+  inputsPaint();
+  inputsFocus("toggle");
+  await inputsRestore(pid);
+}
+/* Copy buttons, wherever they are (panel, approval cards, the drawer's copies). */
+async function copyFromButton(b){
+  let ok = true;
+  try{ await navigator.clipboard.writeText(b.dataset.copy); }
+  catch(err){ ok = false; }                   // no clipboard (plain HTTP on a LAN address) or refused
+  const l = b.querySelector(".copy-l");
+  if(l){ l.textContent = ok ? "Copied" : "Not copied"; setTimeout(() => { l.textContent = "Copy"; }, 1600); }
+  inputsAnnounce(ok ? "Copied." : "The browser refused the copy: select the text and copy it.");
+}
+/* Runtime inputs wiring: the panel's buttons, Escape on the Remove question, every copy button. */
+(function inputsWire(){
+  const box = $("#inputsPanel");
+  if(box){
+    box.addEventListener("click", (ev) => {
+      const t = ev.target.closest("button"); if(!t || t.dataset.copy!=null) return;
+      if(t.classList.contains("inp-toggle")) inputsToggle();
+      else if(t.classList.contains("inp-rm")) inputsAskRemove(t.dataset.i);
+      else if(t.classList.contains("inp-rm-yes")) inputsRemove();
+      else if(t.classList.contains("inp-rm-no")) inputsCancelRemove();
+    });
+    box.addEventListener("keydown", (ev) => { if(ev.key==="Escape" && inputs.confirm!=null){ ev.preventDefault(); inputsCancelRemove(); } });
+  }
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest ? ev.target.closest("button[data-copy]") : null;
+    if(b) copyFromButton(b);
+  });
+})();
+
 /* ---------- projects ---------- */
 function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null; cards.lastPlain=null; runLive=null; runDelegate=null; usageLastCall=null; followPin(); }
 /* A project that could not be opened never leaves a mixed state behind (the rail naming one
@@ -7570,7 +8009,7 @@ function deselectProject(err){
   if(evSource){ evSource.close(); evSource=null; }
   enable(false);
   resetChat(); resetFindings(); if(typeof decisionsReset==="function") decisionsReset();
-  planReset();
+  planReset(); inputsReset();
   evidenceData=[]; toollogData=[]; stringsData=[]; importsData=[]; artifactsData=[];
   setEcount(0); setTcount(0); setCount("#scount",0); setCount("#icount",0); setCount("#acount","");
   for(const r of [()=>renderStrings(""), ()=>renderImports(""), renderArtifacts, ()=>renderToollog(""), ()=>renderUsage({})]){
@@ -7649,7 +8088,7 @@ async function openProject(id){
   // The agent mode the project runs in (W3-8): the project's own, else settings.agent_mode.
   if(typeof applyProjectAgentMode==="function") applyProjectAgentMode(p, false);
   resetChat(); resetFindings(); if(typeof decisionsReset==="function") decisionsReset();
-  planReset();
+  planReset(); inputsReset();
   const items=p.transcript||[]; if(items.length) clearEmpty();
   // Role events no later than this snapshot are in the blocks drawn below (W3-8).
   if(typeof runSetAsOf==="function") runSetAsOf(p.as_of);
@@ -7672,6 +8111,8 @@ async function openProject(id){
   if(typeof reconcilePending==="function") reconcilePending(p.pending, !!p.busy);
   // The runtime plan running, or waiting for a decision, survives a reload (ADR 0008).
   planRestore(id);
+  // The command line and staged files the target runs with (batch 30).
+  inputsRestore(id);
   // The transcript replayed: one jump to its end.
   followForce();
   leadsData = p.leads||[];
@@ -7856,7 +8297,7 @@ async function toggleServer(name,enabled){
 /* ---------- composer ---------- */
 /* ---------- composer / launcher ---------- */
 let currentMode = "auto";
-function setMode(m){ currentMode = m; document.querySelectorAll(".modepill[data-mode]").forEach(p=>p.classList.toggle("active",p.dataset.mode===m)); }
+function setMode(m){ currentMode = m; document.querySelectorAll(".modepill[data-mode]").forEach(p=>p.classList.toggle("active",p.dataset.mode===m)); inputsPaint(); }
 /* The agent mode (W3-8). The pills show the mode the next message runs in: the project's own,
    else settings.agent_mode, as the server reports them (`agent_mode`, `agent_mode_source`). A
    message names a mode only when the analyst picked one on the pills since the project was
