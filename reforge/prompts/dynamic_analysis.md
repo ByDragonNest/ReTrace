@@ -61,6 +61,15 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
   were testing is still what it was: record what is left to check in that finding's
   `missing_validation_steps` (add_finding with its `finding_id`), or call `wait_for_reload` when the
   operator must act. A finding about the tooling would reach the client as a vulnerability.
+- **The target ends or idles before the sink.** A breakpoint never reached, or a process that
+  exits first, is a fact about the input, not about the vulnerability: the program gave up on
+  something before the sink, and the same run with the same input will do the same. Find it:
+  decompile the path from the entry point to the sink and note what is checked on the way (the
+  argument count and format its command-line parser expects, files it opens, registry values,
+  environment variables). Build the smallest input that passes those checks and run with it
+  (Frida spawn `args`, or ask the operator with numbered steps to relaunch with it). Change one
+  input per run, so each run tells you what that input did. If the input cannot be supplied now,
+  settle the ledger item `blocked` and name the missing input.
 - **If the process has TERMINATED** and you still have observations to make, **STOP** — do not issue
   more debugger commands against a dead process. Call
   `wait_for_reload(kind="process_ended", reason=..., next_plan=...)`, citing the `x64dbg_state`

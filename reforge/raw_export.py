@@ -1307,9 +1307,10 @@ def _binding_md(mb: dict[str, Any]) -> list[str]:
         out.append("\n_Fallbacks that fired (a call that failed on its model before any answer, "
                    "answered by the role's fallback of the same class; the answer is the "
                    "fallback model's)_\n\n")
-        out.append(_table(["role", "model that failed", "model that answered", "calls"],
-                          [[rp._who_text(f.get("role")), f.get("failed"), f.get("answered_by"),
-                            f.get("calls")] for f in fired]))
+        out.append(_table(["role", "model that failed", "why it failed", "model that answered",
+                           "calls"],
+                          [[rp._who_text(f.get("role")), f.get("failed"), f.get("reason"),
+                            f.get("answered_by"), f.get("calls")] for f in fired]))
     elif any(r.get("fallback") for r in mb.get("roles") or []):
         out.append(_kv("Fallbacks that fired", "none"))
     return out
@@ -1579,8 +1580,10 @@ def build_bundle(session) -> dict[str, Any]:
                   "role and each role a delegation ran) its reference (inherit, local:<model>, "
                   "anthropic:<model>, openrouter:<model>), its fallback and what it resolves_to "
                   "(provider, model, class: local, lab or cloud); fallbacks_fired lists, by "
-                  "role, the model that failed and the model that answered in its place, with "
-                  "the calls (from the usage rows that carry fallback_from). The binding is the "
+                  "role, the model that failed, why (reason: an HTTP status or an exception "
+                  "class, never a provider's message; not recorded for older rows) and the model "
+                  "that answered in its place, with the calls (from the usage rows that carry "
+                  "fallback_from). The binding is the "
                   "one in force now; the model each call went to is in llm_usage. "
                   "checklists_requested_not_available lists the checklist keys the AI model "
                   "asked vuln_checklist for that ReTrace does not have, with the number of "

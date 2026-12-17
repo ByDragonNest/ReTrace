@@ -527,7 +527,10 @@ def test_wait_for_reload_pauses_turn():
     from reforge import agent
     from reforge.llm import ToolCall
     s = Session("t", "x")
-    tc = ToolCall("c1", "wait_for_reload", {"reason": "process exited", "next_plan": "BP LoadLibraryA"})
+    # An operator action: with no debugger to check, a claimed exit is refused (batch 28).
+    tc = ToolCall("c1", "wait_for_reload", {"kind": "operator_action",
+                                            "reason": "Reload the target in x64dbg",
+                                            "next_plan": "BP LoadLibraryA"})
     loop = asyncio.new_event_loop()
     try:
         res = loop.run_until_complete(agent._dispatch(s, None, None, tc))

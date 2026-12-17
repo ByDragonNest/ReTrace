@@ -41,8 +41,9 @@ status, severity or `updated_at` moved after it was recorded (`finding_state`). 
 settles a queued entry only with ReTrace's own proof (`record`): `refuted` and
 `not_applicable` cite a host record that shows the call site and that no stored call site
 contradicts, and on a HIGH/CRITICAL finding only once the finding itself is REJECTED through
-admission; `blocked` only when the project is blocked or a runtime call about the entry was
-denied or refused by a host gate.
+admission; `blocked` only when the project is blocked, a runtime call about the entry was
+denied or refused by a host gate, or a break on it was never reached (the target exited first or
+the wait ran out: `debuggee_gate.MISSED_FIELD`, batch 28).
 
 The runtime queue (`runtime_queue`) is what the exploitability phase waits for: entries whose
 outcome is `needs_runtime`, plus `open` entries linked to a HIGH/CRITICAL finding that is not
@@ -66,6 +67,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
+from .. import debuggee_gate as _gate
 from .. import evidence as _ev
 from . import rejection as _rejection
 from . import status as st
@@ -153,8 +155,9 @@ REJECT_FINDING_FIRST = ("Not recorded: this entry's finding is HIGH or CRITICAL 
                         "rejected. Reject the finding with evidence first (status REJECTED, "
                         "citing the records that show why); the entry follows it.")
 BLOCKED_NOT_SHOWN = ("Not recorded: blocked needs ReTrace's own record of the block: a static "
-                     "project, no runtime tool connected, or a runtime call about this entry "
-                     "that the operator denied or a host gate refused. Try the check first.")
+                     "project, no runtime tool connected, a runtime call about this entry "
+                     "that the operator denied or a host gate refused, or a break on it the "
+                     "target never reached. Try the check first.")
 CONFIRMED_SETTLED = ("Not recorded: this entry's finding is confirmed at runtime; only an "
                      "analyst changes its outcome.")
 #: The batch 21 hold's rule applied to a refutation: the same check, the same fixed reason.
@@ -899,13 +902,15 @@ def _shows(rec: Mapping[str, Any] | None, e: Mapping[str, Any]) -> bool:
 
 def _refused_for(session: Any, e: Mapping[str, Any]) -> bool:
     """Whether the log holds a runtime call about this entry (its arguments name it) that the
-    operator denied or a host gate refused (BLOCKING_REFUSALS)."""
+    operator denied or a host gate refused (BLOCKING_REFUSALS), or a break whose breakpoint the
+    target never reached (ReTrace's reading of the answer, `debuggee_gate.MISSED_FIELD`)."""
     import json
     for entry in (getattr(session, "investigation_log", None) or [])[-2000:]:
         if not (isinstance(entry, dict) and _runtime_tool(entry.get("tool"))):
             continue
         if not (entry.get("approved") is False
-                or entry.get("refused") in BLOCKING_REFUSALS):
+                or entry.get("refused") in BLOCKING_REFUSALS
+                or entry.get(_gate.MISSED_FIELD)):
             continue
         try:
             args = json.dumps(entry.get("args"), ensure_ascii=False, default=str)[:20000]
@@ -930,7 +935,8 @@ def record(session: Any, entry_id: str, outcome: str, *, reason: str,
       function or address), no stored call site contradicting it (`rejection.objection`), and,
       on a HIGH/CRITICAL finding, the finding itself REJECTED through admission first;
     * `blocked`: the project is blocked (`runtime_block`), or the log holds a runtime call about
-      the entry that the operator denied or a host gate refused (BLOCKING_REFUSALS).
+      the entry that the operator denied or a host gate refused (BLOCKING_REFUSALS), or a break
+      on it that the target never reached (`debuggee_gate.MISSED_FIELD`).
 
     The model's outcome is stored with the finding's state (`finding_state`) and stops counting
     when that state changes. Raises OutcomeRejected (fixed wording). The caller persists the

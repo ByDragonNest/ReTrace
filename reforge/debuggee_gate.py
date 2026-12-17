@@ -73,6 +73,24 @@ POLL_NOTE = ("\n[ReTrace: {n} waits in a row timed out with no change; another w
 POLL_SETTLE = (" If the runtime check cannot be done now, say so in the concerned finding's "
                "missing_validation_steps; settle_callsite only as its description allows.")
 
+#: A break that did not come (batch 28). In the owner's run the target read its command line at
+#: entry and exited before every breakpoint, and the dynamic role ran the same break again and
+#: again. Read from the break tools' own top-level fields (`missed_break`); the agent marks the
+#: call's log entry with MISSED_FIELD, which lets the ledger take `blocked` for the entry the
+#: call names (`engine.ledger`), and adds MISSED_NOTE to the answer.
+BREAK_TOOLS = frozenset({"BreakAndInspect", "BreakAtApiAndInspect"})
+MISSED_FIELD = "break_missed"
+MISSED_ENDED, MISSED_NOT_REACHED = "ended", "not_reached"
+_MISSED_WHAT = {MISSED_ENDED: "the target exited before the breakpoint",
+                MISSED_NOT_REACHED: "the breakpoint was not reached in time"}
+MISSED_NOTE = ("\n[ReTrace: {what}. The same run with the same input will do the same. Find what "
+               "the target gave up on or waits for before the sink: its command-line parser, a "
+               "file it opens, a registry value, an environment variable, a GUI action. Build the "
+               "smallest input that gets past it and run with it (Frida spawn args, or the "
+               "operator in numbered steps); change one input per run.{settle}]")
+MISSED_SETTLE = (" If that input cannot be supplied now, settle_callsite the item blocked and "
+                 "name the missing input in the reason.")
+
 #: Why a call was refused, by the key `decide` returns. Fixed text only.
 WHY = {
     "no_debuggee": "x64dbg has no debuggee loaded",
@@ -292,6 +310,25 @@ def idle_wait(bare: str, result: Any) -> bool:
     if bare == "x64dbg_wait_for_exit":
         return str(obj.get("state") or "").strip().lower() == "timeout"
     return obj.get("timeout") is True and obj.get("paused") is not True
+
+
+def missed_break(bare: str, result: Any) -> str:
+    """MISSED_ENDED or MISSED_NOT_REACHED for a break tool's answer whose breakpoint was not hit
+    because the debuggee exited first (`state` terminated) or the wait ran out (`timeout`); ""
+    otherwise (a hit, a stop elsewhere, a refusal). Read from the tool's own top-level fields."""
+    if bare not in BREAK_TOOLS or (isinstance(result, dict) and result.get("is_error")):
+        return ""
+    obj = _as_obj(result)
+    if obj is None or obj.get("hit") is not False:
+        return ""
+    if obj.get("state") == "terminated":
+        return MISSED_ENDED
+    return MISSED_NOT_REACHED if obj.get("timeout") is True else ""
+
+
+def missed_note(kind: str, settle: bool) -> str:
+    """What follows a missed break's answer: what to do instead of the same run again."""
+    return MISSED_NOTE.format(what=_MISSED_WHAT[kind], settle=MISSED_SETTLE if settle else "")
 
 
 # ---- Binding a runtime plan to the debuggee (ADR 0008, batch 25) -------------------------------

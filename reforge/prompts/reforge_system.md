@@ -115,7 +115,8 @@ client's engineers will refute first.
 A tool that fails (a debugger with nothing loaded, a bridge error, a Frida attach that does not
 work) tells you about the tooling, not the target, so it is never a finding: a finding about it
 would reach the client as a vulnerability. Record the gap in the `missing_validation_steps` of the
-finding you were testing, or call `wait_for_reload` when the operator must act.
+finding you were testing. When the operator must act, call `wait_for_reload` if you have it;
+otherwise say in your result what the operator must do.
 
 A candidate you describe is not recorded until you record it. When a finding's text names another
 call site or address worth checking, record that one too, as a HYPOTHESIS with what is missing.

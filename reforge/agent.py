@@ -479,7 +479,8 @@ SETTLE_REASON_MAX = 500
 _SETTLE_HEAD = ("Record the outcome of a call-site ledger item (C-...) from the runtime queue. "
                 "refuted or not_applicable: cite the host tool records (evidence ids) that show "
                 "it; for a HIGH/CRITICAL finding, reject the finding with add_finding first. ")
-_SETTLE_BLOCKED = ("blocked: only after a runtime call for it was refused or denied, with why. ")
+_SETTLE_BLOCKED = ("blocked: only after a runtime call for it was refused or denied, or its "
+                   "breakpoint was never reached; say why, and name the missing input. ")
 _SETTLE_TAIL = ("needs_runtime: only a runtime check can settle it. confirmed: a CONFIRMED "
                 "finding there (HIGH/CRITICAL: confirmed at runtime).")
 
@@ -676,10 +677,10 @@ WORKFLOW_STATUS = {
 WAIT_FOR_RELOAD = {
     "name": "wait_for_reload",
     "description": ("Pause the turn until the operator acts. kind=process_ended: the process "
-                    "exited and must be reloaded; ReTrace asks x64dbg_state and does not pause "
-                    "while it is alive (a timeout or missed breakpoint is not an exit). "
-                    "kind=operator_action: the operator must do something you cannot (load the "
-                    "target, relaunch with new input, a GUI step); arm breakpoints first."),
+                    "exited; ReTrace checks x64dbg_state and does not pause while it is alive (a "
+                    "timeout or missed breakpoint is not an exit). kind=operator_action: the "
+                    "operator must do what you cannot (load the target, relaunch with other "
+                    "input, a GUI step); arm breakpoints first."),
     "input_schema": {"type": "object", "properties": {
         "kind": {"type": "string", "enum": ["process_ended", "operator_action"]},
         "reason": {"type": "string", "description": "The x64dbg_state output showing the exit, or numbered steps for the operator."},
@@ -1311,6 +1312,8 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> list
     if not _team.reads_artifacts(getattr(session, "active_role", None)):
         # A role that may read no artifact is not offered the tool (and is refused if it calls it).
         meta.remove(READ_ARTIFACT)
+    if not may_pause(session):
+        meta.remove(WAIT_FOR_RELOAD)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
     if evidence_hidden(session):
@@ -1320,6 +1323,29 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> list
     if registry is not None and plans_offered(session, registry):
         meta.append(PROPOSE_RUNTIME_PLAN)
     return meta
+
+
+#: The servers whose role works on the running target, so may pause the turn for the operator.
+_PAUSE_SERVERS = frozenset({"x64dbg", "frida"})
+#: wait_for_reload called by a role that may not pause (owner Q5, batch 28).
+PAUSE_NOT_AVAILABLE = ("Not available to the {role} role: say in your result what the operator "
+                       "or the dynamic role must do.")
+
+
+def may_pause(session: Session) -> bool:
+    """Whether this agent may pause the turn for the operator (wait_for_reload; owner Q5, batch
+    28): the single agent, and a role that works where the operator has to act: `mode: dynamic`,
+    x64dbg or Frida among its servers, an artifacts scope (`team.reads_artifacts`: a capture
+    the operator records), or the tool named in its `meta_tools` (reconstruct: Ghidra GUI
+    steps). In the owner's run a static role with no debugger paused the turn for x64dbg."""
+    from . import team as _team
+    role = getattr(session, "active_role", None)
+    if not role:
+        return True
+    return (role.get("mode") == "dynamic"
+            or bool(_PAUSE_SERVERS & set(role.get("servers") or []))
+            or _team.reads_artifacts(role)
+            or "wait_for_reload" in (role.get("meta_tools") or []))
 
 
 def plans_offered(session: Session, registry: ToolRegistry) -> bool:
@@ -4401,6 +4427,10 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                      redacted_args=shown_red if display_args is None else None,
                      plan_id=plan_id or None)
     _log_operator_note(session, op_note)
+    missed = _missed_break(qualified, res)
+    if missed:
+        # ReTrace's own reading of the break, on the call's entry: the ledger reads it (batch 28).
+        session.investigation_log[-1][_gate.MISSED_FIELD] = missed
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
@@ -5241,8 +5271,10 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
     small model reads a timeout, a missed breakpoint or an empty read as an exit. The registered
     state tool decides (`probe_debuggee`): alive, the pause is refused; terminated, it pauses;
     no verdict, the first claim of the turn is refused and the next one pauses, marked
-    unconfirmed for the operator. An unknown state is never treated as an exit. A pause for an
-    operator action (relaunch with new input, a GUI step) does not depend on the debuggee."""
+    unconfirmed for the operator; no state tool this agent may call, refused (batch 28: a
+    static role paused the owner's run for a debugger it did not have). An unknown state is
+    never treated as an exit. A pause for an operator action (relaunch with new input, a GUI
+    step) does not depend on the debuggee. Who may call it at all: `may_pause`."""
     reason = _as_text(args.get("reason")).strip() or "the process has terminated"
     plan = _as_text(args.get("next_plan")).strip()
     kind = reload_kind(args)
@@ -5257,6 +5289,11 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
                        "or check the breakpoint, wait for the break, read the arguments. If the "
                        "operator must act anyway (relaunch with other input, a GUI step), call "
                        "wait_for_reload with kind=operator_action and numbered steps.")
+        elif status == "unavailable":
+            refusal = (f"Not paused: ReTrace cannot check the debuggee ({check['reason']}), so a "
+                       "claimed exit does not pause the turn. If the operator must act (load or "
+                       "relaunch the target, a GUI step), call wait_for_reload with "
+                       "kind=operator_action and numbered steps.")
         elif status in ("unknown", "unchecked"):
             refused = int(getattr(session, "_reload_unconfirmed", 0) or 0)
             if refused < RELOAD_UNCONFIRMED_LIMIT:
@@ -5400,6 +5437,11 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
 async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
                          offered=None) -> dict[str, Any]:
     args = tc.input or {}
+    if tc.name == "wait_for_reload" and not may_pause(session):
+        # Before the generic "not offered" refusal: this one says what to do instead.
+        text = PAUSE_NOT_AVAILABLE.format(role=_run_role_name(session))
+        await session.emit("tool_result", tool=tc.name, text=text, is_error=True, meta=True)
+        return _llm_mod.tool_result(tc.id, text, True)
     refusal = _llm_mod.unoffered_refusal(tc.name, offered)
     if refusal:
         # The name is the model's text (a local model can write anything there).
@@ -5824,6 +5866,10 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if out.get("duplicate"):
         _note_duplicate(session, sig, base)
     poll_note = _note_poll(session, host, registry, qualified, out, sig, ev_before)
+    missed = _missed_break(qualified, out.get("raw")) if out.get("executed") else ""
+    if missed:
+        poll_note += _gate.missed_note(
+            missed, "settle_callsite" in (getattr(session, "_sent_tools", None) or ()))
     content = out["content"] + poll_note
     if warning and out.get("executed", True):
         content = warning + content
@@ -5840,6 +5886,13 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
             "cut": out.get("cut", False),
             # The transcript's tool item names the plan it ran under (ADR 0008).
             **({"plan_id": out["plan_id"]} if out.get("plan_id") else {})}
+
+
+def _missed_break(qualified: str, raw: Any) -> str:
+    """The debugger's break tool answered that its breakpoint was not hit because the target
+    exited first or the wait ran out (`debuggee_gate.missed_break`), else ""."""
+    server, _sep, bare = qualified.partition("__")
+    return _gate.missed_break(bare, raw) if server in _DEBUGGER_SERVERS else ""
 
 
 # ---- The polling guard on debugger waits (batch 22, from ARTEX) -------------------------------
@@ -6254,6 +6307,17 @@ def _failover_error(exc: BaseException) -> bool:
                                   "ConnectTimeout", "RemoteProtocolError")
 
 
+def failure_reason(exc: BaseException) -> str:
+    """Why a model call failed, as the fallback row keeps it (batch 28): the HTTP status the
+    provider answered ("HTTP 429"), else the exception's class name. Never the provider's
+    message or body: it can echo the request."""
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+        return f"HTTP {status}"
+    # The journal keeps a plain identifier (`llm_cost._JOURNAL_REASON`).
+    return re.sub(r"[^A-Za-z0-9_]", "", type(exc).__name__)[:64] or "Exception"
+
+
 def failover_target(session: Session, ctx: dict[str, Any], exc: BaseException,
                     live: Any = None) -> dict[str, Any] | None:
     """The fallback to retry this step on, or None: only for a provider failure
@@ -6552,7 +6616,8 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
                                        step=step, phase=_phase_key(session),
                                        messages=view.messages,
                                        fallback_from={"provider": provider_name,
-                                                      "model": model_name})
+                                                      "model": model_name,
+                                                      "reason": failure_reason(exc)})
                 try:
                     await fmeter.prepare()
                     fmeter.open()
