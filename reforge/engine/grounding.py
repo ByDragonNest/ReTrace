@@ -104,6 +104,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .. import evidence as _ev
+from .. import runtime_plan as _rplan
 from .. import sinks as _catalogue
 from . import cvss
 
@@ -835,8 +836,10 @@ def call_arg_texts(log: Any) -> tuple[str, ...]:
             for v in list(value)[:200]:
                 walk(v, depth + 1)
 
-    entries = [e for e in (log if isinstance(log, list) else [])[-MAX_LOGGED_CALLS:]
-               if isinstance(e, Mapping)]
+    # Tool calls only (`runtime_plan.is_record`): a meta-tool row or a control event holds no
+    # arguments, and must not push calls out of the window.
+    entries = [e for e in (log if isinstance(log, list) else [])
+               if isinstance(e, Mapping) and not _rplan.is_record(e)][-MAX_LOGGED_CALLS:]
     for entry in entries:
         args = entry.get("args")
         walk(args, 0)

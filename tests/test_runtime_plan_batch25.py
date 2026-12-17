@@ -642,7 +642,9 @@ def test_a_denied_plan_tells_the_model_with_the_operator_s_note(env):
     assert out["content"].endswith("(from the operator, not from the target): load the "
                                    "service first")
     assert plan["state"] == "denied" and s._exec_denials == 1
-    assert s.investigation_log[-1]["operator_note"] == "load the service first"
+    # The plan's own record (the meta row of the call follows it since batch 31).
+    assert [e for e in s.investigation_log if e.get("kind") == "runtime_plan"][-1][
+        "operator_note"] == "load the service first"
     _dispatch(s, host, "x64dbg__BreakAndInspect", {"addr": "0x401234"}, 2)
     assert s.cards == ["x64dbg__BreakAndInspect"]
 

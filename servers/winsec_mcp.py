@@ -487,17 +487,27 @@ def _service_audit(service_name: str = "") -> str:
     return _cap("\n".join(lines))
 
 
-@mcp.tool()
-def dll_hijack_candidates(path: str) -> str:
-    """Static DLL search-order hijacking analysis of a PE. Lists imported and delay-loaded DLLs that
-    are NOT in KnownDLLs and NOT present in System32, meaning the loader will search the application
-    directory first — where an attacker may be able to plant a DLL (CWE-427).
+#: The tool contract (W4-4) of the PE checks: the analysed file is `path`.
+_TargetPE = Annotated[str, Field(
+    min_length=1, max_length=4096,
+    description="Absolute local path of the PE file: the project target's path (the "
+                "placeholder ReTrace shows as Target), or another PE of the project (a network "
+                "path is refused).")]
 
-    Cross-check the result with Procmon (`procmon_dll_hijack_candidates`) for the runtime view,
-    and with `acl_audit` on the application directory to confirm exploitability."""
+
+@mcp.tool()
+def dll_hijack_candidates(path: _TargetPE) -> str:
+    """Use on a Windows executable or DLL: static DLL search-order hijacking analysis (CWE-427).
+    Lists the imported and delay-loaded DLLs that are not KnownDLLs and not in System32, so the
+    loader searches the application directory first, where an attacker may plant a DLL.
+    Nothing runs.
+    Returns: the candidate DLLs, riskiest first, each with its verdict; low-risk ones last.
+    Next: acl_audit on the application directory to confirm an unprivileged user can write
+    there; procmon_dll_hijack_candidates for the runtime view."""
     refuse_network_path(path)
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the PE binary.")
+        raise ToolError(f"file not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     if _winsurface is None:
         raise ToolError(missing_reforge_message("dll_hijack_candidates", _TRIED, _IMPORT_ERROR))
     try:
@@ -574,13 +584,18 @@ def dll_hijack_candidates(path: str) -> str:
 
 
 @mcp.tool()
-def signature_check(path: str) -> str:
-    """Verify the Authenticode signature of a binary: present, valid, trusted chain, timestamped,
-    and which certificate signed it. An unsigned or invalidly signed binary means tampering cannot
-    be detected, and it weakens every 'replace the binary' finding into a trivially exploitable one."""
+def signature_check(path: _TargetPE) -> str:
+    """Use to check the target's Authenticode signature: present, valid, trusted chain,
+    timestamped, and which certificate signed it. An unsigned or badly signed binary means
+    tampering cannot be detected, which makes a 'replace the binary' finding trivially
+    exploitable. Nothing runs.
+    Returns: the signature status and signer, certificate expiry and timestamp; off Windows,
+    only whether a signature is embedded (the chain is not checked).
+    Next: acl_audit on the binary and its directory, to see who can replace it."""
     refuse_network_path(path)
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the PE binary.")
+        raise ToolError(f"file not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     with open(path, "rb") as fh:
         if fh.read(2) != b"MZ":
             raise ToolError("Authenticode applies to PE files only (this is not a PE). "
@@ -665,8 +680,8 @@ def full_deployment_audit(path: _DeployPath, install_dir: _InstallDir = "",
     if install_dir:
         refuse_network_path(install_dir, "install_dir")
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the installed "
-                        "executable.")
+        raise ToolError(f"file not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     install_dir = install_dir or os.path.dirname(os.path.abspath(path))
     blocks = [f"# Deployment audit: {one_line(os.path.basename(path), NAME_CAP)}\n",
               "## 1. Signature\n" + _section(lambda: signature_check(path)),

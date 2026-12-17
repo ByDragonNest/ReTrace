@@ -343,7 +343,9 @@ def _truncated(session) -> bool:
     cap; the rest is not kept), recorded as `truncated` on the log entry the agent writes
     (`Session.log_tool`). Not any text that mentions truncation: a model's message or a tool's
     output saying "truncated" is not ReTrace's marker."""
+    from . import runtime_plan as _rplan
     return any(isinstance(e, dict) and e.get("truncated") is True and not e.get("refused")
+               and not _rplan.is_record(e)
                for e in (getattr(session, "investigation_log", None) or []))
 
 

@@ -21,13 +21,31 @@
     {
       "name": "dll_hijack_candidates",
       "risk_class": "sensitive_read",
-      "capability": "Static DLL search-order hijacking analysis of a PE. Lists imported and delay-loaded DLLs that",
+      "capability": "Reads a PE file and lists the DLLs it imports that the loader searches for in the application directory (CWE-427). Nothing runs.",
       "tags": [
         "dll_hijack",
         "search_order",
         "privesc",
         "planting"
-      ]
+      ],
+      "max_output_chars": 12000,
+      "path_is_target": true,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute local path of the PE file: the project target's path (the placeholder ReTrace shows as Target), or another PE of the project (a network path is refused).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "dll_hijack_candidatesArguments",
+        "type": "object"
+      }
     },
     {
       "name": "full_deployment_audit",
@@ -103,12 +121,30 @@
     {
       "name": "signature_check",
       "risk_class": "sensitive_read",
-      "capability": "Verify the Authenticode signature of a binary: present, valid, trusted chain, timestamped,",
+      "capability": "Reads a PE file's Authenticode signature (on Windows, through PowerShell's Get-AuthenticodeSignature). Nothing runs.",
       "tags": [
         "signature",
         "authenticode",
         "tampering"
-      ]
+      ],
+      "max_output_chars": 12000,
+      "path_is_target": true,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute local path of the PE file: the project target's path (the placeholder ReTrace shows as Target), or another PE of the project (a network path is refused).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "signature_checkArguments",
+        "type": "object"
+      }
     }
   ]
 }

@@ -461,7 +461,10 @@ def _dispute(f: dict[str, Any]) -> dict[str, Any] | None:
     raw = str(d.get("reason") or "")
     reason = ("" if not raw or raw == "no reason given"
               else _model_plain(raw, known, clip=TEXT_CHARS))
+    role = rp.disputed_by(f)
     return {"pending": True, "applied": False,
+            # The AI role that disputes a finding it does not own (batch 31, A2), if any.
+            "disputed_by_role": role or None,
             "proposed_status": _st.normalize(d["status"]) if d.get("status") else None,
             "proposed_severity": rp._band(d["severity"]) if d.get("severity") else None,
             "reason_written_by_the_ai_model": reason or None,
@@ -487,7 +490,10 @@ def _severity(f: dict[str, Any], bucket: str) -> dict[str, Any]:
                 "severity_basis": "ruled out by an analyst: not a vulnerability, no severity"}
     return {"confirmed_severity": None, "potential_severity": None,
             "recorded_severity": rp._band(f.get("severity")),
-            "severity_basis": "observation: not a vulnerability by itself"}
+            "severity_basis": ("observation, not a finding: a lead recorded with no evidence id "
+                               "and no CWE; recorded_severity is its writer's claim, counted in "
+                               "no total or risk" if rp.kept_as_observation(f)
+                               else "observation: not a vulnerability by itself")}
 
 
 def _cvss(f: dict[str, Any], bucket: str) -> tuple[dict[str, Any], str | None]:
@@ -531,7 +537,10 @@ def _message(f: dict[str, Any], bucket: str, review: dict[str, Any],
     if review.get("recorded") and not review.get("agrees"):
         parts.append(review["resolution"])
     if dispute:
-        parts.append("A change proposed by the AI model is pending an analyst's review.")
+        role = dispute.get("disputed_by_role")
+        parts.append(f"Disputed by the {role} role; the change it proposes is pending an "
+                     "analyst's review." if role else
+                     "A change proposed by the AI model is pending an analyst's review.")
     if bucket == "refuted":
         # The analyst's reason, not the rejected claim's description: a consumer that prints
         # the message alone must not read the claim as the finding.
@@ -645,6 +654,15 @@ def _result(f: dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
         "origin_label": rp.author_label(f),
         "deterministic_review": review,
         "model_dispute": dispute,
+        # The finding this entry was recorded beside (A2), and whether admission kept it as an
+        # observation (a lead with no evidence id and no CWE: not a finding).
+        "related_to": rp.related_to(f) or None,
+        "kept_as_observation": rp.kept_as_observation(f),
+        # Further roles' disputes (A2), and the role whose status raise was applied.
+        "other_disputes": [_dispute({"evidence_refs": f.get("evidence_refs"),
+                                     "model_dispute": d}) for d in rp.open_disputes(f)[1:]],
+        "status_raised_by_role": rp.status_raised_by(f) or None,
+        "status_by_in_report": rp.status_by_line(f) or None,
         "analyst_decision": decision,
         **_severity(f, bucket),
         "confidence": fx.confidence(f),

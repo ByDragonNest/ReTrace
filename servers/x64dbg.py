@@ -1,3 +1,4 @@
+import bisect
 import contextvars
 import functools
 import http.client
@@ -1835,27 +1836,113 @@ def XrefCount(addr: str) -> dict:
     return {"error": "Unexpected response format"}
 
 
+#: GetMemoryMap's `max_rows` ceiling.
+MEMORY_MAP_ROWS_MAX = 200
+#: The most characters of a page's `info` (the debuggee's text: a mapped file's path, a
+#: section name) shown in a row.
+MEMORY_INFO_CAP = 80
+
+
+def _module_spans(modules: list[dict[str, Any]]) -> tuple[list[int], list[tuple[int, str]]]:
+    """(the modules' bases, sorted; each one's end and name, in the same order), for
+    `_page_label`'s bisection."""
+    spans = sorted((start, start + size, _one_line(str(m.get("name") or "?"), 128))
+                   for m in modules
+                   if (start := _vr_hexint(m.get("base"))) is not None
+                   and (size := _vr_hexint(m.get("size"))))
+    return [s[0] for s in spans], [(s[1], s[2]) for s in spans]
+
+
+def _page_label(page: dict[str, Any],
+                spans: tuple[list[int], list[tuple[int, str]]]) -> tuple[str | None, str]:
+    """(the loaded module a page lies in, by the module list's base and size (`_module_spans`),
+    or None; the row's label: that module's name, else the page's type and info as one capped
+    line)."""
+    base = _vr_hexint(page.get("base"))
+    bases, ends = spans
+    at = bisect.bisect_right(bases, base) - 1 if base is not None else -1
+    if at >= 0 and base < ends[at][0]:
+        return ends[at][1], ends[at][1]
+    info = _one_line(str(page.get("info") or "").strip(), MEMORY_INFO_CAP)
+    return None, f"{_one_line(str(page.get('type') or '?'), 8)} {info}".strip()
+
+
 @mcp.tool()
-def GetMemoryMap() -> dict:
-    """
-    Get the full virtual memory map of the debugged process.
-    Returns all memory pages with their base address, size, protection, type, and info.
-    
-    Returns:
-        Dictionary with:
-        - count: Number of memory pages
-        - pages: List of page objects with base, size, protect (ERW/ER-/-RW/-R-/E--/---),
-          type (IMG/MAP/PRV), and info (module name or description)
-    """
+def GetMemoryMap(module: Annotated[str, Field(
+                     max_length=260,
+                     description="Only the pages of this loaded module, by its name as "
+                                 "GetModuleList gives it (e.g. 'kernel32.dll'); empty: all.")] = "",
+                 protect: Annotated[str, Field(
+                     pattern=r"^[ERWXerwx]{0,3}$",
+                     description="Only pages that allow all these, in any order: R read, W "
+                                 "write, E or X execute (e.g. 'RW' writable, 'WX' writable and "
+                                 "executable); empty: all.")] = "",
+                 max_rows: Annotated[int, Field(
+                     ge=1, le=MEMORY_MAP_ROWS_MAX,
+                     description=f"The most rows returned (1-{MEMORY_MAP_ROWS_MAX}).")] = 40,
+                 compact: Annotated[bool, Field(
+                     description="One text line per region (base, size, protection, module or "
+                                 "type), adjacent pages of one module with the same protection "
+                                 "merged; false: the plugin's page objects.")] = True) -> dict:
+    """Use to see where the debuggee's memory is and what it may do: which module an address
+    belongs to, which regions are writable and executable (W^X), where the stacks and heaps lie.
+    Filter by module or protection; a process has hundreds of pages, so ask for what you need.
+    Returns: `filter`, `regions_total` (regions that match), `regions_shown`, and `regions`:
+    lines "base size protect module-or-type" when compact, else page objects (`base`, `size`,
+    `protect`, `type` IMG/MAP/PRV, `info`, `module`); `truncated` says how to see the rest.
+    Next: MemoryRead on a region of interest; GetModuleList for module names."""
     result = safe_get("MemoryMap")
-    if isinstance(result, dict):
-        return result
-    elif isinstance(result, str):
-        try:
-            return json.loads(result)
-        except:
-            return {"error": "Failed to parse response", "raw": result}
-    return {"error": "Unexpected response format"}
+    pages = result.get("pages") if isinstance(result, dict) else None
+    if not isinstance(pages, list):
+        return _bridge_failure(result) or {
+            "error": "the plugin's MemoryMap reply has no page list",
+            "detail": _one_line(str(result), 300)}
+    modules = _module_list()
+    modules = modules if isinstance(modules, list) else []
+    want = set(protect.upper().replace("X", "E"))
+    spans = _module_spans(modules)
+    named = module.strip().lower()
+    if named and not any(str(m.get("name") or "").lower() == named for m in modules):
+        loaded = ", ".join(_one_line(str(m.get("name") or "?"), 64) for m in modules[:12])
+        return {"filter": {"module": module, "protect": protect}, "regions_total": 0,
+                "regions_shown": 0, "regions": [],
+                "note": f"no loaded module is named {_one_line(module, 64)!r}. Loaded: "
+                        f"{loaded or 'none (the module list could not be read)'}."}
+    rows: list[dict[str, Any]] = []
+    for page in pages:
+        if not isinstance(page, dict) or not want <= set(str(page.get("protect") or "")):
+            continue
+        owner, label = _page_label(page, spans)
+        if named and (owner or "").lower() != named:
+            continue
+        base, size = _vr_hexint(page.get("base")), _vr_hexint(page.get("size"))
+        if base is None or size is None:
+            continue
+        row = {"base": base, "size": size, "protect": _one_line(str(page.get("protect")), 8),
+               "label": label, "owner": owner, "page": page}
+        last = rows[-1] if rows else None
+        if compact and last and last["owner"] and last["owner"] == owner \
+                and last["protect"] == row["protect"] and last["base"] + last["size"] == base:
+            last["size"] += size
+            continue
+        rows.append(row)
+    shown = rows[:max_rows]
+    if compact:
+        regions: list[Any] = [f"{hex(r['base'])} {hex(r['size'])} {r['protect']} {r['label']}"
+                              for r in shown]
+    else:
+        regions = [{"base": hex(r["base"]), "size": hex(r["size"]), "protect": r["protect"],
+                    "type": _one_line(str(r["page"].get("type") or ""), 8),
+                    "info": _one_line(str(r["page"].get("info") or "").strip(), MEMORY_INFO_CAP),
+                    "module": r["owner"]} for r in shown]
+    out: dict[str, Any] = {"filter": {"module": module, "protect": protect},
+                           "regions_total": len(rows), "regions_shown": len(shown),
+                           "regions": regions}
+    if len(rows) > len(shown):
+        out["truncated"] = (f"…(truncated: showing {len(shown)} of {len(rows)} regions; call "
+                            "again with module or protect set, or a higher max_rows, at most "
+                            f"{MEMORY_MAP_ROWS_MAX})")
+    return out
 
 
 def MemoryRemoteAlloc(size: str, addr: str = "0") -> dict:
@@ -2903,6 +2990,114 @@ def _fit_reply(out: dict[str, Any], cap: int = BREAK_REPLY_CAP) -> dict[str, Any
     return out
 
 
+#: Where GetLastError's value is in the thread's TEB (LastErrorValue), by `x64`.
+_TEB_LAST_ERROR = {False: 0x34, True: 0x68}
+#: The names `read_return` gives a few GetLastError values (`last_error_name`; null otherwise).
+LAST_ERROR_NAMES = {0: "SUCCESS", 2: "FILE_NOT_FOUND", 3: "PATH_NOT_FOUND", 5: "ACCESS_DENIED",
+                    32: "SHARING_VIOLATION", 87: "INVALID_PARAMETER"}
+#: Why `read_return` read no return (`returned: false`), by code: `return_note`.
+_RETURN_NOTES = {
+    "unreadable": "the return address could not be read at the hit: nothing was run after it.",
+    "not_set": "x64dbg did not set a breakpoint at the return address {at}: nothing was run "
+               "after the hit.",
+    "timeout": "the call did not return to {at} before the wait was over (it may block, or "
+               "wait for input). Call x64dbg_state.",
+    "ended": "the debuggee ended before the call returned to {at}.",
+    "stopped": "the debuggee stopped at {cip} before the call returned to {at} (another "
+               "breakpoint, or an exception). Call x64dbg_state.",
+    "other_thread": "a different thread or frame reached the return address first; the "
+                    "inspected call's return was not read.",
+}
+
+
+def _thread_id() -> int | None:
+    """The id of the thread the debuggee is stopped in (x64dbg's `tid()`), or None."""
+    return _parse_value(safe_get("Misc/ParseExpression", {"expression": "tid()"}))
+
+
+def _return_address(dump: dict[str, Any], layout: str | None, cip: int, x64: bool) -> int | None:
+    """Where the call stopped at `cip` returns to: at a function's entry, the address on top of
+    the stack; on the call instruction, the instruction after it."""
+    if layout == "call_site":
+        rows = DisasmGetInstructionRange(hex(cip), 1)
+        row = rows[0] if isinstance(rows, list) and rows else None
+        size = row.get("size") if isinstance(row, dict) else None
+        return cip + size if isinstance(size, int) and size > 0 else None
+    sp = _vr_hexint(_vr_reg(dump, "csp", "rsp", "esp"))
+    return _vr_read_ptr(sp, 8 if x64 else 4) if sp is not None else None
+
+
+def _returned(dump: dict[str, Any], at: str, x64: bool) -> dict[str, Any]:
+    """read_return's fields at the return: EAX/RAX, and GetLastError read from the TEB."""
+    value = _vr_hexint(_vr_reg(dump, "cax", "rax", "eax"))
+    teb = _parse_value(safe_get("Misc/ParseExpression", {"expression": "teb()"}))
+    error = _vr_read_ptr(teb + _TEB_LAST_ERROR[x64], 4) if teb else None
+    return {"returned": True, "return_at": at,
+            "return_value": hex(value) if value is not None else None,
+            "last_error": hex(error) if error is not None else None,
+            "last_error_name": LAST_ERROR_NAMES.get(error)}
+
+
+def _run_to_return(dump: dict[str, Any], layout: str | None, plan: dict[str, Any],
+                   passed: list[dict[str, str]], deadline: float,
+                   timeout_seconds: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """(read_return's fields, the state verdict after the run, None when nothing ran), from a
+    hit whose registers are `dump`: a breakpoint at the return address, the debuggee run to it
+    within the call's `deadline` (startup stops passed as before, into `passed`), the return
+    value and GetLastError read there. The stop at the return counts only in the thread of the
+    hit, in its caller's frame: the stack pointer above the hit's (at a call site, where nothing
+    was pushed yet, not below it); else `other_thread`. The breakpoint is removed on every path;
+    one x64dbg kept there from earlier (`plan["kept"]`) is neither set nor removed."""
+    x64 = _vr_is_x64(dump)
+    cip = _cip_of(dump)
+    thread = _thread_id()
+    sp = _vr_hexint(_vr_reg(dump, "csp", "rsp", "esp"))
+    ret = _return_address(dump, layout, cip, x64) if cip else None
+    if not ret:
+        return {"returned": False, "return_at": None,
+                "return_note": _RETURN_NOTES["unreadable"]}, None
+    at = hex(ret)
+    ours = ret not in plan["kept"]
+    before_run = cip
+    try:
+        # Removed in `finally` even when the plugin's answer says it was not set.
+        if ours and _set_failed(DebugSetBreakpoint(at)):
+            return {"returned": False, "return_at": at,
+                    "return_note": _RETURN_NOTES["not_set"].format(at=at)}, None
+        while True:
+            DebugRun()
+            wait, verdict = _wait_for_break(timeout_seconds, seen_alive=True, deadline=deadline,
+                                            stale_cip=before_run)
+            if not wait.get("paused"):
+                note = _RETURN_NOTES["timeout" if wait.get("timeout") else "ended"]
+                return {"returned": False, "return_at": at,
+                        "return_note": note.format(at=at)}, verdict
+            now = GetRegisterDump()
+            here = _cip_of(now)
+            if here == ret:
+                now_sp = _vr_hexint(_vr_reg(now, "csp", "rsp", "esp"))
+                caller = now_sp is not None and sp is not None and (
+                    now_sp >= sp if layout == "call_site" else now_sp > sp)
+                if thread is not None and _thread_id() == thread and caller:
+                    return _returned(now, at, x64), verdict
+                return {"returned": False, "return_at": at,
+                        "return_note": _RETURN_NOTES["other_thread"]}, verdict
+            why = _startup_stop(here, plan, passed) if here else ""
+            if why and time.time() < deadline:
+                passed.append({"at": hex(here), "why": why})
+                before_run = here
+                continue
+            return {"returned": False, "return_at": at, "return_note": _RETURN_NOTES[
+                "stopped"].format(at=at, cip=hex(here) if here else "an unreadable address")}, \
+                verdict
+    finally:
+        if ours:
+            try:
+                DebugDeleteBreakpoint(at)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 @mcp.tool()
 def BreakAndInspect(addr: Annotated[str, Field(
                         pattern=r"^[ \t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$",
@@ -2919,21 +3114,24 @@ def BreakAndInspect(addr: Annotated[str, Field(
                                     "lowered to stay under the host's timeout).")] = 30,
                     keep_breakpoint: Annotated[bool, Field(
                         description="Leave the breakpoint set afterwards (default: removed).")
-                    ] = False) -> dict:
+                    ] = False,
+                    read_return: Annotated[bool, Field(
+                        description="Once hit, also run to the caller's return address and "
+                                    "read the return value and GetLastError.")] = False) -> dict:
     """Confirm a sink at runtime: set a software breakpoint at an address, RESUME the debuggee
-    until it is hit, then read the call arguments (as ReadCallArguments; `layout` says whether
-    at a call instruction or a function's entry). The target runs. Refused at once when x64dbg
-    has no debuggee or the breakpoint cannot be set. x64dbg's own entry and TLS-callback
-    breakpoints are continued past within the same wait (at most 3).
-    Returns: JSON with `debuggee` (`state`, `pid`, `image`: check `image.sha256` is the
-    target's), `breakpoint`, `hit` and, when hit, `stopped_at`, `arch`, `layout` and
-    `arguments`; `passed_stops` (`at`, `why`) when startup stops were passed, and
-    `deadline_during_resume` true if the wait ran out after one. `hit` is true only
-    with cip at the breakpoint; "unverified" when cip could not be read (no arguments); false
-    with why (a timeout, the process ended, an exception or other stop, a breakpoint kept from
-    an earlier call) otherwise.
-    Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect to
-    break on an imported API by name instead of an address."""
+    until it is hit, then read the call arguments. The target runs. x64dbg's own entry and
+    TLS-callback breakpoints are passed within the same wait (at most 3); nothing runs when
+    x64dbg has no debuggee.
+    read_return=true also runs to the caller and reads the return value and GetLastError (did
+    CreateFileA fail? 0xFFFFFFFF with last_error 2 means the file is missing).
+    Returns: JSON with `debuggee` (`state`, `pid`, `image`: check its `sha256` is the
+    target's), `breakpoint`, `hit` and, when hit, `stopped_at`, `arch`, `layout`, `arguments`;
+    with read_return, `returned`, `return_at`, `return_value`, `last_error`, `last_error_name`
+    (`return_note` says why not returned); `passed_stops`, the startup stops passed;
+    `deadline_during_resume` if the wait ran out after one. `hit` is true only with cip at
+    the breakpoint; "unverified" when cip could not be read; false with why otherwise.
+    Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect
+    to break on an imported API by name."""
     timeout_seconds = max(1, min(int(timeout_seconds), break_wait_ceiling()))
     target = _vr_hexint(addr)
     if target is None:
@@ -2945,14 +3143,14 @@ def BreakAndInspect(addr: Annotated[str, Field(
     call_end = _CALL_END.set(started + timeout_seconds + BREAK_MARGIN - 5)
     try:
         return _fit_reply(_break_and_inspect(target, bp, arg_count, as_strings, timeout_seconds,
-                                             keep_breakpoint, started))
+                                             keep_breakpoint, started, read_return))
     finally:
         _CALL_END.reset(call_end)
 
 
 def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
                        timeout_seconds: int, keep_breakpoint: bool,
-                       started: float) -> dict[str, Any]:
+                       started: float, read_return: bool) -> dict[str, Any]:
     """BreakAndInspect's work, under its call deadline."""
     before = _classify_process_state(confirm_exit=True)
     state = str(before.get("state") or "unknown")
@@ -2983,6 +3181,9 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
     # Where the debuggee was paused before each run: a reading still there right after the run
     # is the old stop, not a new one.
     before_run = _vr_hexint(before.get("cip")) if state == "paused" else None
+    # Removed at the end unless asked to keep it, or x64dbg kept one there already: setting a
+    # breakpoint where one is succeeds, so removing it would delete the operator's.
+    ours = not keep_breakpoint and target not in plan["kept"]
     try:
         while True:
             DebugRun()
@@ -3004,6 +3205,16 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
                                 "arguments were read. Call x64dbg_state.", **stops}
             if cip == target:
                 res = _read_call_arguments(dump, arg_count, as_strings)
+                if read_return:
+                    if ours:
+                        # Gone before the run on: another thread calling the sink would stop it.
+                        ours = False
+                        DebugDeleteBreakpoint(bp)
+                    back, after = _run_to_return(dump, res.get("layout"), plan, passed,
+                                                 deadline, timeout_seconds)
+                    verdict = after or verdict
+                    stops = {**kept, **({"passed_stops": passed} if passed else {})}
+                    res = {**res, **back}
                 return {"debuggee": debuggee(verdict), "breakpoint": bp, "hit": True,
                         "stopped_at": hex(cip), **res, **stops}
             if cip in plan["kept"]:
@@ -3032,7 +3243,7 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
                 out["deadline_during_resume"] = True
             return out
     finally:
-        if not keep_breakpoint:
+        if ours:
             try:
                 DebugDeleteBreakpoint(bp)
             except Exception:  # noqa: BLE001
@@ -3041,19 +3252,23 @@ def _break_and_inspect(target: int, bp: str, arg_count: int, as_strings: bool,
 
 @mcp.tool()
 def BreakAtApiAndInspect(module: str, api: str, arg_count: int = 4, as_strings: bool = True,
-                         timeout_seconds: int = 30, keep_breakpoint: bool = False) -> dict:
+                         timeout_seconds: int = 30, keep_breakpoint: bool = False,
+                         read_return: bool = False) -> dict:
     """Resolve an imported API (e.g. module="kernel32.dll", api="CreateProcessA"), set a SOFTWARE
     breakpoint on it, run until it is called, and dump the arguments — e.g. to see the actual
     command line / path passed to CreateProcess / WinExec / ShellExecute. The reliable way to
-    confirm a command-injection or untrusted-search-path sink at runtime. Answers as
-    BreakAndInspect (the stop is at the API's entry), plus `api` and `api_address`."""
+    confirm a command-injection or untrusted-search-path sink at runtime. read_return=true also
+    runs to the caller and reads the return value and GetLastError (did CreateFileA fail?
+    0xFFFFFFFF with last_error 2 means the file is missing). Answers as BreakAndInspect (the
+    stop is at the API's entry), plus `api` and `api_address`."""
     addr = MiscRemoteGetProcAddress(module, api)
     a = addr.strip() if isinstance(addr, str) else str(addr)
     resolved = _parse_value(a)
     if not resolved:
         return {"error": f"cannot resolve {module}!{api}", "raw": addr}
     res = BreakAndInspect(hex(resolved), arg_count, as_strings,
-                          timeout_seconds=timeout_seconds, keep_breakpoint=keep_breakpoint)
+                          timeout_seconds=timeout_seconds, keep_breakpoint=keep_breakpoint,
+                          read_return=read_return)
     if set(res) <= _ERROR_ONLY_KEYS:
         return res                       # refused before anything ran: its reason as it is
     res["api"] = f"{module}!{api}"

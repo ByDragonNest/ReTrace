@@ -340,7 +340,8 @@ def _identity(path: str) -> tuple[tuple[int, ...], str]:
     its resolved path. Size and mtime matter: a file replaced in place, or an inode reused for
     another project's binary, must not get the CFG of what used to be there."""
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
+        raise ToolError(f"file not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     real = os.path.realpath(path)
     try:
         st = os.stat(real)

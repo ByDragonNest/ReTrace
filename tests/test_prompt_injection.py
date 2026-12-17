@@ -852,7 +852,9 @@ def test_the_reload_probe_goes_through_the_gate(env, monkeypatch):
         "c3", "wait_for_reload", {"reason": "process exited"})))
     assert host.calls == [("x64dbg__x64dbg_state", {})]
     assert out["content"].startswith("Not paused:") and not s3.awaiting_reload
-    assert s3.investigation_log == [], "a probe is not an investigation step"
+    # A probe is not an investigation step; the refused pause is one meta row (batch 31).
+    assert [e["kind"] for e in s3.investigation_log] == ["meta"], \
+        "a probe is not an investigation step"
 
 
 # --------------------------------------------------------------------------- frida confinement

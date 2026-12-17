@@ -265,3 +265,21 @@ def test_bridge_routes_require_a_credential(api, pid):
     finally:
         config.AUTH_TRUST_LOCALHOST = prior
         api.headers["X-Reforge-Token"] = monkey_token
+
+
+def test_the_bridge_is_a_writer_of_its_own(api, pid):
+    """Batch 31: the bridge's findings carry `llm:bridge`; a team role's write on one is that
+    role's dispute, not an overwrite."""
+    from reforge.engine import intake
+    r = api.post(f"/api/projects/{pid}/findings", json={"finding": {
+        "title": "Client-side password check", "severity": "HIGH", "status": "HYPOTHESIS",
+        "cwe": "CWE-603", "location": "TFORM_LOGIN", "description": "The harness's account."}})
+    assert r.status_code == 200, r.text
+    session = store.get(pid)
+    stored = session.finding_by_id(r.json()["finding"]["id"])
+    assert stored[intake.MODEL_OWNER] == "llm:bridge"
+    session.admit_finding({"title": stored["title"], "location": stored["location"],
+                           "severity": "LOW", "description": "A role's account."},
+                          origin=intake.ORIGIN_LLM, tool="llm:validator", model_role="validator")
+    assert stored["severity"] == "HIGH" and stored["description"] == "The harness's account."
+    assert stored["model_dispute"]["by_role"] == "validator"

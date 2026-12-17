@@ -90,8 +90,10 @@ tools:
     Resolve an imported API (e.g. module="kernel32.dll", api="CreateProcessA"), set a SOFTWARE
     breakpoint on it, run until it is called, and dump the arguments — e.g. to see the actual
     command line / path passed to CreateProcess / WinExec / ShellExecute. The reliable way to
-    confirm a command-injection or untrusted-search-path sink at runtime. Answers as
-    BreakAndInspect (the stop is at the API's entry), plus `api` and `api_address`.
+    confirm a command-injection or untrusted-search-path sink at runtime. read_return=true also
+    runs to the caller and reads the return value and GetLastError (did CreateFileA fail?
+    0xFFFFFFFF with last_error 2 means the file is missing). Answers as BreakAndInspect (the
+    stop is at the API's entry), plus `api` and `api_address`.
   schema:
     properties:
       module:
@@ -116,6 +118,10 @@ tools:
         default: false
         title: Keep Breakpoint
         type: boolean
+      read_return:
+        default: false
+        title: Read Return
+        type: boolean
     required: [module, api]
     title: BreakAtApiAndInspectArguments
     type: object
@@ -125,19 +131,19 @@ tools:
 - name: BreakAndInspect
   description: |-
     Confirm a sink at runtime: set a software breakpoint at an address, RESUME the debuggee
-    until it is hit, then read the call arguments (as ReadCallArguments; `layout` says whether
-    at a call instruction or a function's entry). The target runs. Refused at once when x64dbg
-    has no debuggee or the breakpoint cannot be set. x64dbg's own entry and TLS-callback
-    breakpoints are continued past within the same wait (at most 3).
-    Returns: JSON with `debuggee` (`state`, `pid`, `image`: check `image.sha256` is the
-    target's), `breakpoint`, `hit` and, when hit, `stopped_at`, `arch`, `layout` and
-    `arguments`; `passed_stops` (`at`, `why`) when startup stops were passed, and
-    `deadline_during_resume` true if the wait ran out after one. `hit` is true only
-    with cip at the breakpoint; "unverified" when cip could not be read (no arguments); false
-    with why (a timeout, the process ended, an exception or other stop, a breakpoint kept from
-    an earlier call) otherwise.
-    Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect to
-    break on an imported API by name instead of an address.
+    until it is hit, then read the call arguments. The target runs. x64dbg's own entry and
+    TLS-callback breakpoints are passed within the same wait (at most 3); nothing runs when
+    x64dbg has no debuggee.
+    read_return=true also runs to the caller and reads the return value and GetLastError (did
+    CreateFileA fail? 0xFFFFFFFF with last_error 2 means the file is missing).
+    Returns: JSON with `debuggee` (`state`, `pid`, `image`: check its `sha256` is the
+    target's), `breakpoint`, `hit` and, when hit, `stopped_at`, `arch`, `layout`, `arguments`;
+    with read_return, `returned`, `return_at`, `return_value`, `last_error`, `last_error_name`
+    (`return_note` says why not returned); `passed_stops`, the startup stops passed;
+    `deadline_during_resume` if the wait ran out after one. `hit` is true only with cip at
+    the breakpoint; "unverified" when cip could not be read; false with why otherwise.
+    Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect
+    to break on an imported API by name.
   schema:
     properties:
       addr:
@@ -170,6 +176,12 @@ tools:
         default: false
         description: 'Leave the breakpoint set afterwards (default: removed).'
         title: Keep Breakpoint
+        type: boolean
+      read_return:
+        default: false
+        description: Once hit, also run to the caller's return address and read the return
+          value and GetLastError.
+        title: Read Return
         type: boolean
     required: [addr]
     title: BreakAndInspectArguments

@@ -753,6 +753,34 @@ def _record_line(session: Any, eid: str) -> str:
         f"({_clip(arg, 60)})" if arg else "")
 
 
+#: The version resource fields the working memory names, in this order (batch 31, A4).
+VERSION_FIELDS = ("FileVersion", "ProductVersion", "CompanyName", "ProductName",
+                  "OriginalFilename", "PDB")
+
+
+def version_info_lines(prof: dict[str, Any], *, local: bool = False) -> list[str]:
+    """`Version info: FileVersion=...; PDB=...` from the target profile's `version_info`
+    (`static_analysis.version_info`), or nothing: a data line, the target's own text, framed by
+    the caller. Each value was capped when it was read.
+
+    For a model off the analyst's machine (`local` false) the client's file name
+    (`OriginalFilename`) is left out and the PDB path is cut to its file name: a build path can
+    name a developer's account and the client's source tree."""
+    info = prof.get("version_info") if isinstance(prof, dict) else None
+    if not isinstance(info, dict):
+        return []
+    parts = []
+    for key in VERSION_FIELDS:
+        value = str(info.get(key) or "")
+        if not value or (key == "OriginalFilename" and not local):
+            continue
+        if key == "PDB" and not local:
+            value = re.split(r"[\\/]", value)[-1]
+        if value:
+            parts.append(f"{key}={_clip(value, 120)}")
+    return ["Version info: " + "; ".join(parts)] if parts else []
+
+
 def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 0) -> str:
     """The working memory message: ReTrace's own lines outside the frame (counts, ids in ReTrace's
     format), what the target or a model wrote (file name, sinks, finding titles, tool arguments)
@@ -788,9 +816,15 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
     if prof:
         mitig = [m for m in (prof.get("mitigations") or []) if isinstance(m, dict)]
         missing = [str(m.get("name")) for m in mitig if m.get("present") is False and m.get("name")]
-        data.append(f"Target: {_clip(prof.get('file'), 80)} ({_clip(prof.get('format'), 20)} "
+        # The placeholder, never the stored file's name: in the owner's third run a model passed
+        # the name (or a path it made up from it) and 32 calls failed (batch 31).
+        data.append(f'Target: pass "{TARGET_PLACEHOLDER}" as the path for any tool that reads '
+                    f"the target file ({_clip(prof.get('format'), 20)} "
                     f"{_clip(prof.get('arch'), 20)})"
+                    + (f" (file name: {_clip(prof.get('file'), 80)})" if prof.get("file") else "")
                     + (f"; missing mitigations: {_clip(', '.join(missing), 160)}" if missing else ""))
+        data.extend(version_info_lines(prof, local=bool(getattr(session, "_model_local",
+                                                                   False))))
     data.extend(target_path_lines(session))
     site_lines = callsite_hint_lines(session)
     if site_lines:

@@ -4958,6 +4958,8 @@ async def stop(body: StopIn, request: Request):
     cancelled = t is not None and not t.done()
     if t is not None and cancelled:
         t.cancel()
+        # Before anything awaits: the stopped turn's own save keeps it (batch 31, A3).
+        session.log_control("stop", "the operator stopped the turn")
     # The open approval cards go with the turn (W3-5), now rather than when the cancelled turn
     # next runs: a late click finds nothing, a reload shows nothing waiting. The pause the last
     # turn ended on goes only when a turn was actually cancelled: a Stop with nothing running

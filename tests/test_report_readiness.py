@@ -276,11 +276,23 @@ def test_messages_carry_only_fixed_wording(authority):
 
 
 def test_the_count_is_findings_not_reasons(authority):
+    # A CWE keeps it a finding (batch 31: no evidence and no CWE is an observation).
+    s = Session("rd", "rd")
+    s.add_finding({"title": "Unchecked copy", "location": "somewhere", "severity": "HIGH",
+                   "cwe": "CWE-120", "status": "HYPOTHESIS"}, origin=intake.ORIGIN_LLM)
+    r = readiness.compute(s)
+    assert r["counts"]["blocking"] == 1 and len(r["blocking"][0]["reasons"]) >= 3
+
+
+def test_an_observation_blocks_nothing(authority):
+    """The same lead with no CWE and no evidence is an observation (batch 31): not a finding to
+    judge before the report, so it blocks nothing and counts in no finding total."""
     s = Session("rd", "rd")
     s.add_finding({"title": "Unchecked copy", "location": "somewhere", "severity": "HIGH",
                    "status": "HYPOTHESIS"}, origin=intake.ORIGIN_LLM)
+    assert s.findings[0].get("kind") == "observation"
     r = readiness.compute(s)
-    assert r["counts"]["blocking"] == 1 and len(r["blocking"][0]["reasons"]) >= 3
+    assert r["counts"]["blocking"] == 0 and r["counts"]["findings"] == 0
 
 
 # =========================================================================== one count

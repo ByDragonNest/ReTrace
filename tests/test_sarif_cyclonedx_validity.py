@@ -570,14 +570,27 @@ def test_a_writers_type_and_cwe_become_identifier_rule_ids(authority, sarif_vali
                    "vuln_type": "x](https://evil.example) <b>CONFIRMED</b>",
                    "cwe": ["CWE-787", "CWE-120"], "location": "FUN_00402000"},
                   origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    # No CWE, but an evidence id: still a finding (batch 31: no evidence and no CWE is an
+    # observation, the case below).
     s.add_finding({"title": "No CWE", "status": "HYPOTHESIS", "severity": "HIGH",
-                   "vuln_type": "](<>)", "location": "FUN_00403000"},
+                   "vuln_type": "](<>)", "location": "FUN_00403000", "evidence_refs": [g]},
                   origin=intake.ORIGIN_LLM, tool="llm:add_finding")
     doc = sbom_sarif.to_sarif(s)
     assert _errors(sarif_validator, doc) == []
     ids = sorted(r["id"] for r in _run(doc)["tool"]["driver"]["rules"])
     assert ids == ["CWE-787/unconfirmed-lead", "finding/unconfirmed-lead"]
     assert all(re.fullmatch(r"[A-Za-z0-9_.-]+/[a-z-]+", i) for i in ids)
+
+
+def test_an_observation_gets_the_observation_rule(authority, sarif_validator):
+    """No CWE and no evidence: an observation (batch 31), under its own rule id."""
+    s, g, x = _session()
+    s.add_finding({"title": "No CWE", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "vuln_type": "](<>)", "location": "FUN_00403000"},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    doc = sbom_sarif.to_sarif(s)
+    assert _errors(sarif_validator, doc) == []
+    assert [r["id"] for r in _run(doc)["tool"]["driver"]["rules"]] == ["finding/observation"]
 
 
 def test_the_analysts_text_is_kept_as_written(authority):

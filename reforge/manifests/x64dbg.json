@@ -14,7 +14,7 @@
     {
       "name": "BreakAndInspect",
       "risk_class": "dynamic_execution",
-      "capability": "Sets a breakpoint at an address, RESUMES the debuggee until it is hit, then reads the call arguments. The target runs. It continues past x64dbg's own entry and TLS-callback breakpoints on the way (at most 3, listed in passed_stops); an exception or any other stop ends the call.",
+      "capability": "Sets a breakpoint at an address, RESUMES the debuggee until it is hit, then reads the call arguments. The target runs. It continues past x64dbg's own entry and TLS-callback breakpoints on the way (at most 3, listed in passed_stops); an exception or any other stop ends the call. With read_return it also runs the target on to the caller's return address and reads the return value and GetLastError there.",
       "tags": [
         "breakpoint",
         "sink",
@@ -212,6 +212,41 @@
           "breakpoints_kept_more": {
             "type": "integer",
             "minimum": 0
+          },
+          "returned": {
+            "type": "boolean"
+          },
+          "return_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "return_value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_name": {
+            "enum": [
+              "SUCCESS",
+              "FILE_NOT_FOUND",
+              "PATH_NOT_FOUND",
+              "ACCESS_DENIED",
+              "SHARING_VIOLATION",
+              "INVALID_PARAMETER",
+              null
+            ]
+          },
+          "return_note": {
+            "type": "string"
           }
         }
       },
@@ -250,6 +285,12 @@
             "description": "Leave the breakpoint set afterwards (default: removed).",
             "title": "Keep Breakpoint",
             "type": "boolean"
+          },
+          "read_return": {
+            "default": false,
+            "description": "Once hit, also run to the caller's return address and read the return value and GetLastError.",
+            "title": "Read Return",
+            "type": "boolean"
           }
         },
         "required": [
@@ -262,7 +303,7 @@
     {
       "name": "BreakAtApiAndInspect",
       "risk_class": "dynamic_execution",
-      "capability": "Sets a breakpoint on an imported API, RESUMES the debuggee until it is called, then reads the arguments. The target runs. It continues past x64dbg's own entry and TLS-callback breakpoints on the way (at most 3, listed in passed_stops); an exception or any other stop ends the call.",
+      "capability": "Sets a breakpoint on an imported API, RESUMES the debuggee until it is called, then reads the arguments. The target runs. It continues past x64dbg's own entry and TLS-callback breakpoints on the way (at most 3, listed in passed_stops); an exception or any other stop ends the call. With read_return it also runs the target on to the caller's return address and reads the return value and GetLastError there.",
       "tags": [
         "breakpoint",
         "sink",
@@ -430,7 +471,7 @@
     {
       "name": "GetMemoryMap",
       "risk_class": "sensitive_read",
-      "capability": "Get the full virtual memory map of the debugged process.",
+      "capability": "Lists the debugged process's memory regions (base, size, protection, module or type), filtered by module or protection, at most 200 rows. The debuggee does not run.",
       "tags": [
         "layout",
         "protection",

@@ -1217,9 +1217,25 @@ def test_analyst_findings_are_labelled_wherever_origin_is_shown(no_ledger):
 
 
 def test_the_analyst_label_inside_other_text_is_quoted_not_read(no_ledger):
+    # A CWE keeps the lead a finding (batch 31: no evidence and no CWE is an observation), so its
+    # description is rendered and the neutralisation is checked.
+    s = _report_session()
+    s.add_finding({"title": "Model lead", "location": "FUN_00406000", "severity": "LOW",
+                   "cwe": "CWE-20", "status": "HYPOTHESIS",
+                   "description": "This was written by the analyst."},
+                  origin=intake.ORIGIN_LLM, tool="llm:t")
+    md = report_pt._deterministic(s)
+    assert "“written by the analyst” (as the model wrote it)" in md
+
+
+def test_an_observation_s_text_is_not_rendered_at_all(no_ledger):
+    """The same lead with no CWE and no evidence is an observation (batch 31): the report lists
+    it apart, and its description, label and all, is not printed."""
     s = _report_session()
     s.add_finding({"title": "Model lead", "location": "FUN_00406000", "severity": "LOW",
                    "status": "HYPOTHESIS", "description": "This was written by the analyst."},
                   origin=intake.ORIGIN_LLM, tool="llm:t")
+    assert s.findings[-1].get("kind") == "observation"
     md = report_pt._deterministic(s)
-    assert "“written by the analyst” (as the model wrote it)" in md
+    assert "**Model lead** (model)" in md
+    assert "written by the analyst" not in md

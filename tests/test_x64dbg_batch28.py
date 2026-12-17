@@ -105,12 +105,14 @@ class Plugin:
     keeps each raw request line and body; `connections` each client connection. Batch 30:
     `listed`, a raw `Breakpoint/List?type=all` reply in place of the rows made from `pending`
     and `kept`; `registers`, more RegisterDump members (`r8`: an x64 dump); `commands`, the
-    ExecCommand reply to a raw body (default: success)."""
+    ExecCommand reply to a raw body (default: success). Batch 31: `stop_registers`, more
+    RegisterDump members while paused at an address (the stack and EAX at a return);
+    `stop_replies`, replies by path while paused at an address (`tid()`: which thread)."""
 
     def __init__(self, *, stops=(SINK,), modules=MODULES, pending=(ENTRY,), kept=(),
                  hardware=(), exceptions=None, stale=0, running_from=None, breakpoints=True,
                  ex_functions=True, keep_alive=True, moving=0, listed=None, registers=None,
-                 commands=None):
+                 commands=None, stop_registers=None, stop_replies=None):
         self.stops, self.runs = list(stops), 0
         self.pending, self.kept, self.hardware = set(pending), set(kept), set(hardware)
         self.exceptions = dict(exceptions or {})
@@ -118,6 +120,8 @@ class Plugin:
         self.moving, self.moving_left = moving, 0
         self.breakpoints, self.ex_functions = breakpoints, ex_functions
         self.listed, self.registers = listed, dict(registers or {})
+        self.stop_registers: dict[int, dict] = dict(stop_registers or {})
+        self.stop_replies: dict[int, dict[str, bytes]] = dict(stop_replies or {})
         self.commands: dict[bytes, bytes] = dict(commands or {})
         self.requests: list[tuple[str, bytes]] = []
         self.connections: set[int] = set()
@@ -183,9 +187,11 @@ class Plugin:
             moving, self.moving_left = self.moving_left > 0, max(0, self.moving_left - 1)
             return 200, json.dumps({"isRunning": moving or self.running()}).encode()
         if path == "/RegisterDump":
+            cip = self.cip()
             return 200, json.dumps({"cax": "0x0", "ccx": "0x0", "cdx": "0x0",
-                                    "csp": hex(STACK), "cip": hex(self.cip()),
-                                    **self.registers}).encode()
+                                    "csp": hex(STACK), "cip": hex(cip),
+                                    **self.registers,
+                                    **self.stop_registers.get(cip, {})}).encode()
         if path.startswith("/Breakpoint/List?type=") and self.breakpoints:
             kind = path.rsplit("=", 1)[1]
             if kind == "all" and self.listed is not None:
@@ -208,6 +214,8 @@ class Plugin:
             body = self.requests[-1][1]
             return 200, self.commands.get(body, b'{"success":true,"refView":{"rowCount":0,'
                                                 b'"rows":[]}}')
+        if path in self.stop_replies.get(here, {}):
+            return 200, self.stop_replies[here][path]
         if path in self.replies:
             return 200, self.replies[path]
         return 404, b"Not found"

@@ -260,6 +260,16 @@ def running_role(session: Any) -> str | None:
     return name
 
 
+#: The control events the investigation log records (`Session.log_control`, batch 31).
+CONTROL_EVENTS = ("pause", "resume", "operator_message", "stop", "wrap_up", "escalation")
+#: The structured fields a control row may carry, with their types (`Session.log_control`).
+CONTROL_FIELDS: dict[str, type] = {"length": int, "resumes": bool, "pause_kind": str,
+                                   "source": str}
+#: Caps of a meta row's summary and a control row's detail.
+LOG_SUMMARY_MAX = 200
+LOG_DETAIL_MAX = 400
+
+
 #: What a log entry or an approval card holds in place of an argument whose redaction failed.
 ARGS_WITHHELD = "<withheld: it could not be redacted>"
 
@@ -761,6 +771,44 @@ class Session:
                 pass
         self.investigation_log.append(entry)
 
+    def log_meta(self, tool: str, summary: str) -> None:
+        """Record one call of a ReTrace tool that is not an MCP call (search_tools, add_finding,
+        read_evidence, delegate, ...): `{"kind": "meta", "tool", "role"?, "step", "summary"}`
+        (batch 31, A3). In the owner's third run about 230 model steps called only these and
+        appeared in no export row. `summary` is ReTrace's one line about the outcome, built from
+        ids and counts, never the model's text or a tool's content. Not a tool call: every
+        count of tool calls skips it (`runtime_plan.is_record`)."""
+        step = getattr(self, "_step", 0)
+        entry: dict[str, Any] = {
+            "ts": time.time(), "kind": "meta", "tool": str(tool),
+            "step": step if isinstance(step, int) and not isinstance(step, bool) else 0,
+            "summary": " ".join(str(summary or "").split())[:LOG_SUMMARY_MAX]}
+        role = running_role(self)
+        if role:
+            entry["role"] = role                  # absent for the lead and a single agent
+        self.investigation_log.append(entry)
+
+    def log_control(self, event: str, detail: str, role: str | None = None,
+                    **fields: Any) -> None:
+        """Record an operator or control event (batch 31, A3): `{"kind": "control", "event",
+        "detail"}` plus `role` when one is concerned and the structured `fields` of
+        CONTROL_FIELDS (`length` and `resumes` of an operator message, `pause_kind` of a pause,
+        a resume or an escalation, `source` of a wrap-up's summary). `event` is one of
+        CONTROL_EVENTS; `detail` is a string: ReTrace's own wording, or a role's pause request
+        redacted and capped by the caller. An operator's text is never in it."""
+        if event not in CONTROL_EVENTS:
+            raise ValueError(f"unknown control event {event!r}")
+        entry: dict[str, Any] = {"ts": time.time(), "kind": "control", "event": event,
+                                 "detail": " ".join(str(detail or "").split())[:LOG_DETAIL_MAX]}
+        if role:
+            entry["role"] = str(role)
+        for key, value in fields.items():
+            if not isinstance(value, CONTROL_FIELDS[key]) or (
+                    isinstance(value, bool) and CONTROL_FIELDS[key] is int):
+                raise ValueError(f"control field {key!r} must be {CONTROL_FIELDS[key].__name__}")
+            entry[key] = value
+        self.investigation_log.append(entry)
+
     def add_evidence(self, ev: dict[str, Any], raw_full: str | None = None,
                      store_over: int = 2000) -> str:
         """Store an evidence record, returning its stable ID. Dedups by content hash. Raw outputs
@@ -1044,7 +1092,7 @@ class Session:
 
     def admit_finding(self, finding: dict[str, Any], *, origin: str = "human",
                       tool: str = "", tool_version: str = "",
-                      finding_id: str | None = None) -> tuple:
+                      finding_id: str | None = None, model_role: str = "") -> tuple:
         """`add_finding`, returning `(added, record)`: the stored record itself.
 
         Intake normalises title and location (one line, control characters removed), so looking
@@ -1060,6 +1108,13 @@ class Session:
         or id: such a write goes to that finding instead (admission decides what it may change
         there: a model's write on an analyst's finding is a dispute), and is refused if it would
         still collide.
+
+        `model_role` (batch 31): the role of the model agent that wrote an `llm` candidate ("lead"
+        for a team's lead, "single" for a single agent, "bridge" for the bridge). A write by
+        another role on a role's finding that names another CWE family or another location
+        (`intake.competes`) is a competing hypothesis: it is admitted as a new finding with
+        `related_to` naming the one it competes with (or goes to the finding stored at its own
+        title and location), instead of becoming a dispute on it.
         """
         from .engine import intake as _intake
 
@@ -1070,11 +1125,23 @@ class Session:
         if prior is None:
             prior = next((f for f in self.findings if self._finding_key(f) == key), None)
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
+        writer = _intake.model_writer(model_role) if origin == _intake.ORIGIN_LLM else ""
+        related = ""
+        if (prior is not None and _intake.cross_role(prior, origin, writer)
+                and _intake.competes(prior, finding)):
+            other = prior
+            if self._finding_key(other) == key:
+                # Two findings with one (title, location) are one finding to every reader.
+                raise _intake.SameKeyCompeting(str(other.get("id") or ""))
+            prior = next((f for f in self.findings
+                          if f is not other and self._finding_key(f) == key), None)
+            related = "" if prior is not None else str(other.get("id") or "")
 
         def admit(onto):
             return _intake.admit(finding, origin=origin, prior=onto, binary_sha256=sha, tool=tool,
                                  tool_version=tool_version, known_evidence=self.evidence,
-                                 grounding=self.grounding_context())[0]
+                                 grounding=self.grounding_context(), writer=writer,
+                                 related_to=related if onto is None else "")[0]
         admitted = admit(prior)
         if prior is not None:
             twin = self._twin(prior, admitted)
