@@ -45,6 +45,7 @@ from typing import Any
 
 from . import report_pt as rp
 from . import runtime_plan, string_signal
+from .session import error_line, first_line
 
 log = logging.getLogger(__name__)
 
@@ -1090,6 +1091,11 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
             ev["target_state"] = rp._debuggee_reason(e) or "unknown"
         if e.get("operator_note"):
             ev["operator_note"] = _masked(str(e["operator_note"]), key)
+        if decision == "approved" and e.get("is_error"):
+            # What failed (batch 29): the output's first line, masked whole, then cut ("" when
+            # the tool wrote nothing).
+            first = first_line(e.get("result_preview"))
+            ev["error_line"] = error_line(_masked(first, key)) if first else ""
         if e.get("plan_id"):
             ev["plan_id"] = str(e["plan_id"])[:12]
             ev["plan_decision"] = decided.get(e["plan_id"]) or "not recorded"
@@ -1106,7 +1112,9 @@ def timeline(session, key: Any = None) -> list[dict[str, Any]]:
             "role": str(r.get("role") or "") or None,
             "as_stored_unverified": _unverified(
                 "llm", brief=_capped(_masked(str(r.get("task") or ""), key))),
-            "outcome": "paused, waiting for the operator" if r.get("paused") else "finished",
+            "outcome": ("paused, then closed by the operator" if r.get("closed")
+                        else "paused, waiting for the operator" if r.get("paused")
+                        else "finished"),
             "tool_calls": r.get("tool_calls"), "findings_added": r.get("findings_added"),
             "steps": r.get("steps"),
             # Who answered and what it cost (batch 23); absent from reports written before.
@@ -1164,7 +1172,11 @@ def _log_kind(ev: dict[str, Any]) -> str:
             return (f"tool call{role}, run under runtime plan {ev['plan_id']}, "
                     f"{ev.get('plan_decision') or 'not recorded'}")
         if ev.get("approval") == "approved":
-            return f"tool call{role}, approved by the operator"
+            failed = ""
+            if "error_line" in ev:
+                failed = (f', failed: "{ev["error_line"]}" (first line of the tool\'s output)'
+                          if ev["error_line"] else ", failed: (no output)")
+            return f"tool call{role}, approved by the operator{failed}"
         if ev.get("approval") == "denied":
             return f"approval{role}: denied by the operator, not run"
         if ev.get("target_state"):

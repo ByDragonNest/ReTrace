@@ -563,6 +563,7 @@ const document = {querySelectorAll: () => pills};
 const $ = (s) => s === "#agentPills" ? group : null;
 let sessionId = "P1", lastUserText = "", pendingEcho = null, posts = [], answerOk = true;
 const switchTab = () => {}, clearEmpty = () => {}, addMsg = () => {}, setBusy = () => {};
+const followForce = () => {};      // batch 29, tests/test_ui_batch29.py
 const addNote = () => {}, setIdle = () => {};
 async function fetch(path, init) {
   posts.push(JSON.parse(init.body));
@@ -1018,6 +1019,9 @@ const stream=new El("div");
 const cards={};
 let currentAssistant=null, evidenceData=[{id:"E-0001"}], findingsData=[], tcount=0;
 const endAssistant=()=>{ currentAssistant=null; }, clearEmpty=()=>{}, scrollDown=()=>{};
+// Batch 29 (tests/test_ui_batch29.py): following the stream, the pause streak's counters, the
+// pending list read when a turn ends.
+const follow={pinned:true}, pauseSinceTool=()=>{}, pauseSinceCall=()=>{}, pendingAfterTurn=()=>{};
 const icon=()=>"", staleFindingAux=()=>{}, addFinding=()=>{}, decisionToolResult=()=>{};
 const setTcount=(n)=>{ tcount=n; }, loadToollog=()=>{}, decisionsTurnOver=()=>{}, setIdle=()=>{};
 const addNote=()=>{}, addMsg=()=>{}, switchTab=()=>{}, openFindingRef=()=>{};

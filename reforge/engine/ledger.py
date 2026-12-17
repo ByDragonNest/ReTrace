@@ -69,6 +69,7 @@ from typing import Any
 
 from .. import debuggee_gate as _gate
 from .. import evidence as _ev
+from ..session import PAUSE_CAP, pause_escalated
 from . import rejection as _rejection
 from . import status as st
 
@@ -125,6 +126,11 @@ BLOCK_NO_TOOL = "no runtime tool (x64dbg, Frida, fuzz) connected in the latest r
 BLOCK_DENIED = "the operator denied the latest runtime call"
 BLOCK_TARGET_STATE = ("ReTrace's target-state gate refused the latest debugger call: the "
                       "debugger had no live debuggee of the project target")
+#: Batch 29 (owner Q1): one role asked the operator `PAUSE_CAP` times with no runtime progress in
+#: between (`session.pause_escalated`). Holds until the operator retries (POST .../pause/retry),
+#: runtime progress is made, or the analysis ends.
+BLOCK_OPERATOR_UNREACHABLE = (f"operator_unreachable: one role asked the operator to act "
+                              f"{PAUSE_CAP} times with no runtime progress in between")
 
 
 class OutcomeRejected(ValueError):
@@ -785,12 +791,14 @@ def _runtime_tool(name: Any) -> bool:
 
 def runtime_block(session: Any) -> str:
     """Why nothing of this project can be checked at runtime, in fixed wording, or "": a static
-    project, no runtime tool connected in the latest single-agent run, the operator's denial of
-    the latest runtime call, or the host's target-state gate refusing it (nothing ran after
-    either)."""
+    project, the operator asked for the same pause too often with nothing changed (batch 29), no
+    runtime tool connected in the latest single-agent run, the operator's denial of the latest
+    runtime call, or the host's target-state gate refusing it (nothing ran after either)."""
     from .. import execution as _execution
     if _execution.normalise_mode(getattr(session, "mode", "auto")) == _execution.STATIC_MODE:
         return BLOCK_STATIC
+    if pause_escalated(session):
+        return BLOCK_OPERATOR_UNREACHABLE
     runs = [r for r in getattr(session, "agent_runs", None) or [] if isinstance(r, dict)]
     if runs:
         rows = [r for r in runs[-1].get("servers") or [] if isinstance(r, dict)]
@@ -1001,6 +1009,10 @@ def record(session: Any, entry_id: str, outcome: str, *, reason: str,
     if history:
         row["history"] = history[-MAX_HISTORY:]
     store[eid] = row
+    if (prior or {}).get("outcome") != outcome:
+        # A ledger outcome changed (batch 29): runtime progress, so the pauses asked before it
+        # no longer count, and the block they set lifts now.
+        session.pause_streak = None
     return next(_public(e) for e in _ordered(session) if e["id"] == eid)
 
 

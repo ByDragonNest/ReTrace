@@ -120,6 +120,19 @@
   --on-set-error:var(--on-deny);
   --set-nav-w:212px;            --set-ctl-w:340px;
 
+  /* ── chat and control (batch 29). Aliases of tested pairs, no new hue:
+     the jump button is neutral information until a decision waits (gate,
+     the attention tone, filled so it reads at a glance over the text);
+     both ways to stop are deny; a pause asked again and its escalation are
+     gate; the final summary is framed by the accent when ReTrace wrote it
+     and keeps the foreign edge when a model did. ───────────────────────── */
+  --jump-bg:var(--surface-3);   --jump-fg:var(--text);    --jump-line:var(--line-strong);
+  --jump-decision:var(--gate);  --on-jump-decision:var(--on-gate);
+  --streak:var(--gate);         --streak-soft:var(--gate-soft); --streak-line:var(--gate-line);
+  --wrap-tone:var(--deny);      --wrap-soft:var(--deny-soft);   --wrap-line:var(--deny-line);
+  --on-wrap-tone:var(--on-deny);
+  --summary-edge:var(--accent);
+
   /* ── chrome metrics ───────────────────────────────────────────────── */
   --rail-w:244px; --topbar-h:58px; --card-pad:clamp(16px,2.2vw,22px);
 }
@@ -3546,3 +3559,164 @@ body:has(.sign-out-btn) .set-bar{padding-right:calc(clamp(16px,2.6vw,30px) + 96p
   .set-layout{grid-template-columns:minmax(0,1fr)}
   .set-nav{display:none}
 }
+
+/* ==========================================================================
+   CHAT AND CONTROL (batch 29)
+   Five things, one rule each:
+   - following: the transcript moves only while you are at its bottom. The
+     jump button floats bottom-centre over it, mono count, neutral; filled
+     gate when a decision is among what arrived.
+   - spend: per-call cost lives in the usage panel ("Last call:", mono) and
+     on the running role's header ("4 calls · $0.0123 so far"), never in the
+     stream.
+   - stopping: Stop (keep paused work) | Stop and summarise is one split
+     control in the deny tone; its popover confirms with the numbers it will
+     act on, Enter confirms, Esc cancels.
+   - pauses: the line above the composer says what a typed message does; a
+     repeated request is one card with a gate "Asked N times" badge, the
+     earlier cards fold to one line; the escalation is a gate-edged card.
+   - an approved call that failed says what failed, in mono, and links to
+     its output.
+   Tokens: --jump-*, --streak*, --wrap-*, --summary-edge (aliases above).
+   ========================================================================== */
+.stream-wrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+/* Followed by hand (app.js followRestore): no browser adds its own anchoring on top. */
+.stream{overflow-anchor:none}
+/* Focus on the transcript itself (End, after a confirm): a quiet inset edge, not a frame round the view. */
+.stream:focus-visible{outline:1px solid var(--accent-line);outline-offset:-1px;border-radius:0}
+.stream-jump{position:absolute;left:50%;bottom:var(--sp-3);transform:translateX(-50%);z-index:2;
+  display:inline-flex;align-items:center;gap:var(--sp-2);height:30px;padding:0 var(--sp-3);
+  border-radius:var(--r-full);border:1px solid var(--jump-line);background:var(--jump-bg);color:var(--jump-fg);
+  font-family:var(--mono);font-size:var(--fs-label);font-weight:600;white-space:nowrap;box-shadow:var(--shadow);
+  transition:background var(--dur-fast) var(--ease)}
+.stream-jump:hover{background:var(--surface-4)}
+.stream-jump .sj-arrow{font-family:var(--sans);font-size:var(--fs-body);line-height:1}
+.stream-jump.is-decision{background:var(--jump-decision);color:var(--on-jump-decision);border-color:transparent}
+.stream-jump.is-decision:hover{filter:brightness(1.07)}
+
+/* spend: the panel's last call, the running role's calls so far, tools loaded in the block */
+.usage-last{margin:var(--sp-1) 0 var(--sp-2);font-family:var(--mono);font-size:var(--fs-mono-sm);
+  color:var(--muted);line-height:var(--lh-snug)}
+.usage-last span{white-space:nowrap;color:var(--text)}
+.usage-last span:first-child{color:var(--muted)}
+.run-spend{flex:none;font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+.run-tools{font-size:var(--fs-label);color:var(--muted)}
+.run-tools summary{display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px 0}
+.run-tools summary:hover{color:var(--text)}
+.run-tools summary::before{content:"\25B8";font-size:var(--fs-micro);transition:transform var(--dur-fast) var(--ease)}
+.run-tools[open] summary::before{transform:rotate(90deg)}
+.run-tools-list{margin:var(--sp-1) 0 0;font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--muted);
+  overflow-wrap:anywhere;line-height:var(--lh-snug)}
+
+/* stopping: the split control and its confirm popover */
+/* The top bar holds more while a turn runs: the controls keep their size and the cost badge's
+   "who answered" gives way first (the model chip names the model too), its amount never. */
+.topbar-left{flex:1 1 0}
+.topbar-actions{flex:0 1 auto;min-width:0}
+.topbar-actions > *{flex:none}
+.topbar-actions > .cost-badge{flex:0 1 auto}
+.cost-badge b{flex:none}
+.stop-split{display:inline-flex;align-items:stretch}
+.stop-split .stop{height:30px;padding:0 var(--sp-3);font-size:var(--fs-label);white-space:nowrap}
+.stop-wrap{border-left-color:var(--wrap-line)}
+.stop-split:has(.stop-wrap:not([hidden])) #stopBtn:not([hidden]){border-top-right-radius:0;border-bottom-right-radius:0}
+.stop-split #stopBtn:not([hidden]) + .stop-wrap{border-top-left-radius:0;border-bottom-left-radius:0;border-left-width:0;
+  box-shadow:inset 1px 0 0 var(--wrap-line)}
+.stop-keep{font-weight:400}
+/* With the rail shown and Stop and summarise in the bar, the labels that repeat what is said
+   elsewhere give way, in this order: Search's (⌘K still works), the cost badge's model (the model
+   chip names it), then Safety's and Raw .md's (their titles name them). Amounts and states stay. */
+@media (min-width:1025px) and (max-width:1536px){
+  .topbar-actions:has(.stop-wrap:not([hidden])) .omni-btn{min-width:0;width:34px;padding:0;justify-content:center}
+  .topbar-actions:has(.stop-wrap:not([hidden])) :is(.omni-btn span,.omni-kbd,.cost-who){display:none}
+}
+@media (min-width:1025px) and (max-width:1366px){
+  .topbar-actions:has(.stop-wrap:not([hidden])) .safety-badge > span{display:none}
+  .topbar-actions:has(.stop-wrap:not([hidden])) #exportRawTop{width:34px;padding:0;font-size:0;gap:0}
+}
+@media (max-width:1680px){
+  .stop-keep{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+    clip:rect(0 0 0 0);white-space:nowrap;border:0}
+}
+.wrap-pop{position:fixed;top:calc(var(--topbar-h) - var(--sp-1));right:clamp(16px,2.4vw,26px);z-index:var(--z-modal);
+  width:min(460px,calc(100vw - 32px));display:flex;flex-direction:column;gap:var(--sp-2);
+  padding:var(--sp-4);background:var(--surface);color:var(--text);
+  border:1px solid var(--wrap-line);border-top:2px solid var(--wrap-tone);border-radius:var(--r-md);box-shadow:var(--shadow)}
+.wrap-title{font-size:var(--fs-h2);font-weight:650;letter-spacing:-.01em;line-height:var(--lh-snug)}
+.wrap-text{font-size:var(--fs-sm);color:var(--muted);line-height:var(--lh-relaxed)}
+.wrap-field{display:flex;flex-direction:column;gap:var(--sp-1);margin-top:var(--sp-1)}
+.wrap-label{font-size:var(--fs-label);color:var(--muted)}
+.wrap-field textarea{resize:vertical;min-height:56px;height:auto;padding:var(--sp-2) var(--sp-3);line-height:var(--lh-normal)}
+.wrap-count{align-self:flex-end;font-family:var(--mono);font-size:var(--fs-badge);color:var(--faint);
+  font-variant-numeric:tabular-nums}
+.wrap-err{margin:0;padding:var(--sp-2) var(--sp-3);font-size:var(--fs-sm);color:var(--wrap-tone);
+  background:var(--wrap-soft);border:1px solid var(--wrap-line);border-radius:var(--r-sm)}
+.wrap-actions{display:flex;align-items:center;gap:var(--sp-2);justify-content:flex-end;flex-wrap:wrap;margin-top:var(--sp-1)}
+.wrap-keys{margin-right:auto;font-size:var(--fs-caption);color:var(--faint)}
+.wrap-keys kbd{font-family:var(--mono);font-size:var(--fs-micro);padding:1px 4px;border:1px solid var(--line);
+  border-radius:var(--r-xs);background:var(--surface-2);color:var(--muted)}
+.wrap-go{background:var(--wrap-tone);color:var(--on-wrap-tone);border-color:transparent}
+.wrap-go:hover{background:var(--wrap-tone);filter:brightness(1.07);border-color:transparent}
+
+/* pauses: what typed text does, the streak, the folded repeats, the escalation */
+.pause-line{flex:none;display:flex;align-items:flex-start;gap:var(--sp-2);
+  margin:var(--sp-3) clamp(16px,4vw,48px) 0;
+  padding:var(--sp-2) var(--sp-3);font-size:var(--fs-sm);line-height:var(--lh-snug);color:var(--text);
+  background:var(--streak-soft);border:1px solid var(--streak-line);border-radius:var(--r-md)}
+.pause-line .ic{flex:none;margin-top:2px;color:var(--streak)}
+.pause-line .btn-link{font-weight:600}
+/* Answered, closed or replaced: no longer the accent of something waiting. */
+.reload-wait[data-settled]{background:var(--surface-2);border-color:var(--line)}
+.reload-wait[data-settled] .rw-icon{color:var(--faint)}
+.reload-wait .rw-title{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.reload-wait .rw-body .rw-asked,.pause-item .rw-asked{background:var(--streak-soft);color:var(--streak);
+  border:1px solid var(--streak-line);font-family:var(--mono)}
+.reload-wait .rw-actions{gap:var(--sp-2);flex-wrap:wrap}
+.rw-streak{display:flex;flex-direction:column;gap:2px;margin-top:var(--sp-1);padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--streak-line);border-radius:var(--r-sm);background:var(--surface)}
+.reload-wait .rw-body .rw-when{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--text)}
+.reload-wait .rw-body .rw-since{color:var(--muted)}
+.rw-earlier summary{font-size:var(--fs-label);color:var(--accent);font-weight:600;padding-top:var(--sp-1)}
+.rw-earlier ol{margin:var(--sp-1) 0 0;display:flex;flex-direction:column;gap:var(--sp-1)}
+.rw-earlier li{display:grid;grid-template-columns:6ch minmax(0,1fr);gap:var(--sp-2)}
+.reload-wait .rw-body .rw-at{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--faint)}
+.reload-wait .rw-body .rw-said{color:var(--text);padding-left:var(--sp-2);border-left:1px dashed var(--foreign-line);
+  overflow-wrap:anywhere}
+.reload-wait.rw-folded{align-items:center;gap:var(--sp-2);padding:var(--sp-1) var(--sp-3);
+  background:transparent;border:1px dashed var(--line-strong);font-size:var(--fs-label);color:var(--muted)}
+.reload-wait.rw-folded .rw-icon{color:var(--faint)}
+.rw-line{color:var(--muted)}
+.pause-escalated{display:flex;gap:var(--sp-3);align-items:flex-start;margin:var(--sp-3) 0;
+  padding:var(--sp-3) var(--sp-4);font-size:var(--fs-sm);line-height:var(--lh-relaxed);
+  background:var(--surface);border:1px solid var(--streak-line);border-left:3px solid var(--streak);border-radius:var(--r-md)}
+.pause-escalated .rw-icon{flex:none;display:flex;color:var(--streak);margin-top:1px}
+.pause-escalated .rw-body{display:flex;flex-direction:column;gap:3px;min-width:0}
+.pause-escalated .rw-body strong{font-size:var(--fs-body);font-weight:650;color:var(--text)}
+.pause-escalated .rw-body > span{color:var(--muted)}
+.pause-escalated .esc-states{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--text)}
+.pause-escalated .rw-actions{display:flex;gap:var(--sp-2);flex-wrap:wrap;margin-top:var(--sp-2)}
+.pause-escalated .rw-status{color:var(--text)}
+.pause-escalated .esc-wrap{color:var(--wrap-tone);border-color:var(--wrap-line);background:var(--wrap-soft)}
+.pause-escalated[data-settled] {border-left-color:var(--line-strong)}
+.pause-escalated[data-settled] .rw-icon{color:var(--faint)}
+.decision-list .pause-escalated{margin:0;padding:var(--card-pad);border-radius:var(--r-lg)}
+
+/* the final summary: labelled, and by who wrote it */
+.msg.final-summary{padding:var(--sp-3) var(--sp-4);background:var(--surface);border:1px solid var(--line);
+  border-left:2px solid var(--summary-edge);border-radius:var(--r-md)}
+.fs-label{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-2);margin:0 0 var(--sp-2)}
+.fs-title{font-size:var(--fs-micro);text-transform:uppercase;letter-spacing:.14em;font-weight:600;color:var(--summary-edge)}
+.fs-who{font-size:var(--fs-label);color:var(--faint)}
+/* a model's words keep the foreign edge (provenance rule, top of file) */
+.msg.final-summary:not(.fs-retrace) .body{padding:var(--sp-2) var(--sp-3);border:1px dashed var(--foreign-line);border-radius:var(--r-sm)}
+
+/* an approved call that failed: what failed, how often, and its output */
+.ap-resolved.fail{justify-content:space-between;align-items:flex-start;text-align:left}
+.ap-res-line{flex:1 1 auto;display:inline-flex;align-items:flex-start;gap:var(--sp-2);min-width:0;overflow-wrap:anywhere;
+  line-height:var(--lh-snug)}
+.ap-res-line .ic{flex:none;margin-top:1px}
+.ap-res-err{font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:500;background:none;border:0;padding:0;color:inherit}
+.ap-resolved .ap-show-output{flex:none}
+.ap-res-next{margin:0;font-size:var(--fs-label);color:var(--muted);text-align:right}
+.tool-out:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}

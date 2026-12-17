@@ -292,7 +292,8 @@ def test_every_old_entry_point_opens_the_view():
 @needs_node
 def test_the_palette_commands_and_the_links_open_the_view_where_they_point():
     palette = PALETTE[PALETTE.index("function paletteCommands"):PALETTE.index("/* ---------- index")]
-    out = _async(palette + r"""
+    # Batch 29: the palette offers Stop and summarise only with a project open (none here).
+    out = _async("let sessionId = null;\n" + palette + r"""
 serve();
 const opened = [];
 const realOpen = openSettings;

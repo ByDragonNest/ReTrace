@@ -179,7 +179,26 @@
            (renderCostBadge), never a default provider. Opens the model use by role. -->
       <button id="costBadge" class="cost-badge" type="button" hidden aria-haspopup="dialog" aria-controls="usagePanel" aria-expanded="false" aria-label="Model use and estimated spend" title="Model use and estimated spend"></button>
       <div id="usagePanel" class="usage-panel" role="dialog" aria-label="Model use by role" hidden></div>
-      <button id="stopBtn" class="stop" type="button" hidden><svg class="ic ic-sm" aria-hidden="true"><use href="#i-stop"/></svg>Stop</button>
+      <!-- Stop keeps paused work resumable; Stop and summarise ends the analysis and asks for one
+           final summary with no tools (batch 29). Joined as a split button while a turn runs;
+           Stop and summarise alone while the project is idle with paused work. -->
+      <span class="stop-split">
+        <button id="stopBtn" class="stop" type="button" hidden title="Stop the running step; paused work stays resumable"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-stop"/></svg>Stop <span class="stop-keep">(keep paused work)</span></button>
+        <button id="wrapBtn" class="stop stop-wrap" type="button" hidden aria-haspopup="dialog" aria-controls="wrapPop" aria-expanded="false">Stop and summarise</button>
+      </span>
+      <div id="wrapPop" class="wrap-pop" role="dialog" aria-labelledby="wrapTitle" aria-describedby="wrapText" hidden>
+        <h3 id="wrapTitle" class="wrap-title">End the analysis and write the summary?</h3>
+        <p id="wrapText" class="wrap-text"></p>
+        <label class="wrap-field" for="wrapNote"><span class="wrap-label">Anything the summary must cover (optional)</span>
+          <textarea id="wrapNote" class="field-in" rows="2" maxlength="500" spellcheck="true" aria-describedby="wrapCount"></textarea></label>
+        <span id="wrapCount" class="wrap-count">0 / 500</span>
+        <p id="wrapErr" class="wrap-err" role="alert" hidden></p>
+        <div class="wrap-actions">
+          <span class="wrap-keys"><kbd>Enter</kbd> confirm · <kbd>Esc</kbd> cancel</span>
+          <button id="wrapCancel" class="btn-sm" type="button">Cancel</button>
+          <button id="wrapGo" class="btn-sm wrap-go" type="button">Stop and summarise</button>
+        </div>
+      </div>
       <button id="exportRawTop" class="ghost-btn" type="button" title="Download everything recorded for this assessment as raw Markdown"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-file-down"/></svg>Raw .md</button>
       <button id="reportBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-reports"/></svg>Report</button>
     </div>
@@ -222,13 +241,19 @@
     <!-- CHAT -->
     <section id="view-chat" class="view">
       <div id="chatContext" class="chat-context" hidden></div>
-      <div id="stream" class="stream">
+      <!-- The transcript follows new content only while you are at its bottom (batch 29): read up
+           and nothing moves; the jump button says what arrived and takes you back (or End). -->
+      <div class="stream-wrap">
+      <div id="stream" class="stream" role="region" aria-label="Investigation transcript" tabindex="0">
         <div class="empty" id="empty">
           <span class="eyebrow">reverse engineering · agent</span>
           <h1>Ready to investigate.</h1>
           <p>Open or create a project, set the target binary, then use the buttons to start an analysis or ask a question. You will see the agent reasoning in real time.</p>
         </div>
       </div>
+      <button id="streamJump" class="stream-jump" type="button" hidden aria-controls="stream" aria-keyshortcuts="End" aria-label="0 new messages"><span class="sj-arrow" aria-hidden="true">↓</span><span class="sj-text">0 new</span></button>
+      </div>
+      <div id="streamLive" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <!-- The agent's live status: approval requests, tool progress, errors. A screen reader
            user gets none of it without role="status" + aria-live, and this is the most important
            dynamic region in the application. -->
@@ -250,6 +275,8 @@
           <button class="modepill" data-agent="team" type="button" aria-pressed="false">team</button>
         </div>
       </div>
+      <!-- While a role is paused: what a typed message does (batch 29, owner decision Q2). -->
+      <p id="pauseLine" class="pause-line" hidden></p>
       <form id="composer" class="composer">
         <textarea id="input" rows="1" placeholder="E.g. &quot;Confirm in x64dbg the untrusted search path on CreateProcessA&quot;"></textarea>
         <button id="send" type="submit"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-send"/></svg>Send</button>

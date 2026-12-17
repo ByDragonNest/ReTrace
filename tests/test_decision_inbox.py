@@ -427,7 +427,8 @@ async def _nothing(*_a, **_k):
 
 def test_a_paused_role_is_on_record_after_its_turn_and_until_the_next_one(api, monkeypatch):
     """The pause outlives the turn that paused (that is the point), names the role and its
-    brief, and the next turn, whatever its text, is its answer."""
+    brief, and the next turn that confirms it is its answer (batch 29, owner Q2: any other
+    typed text is an instruction and leaves it open)."""
     pid, s = _project(api)
     host = _Host()
     ctx = {"host": host, "registry": ToolRegistry(host), "llm": None, "provider_name": "local",
@@ -460,6 +461,8 @@ def test_a_paused_role_is_on_record_after_its_turn_and_until_the_next_one(api, m
     monkeypatch.setattr(agent, "get_llm", lambda *_a, **_k: _NoModel())
     monkeypatch.setattr(agent, "_ensure_static", _nothing)
     asyncio.run(agent.run_turn(s, host, ToolRegistry(host), "Done. Continue with the dynamic role."))
+    assert _pending(api, pid)["reload"] == pause                 # an instruction, not a "done"
+    asyncio.run(agent.run_turn(s, host, ToolRegistry(host), "Done."))
     assert _pending(api, pid)["reload"] is None
     assert s.turn_request is None
 
@@ -648,11 +651,14 @@ def test_nothing_says_executed_before_the_result():
     assert "the action was executed" not in APP and "Approved — " not in APP
     outcomes = _const("APPROVAL_OUTCOMES")
     assert '"Approved: running…"' in outcomes and '"Denied: not executed"' in outcomes
-    assert '"Approved: executed"' in outcomes and '"Approved: failed (see output)"' in outcomes
+    # Batch 29: a failed approved call says what failed (approvalOutcomeText adds the error line
+    # and the count; tests/test_ui_batch29.py), never "see output" with nowhere to look.
+    assert '"Approved: executed"' in outcomes and '"Approved · failed"' in outcomes
+    assert "see output" not in APP
     decide = _fn("decideApproval")
     assert '"approved"' in decide and '"executed"' not in decide
     assert '"executed"' in _fn("decisionToolResult")
-    assert "decisionToolResult(e);" in APP[APP.index('case "tool_result": {'):]
+    assert "decisionToolResult(e, card);" in APP[APP.index('case "tool_result": {'):]
 
 
 def test_the_drawer_reuses_the_api_client_and_guards_against_a_project_switch():
@@ -762,6 +768,11 @@ function renderReloadWait(e){
   return c;
 }
 function syncDecisionDrawer(){}
+// Batch 29 (tests/test_ui_batch29.py): the line above the composer, the top bar's Stop and
+// summarise, the pause streak and its escalation.
+function paintPauseLine(){} function wrapPaint(){}
+function pauseStreakApply(){} function setEscalation(){} function clearEscalation(){}
+const PAUSE_CAP = 3;
 // The runtime plans (app.js, tested in test_ui_batch25) count in the pill and the drawer: none here.
 function planPendingCount(){ return 0; }
 function planDecisionItems(){ return []; }
@@ -923,6 +934,11 @@ def test_resume_sends_exactly_one_message_with_the_role():
       const a = resumeFromPause(), b = resumeFromPause();
       out.disabledWhileSending = resumeButton.disabled;
       await a; await b;
+      // Accepted: the card waits for the server's echo (batch 29 fix round), still disabled.
+      out.resuming = {pill: signals().pill, note: decisions.reload.note, disabled: resumeButton.disabled};
+      await resumeFromPause();                                 // a third press sends nothing
+      // The server's user_message with resumes: true (handle's user_message case, test_ui_batch29).
+      clearPendingReload("resumed", 7);
       out.sends = sends.slice(); out.after = signals();
       setPendingReload({reason: "Click OK in the dialog", pause_kind: "operator_action",
                         requested_at: 6}, false);
@@ -936,6 +952,7 @@ def test_resume_sends_exactly_one_message_with_the_role():
     assert out["paused"]["pill"] and out["paused"]["live"] == "Decision needed: dynamic is paused"
     assert out["sends"] == ["Reloaded. Continue with the dynamic role."]
     assert out["disabledWhileSending"] is True
+    assert out["resuming"] == {"pill": True, "note": "Resuming…", "disabled": True}
     assert not out["after"]["pill"] and out["after"]["title"] == "ReTrace"
     assert out["failed"] == {"sends": 2, "note": "The message was not sent. Try again.",
                              "sending": False}

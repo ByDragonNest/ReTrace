@@ -27,7 +27,7 @@ from .knowledge import get_kb
 from .llm import ToolCall, get_llm
 from .mcp_host import MCPHost
 from .redact import redact
-from .session import TOOL_CALL_CONTEXT, Session
+from .session import PAUSE_CAP, TOOL_CALL_CONTEXT, Session, error_line, pause_escalated, pause_streak_view
 from .tool_registry import ToolRegistry
 
 log = logging.getLogger("reforge.agent")
@@ -90,6 +90,16 @@ QUEUE_BLOCKED = (" Ledger items still need a runtime outcome (listed in the bloc
                  "nothing in this project can be checked at runtime now, as the block says. "
                  "ReTrace counts that for every item: do not settle or delegate them one by "
                  "one; name the block in your summary as what is left to check.\n")
+#: The same in a turn a typed instruction started (batch 29, owner Q3): the operator asked for
+#: something; the items are named, not worked, unless the message asks for them. For a lead
+#: (instead of QUEUE_LEAD_DYNAMIC), and for a single agent (instead of _QUEUE_CHECK).
+QUEUE_INSTRUCTION = (" Ledger items still need a runtime outcome (listed in the block below). "
+                     "This turn answers the operator's message: name them in your summary as "
+                     "still open; delegate them only if the operator's message asks for it.\n")
+QUEUE_INSTRUCTION_WORK = (" Ledger items still need a runtime outcome (listed in the block "
+                          "below). This turn answers the operator's message: name them in your "
+                          "summary as still open; check them only if the operator's message "
+                          "asks for it.\n")
 
 
 def debugger_connected(session: Session, ctx: dict[str, Any] | None = None) -> bool:
@@ -112,7 +122,7 @@ def lead_route(session: Session, ctx: dict[str, Any] | None = None, *,
     when the ledger says nothing in the project can run now (said once, no delegation), else
     "dynamic" (another runtime tool may serve; a call that is refused or denied lets the item be
     settled as blocked). A connected debugger wins over a block read from an earlier run."""
-    if debugger_connected(session, ctx):
+    if debugger_connected(session, ctx) and not pause_escalated(session):
         return "dynamic"
     return "blocked" if llm_context.queue_blocked(session, fresh) else "dynamic"
 
@@ -123,8 +133,9 @@ def lead_queue_note(session: Session, ctx: dict[str, Any] | None = None) -> str:
     event loop."""
     if not llm_context.runtime_queue(session, fresh=True):
         return ""
-    return QUEUE_BLOCKED if lead_route(session, ctx, fresh=True) == "blocked" else \
-        QUEUE_LEAD_DYNAMIC
+    if lead_route(session, ctx, fresh=True) == "blocked":
+        return QUEUE_BLOCKED
+    return QUEUE_INSTRUCTION if answering_operator(session) else QUEUE_LEAD_DYNAMIC
 
 
 def block_said(session: Session, who: str, block: str) -> bool:
@@ -169,7 +180,9 @@ def queue_check(session: Session, ctx: dict[str, Any] | None = None) -> tuple[st
     drives = lead or not role or bool(set(role.get("servers") or ()) & set(_DEBUGGER_SERVERS))
     if not drives:
         return "", []
-    if debugger_connected(session, ctx):
+    # The operator was asked for the same step too often (batch 29): the block is said, even
+    # with the debugger connected.
+    if debugger_connected(session, ctx) and not pause_escalated(session):
         return ("dynamic" if lead else "work"), rows
     static = execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE
     if block and (lead or not static):
@@ -215,13 +228,22 @@ _STALL_SIGNALS = ("<tool_response", "<tool_call", '"name"', "let me know", "woul
                   "quale funzione", "se preferisci")
 
 
-def _looks_like_stall(text: str) -> bool:
+#: A tool call written as text: the only stall signals in a reply to the operator (below).
+_CALL_MARKUP = ("<tool_response", "<tool_call", '"name"')
+
+
+def _looks_like_stall(text: str, *, answering: bool = False) -> bool:
     """True when the model ended its turn without a tool call but seems to have intended
-    to act (wrote a fake call/response, or offered to continue) rather than truly finishing."""
+    to act (wrote a fake call/response, or offered to continue) rather than truly finishing.
+
+    `answering` (batch 29, `answering_operator`): the reply ends a turn the operator's typed
+    instruction started. There a reply is a stall only when it is empty or writes a tool call
+    as text: "let me know" or "would you like me to continue" closes an answer to the operator,
+    and nudging it to "continue with the next action" overrode "stop and make a summary"."""
     t = (text or "").lower()
     if not t.strip():
         return True
-    return any(sig in t for sig in _STALL_SIGNALS)
+    return any(sig in t for sig in (_CALL_MARKUP if answering else _STALL_SIGNALS))
 
 
 #: Names a model gives the analysed file when the tool calls it `path` (W4-4: the bundled
@@ -4434,9 +4456,13 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
+    # An approved call that failed (batch 29): its card says what failed and how often.
+    failed = ({"error_line": error_line(out_text),
+               "failed_in_turn": failed_in_turn(session, qualified)}
+              if approved is True and is_err else {})
     await session.emit("tool_result", tool=qualified, text=out_text[:4000], is_error=is_err,
                        truncated=bool(res.get("truncated")),
-                       **({"plan_id": plan_id} if plan_id else {}))
+                       **({"plan_id": plan_id} if plan_id else {}), **failed)
     # Cap what we feed back to the model so the context window doesn't fill up over many steps,
     # and frame it as DATA so the model does not treat embedded text as instructions.
     # The frame redacts (its own seam) and only then cuts to the cap.
@@ -5264,6 +5290,153 @@ def _pause_text(value: Any, session: Any = None) -> str:
     return _cut(_evidence_redact(_as_text(value).strip(), session), PAUSE_TEXT_MAX)
 
 
+# ---- The same role asking the operator again (batch 29, owner Q1) ---------------------------
+#: The request that reaches `PAUSE_CAP` pauses of one role with no runtime progress in between
+#: (`session.runtime_progress`, a ledger outcome change) is refused with this, and the runtime
+#: queue is blocked (`ledger.runtime_block`).
+PAUSE_ESCALATED = ("Not paused: you have asked the operator to act {n} times and no runtime "
+                   "evidence came in between. ReTrace has stopped asking; the runtime items stay "
+                   "open. Finish with what you observed and what blocks runtime validation.")
+
+
+def _pause_state(session: Session, check: dict[str, Any]) -> str:
+    """The debugger's state when the pause was asked, as one of `session.PAUSE_STATES`: the
+    model's last reading of it (`no_debuggee`, `terminated`, `running`), else ReTrace's check of
+    a claimed exit, else `not_checked`."""
+    from .session import PAUSE_STATES
+    reading = getattr(session, "_dbg_reading", None) or {}
+    state = (reading.get("debugger_state") or reading.get("state")
+             or (check["status"] if check.get("status") != "not_needed" else "not_checked"))
+    return state if state in PAUSE_STATES else "unknown"
+
+
+def note_pause_request(session: Session, role: str | None, kind: str, state: str, text: str,
+                       at: float) -> int:
+    """Count a pause request in the streak (`Session.pause_streak`) and return its count: the
+    same role as the streak's adds one (runtime progress drops the streak, `Session.add_evidence`
+    and `ledger.record`), another role starts a new streak at 1. `at`: the pause's
+    `requested_at`, so the streak and the pause record name one time."""
+    from .session import PAUSE_STREAK_KEPT
+    streak = getattr(session, "pause_streak", None)
+    if not (isinstance(streak, dict) and streak.get("role") == role):
+        streak = {"role": role, "kind": kind, "count": 0, "first_at": at, "last_at": at,
+                  "states": [], "requests": []}
+    streak["count"] += 1
+    streak["kind"] = kind
+    streak["last_at"] = at
+    streak["states"] = (list(streak["states"]) + [state])[-PAUSE_STREAK_KEPT:]
+    streak["requests"] = (list(streak["requests"]) + [{"at": at, "text": text}]
+                          )[-PAUSE_STREAK_KEPT:]
+    session.pause_streak = streak
+    return streak["count"]
+
+
+#: The message of the turn POST .../pause/retry starts (a confirmation of the streak's role: the
+#: runtime queue is routed as on a resume).
+RETRY_TEXT = "Try once more: the operator checked the debugger connection."
+RETRY_ROLE_TEXT = "Delegate to the {role} role again."
+
+
+def retry_pause(session: Session) -> None:
+    """POST .../pause/retry: the streak drops to one below the cap, which lifts the runtime
+    block; one more request of that role with no runtime progress escalates again at once."""
+    session.pause_streak["count"] = PAUSE_CAP - 1
+
+
+# ---- What a typed message is while a pause is open (batch 29, owner Q2) -----------------------
+#: The only typed messages that confirm a pause, compared case-insensitively with the
+#: punctuation around them ignored. Any other text is an instruction to the lead (or the agent).
+RESUME_WORDS = frozenset({"done", "reloaded", "ok", "continue", "resume"})
+_PAUSE_KIND_WORDS = {"operator_action": "an operator action",
+                     "process_ended": "a reload of the target"}
+#: Before the operator's text in a turn a non-confirmation started while a role was paused.
+INSTRUCTION_HEAD = ("[ReTrace: the {role} role is paused waiting for the operator ({kind}). The "
+                    "operator did not confirm that step: the message below is an instruction, "
+                    "not a confirmation. Resuming {role} is not available in this turn.]")
+INSTRUCTION_HEAD_SINGLE = ("[ReTrace: you are paused waiting for the operator ({kind}). The "
+                           "operator did not confirm that step: the message below is an "
+                           "instruction, not a confirmation.]")
+#: Before the operator's text when it confirms the pause (the lead's rule 4: ReTrace says so).
+CONFIRMED_HEAD = ("[ReTrace: the operator confirmed the step the {role} role paused for: "
+                  "delegate to {role} with resume=true to continue it.]")
+CONFIRMED_HEAD_SINGLE = "[ReTrace: the operator confirmed the step you paused for.]"
+
+
+def _head_pattern(head: str) -> str:
+    """One of the heads above as a regular expression: its text, with `{role}` a role name and
+    `{kind}` one of the kind phrases."""
+    kinds = "|".join(re.escape(w) for w in _PAUSE_KIND_WORDS.values())
+    out = re.escape(head.format(role="ROLE", kind="KIND"))
+    return out.replace("ROLE", r"[a-z0-9_-]{1,64}").replace("KIND", f"(?:{kinds})")
+
+
+#: Exactly one of the heads, followed by the blank line `_turn_text` puts after it.
+_TURN_HEAD = re.compile("(?:" + "|".join(
+    _head_pattern(h) for h in (INSTRUCTION_HEAD, INSTRUCTION_HEAD_SINGLE, CONFIRMED_HEAD,
+                               CONFIRMED_HEAD_SINGLE)) + ")\n\n")
+
+
+def is_resume_text(text: Any) -> bool:
+    """Whether a typed message confirms the pause (owner Q2): exactly one of RESUME_WORDS once
+    the whitespace and punctuation around it are dropped ("Done.", "«reloaded»", "OK!")."""
+    t = str(text or "")
+    i, j = 0, len(t)
+    while i < j and (t[i].isspace() or unicodedata.category(t[i]).startswith("P")):
+        i += 1
+    while j > i and (t[j - 1].isspace() or unicodedata.category(t[j - 1]).startswith("P")):
+        j -= 1
+    return t[i:j].casefold() in RESUME_WORDS
+
+
+def operator_words(content: Any) -> Any:
+    """A stored operator turn without ReTrace's header (`run_turn`): what the operator typed."""
+    m = _TURN_HEAD.match(content) if isinstance(content, str) else None
+    return content[m.end():] if m else content
+
+
+def paused_state(session: Session) -> dict[str, Any] | None:
+    """What is paused for the operator now: the pause the last turn ended on and every role whose
+    last delegation paused and was not closed. {"role" (None for a single agent), "kind",
+    "roles"}, or None."""
+    from . import team as _team
+    pause = getattr(session, "pending_reload", None) or {}
+    roles = _team.paused_roles(session)
+    if not pause and not roles:
+        return None
+    role = pause.get("role") if pause else roles[0]
+    kind = pause.get("pause_kind") if pause else None
+    if kind is None:
+        thread = (getattr(session, "role_threads", None) or {}).get(roles[0]) or []
+        asks = [c.get("input") for m in thread if m.get("role") == "assistant"
+                for c in m.get("tool_calls") or [] if c.get("name") == "wait_for_reload"]
+        kind = reload_kind(asks[-1]) if asks and isinstance(asks[-1], dict) \
+            else "operator_action"
+    return {"role": role, "kind": kind,
+            "roles": list(dict.fromkeys(([role] if role else []) + roles))}
+
+
+def answering_operator(session: Session) -> bool:
+    """The single agent or the lead (never a role) in a turn a typed message started that was not
+    a confirmation (owner Q3): its completion check names the runtime queue instead of sending it
+    to work, and an offer to continue is no stall (`_looks_like_stall`)."""
+    return (getattr(session, "_turn_kind", "") == "instruction"
+            and not getattr(session, "active_role", None))
+
+
+def _turn_text(user_text: str, kind: str, paused: dict[str, Any] | None) -> str:
+    """What the agent reads for the operator's message: ReTrace's header before it when a pause
+    is open (an instruction, or a confirmation), the text verbatim after."""
+    if not paused or kind == "kickoff":
+        return user_text
+    role, words = paused["role"], _PAUSE_KIND_WORDS.get(paused["kind"], "an operator action")
+    if kind == "instruction":
+        head = (INSTRUCTION_HEAD.format(role=role, kind=words) if role
+                else INSTRUCTION_HEAD_SINGLE.format(kind=words))
+    else:
+        head = CONFIRMED_HEAD.format(role=role) if role else CONFIRMED_HEAD_SINGLE
+    return f"{head}\n\n{user_text}"
+
+
 async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall,
                                   args: dict[str, Any]) -> dict[str, Any]:
     """Pause the turn for the operator, unless the debugger says there is nothing to reload.
@@ -5314,22 +5487,45 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
                                is_error=False, meta=True)
             return {"id": tc.id, "content": refusal, "is_error": False}
 
+    # The same role asking again with no runtime progress since (batch 29, owner Q1): at the
+    # cap it is refused, and the runtime block it sets keeps the lead from delegating the queue
+    # again. `requested_at` is this request's time in the streak and on the pause record.
+    requester = getattr(session, "requester", None)
+    who = (requester() if callable(requester) else {}).get("role")
+    requested_at = time.time()
+    count = note_pause_request(session, who, kind, _pause_state(session, check),
+                               _pause_text(reason, session), requested_at)
+    if count >= PAUSE_CAP:
+        text = PAUSE_ESCALATED.format(n=count)
+        log.info("[%s] ⛔ wait_for_reload refused: asked %d times with no progress", session.id,
+                 count)
+        if count == PAUSE_CAP:
+            # `pause_kind`, as on `awaiting_reload`: an event's own `kind` is its type.
+            streak = session.pause_streak
+            await session.emit("pause_escalated", role=streak["role"],
+                               pause_kind=streak["kind"], count=count,
+                               states=list(streak["states"]))
+        await session.emit("tool_result", tool="wait_for_reload", text=text, is_error=False,
+                           meta=True)
+        return {"id": tc.id, "content": text, "is_error": False}
+
     verified = {"terminated": True, "not_needed": None}.get(check["status"], False)
     # Who paused and on what (W3-5), on the event and on the project's record of the pause, so a
     # tab that opens or reloads after the turn ended still shows what the analyst has to do.
     # The model's words: redacted and capped before they are kept or shown, in the chat message
     # too (FU-C1). `requested_at` identifies this pause, so a tab that restored it does not show
     # the replayed event twice.
-    requester = getattr(session, "requester", None)
     pause = {"reason": _pause_text(reason, session), "next_plan": _pause_text(plan, session),
-             "pause_kind": kind, "verified": verified, "requested_at": time.time(),
+             "pause_kind": kind, "verified": verified, "requested_at": requested_at,
              **(requester() if callable(requester) else {"role": None, "role_task": None})}
     reason, plan = pause["reason"], pause["next_plan"]
     if kind == "operator_action":
         msg = f"⏸ **Waiting for you.** {reason}."
         if plan:
             msg += f"\n\n**When you are done,** I will continue like this: {plan}"
-        msg += "\n\nSend me a message (e.g. «done») when you have done it, and I will continue."
+        msg += ("\n\nWhen you have done it, press \"I've done these steps, resume\" (or type "
+                "done). Any other message reaches me as an instruction and leaves this step "
+                "open.")
     else:
         msg = f"⏸ **Waiting for the binary to reload.** {reason}."
         if verified:
@@ -5339,18 +5535,30 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
                     "Check x64dbg before reloading.)")
         if plan:
             msg += f"\n\n**Once you reload,** I will resume like this: {plan}"
-        msg += ("\n\nReload/restart the target in x64dbg, then send me a message "
-                "(e.g. «reloaded») to have me continue the dynamic analysis.")
+        msg += ("\n\nReload the target in x64dbg, then press \"I've reloaded the target, "
+                "resume\" (or type reloaded). Any other message reaches me as an instruction "
+                "and leaves this step open.")
     log.info("[%s] ⏸ wait_for_reload accepted (%s, check %s)", session.id, kind, check["status"])
     # Set together, once nothing above can raise: a pause is never half recorded (the flag that
     # ends the turn and refuses the step's later calls, without the record that says who asked).
     session.pending_reload = dict(pause)
     session.awaiting_reload = True       # signals run_turn to end the turn cleanly
-    await session.emit("awaiting_reload", **pause)
+    # The streak with this request in it: the card says how often this role has asked.
+    await session.emit("awaiting_reload", **pause,
+                       pause_streak=pause_streak_view(session.pause_streak))
     await session.emit("assistant_delta", text="\n\n" + msg)
     what = "act" if kind == "operator_action" else "reload the binary"
-    return {"id": tc.id, "content": f"PAUSED: waiting for the operator to {what} and send a chat "
-                                    "message.", "is_error": False}
+    return {"id": tc.id, "content": f"PAUSED: waiting for the operator to {what} and confirm "
+                                    "(the resume button, or a typed done).", "is_error": False}
+
+
+def failed_in_turn(session: Session, qualified: str) -> int:
+    """How many calls of `qualified` ran and failed in this turn (the lead's and its roles'),
+    from the investigation log: a call refused before it ran, or denied, did not fail."""
+    log_ = (getattr(session, "investigation_log", None) or [])[
+        int(getattr(session, "_turn_log_from", 0) or 0):]
+    return sum(1 for e in log_ if isinstance(e, dict) and e.get("tool") == qualified
+               and e.get("is_error") and not e.get("refused") and e.get("approved") is not False)
 
 
 def call_signature(name: str, args: Any) -> str:
@@ -5467,6 +5675,16 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
                                gated=False, meta=True)
         await session.emit("tool_result", tool=tc.name, text=refusal, is_error=True, meta=True)
         return _llm_mod.tool_result(tc.id, refusal, True)
+    if getattr(session, "wrapping_up", False):
+        # Stop and summarise (batch 29): the operator ended the analysis; nothing runs, whatever
+        # the model wrote.
+        if tc.name == "delegate":
+            await session.emit("tool_call", tool="delegate",
+                               args=redacted_args(args if isinstance(args, dict) else {}, session),
+                               gated=False, meta=True)
+        await session.emit("tool_result", tool=tc.name, text=WRAP_UP_REFUSAL, is_error=True,
+                           meta=True)
+        return _llm_mod.tool_result(tc.id, WRAP_UP_REFUSAL, True)
     if not isinstance(args, dict):
         args = {}
 
@@ -6745,7 +6963,7 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
             continue
 
         # No tool call. Decide whether the model truly finished or stopped short.
-        stalled = _looks_like_stall(result.text)
+        stalled = _looks_like_stall(result.text, answering=answering_operator(session))
         if stalled and nudges < AUTO_CONTINUE_MAX:
             nudges += 1
             log.info("[%s] ⤵ auto-continue %d/%d (model stalled with no tool call)",
@@ -6769,8 +6987,13 @@ async def _loop(session: Session, ctx: dict[str, Any], *, max_steps: int,
                 log.warning("[%s] runtime queue not read (%s)", session.id, type(exc).__name__)
                 kind, rows = "", []
             if kind:
-                check += ((_QUEUE_CHECK if kind == "work" else QUEUE_LEAD_DYNAMIC
-                           if kind == "dynamic" else QUEUE_BLOCKED)
+                # In a turn that answers the operator's typed instruction (owner Q3) the items
+                # are named as still open, not sent to work.
+                answering = answering_operator(session)
+                check += ((QUEUE_BLOCKED if kind == "blocked"
+                           else QUEUE_INSTRUCTION if answering and kind == "dynamic"
+                           else QUEUE_INSTRUCTION_WORK if answering
+                           else QUEUE_LEAD_DYNAMIC if kind == "dynamic" else _QUEUE_CHECK)
                           + frame_untrusted("runtime_queue", "\n".join(rows), session=session))
             session.messages.append({"role": "user", "content": check})
             continue
@@ -6802,7 +7025,14 @@ def _session_bound(fn):
 
 @_session_bound
 async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user_text: str,
-                   llm_route: str | None = None, agent_mode: str | None = None) -> None:
+                   llm_route: str | None = None, agent_mode: str | None = None,
+                   resume: bool = False, launch: bool = False,
+                   retry_role: str | None = None) -> None:
+    """One turn. `resume`: the operator pressed the pause card's resume button (batch 29); a
+    typed message confirms the pause only when it is one of RESUME_WORDS (owner Q2). `launch`:
+    ReTrace's own canned text from a launch button (Launch, Validate all, validate a finding,
+    review the leads), a kickoff whatever it says. `retry_role`: "Try once more" (POST
+    .../pause/retry) confirms that role."""
     session.busy = True
     # Plan endings queued outside any turn (a revoke between turns) concern no model now.
     _plan.forget_ended(session)
@@ -6817,9 +7047,18 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     typed = bool(user_text)
     if not user_text:
         user_text = _KICKOFF.get(getattr(session, "mode", "auto"), _KICKOFF["auto"])
-    # A new turn is the answer to the pause the last one ended on, whatever its text (W3-5); and
-    # what this turn is for, for the "For" row of its approval cards.
-    session.pending_reload = None
+    # What this message is (batch 29, owner Q2): the resume button or a confirmation word answers
+    # the pause the last turn ended on; any other typed text is an instruction, and the pause
+    # stays open for it; a button-launched kickoff answers it as before (W3-5).
+    turn_kind = ("kickoff" if launch or not typed
+                 else "resume" if resume or is_resume_text(user_text) else "instruction")
+    paused = paused_state(session)
+    sent_text = _turn_text(user_text, turn_kind, paused)
+    # Whether this message answers the pause (the card settles): anything but an instruction.
+    resumes = turn_kind != "instruction"
+    if resumes:
+        session.pending_reload = None
+    # And what this turn is for, for the "For" row of its approval cards.
     session.awaiting_reload = False
     session.turn_request = _cut(_evidence_redact(user_text, session), 300)
     await _ensure_static(session)        # always-on static baseline, before anything else
@@ -6832,7 +7071,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     provider_name = route_provider or config.LLM_PROVIDER
     model_name = config.ANTHROPIC_MODEL if provider_name == "anthropic" else config.active_model()
     # Echoed so a second tab on the same project shows the message that started the turn.
-    await session.emit("user_message", text=user_text)
+    await session.emit("user_message", text=user_text, resumes=resumes)
     llm = get_llm(route_provider)
     # The operator's binding (`role_models`, ADR 0009): the lead runs on the `lead` key's model,
     # a single agent on `*`'s; unbound, on the turn's model as before (the install's, or the one
@@ -6952,7 +7191,13 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
                            tools=sorted(session.loaded_tools), intent=det["intent"],
                            reason=det["reason"], newly_loaded=[],
                            mode_tools=list(session.mode_tools))
-    session.messages.append({"role": "user", "content": user_text})
+    session.messages.append({"role": "user", "content": sent_text})
+    # Set here, after every early return above: the turn's `finally` clears them.
+    session._turn_kind = turn_kind
+    session.instruction_paused = paused if turn_kind == "instruction" else None
+    # The one role this turn may resume (`team.run_role`): the role the operator confirmed.
+    session.confirmed_role = retry_role or (paused["role"] if paused and resumes else None)
+    session._turn_log_from = len(getattr(session, "investigation_log", None) or [])
     log.info("[%s] ▶ turn (%s/%s)", session.id, provider_name, model_name)
     content_log.info("[%s] operator message: %s", session.id,
                      _short(_log_redact(user_text or ""), 120))
@@ -7013,11 +7258,15 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         # Only this turn's claim is released (as `server._start_turn`'s done-callback does): after
         # /api/stop a newer turn may own the session. A turn run directly, with no task recorded
         # on the session, releases its own.
+        # The per-turn flags too: a stopped turn finishing late must not reset the wrap-up's.
         _owner = getattr(session, "task", None)
         if _owner is None or _owner is asyncio.current_task():
             session.busy = False
             session.turn_request = None
-        session._lead_mode = False
+            session._lead_mode = False
+            session._turn_kind = ""
+            session.instruction_paused = None
+            session.confirmed_role = None
         session._turn_ctx = None
         session._run_library = None
         session._sent_tools = None
@@ -7046,3 +7295,183 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
             await session.emit("done")
         except BaseException:
             pass
+
+
+# ---- Stop and summarise (batch 29, owner Q4) ---------------------------------------------------
+#: A call made while the wrap-up turn is set up or runs (`Session.wrapping_up`).
+WRAP_UP_REFUSAL = "Not run: the operator ended the analysis."
+#: ReTrace's instruction for the one wrap-up call, which offers no tool.
+WRAP_UP_TEXT = ("[ReTrace: the operator ended the analysis. This is your last step and no tool is "
+                "available. Write the final summary for the operator: what was examined; each "
+                "finding with its id, status (confirmed, hypothesis, refuted) and the evidence ids "
+                "it rests on; what could not be checked and why; the next step you would take. Do "
+                "not offer to continue: nothing else will run.]")
+#: Introduces the operator's note, verbatim (the operator's words, not data).
+WRAP_UP_NOTE_HEAD = "[The operator's note for this summary, in the operator's own words:]"
+#: What the history keeps of the wrap-up request: a later turn is not told "this is your last
+#: step", and the record it was given is not stored twice.
+WRAP_UP_STORED = ("[ReTrace: the operator ended the analysis and asked for one final summary, "
+                  "written with no tools.]")
+#: Shown instead of the summary when it cannot be redacted for display.
+WRAP_UP_UNSHOWN = ("The final summary could not be prepared for display. It is kept in the "
+                   "project's history.")
+WRAP_UP_SYSTEM = ("You are the {who} of a ReTrace vulnerability assessment of a compiled program. "
+                  "The operator has ended the analysis. Answer with the final summary only, in "
+                  "plain text, from the project record you are given. No tool is available and "
+                  "nothing else will run.")
+
+
+def wrap_up_digest(session: Session, closed: list[dict[str, Any]], block: str) -> str:
+    """ReTrace's own account of the project at the stop: the findings by status with their ids
+    and evidence ids, the open ledger items and the runtime block (`block`, read before the stop
+    dropped the pause streak), the delegations closed by the operator with each one's last
+    request, and the latest delegations. The wrap-up call gets it framed (titles, briefs and
+    requests are model-written); when the model does not answer, it is the summary. Reads the
+    ledger: call it off the event loop."""
+    from .engine import adapter as _adapter
+    from .engine import status as _st
+    groups: dict[str, list[str]] = {"Confirmed": [], "Open (hypothesis or below)": [],
+                                    "Refuted": []}
+    findings = [f for f in getattr(session, "findings", None) or [] if isinstance(f, dict)]
+    for f in findings:
+        group = ("Refuted" if _adapter.is_rejection(f) else "Confirmed"
+                 if _st.is_confirmed(f.get("status")) else "Open (hypothesis or below)")
+        refs = ", ".join(str(r) for r in (f.get("evidence_refs") or [])[:8]) or "none"
+        groups[group].append(
+            f"- {shown_finding_id(f) or '(no id)'} [{f.get('status')}/{f.get('severity')}] "
+            f"{_redact_cut(f.get('title'), 120, session)} @ "
+            f"{_redact_cut(f.get('location') or '?', 80, session)}; evidence: {refs}")
+    lines = [f"Findings: {len(findings)} (confirmed {len(groups['Confirmed'])}, open "
+             f"{len(groups['Open (hypothesis or below)'])}, refuted {len(groups['Refuted'])})."]
+    for name, rows in groups.items():
+        if rows:
+            lines.append(f"{name}:")
+            lines.extend(rows[:40])
+    queue = llm_context.runtime_queue(session, fresh=True)
+    lines.append(f"Open ledger items: {len(queue)}." if queue else "Open ledger items: none.")
+    lines.extend(f"- {llm_context.describe(e)}: {_cut(str(e.get('outcome') or ''), 16)}"
+                 for e in queue[:20])
+    lines.append(f"Runtime block: {block}." if block else "Runtime block: none.")
+    for c in closed:
+        reason = _redact_cut(c.get("reason") or "(no request on record)", 300, session)
+        lines.append(f"Closed by the operator: the {c['role']} role, paused for the operator. "
+                     f"Its last request: {reason}")
+    reports = [r for r in getattr(session, "role_reports", None) or [] if isinstance(r, dict)]
+    if reports:
+        lines.append("Latest delegations:")
+        for r in reports[-8:]:
+            outcome = ("closed by the operator" if r.get("closed") else "paused"
+                       if r.get("paused") else "finished")
+            lines.append(f"- {r.get('role')} ({outcome}, {int(r.get('findings_added') or 0)} new "
+                         f"finding(s)): {_redact_cut(r.get('task'), 160, session)}")
+    return "\n".join(lines)
+
+
+async def _no_delta(_text: str) -> None:
+    return None
+
+
+async def _wrap_up_call(session: Session, host, registry, ctx: dict[str, Any], note: str,
+                        digest: str) -> str:
+    """The wrap-up's one model call, with no tool offered; its text, "" when it wrote none. A
+    call it writes anyway is refused as unoffered and nothing runs. Its input is one text
+    message, not the history: a request that carries tool calls and results must also define
+    tools on Anthropic's API, and this one defines none."""
+    from . import model_gateway as _mg
+    llm, provider, model = ctx["llm"], ctx["provider_name"], ctx["model_name"]
+    lead = getattr(session, "_lead_mode", False)
+    sys_prompt = WRAP_UP_SYSTEM.format(who="lead researcher" if lead else "researcher")
+    content = (WRAP_UP_TEXT + (f"\n\n{WRAP_UP_NOTE_HEAD}\n{note}" if note else "") + "\n\n"
+               + frame_untrusted("project_record", digest, session=session))
+    messages = [{"role": "user", "content": content}]
+    meter = _metered_call(session, llm, provider, model, sys_prompt=sys_prompt, tools=[], step=1,
+                          phase=_phase_key(session), messages=messages)
+    try:
+        await meter.prepare()
+        meter.open()
+    except _mg.BudgetExceeded:
+        # No lead promotion here (`_budget_stop`): nothing new is recorded at the stop (Q4).
+        log.warning("[%s] spend ceiling: the wrap-up call was not sent", session.id)
+        return ""
+    with meter:
+        result = await llm.run(sys_prompt, messages, [], _no_delta)
+        row = meter.settle(getattr(result, "usage", None) or {})
+    await session.emit("usage", last=row, summary=session.usage_summary())
+    for call in list(result.tool_calls) + list(getattr(result, "dropped_calls", None) or []):
+        await _dispatch(session, host, registry, call, offered=frozenset())
+    return (result.text or "").strip()
+
+
+@_session_bound
+async def wrap_up_turn(session: Session, host: MCPHost, registry: ToolRegistry, note: str = "",
+                       closed: list[dict[str, Any]] | None = None, *, block: str = "",
+                       call_model: bool = True) -> None:
+    """Stop and summarise (POST .../wrap_up, batch 29): one model call with no tool, by the lead
+    in team mode and the agent in single mode, with ReTrace's instruction, the operator's note
+    and ReTrace's digest of the project. No completion check, nudge, queue check or settlement
+    step. The digest is the summary (`source: "retrace"`) when the model fails, is stopped,
+    writes no text, or is not called: `call_model` false (the operator stopped while the route
+    waited) or model settings that mix families (D1). The route has already stopped the turn
+    and closed what was paused; `session.wrapping_up` is set until this ends."""
+    from . import role_models as _role_models
+    from . import team as _team
+    session.busy = True
+    closed = list(closed or [])
+    text, digest = "", ""
+    try:
+        session._lead_mode = _team.effective_mode(session) == "team"
+        digest = await asyncio.to_thread(wrap_up_digest, session, closed, block)
+        if call_model and not _role_models.mixing_problem(session):
+            llm = get_llm(None)
+            turn_model = {"llm": llm, "provider_name": config.LLM_PROVIDER,
+                          "model_name": (config.ANTHROPIC_MODEL
+                                         if config.LLM_PROVIDER == "anthropic"
+                                         else config.active_model())}
+            ctx = bound_ctx(session, {**turn_model, "turn_model": dict(turn_model)},
+                            "lead" if session._lead_mode else "*")
+            if getattr(ctx["llm"], "available", False):
+                text = await _wrap_up_call(session, host, registry, ctx, note, digest)
+    except asyncio.CancelledError:
+        log.info("[%s] ⏹ wrap-up stopped by the operator: ReTrace's summary is shown", session.id)
+        await _wrap_up_end(session, "", digest)
+        raise
+    except Exception as exc:  # noqa: BLE001 - the digest is the summary
+        log.warning("[%s] wrap-up model call failed (%s): ReTrace's summary is shown",
+                    session.id, type(exc).__name__)
+        content_log.warning("[%s] wrap-up failed: %s", session.id, _log_redact(str(exc)))
+        text = ""
+    await _wrap_up_end(session, text, digest)
+
+
+async def _wrap_up_end(session: Session, text: str, digest: str) -> None:
+    """The summary (the model's text, else ReTrace's digest), kept in the history and shown;
+    then the wrap-up ends. Runs on cancellation too: every await here is guarded."""
+    source = "model" if text else "retrace"
+    summary = text or digest or "No project record could be read."
+    session.messages.append({"role": "user", "content": WRAP_UP_STORED})
+    session.messages.append({"role": "assistant", "text": summary, "tool_calls": [],
+                             "final_summary": True, "source": source})
+    session.wrapping_up = False
+    session._lead_mode = False
+    owner = getattr(session, "task", None)
+    if owner is None or owner is asyncio.current_task():
+        session.busy = False
+    try:
+        session.persist()
+    except Exception:  # noqa: BLE001 - the summary is still shown
+        log.warning("[%s] the project could not be saved after the wrap-up", session.id)
+    try:
+        shown = _evidence_redact(summary, session)
+    except Exception:  # noqa: BLE001 - never shown unredacted; the wrap-up still ends
+        log.warning("[%s] the final summary could not be redacted for display", session.id)
+        shown = WRAP_UP_UNSHOWN
+    try:
+        await session.emit("assistant", text=shown, final_summary=True, source=source)
+    except BaseException:  # noqa: BLE001 - a closed stream does not undo the summary
+        pass
+    try:
+        await session.emit("wrap_up_done")
+        await session.emit("status", text="Ready", busy=False)
+        await session.emit("done")
+    except BaseException:  # noqa: BLE001 - a closed stream does not undo the summary
+        pass

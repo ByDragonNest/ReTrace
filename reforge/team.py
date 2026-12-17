@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .session import pause_escalated
 from .tool_registry import BOILERPLATE_WORDS, WRITE_QUERY, WRITE_REQUEST
 
 log = logging.getLogger("reforge")
@@ -71,6 +72,14 @@ PAUSED_PREFIX = "Not run: the turn is paused for the operator"
 PAUSED_NOT_RUN = PAUSED_PREFIX + " ({role} asked). Delegate again after the operator acts."
 #: Any other call made in that step (a runtime tool, a plan, a settlement, a finding).
 PAUSED_CALL_NOT_RUN = PAUSED_PREFIX + ". Make the call again after the operator acts."
+#: Any delegation to a role in a turn a typed message started while that role was paused, when
+#: the message was not a confirmation (batch 29, owner Q2), and `delegate(resume=true)` to a role
+#: the operator did not confirm in a turn that answers a pause. `server._NOT_RUN` names it
+#: `unconfirmed`.
+UNCONFIRMED_RESUME = "Not run: the operator has not confirmed the paused step."
+#: A paused delegation the operator ended with Stop and summarise (`close_paused`): its report
+#: carries `closed`, and nothing of it resumes.
+CLOSED_WRAP_UP = "operator_wrap_up"
 #: Introduces what the role itself wrote in its `wait_for_reload` call, restated on resume.
 PAUSE_RECALL_LABEL = ("[ReTrace: what you wrote when you paused, before the operator acted. "
                       "Your own words, kept as data in the frame below:]")
@@ -489,8 +498,9 @@ def project_status(session) -> str:
             from . import model_gateway as _mg
             ids = ", ".join(dict.fromkeys(_mg._EVIDENCE_REF.findall(str(rep['summary']))))
             summary = _mg.ELIDED_WHOLE.format(audience="reader", ids=ids or "none")
-        lines.append(f"Role {rep['role']}{' (paused)' if rep.get('paused') else ''}: "
-                     f"{summary}")
+        state = (" (paused, then closed by the operator)" if rep.get("closed")
+                 else " (paused)" if rep.get("paused") else "")
+        lines.append(f"Role {rep['role']}{state}: {summary}")
     return "\n".join(lines)
 
 
@@ -549,8 +559,10 @@ def lead_system_prompt(base: str) -> str:
             "ids C-…, in project_status) go to dynamic; when project_status says nothing can run "
             "at runtime, they need no delegation.\n"
             "3. Read each result, decide the next delegation from it.\n"
-            "4. If a role result says PAUSED, stop and tell the operator exactly what to do; on the "
-            "next message delegate to the same role with resume=true.\n"
+            "4. If a role result says PAUSED, stop: ReTrace shows the operator the role's request. "
+            "When the operator confirms, ReTrace says so and you delegate to the same role with "
+            "resume=true. A message from the operator that is not a confirmation is an "
+            "instruction: follow it.\n"
             "Finish when a validator pass is done and nothing worth testing remains; then summarise "
             "the findings and what was not covered.")
 
@@ -580,6 +592,15 @@ async def run_role(session, ctx: dict[str, Any], role_name: str, task: str,
         # stays as it was, and the lead's loop ends the turn after this step.
         asked = (session.pending_reload or {}).get("role") or "the agent"
         return PAUSED_NOT_RUN.format(role=asked)
+    if role_name in ((getattr(session, "instruction_paused", None) or {}).get("roles") or ()):
+        # The operator typed something other than a confirmation (batch 29): the step the role
+        # paused for was not done. Nothing of the role runs in this turn, so its saved thread
+        # and its pause stay as they are for when it is.
+        return UNCONFIRMED_RESUME
+    confirmed = getattr(session, "confirmed_role", None)
+    if resume and confirmed and role_name != confirmed:
+        # The operator confirmed one role's step: no other role resumes on it.
+        return UNCONFIRMED_RESUME
     # Which of the role's servers it actually has (W2-10). A role left with no server tool and no
     # artifact to read would run blind and report "nothing found": it is refused instead, before
     # any session state changes, and the lead is told why.
@@ -891,8 +912,8 @@ def _paused_task(session, role_name: str):
     for rep in reversed(getattr(session, "role_reports", None) or []):
         if rep.get("role") != role_name:
             continue
-        if not rep.get("paused"):
-            break
+        if not rep.get("paused") or rep.get("closed"):
+            break                       # finished, or closed by the operator (batch 29)
         paused = True
         if rep.get("resume") is True:
             continue
@@ -900,6 +921,41 @@ def _paused_task(session, role_name: str):
         if rep.get("resume") is False:
             break
     return task, paused
+
+
+def paused_roles(session) -> list[str]:
+    """The roles whose last delegation paused and was not closed, most recent first."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for rep in reversed(getattr(session, "role_reports", None) or []):
+        name = str(rep.get("role") or "")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if rep.get("paused") and not rep.get("closed"):
+            out.append(name)
+    return out
+
+
+def close_paused(session) -> list[dict[str, Any]]:
+    """Stop and summarise (batch 29): every paused delegation is closed. Its last report says
+    so (`closed`), its saved thread is dropped, and `_paused_task` no longer finds it. Returns
+    [{"role", "reason"}]: each role closed and what it last asked of the operator (redacted and
+    cut; the model's words), for the wrap-up's digest. Call it before the pause is cleared."""
+    from . import agent
+    pause = getattr(session, "pending_reload", None) or {}
+    closed = []
+    for name in paused_roles(session):
+        last = next(r for r in reversed(session.role_reports) if r.get("role") == name)
+        last["closed"] = CLOSED_WRAP_UP
+        thread = session.role_threads.pop(name, None) or []
+        asks = [c.get("input") for m in thread if m.get("role") == "assistant"
+                for c in m.get("tool_calls") or [] if c.get("name") == "wait_for_reload"]
+        reason = (pause.get("reason") if pause.get("role") == name
+                  else agent._pause_text((asks[-1] or {}).get("reason"), session)
+                  if asks and isinstance(asks[-1], dict) else "")
+        closed.append({"role": name, "reason": reason or ""})
+    return closed
 
 
 #: How much of the role's own pause request and plan is restated on resume.
@@ -1024,7 +1080,9 @@ def runtime_handoff(session, ctx: dict[str, Any], role: dict[str, Any],
     if not rows:
         return "", []
     debugger = set(role.get("servers") or ()) & set(agent._DEBUGGER_SERVERS)
-    if debugger and not _static_project(session):
+    # The operator was asked for the same step too often (batch 29): a connected debugger does
+    # not reopen the queue; the block is said instead.
+    if debugger and not _static_project(session) and not pause_escalated(session):
         rows_srv = servers if servers is not None else server_report(ctx, role)
         if any(r.get("server") in debugger and r.get("state") == "connected" and r.get("tools")
                for r in rows_srv or []):

@@ -118,6 +118,11 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], Policy] = {
     ("POST", "/api/analyze"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/local-assist"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/stop"): Permission.ANALYSIS_RUN.value,
+    # Stop and summarise (batch 29): stops the turn, closes paused delegations and runs one
+    # model call with no tool. "Try once more" after a repeated pause escalated resumes a turn.
+    # Both start a model turn, as /api/message does.
+    ("POST", "/api/projects/{pid}/wrap_up"): Permission.ANALYSIS_RUN.value,
+    ("POST", "/api/projects/{pid}/pause/retry"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/diff"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/graph/diff"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/jobs"): Permission.ANALYSIS_RUN.value,
