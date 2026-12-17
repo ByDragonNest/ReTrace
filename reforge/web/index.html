@@ -479,8 +479,14 @@
 
     <!-- TOOL LOG -->
     <section id="view-toollog" class="view scroll">
-      <div class="view-head"><div><h2>Tool log</h2><p>History of MCP tool calls for this investigation, without rereading the chat.</p></div></div>
-      <div class="ev-filter"><input id="tlSearch" class="field-in" placeholder="filter by tool, arguments, result..."></div>
+      <div class="view-head"><div><h2>Tool log</h2><p>The investigation timeline, without rereading the chat: MCP tool calls, ReTrace's own tools (meta) and the operator and control events, in order.</p></div></div>
+      <div class="ev-filter tl-filter"><input id="tlSearch" class="field-in" placeholder="filter by tool, arguments, result..." aria-label="Filter the tool log">
+        <select id="tlKind" class="tm-select" aria-label="Rows to show">
+          <option value="all" selected>All rows</option>
+          <option value="tool">MCP tool calls</option>
+          <option value="meta">ReTrace tools (meta)</option>
+          <option value="control">Operator and control</option>
+        </select></div>
       <div id="toollogList" class="toollog-list"><div class="findings-empty">No calls recorded.</div></div>
     </section>
 
