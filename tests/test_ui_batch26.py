@@ -198,9 +198,11 @@ def test_the_view_is_reached_from_the_navigation_the_palette_and_settings():
     assert 'if(name==="library") loadLibrary();' in APP
     assert 'go("library", "Open library"' in PALETTE
     assert 'run: () => openLibrary("skill")' in PALETTE and 'run: () => openLibrary("role")' in PALETTE
-    settings = HTML[HTML.index('id="settingsModal"'):HTML.index('id="teamModelsModal"')]
+    # Settings is a view since batch 27: its sub-navigation and its Library section link here.
+    settings = HTML[HTML.index('<section id="view-settings"'):HTML.index('<div id="setBar"')]
     assert 'id="openLibrary"' in settings and "Open the library" in settings
-    assert '$("#openLibrary")' in APP
+    assert '$("#openLibrary")' in APP and 'data-set-link="library"' in settings
+    assert 'else if(t.dataset.setLink === "library") openLibrary();' in APP
     # The library view follows the project when the project changes under it.
     assert 'if($("#view-library").classList.contains("active")) loadLibrary();' in APP
     assert '<symbol id="i-library"' in HTML
@@ -974,7 +976,7 @@ out.body = mbInstallBody(st);
 
 # =========================================================================== CSP, tokens, owner rules
 def test_the_library_keeps_to_the_csp_the_tokens_and_the_owner_rules():
-    section = APP[APP.index("/* ---------- library (batch 26)"):APP.index("/* ---------- settings ---------- */")]
+    section = APP[APP.index("/* ---------- library (batch 26)"):APP.index("/* ---------- settings (batch 27)")]
     assert not re.search(r"""\sstyle\s*=\s*["'\\$]""", section)
     assert not re.search(r"""\son[a-z]+\s*=\s*["'\\]""", section)
     assert "typeof" not in section, "no typeof guards for same-file symbols"
@@ -990,7 +992,7 @@ def test_the_library_keeps_to_the_csp_the_tokens_and_the_owner_rules():
 
 def test_the_library_text_is_english():
     from tests.test_localization_a11y import _IT_WORD
-    section = APP[APP.index("/* ---------- library (batch 26)"):APP.index("/* ---------- settings ---------- */")]
+    section = APP[APP.index("/* ---------- library (batch 26)"):APP.index("/* ---------- settings (batch 27)")]
     strings = re.findall(r'"((?:[^"\\\n]|\\.){12,})"|`([^`]{12,})`', section)
     words = " ".join(a or b for a, b in strings)
     assert not _IT_WORD.search(words), _IT_WORD.search(words)
