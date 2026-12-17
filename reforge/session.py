@@ -5,6 +5,7 @@ Projects are persisted in SQLite and mirrored to JSON files for compatibility/ex
 import asyncio
 import contextvars
 import json
+import math
 import os
 import re
 import secrets
@@ -131,21 +132,29 @@ REQUEST_TEXT_MAX = 300
 APPROVAL_NOTE_MAX = 500
 #: Single-agent run records a project keeps (`Session.agent_runs`), as many as role reports.
 AGENT_RUNS_KEPT = 200
-#: Identical pauses for the operator, with no progress in between, at which ReTrace stops asking
-#: (batch 29, owner Q1): that request is refused and the project's runtime queue is blocked
-#: (`ledger.BLOCK_OPERATOR_UNREACHABLE`) until the operator retries or something changes.
+#: Pauses one role asks of the operator with no runtime progress in between (`runtime_progress`)
+#: at which ReTrace stops asking (batch 29, owner Q1): that request is refused and the project's
+#: runtime queue is blocked (`ledger.BLOCK_OPERATOR_UNREACHABLE`) until the operator retries,
+#: runtime progress is made, or the analysis ends.
 PAUSE_CAP = 3
 #: Requests and debugger states a pause streak keeps, newest last.
 PAUSE_STREAK_KEPT = 10
 #: A request's text in a streak: the pause record's own ceiling (`agent.PAUSE_TEXT_MAX`).
 PAUSE_STREAK_TEXT_MAX = 2000
 _PAUSE_KINDS = ("process_ended", "operator_action")
+#: Every word a streak's `states` can hold (`agent._pause_state`): the debugger's state as the
+#: model last read it (x64dbg_state's and the wait tools' words, ReTrace's own reading), else
+#: ReTrace's check of a claimed exit, else `not_checked` (nothing was read: an operator action).
+#: Any other value is `unknown`.
+PAUSE_STATES = ("running", "paused", "no_debuggee", "terminated", "terminated_confirmed",
+                "timeout", "unrecognised", "unknown", "unchecked", "not_checked")
 _STREAK_ROLE = re.compile(r"[a-z0-9_-]{1,64}")
-_STREAK_STATE = re.compile(r"[a-z_]{1,32}")
+#: Servers whose runtime evidence is progress on a pause (`runtime_progress`).
+_PROGRESS_SERVERS = frozenset({"x64dbg", "frida"})
 
 
 def _num(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
 
@@ -164,22 +173,25 @@ def load_pause_streak(raw: Any) -> dict[str, Any] | None:
     first_at, last_at = _num(raw.get("first_at")), _num(raw.get("last_at"))
     if first_at is None or last_at is None:
         return None
-    states = [s for s in raw.get("states") or [] if isinstance(s, str)
-              and _STREAK_STATE.fullmatch(s)][-PAUSE_STREAK_KEPT:]
+    states = [s for s in raw.get("states") or [] if s in PAUSE_STATES][-PAUSE_STREAK_KEPT:]
     requests = [{"at": _num(r.get("at")), "text": str(r.get("text") or "")[
         :PAUSE_STREAK_TEXT_MAX]} for r in raw.get("requests") or []
         if isinstance(r, dict) and _num(r.get("at")) is not None][-PAUSE_STREAK_KEPT:]
-    mark = raw.get("mark")
-    mark = ({"evidence": mark["evidence"], "findings": str(mark.get("findings") or ""),
-             "settled": str(mark.get("settled") or "")}
-            if isinstance(mark, dict) and isinstance(mark.get("evidence"), int)
-            and not isinstance(mark.get("evidence"), bool) else None)
     return {"role": role, "kind": kind, "count": count, "first_at": first_at,
-            "last_at": last_at, "states": states, "requests": requests, "mark": mark}
+            "last_at": last_at, "states": states, "requests": requests}
+
+
+def runtime_progress(rec: dict[str, Any]) -> bool:
+    """Whether an evidence record is runtime progress on a pause (batch 29): ReTrace's own
+    verdict that a debugger or Frida call observed the target at runtime (`RUNTIME_FLAG`, a break
+    hit, arguments read, a hooked call). A state read that says there is no debuggee is not."""
+    from . import evidence as _evidence
+    return (rec.get(_evidence.RUNTIME_FLAG) is True
+            and _evidence.server_of(rec) in _PROGRESS_SERVERS)
 
 
 def pause_streak_view(streak: Any) -> dict[str, Any] | None:
-    """The streak as `pending` shows it: everything but ReTrace's progress mark."""
+    """The streak as `pending` and `awaiting_reload` show it."""
     if not isinstance(streak, dict):
         return None
     return {k: (list(streak[k]) if isinstance(streak.get(k), list) else streak.get(k))
@@ -190,16 +202,21 @@ def pause_streak_view(streak: Any) -> dict[str, Any] | None:
 ERROR_LINE_MAX = 160
 
 
+def first_line(text: Any) -> str:
+    """The first non-blank line of a tool's output, whole, stripped ("" if there is none)."""
+    return next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+
+
 def error_line(text: Any) -> str:
     """The first non-blank line of a tool's output, at most ERROR_LINE_MAX characters. The
     caller passes text that is already redacted."""
-    line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+    line = first_line(text)
     return line if len(line) <= ERROR_LINE_MAX else line[:ERROR_LINE_MAX - 1] + "…"
 
 
 def pause_escalated(session: Any) -> bool:
-    """The same pause was asked PAUSE_CAP times with nothing changed in between: the operator
-    is taken as unreachable for it (`ledger.runtime_block`)."""
+    """One role asked the operator PAUSE_CAP times with no runtime progress in between: the
+    operator is taken as unreachable for it (`ledger.runtime_block`)."""
     streak = getattr(session, "pause_streak", None)
     count = streak.get("count") if isinstance(streak, dict) else None
     return isinstance(count, int) and not isinstance(count, bool) and count >= PAUSE_CAP
@@ -392,16 +409,26 @@ class Session:
         #: word, a kickoff; a typed instruction leaves it open, batch 29), on Stop, and by Stop
         #: and summarise.
         self.pending_reload: dict[str, Any] | None = None
-        #: The same pause asked again with no progress in between (batch 29, owner Q1):
-        #: {role, kind, count, first_at, last_at, states, requests, mark}, or None. Persisted:
-        #: a streak spans turns. `pending` shows it without the mark (`pause_streak_view`).
+        #: The pauses one role asked with no runtime progress in between (batch 29, owner Q1):
+        #: {role, kind (the latest request's), count, first_at, last_at, states, requests}, or
+        #: None. Persisted: a streak spans turns. Dropped on runtime progress (`add_evidence`,
+        #: `ledger.record`), a mode change, and Stop and summarise.
         self.pause_streak: dict[str, Any] | None = None
-        #: Transient, set by POST .../wrap_up for the one wrap-up turn: no delegation and no
-        #: tool runs while it is set (`agent._dispatch_call`).
+        #: Transient, set by POST .../wrap_up from its start until its turn ends: no other turn
+        #: starts (`server._start_turn`), and no delegation and no tool runs
+        #: (`agent._dispatch_call`).
         self.wrapping_up = False
+        #: Transient: /api/stop came while POST .../wrap_up waited for the stopped turn, so the
+        #: wrap-up makes no model call and shows ReTrace's summary.
+        self.wrap_up_stopped = False
         #: Transient, for the turn a typed message started while a pause was open and the
         #: message was not a resume (batch 29, owner Q2): {"role", "kind", "roles"}, else None.
+        #: No delegation to those roles runs in that turn (`team.run_role`).
         self.instruction_paused: dict[str, Any] | None = None
+        #: Transient, for a turn that answers a pause (a confirmation, a kickoff, "Try once
+        #: more"): the one role the operator confirmed. `delegate(resume=true)` to any other
+        #: role is refused in that turn (`team.run_role`).
+        self.confirmed_role: str | None = None
         # --- runtime plans (ADR 0008, `reforge/runtime_plan.py`); in-process, never serialised:
         # a plan ends with its turn, and a restart ends every one. A finished plan's record goes
         # to the investigation log, which is what survives.
@@ -603,9 +630,7 @@ class Session:
         their cards show them, with the time left recomputed now, and the pause the last turn
         ended on (or None). `as_of` is the server's clock when the list was read: an approval a
         tab holds that is older than that and not listed has been answered or withdrawn. Batch
-        29: `pause_streak`, the repeated pause without its progress mark (or None), and
-        `instruction_while_paused`, true while a turn a typed instruction started during a pause
-        runs."""
+        29: `pause_streak`, the repeated pause (or None)."""
         now = time.time()
         approvals = []
         for approval_id, info in list(self.pending_info.items()):
@@ -621,7 +646,6 @@ class Session:
         return {"approvals": approvals,
                 "reload": dict(self.pending_reload) if self.pending_reload else None,
                 "pause_streak": pause_streak_view(self.pause_streak),
-                "instruction_while_paused": bool(self.instruction_paused),
                 "as_of": now}
 
     def clear_pending(self, *, pause: bool = False) -> list[str]:
@@ -793,6 +817,13 @@ class Session:
             except Exception:
                 pass
         self.evidence.append(rec)
+        if self.pause_streak is not None and runtime_progress(rec) and not any(
+                e.get("hash") == rec.get("hash") and runtime_progress(e)
+                for e in self.evidence[:-1]):
+            # Runtime progress (batch 29), an observation no earlier one made: the operator's
+            # last step did something, so the pauses asked before it no longer count, and the
+            # block they set lifts now.
+            self.pause_streak = None
         return eid
 
 

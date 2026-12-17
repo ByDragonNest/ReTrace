@@ -2389,6 +2389,9 @@ class MessageIn(BaseModel):
     # The pause card's resume button (batch 29). A typed message confirms a pause only when it is
     # one of `agent.RESUME_WORDS`; any other text is an instruction and the pause stays open.
     resume: bool = False
+    # ReTrace's own canned text from a launch button (Launch, Validate all, validate a finding,
+    # review the leads): a kickoff whatever it says, never a confirmation or an instruction.
+    launch: bool = False
 
 
 #: The longest note an operator may give with Stop and summarise (batch 29).
@@ -4082,9 +4085,13 @@ def _build_transcript(inp: dict, session, *, roles: bool = True, call_ids: bool 
 #: `agent._dispatch`): the reason the SPA names on a "not run" block. Anything else unpaired
 #: (the repeat-call limit, a refusal to come) is "refused". "paused": a delegation made in the
 #: step after a pause (`team.PAUSED_NOT_RUN`, whose start this is: a test pins it).
+#: "unconfirmed": to a paused role the operator did not confirm (`team.UNCONFIRMED_RESUME`);
+#: "wrapping_up": made while Stop and summarise runs (`agent.WRAP_UP_REFUSAL`).
 _NOT_RUN = (("Unknown role ", "unknown_role"),
             ("delegate is only available in team mode.", "no_team"),
-            ("Not run: the turn is paused for the operator", "paused"))
+            ("Not run: the turn is paused for the operator", "paused"),
+            ("Not run: the operator has not confirmed the paused step.", "unconfirmed"),
+            ("Not run: the operator ended the analysis.", "wrapping_up"))
 #: A role name as the role files define them. Anything else the lead wrote is shown as what it
 #: is: an unknown role, its text redacted and quoted.
 _ROLE_NAME = re.compile(r"[a-z0-9_-]{1,64}")
@@ -4128,7 +4135,7 @@ def _role_items(session, inp: dict, indexed: list, last_user: int) -> None:
                    "role_valid": valid, "call_id": call_id, "status": "stopped", "reason": None,
                    "resume": args.get("resume") is True, "task": None, "summary": None,
                    "findings_added": 0, "role_findings": None, "ts": None, "duration_ms": None,
-                   "tool_calls": None, "budget_stopped": False})
+                   "tool_calls": None, "budget_stopped": False, "closed": None})
         ran = bool(raw) and result is not None and result.startswith(
             (f"[{raw} finished;", f"[{raw} PAUSED"))
         rep = by_call.get(call_id) if call_id else None
@@ -4289,6 +4296,9 @@ def _fill_from_report(it: dict, rep: dict, session) -> None:
     it["task"], it["summary"] = _report_texts(rep, session)
     it["status"] = "paused" if rep.get("paused") else "finished"
     it["resume"] = rep.get("resume") is True
+    # A paused delegation Stop and summarise closed (batch 29): it never resumes.
+    from . import team as _team
+    it["closed"] = _team.CLOSED_WRAP_UP if rep.get("closed") == _team.CLOSED_WRAP_UP else None
     it["budget_stopped"] = bool(rep.get("budget_stopped"))
     for key in ("findings_added", "duration_ms", "tool_calls", "role_findings", "steps",
                 "input_tokens", "output_tokens", "cache_creation_input_tokens",
@@ -4826,14 +4836,15 @@ def _is_busy(session) -> bool:
     return bool(getattr(session, "busy", False)) or (task is not None and not task.done())
 
 
-def _start_turn(session, make_turn) -> None:
-    """Start an agent turn on `session`, or refuse with 409 if one is running.
+def _start_turn(session, make_turn, *, wrap_up: bool = False) -> None:
+    """Start an agent turn on `session`, or refuse with 409 if one is running or Stop and
+    summarise is under way (`wrap_up`: the wrap-up's own turn).
 
     `busy` is claimed here, before the task exists: `run_turn` only sets it once the task first
     runs, so two requests arriving back to back both saw a free session and started two turns on
     one project (each passing the spend check against the same spend). If the turn cannot be
     created (no MCP host, no registry), the claim is released."""
-    if session.busy:
+    if session.busy or (session.wrapping_up and not wrap_up):
         raise HTTPException(409, "session busy")
     session.busy = True
     try:
@@ -4870,7 +4881,8 @@ async def message(body: MessageIn, request: Request):
         session.agent_mode = body.agent_mode
     _start_turn(session, lambda: agent.run_turn(session, _require_host(), _require_registry(),
                                                 body.text, llm_route=body.llm_route,
-                                                agent_mode=body.agent_mode, resume=body.resume))
+                                                agent_mode=body.agent_mode, resume=body.resume,
+                                                launch=body.launch))
     return {"ok": True}
 
 
@@ -4949,6 +4961,10 @@ async def stop(body: StopIn, request: Request):
     # (another tab, a script) must not throw away what the analyst still has to do.
     withdrawn = session.clear_pending(pause=cancelled)
     session.busy = False
+    if session.wrapping_up:
+        # Stop and summarise is waiting for the stopped turn, or its call is running: no model
+        # call is made from here, ReTrace's summary is shown (batch 29).
+        session.wrap_up_stopped = True
     for approval_id in withdrawn:
         await session.emit("approval_resolved", approval_id=approval_id, decision="withdrawn")
     await session.emit("stopped", turn_cancelled=cancelled)
@@ -4957,30 +4973,33 @@ async def stop(body: StopIn, request: Request):
     return {"stopped": cancelled}
 
 
-#: How long Stop and summarise waits for the stopped turn to finish its cleanup before the wrap-up
-#: turn starts (its `finally` resets the per-turn state the wrap-up runs with).
+#: How long Stop and summarise waits for a stopped turn to finish its cleanup before it asks
+#: again; the wrap-up turn starts only once no other turn runs.
 _WRAP_UP_STOP_S = 10.0
 
 
 @app.post("/api/projects/{pid}/wrap_up", status_code=202)
 async def wrap_up(pid: str, request: Request, body: WrapUpIn | None = None):
     """Stop and summarise (batch 29). In order: stop the running turn as /api/stop does
-    (approvals withdrawn, runtime plans ended as `wrap_up`); close every paused delegation (it
-    never resumes) and drop the pause, its flag and the pause streak; then one wrap-up turn with
-    no tool (`agent.wrap_up_turn`), during which no delegation and no tool runs. The note is the
-    operator's, given to the model verbatim; the audit keeps its length only."""
+    (approvals withdrawn, runtime plans ended as `wrap_up`) and wait until no turn runs; close
+    every paused delegation (it never resumes) and drop the pause, its flag and the pause streak;
+    then one wrap-up turn with no tool (`agent.wrap_up_turn`). From the start of this request to
+    the end of that turn no other turn starts, and no delegation and no tool runs. A Stop while
+    it waits means no model call: ReTrace's summary is shown. The note is the operator's, given
+    to the model verbatim; the audit keeps its length only."""
     actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
     note = (body.note if body is not None else "").strip()
     if session.wrapping_up:
         raise APIError("wrap_up_running", "A final summary is already being written for this "
                                           "project.", status=409)
+    mcp, tools = _require_host(), _require_registry()
     session.wrapping_up = True
+    session.wrap_up_stopped = False
     try:
         audit.record("analysis.wrap_up", principal=actor, project_id=pid, note_chars=len(note))
-        t = session.task
-        running = t is not None and not t.done()
-        if running:
-            t.cancel()
+        stopped = session.task if session.task is not None and not session.task.done() else None
+        if stopped is not None:
+            stopped.cancel()
         withdrawn = session.clear_pending()
         for plan_id in _rplan.end_open(session, "wrap_up"):
             ended = _rplan.get(session, plan_id) or {}
@@ -4990,41 +5009,62 @@ async def wrap_up(pid: str, request: Request, body: WrapUpIn | None = None):
         await _rplan.announce(session)
         for approval_id in withdrawn:
             await session.emit("approval_resolved", approval_id=approval_id, decision="withdrawn")
-        if running:
-            # Its `finally` resets per-turn state (the lead flag, the active role): let it run
-            # before the wrap-up turn sets its own.
-            await asyncio.wait({t}, timeout=_WRAP_UP_STOP_S)
+        # Until no turn runs: the stopped turn's `finally` resets per-turn state the wrap-up runs
+        # with, and a turn that holds the session now (one that started before the flag was
+        # set) is stopped too. A turn still running after the wait is asked again.
+        while session.task is not None and not session.task.done():
+            current = session.task
+            if current is not stopped:
+                current.cancel()
+            stopped = None
+            await asyncio.wait({current}, timeout=_WRAP_UP_STOP_S)
+        # Read before the streak goes: an operator_unreachable block is part of the record.
+        from .engine import ledger as _ledger
+        block = await asyncio.to_thread(_ledger.runtime_block, session)
         from . import team as _team
         closed = _team.close_paused(session)
         session.pending_reload = None
         session.awaiting_reload = False
         session.pause_streak = None
-        session.busy = False
+        session.busy = False                 # no turn runs: the loop above saw it done
         roles = [c["role"] for c in closed]
         await session.emit("wrap_up_started", closed=roles, withdrawn=len(withdrawn))
-        _start_turn(session, lambda: agent.wrap_up_turn(session, host, registry, note, closed))
+        call_model = not session.wrap_up_stopped
+        _start_turn(session, lambda: agent.wrap_up_turn(session, mcp, tools, note, closed,
+                                                        block=block, call_model=call_model),
+                    wrap_up=True)
     except BaseException:
         session.wrapping_up = False
         raise
+
+    def _ended(done, s=session):
+        # Also when the wrap-up task ends before its first step (it never reaches its own end).
+        if s.task is done:
+            s.wrapping_up = False
+
+    session.task.add_done_callback(_ended)
     return {"closed": roles, "withdrawn": len(withdrawn)}
 
 
 @app.post("/api/projects/{pid}/pause/retry", status_code=202)
 async def retry_pause(pid: str, request: Request):
-    """"Try once more" after a repeated pause escalated (batch 29): the runtime block lifts and
-    the streak drops to one below the cap, then one turn resumes the role. One more identical
-    pause escalates again at once."""
+    """"Try once more" after a repeated pause escalated (batch 29): one turn that confirms the
+    streak's role starts, then the streak drops to one below the cap, which lifts the runtime
+    block. One more request of that role with no runtime progress escalates again at once."""
     actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
     if session.busy or session.wrapping_up:
         raise HTTPException(409, "session busy")
     if not pause_escalated(session):
         raise APIError("not_escalated", "No repeated pause has escalated on this project.",
                        status=409)
-    role = agent.retry_pause(session)
-    audit.record("analysis.pause_retry", principal=actor, project_id=pid, role=role)
+    role = session.pause_streak["role"]
     text = agent.RETRY_TEXT + (f" {agent.RETRY_ROLE_TEXT.format(role=role)}" if role else "")
+    # Started first: if it cannot start, the streak is as it was. Nothing awaits between here
+    # and the streak change, so the turn runs with the block lifted.
     _start_turn(session, lambda: agent.run_turn(session, _require_host(), _require_registry(),
-                                                text, resume=True))
+                                                text, resume=True, retry_role=role))
+    audit.record("analysis.pause_retry", principal=actor, project_id=pid, role=role)
+    agent.retry_pause(session)
     return {"resumed": role, "count": session.pause_streak["count"]}
 
 

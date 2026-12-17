@@ -1138,10 +1138,16 @@ def _agent_turns(session) -> list[dict[str, Any]]:
             if isinstance(u, dict) and not u.get("purpose")]
 
 
+def _model_message(m: Any) -> bool:
+    """A message of the model in the history. The final summary ReTrace wrote itself when the
+    model did not (Stop and summarise, batch 29, `source: "retrace"`) is not one."""
+    return (isinstance(m, dict) and m.get("role") == "assistant"
+            and not (m.get("final_summary") and m.get("source") == "retrace"))
+
+
 def _model_spoke(session) -> bool:
     return bool(_agent_turns(session)) or any(
-        isinstance(m, dict) and m.get("role") == "assistant"
-        for m in getattr(session, "messages", None) or [])
+        _model_message(m) for m in getattr(session, "messages", None) or [])
 
 
 def _examined_by(session, *, first: bool = False) -> list[str]:
@@ -2558,8 +2564,7 @@ def model_use(session: Session) -> dict[str, Any]:
         "external_agents": agents,
         "model_findings": sum(1 for f in session.findings or []
                               if isinstance(f, dict) and _is_model(f)),
-        "conversation": any(isinstance(m, dict) and m.get("role") == "assistant"
-                            for m in getattr(session, "messages", None) or []),
+        "conversation": any(_model_message(m) for m in getattr(session, "messages", None) or []),
     }
 
 

@@ -8,9 +8,13 @@
    (owner Q2): the pause stays open and the paused role cannot be resumed in that turn.
 3. In a turn a typed instruction started, the completion check names the runtime queue instead
    of sending it to work, and an offer to continue is no stall (owner Q3).
-4. The same pause asked 3 times with nothing changed escalates (owner Q1): refused, runtime
-   block, `pause_escalated`; "Try once more" lowers the count to 2.
+4. One role asking the operator 3 times with no runtime progress escalates (owner Q1): refused,
+   runtime block, `pause_escalated`; runtime progress lifts it at once; "Try once more" lowers
+   the count to 2.
 5-6. An approved call that failed says what failed, in the export and on its event.
+Fix round (fix29b): no turn outlives Stop and summarise, canned launches are kickoffs, closed
+delegations survive a reload, the server says whether a message resumed, the confirmation covers
+one role, and the wrap-up ends whatever fails.
 
 No model and no debugger run here: models are scripted, the MCP host answers canned replies.
 """
@@ -151,13 +155,18 @@ def _paused_dynamic(s, requested_at=1.0):
     return s
 
 
-def _run(s, model, text, env, host=None, resume=False, agent_mode="team"):
+def _run(s, model, text, env, host=None, resume=False, agent_mode="team", **kw):
     host = host or Host()
     env.setattr(agent, "get_llm", lambda *a, **k: model)
     model.session = s
     asyncio.run(agent.run_turn(s, host=host, registry=ToolRegistry(host), user_text=text,
-                               agent_mode=agent_mode, resume=resume))
+                               agent_mode=agent_mode, resume=resume, **kw))
     return host
+
+
+def _user_message(events):
+    (ev,) = [e for e in events if e["kind"] == "user_message"]
+    return ev
 
 
 def _results(s):
@@ -192,12 +201,51 @@ def test_a_typed_instruction_keeps_the_pause_and_cannot_resume_the_paused_role(e
     assert _results(s)["l1"] == team.UNCONFIRMED_RESUME
     assert [r["who"] for r in model.requests].count("dynamic") == 0
     assert len(s.role_reports) == 1 and s.role_threads["dynamic"] == thread
-    assert not any(e["kind"] == "role_start" for e in _drain(s))
-    # The pause is still what the operator has to act on; `pending` said so during the turn.
+    events = _drain(s)
+    assert not any(e["kind"] == "role_start" for e in events)
+    # The pause is still what the operator has to act on, and the server said the message did
+    # not answer it.
     assert s.pending_reload == pause
-    assert all(p["instruction_while_paused"] is True for p in model.seen_pending)
-    assert s.pending_view()["instruction_while_paused"] is False
+    assert all(p["reload"] == pause for p in model.seen_pending)
+    assert _user_message(events) == {**_user_message(events),
+                                     "text": "stop the analysis and make a summary",
+                                     "resumes": False}
     assert team._paused_task(s, "dynamic") == ("Check C-63fb4280.", True)
+
+
+def test_no_delegation_to_the_paused_role_runs_in_an_instruction_turn(env):
+    """Not a resume either (security S3): a new task for the paused role would pop its saved
+    thread or clear its pause. Refused as `unconfirmed`, the pause and thread stay."""
+    from reforge import server
+    s = _paused_dynamic(_session())
+    pause, thread = dict(s.pending_reload), list(s.role_threads["dynamic"])
+    model = TeamModel({"lead": [[ToolCall("l1", "delegate", {
+        "role": "dynamic", "task": "Read the import table instead."})]]})
+    _run(s, model, "forget the debugger, read the imports", env)
+    assert _results(s)["l1"] == team.UNCONFIRMED_RESUME
+    assert [r["who"] for r in model.requests].count("dynamic") == 0
+    assert s.pending_reload == pause and s.role_threads["dynamic"] == thread
+    assert len(s.role_reports) == 1
+    items = server._build_transcript(server._transcript_inputs(s), s)
+    (item,) = [it for it in items if it["t"] == "role" and it["call_id"] == "l1"]
+    assert item["status"] == "not_run" and item["reason"] == "unconfirmed"
+    # The wrap-up's refusal has its own reason.
+    assert dict(server._NOT_RUN)[agent.WRAP_UP_REFUSAL] == "wrapping_up"
+
+
+def test_a_confirmation_resumes_only_the_role_it_confirms(env):
+    """Security S4: "done" answers the dynamic role's pause; the lead cannot resume another
+    paused role on it."""
+    s = _paused_dynamic(_session())
+    s.role_threads["static"] = list(s.role_threads["dynamic"])
+    s.role_reports.append({"role": "static", "task": "Map it.", "summary": "Paused.", "ts": 1.5,
+                           "findings_added": 0, "paused": True, "resume": False})
+    model = TeamModel({"lead": [[ToolCall("l1", "delegate", {
+        "role": "static", "task": "Continue.", "resume": True})]]})
+    _run(s, model, "done", env)
+    assert _results(s)["l1"] == team.UNCONFIRMED_RESUME
+    assert "static" in s.role_threads
+    assert s.confirmed_role is None                   # the turn's, cleared when it ends
 
 
 @pytest.mark.parametrize("text, resume", [("Done.", False), ("I've done these steps, resume",
@@ -210,7 +258,9 @@ def test_a_confirmation_resumes_the_paused_role_and_says_so(env, text, resume):
     assert model.requests[0]["last"] == (agent.CONFIRMED_HEAD.format(role="dynamic")
                                          + "\n\n" + text)
     assert s.pending_reload is None
-    start = next(e for e in _drain(s) if e["kind"] == "role_start")
+    events = _drain(s)
+    assert _user_message(events)["resumes"] is True
+    start = next(e for e in events if e["kind"] == "role_start")
     assert start["role"] == "dynamic" and start["resume"] is True
     assert s.role_reports[-1]["resume"] is True
 
@@ -220,6 +270,34 @@ def test_with_nothing_paused_a_typed_message_is_sent_as_typed(env):
     model = TeamModel({})
     _run(s, model, "Map the attack surface", env)
     assert model.requests[0]["last"] == "Map the attack surface"
+    assert _user_message(_drain(s))["resumes"] is False
+
+
+#: The SPA's canned "Validate all" text (`CANNED.validate`, app.js), as it is sent.
+VALIDATE_ALL = ("Validate the findings discovered by offline deterministic analysis. For each "
+                "HYPOTHESIS finding, use tools to decide whether it is real: decompile call sites, "
+                "trace source-to-sink arguments with xrefs, and confirm at runtime when needed. "
+                "Then update the same finding with status, description, impact, evidence, and "
+                "recommendation. Show your reasoning step by step.")
+
+
+def test_a_canned_launch_is_a_kickoff_whatever_its_text(env):
+    """Code M1: a launch button sends ReTrace's own words with `launch`. Typed, the same text
+    would be an instruction that keeps the pause open and refuses the paused role."""
+    import pathlib
+    app_js = (pathlib.Path(agent.__file__).parent / "web" / "app.js").read_text()
+    assert json.dumps(VALIDATE_ALL)[1:-1] in app_js
+    s = _paused_dynamic(_session())
+    model = TeamModel({})
+    _run(s, model, VALIDATE_ALL, env, launch=True)
+    assert model.requests[0]["last"] == VALIDATE_ALL           # no header
+    assert s.pending_reload is None
+    assert _user_message(_drain(s))["resumes"] is True
+    # The same text typed is an instruction.
+    s2 = _paused_dynamic(_session())
+    _run(s2, TeamModel({}), VALIDATE_ALL, env)
+    assert s2.pending_reload is not None
+    assert _user_message(_drain(s2))["resumes"] is False
 
 
 def test_a_single_agent_pause_gets_its_own_header_and_stays_open(env):
@@ -329,7 +407,9 @@ def test_the_third_identical_pause_escalates_and_blocks_the_runtime_queue(env):
     out, paused = _ask(s, host, "w3")
     assert not paused
     assert out["content"] == agent.PAUSE_ESCALATED.format(n=3)
-    assert out["content"].startswith("Not paused: you have asked the operator for this 3 times")
+    assert out["content"].startswith("Not paused: you have asked the operator to act 3 times")
+    # No way out through a finding (security N1): the refusal does not ask for one.
+    assert "add_finding" not in out["content"]
     (event,) = [e for e in _drain(s) if e["kind"] == "pause_escalated"]
     assert {k: event[k] for k in ("role", "pause_kind", "count", "states")} == {
         "role": "dynamic", "pause_kind": "operator_action", "count": 3,
@@ -350,33 +430,69 @@ def test_the_states_record_the_models_debugger_reading(env):
     assert s.pause_streak["states"] == ["no_debuggee"]
 
 
-def test_new_evidence_a_finding_or_another_kind_starts_the_count_again(env):
+def _runtime_hit(s, cip="0x401234"):
+    return s.add_evidence(evidence.make(
+        "x64dbg", "x64dbg__WaitForBreak: paused", json.dumps({"paused": True, "cip": cip}),
+        tool_name="x64dbg__WaitForBreak"))
+
+
+def test_only_runtime_progress_starts_the_count_again_and_lifts_the_block_at_once(env):
+    """Lead decision (security N1, N2): the streak is the role's; only new runtime evidence of
+    the debugger or Frida, or a ledger outcome change, is progress. A finding, a static read or
+    another pause kind is not."""
+    env.setattr(config, "FINDING_AUTHORITY", "llm")
     s, host = _as_role(_session()), Host()
     _ask(s, host, "w1")
-    _ask(s, host, "w2")
-    s.add_evidence(evidence.make("x64dbg", "x64dbg__BreakAndInspect: hit", "hit at 0x401234",
-                                 tool_name="x64dbg__BreakAndInspect"))
-    _out, paused = _ask(s, host, "w3")
-    assert paused and s.pause_streak["count"] == 1
-    _ask(s, host, "w4")
     s.add_finding({"title": "Command injection via CreateProcessA", "severity": "HIGH",
                    "location": "FUN_00401000 @ 0x00401234", "cwe": "CWE-78",
                    "status": "HYPOTHESIS", "description": "argv reaches CreateProcessA.",
-                   "evidence_refs": [s.evidence[-1]["id"]]}, origin=intake.ORIGIN_LLM)
-    _out, paused = _ask(s, host, "w5")
+                   "evidence_refs": []}, origin=intake.ORIGIN_LLM)
+    s.add_evidence(evidence.make("ghidra", "ghidra__decompile_function: FUN_00401000",
+                                 "void FUN_00401000(void) {}",
+                                 tool_name="ghidra__decompile_function"))
+    _ask(s, host, "w2", {"kind": "process_ended", "reason": "It exited"})
+    assert s.pause_streak["count"] == 2 and s.pause_streak["kind"] == "process_ended"
+    _out, paused = _ask(s, host, "w3")
+    assert not paused and ledger.runtime_block(s) == ledger.BLOCK_OPERATOR_UNREACHABLE
+    # A break hit: the block lifts now, before any further request, and the count restarts.
+    _runtime_hit(s)
+    assert s.pause_streak is None
+    assert ledger.runtime_block(s) != ledger.BLOCK_OPERATOR_UNREACHABLE
+    _out, paused = _ask(s, host, "w4")
     assert paused and s.pause_streak["count"] == 1
-    _ask(s, host, "w6")
+    # The same observation again is not new.
+    _runtime_hit(s)
+    _ask(s, host, "w5")
     assert s.pause_streak["count"] == 2
-    # Another kind: a claimed exit the debugger confirms (no debuggee) starts its own streak.
-    _out, paused = _ask(s, host, "w7", {"kind": "process_ended", "reason": "It exited"})
-    assert paused and s.pause_streak["count"] == 1
-    assert s.pause_streak["kind"] == "process_ended"
-    s2, host2 = _as_role(_session()), Host()
-    _ask(s2, host2, "a")
-    _ask(s2, host2, "b")
-    s2.active_role = team.load_roles()["reconstruct"]     # another role: a streak of its own
-    _out, paused = _ask(s2, host2, "c")
-    assert paused and s2.pause_streak == {**s2.pause_streak, "role": "reconstruct", "count": 1}
+    # Another role starts a streak of its own.
+    s.active_role = team.load_roles()["reconstruct"]
+    _out, paused = _ask(s, host, "c")
+    assert paused and s.pause_streak == {**s.pause_streak, "role": "reconstruct", "count": 1}
+
+
+def test_a_ledger_outcome_change_is_progress(env):
+    env.setattr(config, "FINDING_AUTHORITY", "llm")
+    s = _session()
+    eid = s.add_evidence(evidence.make(
+        "ghidra", "ghidra__get_function_xrefs: CreateProcessA",
+        "From 00401234 in FUN_00401000 [UNCONDITIONAL_CALL]",
+        tool_name="ghidra__get_function_xrefs", location={"function": "CreateProcessA"}))
+    s.add_finding({"title": "Command injection via CreateProcessA", "severity": "HIGH",
+                   "location": "FUN_00401000 @ 0x00401234", "cwe": "CWE-78",
+                   "status": "HYPOTHESIS", "description": "argv reaches CreateProcessA.",
+                   "evidence_refs": [eid]}, origin=intake.ORIGIN_LLM)
+    entry = next(e for e in ledger.entries(s) if e.get("address") == "0x401234")
+    streak = {"role": "dynamic", "kind": "operator_action", "count": PAUSE_CAP,
+              "first_at": 1.0, "last_at": 2.0, "states": [], "requests": []}
+    s.pause_streak = dict(streak)
+    ledger.record(s, entry["id"], "blocked", reason="The operator cannot load it.",
+                  evidence_refs=[], origin="human")
+    assert s.pause_streak is None
+    # The same outcome recorded again changes nothing.
+    s.pause_streak = dict(streak)
+    ledger.record(s, entry["id"], "blocked", reason="Still cannot.", evidence_refs=[],
+                  origin="human")
+    assert s.pause_streak == streak
 
 
 def test_the_same_output_read_again_is_no_progress(env):
@@ -394,7 +510,7 @@ def test_try_once_more_lowers_the_count_and_one_more_identical_pause_escalates(e
     for n in range(3):
         _ask(s, host, f"w{n}")
     _drain(s)
-    assert agent.retry_pause(s) == "dynamic"
+    agent.retry_pause(s)
     assert s.pause_streak["count"] == PAUSE_CAP - 1 and ledger.runtime_block(s) == ""
     out, paused = _ask(s, host, "again")
     assert not paused and out["content"] == agent.PAUSE_ESCALATED.format(n=3)
@@ -411,7 +527,7 @@ def test_an_escalated_streak_routes_the_queue_as_blocked_with_the_debugger_conne
     assert agent.lead_route(s) == "blocked"
 
 
-def test_the_streak_is_persisted_shown_without_its_mark_and_loaded_in_shape(env):
+def test_the_streak_is_persisted_shown_and_loaded_in_shape(env):
     s, host = _as_role(_session()), Host()
     _ask(s, host, "w1")
     back = Session.from_dict(json.loads(json.dumps(s.to_dict())))
@@ -423,16 +539,66 @@ def test_the_streak_is_persisted_shown_without_its_mark_and_loaded_in_shape(env)
                  "last_at": 1}, {"role": None, "kind": "other", "count": 1, "first_at": 1,
                                  "last_at": 1}, {"role": None, "kind": "operator_action",
                                                  "count": True, "first_at": 1, "last_at": 1},
-                "x", None):
+                {"role": None, "kind": "operator_action", "count": 1,
+                 "first_at": float("inf"), "last_at": 1}, "x", None):
         assert load_pause_streak(bad) is None
+    loaded = load_pause_streak({
+        "role": None, "kind": "operator_action", "count": 1, "first_at": 1, "last_at": 1,
+        "states": ["no_debuggee", "Made Up", "terminated"],
+        "requests": [{"at": float("nan"), "text": "x"}, {"at": 2, "text": "y"}]})
+    assert loaded["states"] == ["no_debuggee", "terminated"]
+    assert loaded["requests"] == [{"at": 2.0, "text": "y"}]
+
+
+def test_the_pause_and_its_streak_name_one_time_and_the_event_carries_the_streak(env):
+    """Code M3 and S4: one `requested_at`; `awaiting_reload` carries `pause_streak` as
+    `pending` shows it, so the card needs no project fetch."""
+    s, host = _as_role(_session()), Host()
+    _ask(s, host, "w1")
+    _ask(s, host, "w2")
+    at = s.pending_reload["requested_at"]
+    assert s.pause_streak["last_at"] == at == s.pause_streak["requests"][-1]["at"]
+    events = [e for e in _drain(s) if e["kind"] == "awaiting_reload"]
+    assert events[-1]["requested_at"] == at
+    assert events[-1]["pause_streak"] == s.pending_view()["pause_streak"]
+    assert events[-1]["pause_streak"]["count"] == 2
+
+
+def test_the_pause_message_says_how_to_confirm(env):
+    """Code S3: the chat message and the tool result follow Q2 and the card's hint."""
+    s, host = _as_role(_session()), Host()
+    out, _paused = _ask(s, host, "w1")
+    assert out["content"] == ("PAUSED: waiting for the operator to act and confirm (the resume "
+                              "button, or a typed done).")
+    (msg,) = [e["text"] for e in _drain(s) if e["kind"] == "assistant_delta"]
+    assert "press \"I've done these steps, resume\" (or type done)" in msg
+    assert "Any other message reaches me as an instruction and leaves this step open." in msg
+    _out, _paused = _ask(s, host, "w2", {"kind": "process_ended", "reason": "It exited"})
+    (msg,) = [e["text"] for e in _drain(s) if e["kind"] == "assistant_delta"]
+    assert "press \"I've reloaded the target, resume\" (or type reloaded)" in msg
+
+
+def test_the_streak_states_are_the_documented_words(env):
+    from reforge.session import PAUSE_STATES
+    s = _session()
+    for reading, want in ((None, "not_checked"), ({"debugger_state": "no_debuggee"}, "no_debuggee"),
+                          ({"state": "running"}, "running"),
+                          ({"debugger_state": "made_up"}, "unknown")):
+        s._dbg_reading = reading
+        assert agent._pause_state(s, {"status": "not_needed"}) == want
+    s._dbg_reading = None
+    for status in ("terminated", "unknown", "unchecked"):
+        assert agent._pause_state(s, {"status": status}) == status
+    assert set(PAUSE_STATES) >= {"not_checked", "no_debuggee", "running", "unknown",
+                                 "terminated", "unchecked"}
 
 
 # =========================================================================== 1. wrap-up (agent)
-def _wrap(s, model, env, note="", closed=None, host=None):
+def _wrap(s, model, env, note="", closed=None, host=None, **kw):
     host = host or Host()
     env.setattr(agent, "get_llm", lambda *a, **k: model)
     s.wrapping_up = True
-    asyncio.run(agent.wrap_up_turn(s, host, ToolRegistry(host), note, closed or []))
+    asyncio.run(agent.wrap_up_turn(s, host, ToolRegistry(host), note, closed or [], **kw))
     return host
 
 
@@ -506,13 +672,58 @@ def test_the_digest_groups_findings_and_names_open_items(env):
                    "status": "HYPOTHESIS", "description": "The command line is built from argv.",
                    "evidence_refs": [eid]}, origin=intake.ORIGIN_LLM)
     s.note_agent_run([{"server": "x64dbg", "state": "connected", "tools": 20}])
-    text = agent.wrap_up_digest(s, [{"role": "dynamic", "reason": "Load it"}])
+    text = agent.wrap_up_digest(s, [{"role": "dynamic", "reason": "Load it"}], "")
     fid = s.findings[0]["id"]
     assert "Findings: 1 (confirmed 0, open 1, refuted 0)." in text
     assert f"- {fid} [HYPOTHESIS/HIGH] Command injection via CreateProcessA" in text
     assert f"evidence: {eid}" in text
     assert "Open ledger items: 1." in text and "Runtime block: none." in text
     assert "the dynamic role, paused for the operator. Its last request: Load it" in text
+    assert (f"Runtime block: {ledger.BLOCK_OPERATOR_UNREACHABLE}." in agent.wrap_up_digest(
+        s, [], ledger.BLOCK_OPERATOR_UNREACHABLE))
+
+
+def test_mixed_model_settings_or_a_stop_mean_no_model_call(env):
+    """Security S6 (D1 holds in the wrap-up) and N7 (a Stop while the route waited)."""
+    from reforge import role_models
+    s = _session()
+    model = TeamModel({"wrap": ["Final summary."]})
+    env.setattr(role_models, "mixing_problem", lambda session: "lead: cloud, *: local")
+    _wrap(s, model, env)
+    assert model.requests == [] and _summary(s)["source"] == "retrace"
+    env.setattr(role_models, "mixing_problem", lambda session: "")
+    s2 = _session()
+    _wrap(s2, model, env, call_model=False)
+    assert model.requests == [] and _summary(s2)["source"] == "retrace"
+
+
+def test_the_wrap_up_ends_even_when_its_summary_cannot_be_redacted(env):
+    s = _session()
+
+    def broken(*_a, **_k):
+        raise RuntimeError("redactor down")
+
+    env.setattr(agent, "_evidence_redact", broken)
+    _wrap(s, TeamModel({"wrap": ["Final summary."]}), env)
+    events = _drain(s)
+    summary = next(e for e in events if e["kind"] == "assistant" and e.get("final_summary"))
+    assert summary["text"] == agent.WRAP_UP_UNSHOWN
+    assert [e["kind"] for e in events][-3:] == ["wrap_up_done", "status", "done"]
+    assert not s.wrapping_up
+
+
+def test_retraces_own_summary_is_not_the_model_speaking():
+    """Security S2: the report must not say a model took part because ReTrace's digest was
+    stored as the final summary."""
+    from reforge import report_pt
+    s = Session(name="report")
+    s.messages = [{"role": "user", "content": agent.WRAP_UP_STORED},
+                  {"role": "assistant", "text": "Findings: 0", "tool_calls": [],
+                   "final_summary": True, "source": "retrace"}]
+    assert report_pt._model_spoke(s) is False
+    assert report_pt.model_use(s)["conversation"] is False
+    s.messages[-1]["source"] = "model"
+    assert report_pt._model_spoke(s) is True and report_pt.model_use(s)["conversation"] is True
 
 
 # =========================================================================== 1. wrap-up (route)
@@ -560,8 +771,8 @@ def test_wrap_up_stops_the_turn_closes_the_paused_role_and_summarises(api, monke
     from reforge import audit, server
     pid, s = _project(api)
     _paused_dynamic(s)
-    s.pause_streak = {"role": "dynamic", "kind": "operator_action", "count": 2, "first_at": 1.0,
-                      "last_at": 2.0, "states": [], "requests": [], "mark": None}
+    s.pause_streak = {"role": "dynamic", "kind": "operator_action", "count": PAUSE_CAP,
+                      "first_at": 1.0, "last_at": 2.0, "states": [], "requests": []}
     model = BlockingModel({"wrap": ["Final summary: nothing confirmed."]})
     monkeypatch.setattr(agent, "get_llm", lambda *a, **k: model)
     host = Host()
@@ -592,6 +803,8 @@ def test_wrap_up_stops_the_turn_closes_the_paused_role_and_summarises(api, monke
     wrap = [q for q in model.requests if q["who"] == "wrap"]
     assert len(wrap) == 1 and wrap[0]["names"] == []
     assert "Name the open lead." in wrap[0]["last"]
+    # The block was read before the stop dropped the streak (code S2).
+    assert ledger.BLOCK_OPERATOR_UNREACHABLE in wrap[0]["last"]
     (entry,) = [kw for action, kw in seen if action == "analysis.wrap_up"]
     assert entry["note_chars"] == len("Name the open lead.")
     assert "Name the open lead." not in json.dumps(entry, default=str)
@@ -618,6 +831,131 @@ def test_wrap_up_closes_every_paused_delegation_for_good(api, monkeypatch):
     # The export says so.
     rows = [ev for ev in raw_export.timeline(s) if ev["kind"] == "delegation"]
     assert rows[-1]["outcome"] == "paused, then closed by the operator"
+
+
+def test_a_closed_delegation_is_closed_in_the_transcript_after_a_reload(api, monkeypatch):
+    """Code M2: the role item carries `closed`, from the stored report."""
+    from reforge import server
+    pid, s = _project(api)
+    _paused_dynamic(s)
+    s.messages = [{"role": "user", "content": "go"},
+                  {"role": "assistant", "text": "", "tool_calls": [
+                      {"id": "l1", "name": "delegate", "input": {"role": "dynamic",
+                                                                 "task": "Check C-63fb4280."}}]},
+                  {"role": "tool", "results": [{"id": "l1", "content": "[dynamic PAUSED] x",
+                                                "is_error": False}]}]
+    s.role_reports[-1]["call_id"] = "l1"
+    monkeypatch.setattr(agent, "get_llm", lambda *a, **k: TeamModel({"wrap": ["Final."]}))
+    assert api.post(f"/api/projects/{pid}/wrap_up").status_code == 202
+    assert _until(lambda: not s.wrapping_up)
+    back = Session.from_dict(json.loads(json.dumps(s.to_dict())))
+    items = server._build_transcript(server._transcript_inputs(back), back)
+    (item,) = [it for it in items if it["t"] == "role"]
+    assert item["closed"] == "operator_wrap_up" and item["status"] == "paused"
+    # An item with no report (refused, running) is not closed.
+    back.messages[2]["results"][0]["content"] = "Unknown role 'x'."
+    back.role_reports.clear()
+    items = server._build_transcript(server._transcript_inputs(back), back)
+    assert [it["closed"] for it in items if it["t"] == "role"] == [None]
+
+
+def test_no_turn_outlives_the_wrap_up(api, monkeypatch):
+    """Security M1: a turn another route starts while the wrap-up waits is refused (409), and a
+    turn that holds the session anyway is stopped before the wrap-up call is made."""
+    from fastapi import HTTPException
+
+    from reforge import server
+    pid, s = _project(api)
+    model = BlockingModel({"wrap": ["Final summary."]})
+    monkeypatch.setattr(agent, "get_llm", lambda *a, **k: model)
+    host = Host()
+
+    async def start():
+        server._start_turn(s, lambda: agent.run_turn(s, host, ToolRegistry(host), "go",
+                                                     agent_mode="single"))
+
+    api.portal.call(start)
+    assert _until(lambda: model.requests)
+    seen = {}
+    real_wait = asyncio.wait
+
+    async def wait_then_interleave(fs, timeout=None):
+        done = await real_wait(fs, timeout=timeout)
+        if "refused" not in seen:
+            # What /api/playbooks/run does in that window: the session is no longer busy.
+            assert not s.busy and s.wrapping_up
+            try:
+                server._start_turn(s, lambda: agent.run_turn(s, host, ToolRegistry(host),
+                                                             "playbook text",
+                                                             agent_mode="single"))
+            except HTTPException as exc:
+                seen["refused"] = exc.status_code
+            # A turn that holds the session without passing that check.
+            seen["stray"] = asyncio.get_running_loop().create_task(asyncio.Event().wait())
+            s.task = seen["stray"]
+        return done
+
+    monkeypatch.setattr(server.asyncio, "wait", wait_then_interleave)
+    r = api.post(f"/api/projects/{pid}/wrap_up", json={})
+    assert r.status_code == 202, r.text
+    assert seen["refused"] == 409
+    assert seen["stray"].cancelled()
+    assert _until(lambda: not s.wrapping_up)
+    assert s.task.done() and not s.busy
+    assert [q["who"] for q in model.requests].count("wrap") == 1
+
+
+def test_a_stop_while_the_wrap_up_waits_means_retraces_summary(api, monkeypatch):
+    """Security N7: the operator pressed Stop during the wait; no model call is made."""
+    import threading
+
+    from reforge import server
+    pid, s = _project(api)
+    model = BlockingModel({"wrap": ["Final summary."]})
+    monkeypatch.setattr(agent, "get_llm", lambda *a, **k: model)
+    host = Host()
+
+    async def start():
+        server._start_turn(s, lambda: agent.run_turn(s, host, ToolRegistry(host), "go",
+                                                     agent_mode="single"))
+
+    api.portal.call(start)
+    assert _until(lambda: model.requests)
+    waiting, stopped = threading.Event(), threading.Event()
+    real_wait = asyncio.wait
+
+    async def slow_wait(fs, timeout=None):
+        waiting.set()
+        while not stopped.is_set():
+            await asyncio.sleep(0.01)
+        return await real_wait(fs, timeout=timeout)
+
+    monkeypatch.setattr(server.asyncio, "wait", slow_wait)
+    out = {}
+    worker = threading.Thread(target=lambda: out.setdefault(
+        "r", api.post(f"/api/projects/{pid}/wrap_up", json={})))
+    worker.start()
+    assert waiting.wait(5)
+    assert api.post("/api/stop", json={"session_id": pid}).status_code == 200
+    stopped.set()
+    worker.join(5)
+    assert out["r"].status_code == 202
+    assert _until(lambda: not s.wrapping_up)
+    assert [q["who"] for q in model.requests].count("wrap") == 0
+    summary = next(e for e in _drain(s) if e["kind"] == "assistant" and e.get("final_summary"))
+    assert summary["source"] == "retrace"
+
+
+def test_a_wrap_up_task_that_fails_at_once_does_not_leave_the_flag_set(api, monkeypatch):
+    """Security S1: cleared by the task's done-callback, whatever the turn did."""
+    pid, s = _project(api)
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("before its first step")
+
+    monkeypatch.setattr(agent, "wrap_up_turn", boom)
+    assert api.post(f"/api/projects/{pid}/wrap_up", json={}).status_code == 202
+    assert _until(lambda: not s.wrapping_up)
 
 
 def test_a_second_wrap_up_while_one_runs_is_409(api):
@@ -674,7 +1012,20 @@ def test_retry_needs_an_escalated_pause_then_resumes_once(api, monkeypatch):
     assert r.status_code == 409 and r.json()["error"]["code"] == "not_escalated"
     s.pause_streak = {"role": "dynamic", "kind": "operator_action", "count": PAUSE_CAP,
                       "first_at": 1.0, "last_at": 2.0, "states": ["no_debuggee"] * 3,
-                      "requests": [], "mark": None}
+                      "requests": []}
+    # A turn that cannot start leaves the streak as it was (security N3).
+    from fastapi import HTTPException
+
+    from reforge import server
+
+    def no_host():
+        raise HTTPException(503, "no MCP host")
+
+    real_host = server._require_host
+    monkeypatch.setattr(server, "_require_host", no_host)
+    assert api.post(f"/api/projects/{pid}/pause/retry").status_code == 503
+    assert s.pause_streak["count"] == PAUSE_CAP and not s.busy
+    monkeypatch.setattr(server, "_require_host", real_host)
     started = []
 
     async def fake_turn(session, host, registry, text, **kw):
@@ -685,14 +1036,14 @@ def test_retry_needs_an_escalated_pause_then_resumes_once(api, monkeypatch):
     assert r.status_code == 202 and r.json() == {"resumed": "dynamic", "count": PAUSE_CAP - 1}
     assert _until(lambda: started)
     text, kw = started[0]
-    assert kw == {"resume": True} and "dynamic" in text
+    assert kw == {"resume": True, "retry_role": "dynamic"} and "dynamic" in text
     assert ledger.runtime_block(s) != ledger.BLOCK_OPERATOR_UNREACHABLE
 
 
 def test_a_mode_change_ends_the_streak(api):
     pid, s = _project(api)
     s.pause_streak = {"role": "dynamic", "kind": "operator_action", "count": 2, "first_at": 1.0,
-                      "last_at": 2.0, "states": [], "requests": [], "mark": None}
+                      "last_at": 2.0, "states": [], "requests": []}
     assert api.post(f"/api/projects/{pid}/mode", json={"mode": "static"}).status_code == 200
     assert s.pause_streak is None
 
@@ -702,15 +1053,16 @@ def test_the_message_route_passes_the_resume_button(api, monkeypatch):
     seen = []
 
     async def fake_turn(session, host, registry, text, **kw):
-        seen.append(kw.get("resume"))
+        seen.append((kw.get("resume"), kw.get("launch")))
 
     monkeypatch.setattr(agent, "run_turn", fake_turn)
     for n, body in enumerate(({"text": "I've done these steps, resume", "resume": True},
-                              {"text": "done"}), 1):
+                              {"text": "done"}, {"text": VALIDATE_ALL, "launch": True}), 1):
         assert api.post("/api/message", json={"session_id": pid, **body}).status_code == 200
         assert _until(lambda n=n: len(seen) == n and not s.busy)
-    # Only the button sends `resume`; a typed "done" is judged by its words in the turn.
-    assert seen == [True, False]
+    # Only the button sends `resume`, only a launch button `launch`; a typed "done" is judged
+    # by its words in the turn.
+    assert seen == [(True, False), (False, False), (False, True)]
 
 
 # =========================================================================== 5-6. approved, failed
@@ -749,20 +1101,18 @@ def test_the_export_row_of_an_approved_failed_call_names_the_failure():
          "is_error": True, "result_preview": "x" * 400},
         {"ts": 3.0, "tool": "frida__trace_sinks", "args": {}, "approved": True,
          "is_error": False, "result_preview": "ok"}]
+    s.investigation_log += [
+        {"ts": 4.0, "tool": "frida__trace_sinks", "args": {}, "approved": True,
+         "is_error": True, "result_preview": "x" * 149 + " AKIA" "IOSFODNN7EXAMPLE token"},
+        {"ts": 5.0, "tool": "frida__trace_sinks", "args": {}, "approved": True,
+         "is_error": True, "result_preview": "  \n"}]
     rows = [raw_export._log_kind(ev) for ev in raw_export.timeline(s)]
-    assert rows[0] == ("tool call (dynamic role), approved by the operator, failed: Failed to "
-                       "spawn: unable to find process")
-    assert rows[1].startswith("tool call, approved by the operator, failed: xxx")
-    assert len(rows[1].split("failed: ", 1)[1]) <= 160
+    suffix = " (first line of the tool's output)"
+    assert rows[0] == ('tool call (dynamic role), approved by the operator, failed: "Failed to '
+                       'spawn: unable to find process"' + suffix)
+    assert rows[1].startswith('tool call, approved by the operator, failed: "xxx')
+    assert len(rows[1].split('failed: "', 1)[1].split('"')[0]) <= 160
     assert rows[2] == "tool call, approved by the operator"
-
-
-def test_a_new_task_for_the_paused_role_that_finishes_ends_its_pause(env):
-    """The operator's instruction may send the paused role elsewhere (a new task, not a
-    resume): once it finishes, its old request is no longer shown as waiting."""
-    s = _paused_dynamic(_session())
-    model = TeamModel({"lead": [[ToolCall("l1", "delegate", {
-        "role": "dynamic", "task": "Read the import table instead."})]]})
-    _run(s, model, "forget the debugger, read the imports", env)
-    assert s.role_reports[-1]["paused"] is False and "dynamic" not in s.role_threads
-    assert s.pending_reload is None and agent.paused_state(s) is None
+    # Masked whole, then cut (security S5): no part of the key survives the cut.
+    assert "IOSF" not in rows[3] and "AKIA[REDA" in rows[3]
+    assert rows[4] == "tool call, approved by the operator, failed: (no output)"
