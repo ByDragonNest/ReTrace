@@ -90,6 +90,16 @@ RUNS_A_FIXED_TOOL: dict[tuple[str, str], str] = {
 #: (server, tool) -> why a file write is not a write the operator needs to approve.
 SCRATCH_WRITES: dict[tuple[str, str], str] = {}
 
+#: (server, tool) -> (the x64dbg commands it sends through ExecCommand, why none runs the
+#: debuggee). Batch 30. Exempt only while ExecCommand is the tool's one way to run the target
+#: (`_reaches_without`) and each command is a literal of the server's source, never an argument.
+FIXED_DEBUGGER_COMMANDS: dict[tuple[str, str], tuple[tuple[str, ...], str]] = {
+    ("x64dbg", "SetDebuggeeCommandLine"): (
+        ("setcommandline",), "writes the paused debuggee's command line (its PEB); runs nothing"),
+    ("x64dbg", "DisableBreakpoints"): (
+        ("bpd", "bphwd"), "disables breakpoints x64dbg lists; runs nothing"),
+}
+
 #: Server -> (its base URL expression, why its traffic to that base is a loopback bridge and not
 #: egress). Exempt are only the network calls whose URL is built from the base: the base itself,
 #: `f"{base}..."`, `base + ...` or `urljoin(base, ...)`, directly or through a local name. Any
@@ -797,6 +807,20 @@ def scans() -> dict[str, ServerScan]:
 
 
 # --------------------------------------------------------------------------- the rule
+def _reaches_without(s: ServerScan, tool: str, skip: str, cap: str) -> bool:
+    """Whether `tool` reaches `cap` by any path that does not go through the function `skip`."""
+    seen, stack = set(), [tool]
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur == skip:
+            continue
+        seen.add(cur)
+        if cap in s.functions[cur].direct:
+            return True
+        stack.extend(s.functions[cur].callees)
+    return False
+
+
 _WRITE_OK = {"write_or_patch", "dynamic_execution"}
 _NETWORK_OK = {"network", "dynamic_execution", "write_or_patch"}
 
@@ -813,6 +837,9 @@ def violations(server: str, s: ServerScan) -> list[str]:
         if tool in s.injections:
             problems.append(f"{server}__{tool}: command injection: {s.injections[tool]}")
         runs_target = RUNS_TARGET in caps or tool in s.argv_from_argument
+        if (server, tool) in FIXED_DEBUGGER_COMMANDS \
+                and not _reaches_without(s, tool, "ExecCommand", RUNS_TARGET):
+            runs_target = False
         if runs_target and rc != "dynamic_execution":
             reason = why.get(RUNS_TARGET) or s.argv_from_argument[tool]
             problems.append(f"{server}__{tool}: runs the target or arbitrary code ({reason}) "
@@ -872,6 +899,14 @@ def test_no_exemption_is_stale():
     for (server, tool), reason in SCRATCH_WRITES.items():
         s = scans()[server]
         assert tool in s.tools and FILE_WRITE in s.reach[tool], f"stale: {server}__{tool}"
+        assert reason.strip()
+    for (server, tool), (commands, reason) in FIXED_DEBUGGER_COMMANDS.items():
+        s = scans()[server]
+        assert tool in s.tools and RUNS_TARGET in s.reach[tool], f"stale: {server}__{tool}"
+        assert not _reaches_without(s, tool, "ExecCommand", RUNS_TARGET), (
+            f"{server}__{tool} runs the target by another way than ExecCommand")
+        for command in commands:
+            assert re.search(rf"['\"]{command}['\" ]", s.source), (server, tool, command)
         assert reason.strip()
     for server, (base, reason) in LOOPBACK_BRIDGES.items():
         s = scans()[server]

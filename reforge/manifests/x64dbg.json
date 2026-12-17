@@ -173,6 +173,45 @@
           },
           "deadline_during_resume": {
             "type": "boolean"
+          },
+          "breakpoints_kept": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": [
+                "addr",
+                "module",
+                "type",
+                "hit_count"
+              ],
+              "properties": {
+                "addr": {
+                  "type": "string"
+                },
+                "module": {
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "normal",
+                    "hardware",
+                    "memory"
+                  ]
+                },
+                "hit_count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "breakpoints_kept_more": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -311,6 +350,16 @@
       "tags": [
         "cleanup",
         "hardware"
+      ]
+    },
+    {
+      "name": "DisableBreakpoints",
+      "risk_class": "write_or_patch",
+      "capability": "Disables breakpoints x64dbg kept from earlier sessions (bpd, bphwd); they stay in its breakpoint list, disabled, and can be turned on again. The debuggee does not run.",
+      "tags": [
+        "cleanup",
+        "disable",
+        "foreign"
       ]
     },
     {
@@ -694,6 +743,200 @@
       ]
     },
     {
+      "name": "SetDebuggeeCommandLine",
+      "risk_class": "write_or_patch",
+      "capability": "Writes the command line of the debuggee paused in x64dbg before its entry point (the PEB's ProcessParameters.CommandLine), then reads it back. The debuggee does not run.",
+      "tags": [
+        "command_line",
+        "argv",
+        "arguments",
+        "input",
+        "startup"
+      ],
+      "payload_args": [
+        "args"
+      ],
+      "max_output_chars": 4000,
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "debuggee",
+          "applied",
+          "verified",
+          "command_line",
+          "args",
+          "stopped_at",
+          "before_entry_basis"
+        ],
+        "properties": {
+          "debuggee": {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pid": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "image": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "path": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "exists": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "sha256": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "size": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "base": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "verified": {
+                    "enum": [
+                      "local",
+                      "unverified"
+                    ]
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "applied": {
+            "enum": [
+              true
+            ]
+          },
+          "verified": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "command_line": {
+            "type": "string"
+          },
+          "command_line_cut": {
+            "type": "boolean"
+          },
+          "args": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string"
+            }
+          },
+          "stopped_at": {
+            "type": "string"
+          },
+          "before_entry_basis": {
+            "enum": [
+              "entry_breakpoint_pending",
+              "at_entry"
+            ]
+          },
+          "breakpoints_kept": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": [
+                "addr",
+                "module",
+                "type",
+                "hit_count"
+              ],
+              "properties": {
+                "addr": {
+                  "type": "string"
+                },
+                "module": {
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "normal",
+                    "hardware",
+                    "memory"
+                  ]
+                },
+                "hit_count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "breakpoints_kept_more": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "input_schema": {
+        "properties": {
+          "args": {
+            "description": "The program's arguments after its name (argv[1:]), one per item, in order. Printable ASCII without double quotes; an item with spaces is quoted for you. [] clears them.",
+            "items": {
+              "maxLength": 900,
+              "minLength": 1,
+              "pattern": "^[\\x20\\x21\\x23-\\x7e]+$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Args",
+            "type": "array"
+          }
+        },
+        "required": [
+          "args"
+        ],
+        "title": "SetDebuggeeCommandLineArguments",
+        "type": "object"
+      }
+    },
+    {
       "name": "SetHardwareBreakpoint",
       "risk_class": "write_or_patch",
       "capability": "Set a hardware breakpoint at the specified address.",
@@ -853,6 +1096,45 @@
               "string",
               "null"
             ]
+          },
+          "breakpoints_kept": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": [
+                "addr",
+                "module",
+                "type",
+                "hit_count"
+              ],
+              "properties": {
+                "addr": {
+                  "type": "string"
+                },
+                "module": {
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "normal",
+                    "hardware",
+                    "memory"
+                  ]
+                },
+                "hit_count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "breakpoints_kept_more": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -860,7 +1142,7 @@
       "input_schema": {
         "properties": {
           "include_threads": {
-            "default": true,
+            "default": false,
             "description": "Also list the debuggee's threads.",
             "title": "Include Threads",
             "type": "boolean"
@@ -869,6 +1151,12 @@
             "default": false,
             "description": "Also list the loaded modules (long; only when you need a module's base address).",
             "title": "Include Modules",
+            "type": "boolean"
+          },
+          "include_breakpoints": {
+            "default": true,
+            "description": "Also list the breakpoints x64dbg keeps (breakpoints_kept), when a debuggee is loaded.",
+            "title": "Include Breakpoints",
             "type": "boolean"
           }
         },

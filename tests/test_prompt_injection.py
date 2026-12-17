@@ -878,7 +878,7 @@ class FakeFrida:
         enumerate_processes of its own."""
         return SimpleNamespace(enumerate_processes=lambda pids=None, scope=None: self.procs)
 
-    def spawn(self, argv):
+    def spawn(self, argv, cwd=None):
         """A spawned process is listed, suspended, with the image it was started from, as frida
         lists it (W25-2: the image is re-checked before the process is resumed)."""
         self.spawned.append(list(argv))

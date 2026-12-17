@@ -498,6 +498,8 @@ calls:
             "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
           }
         ],
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0,
         "api": "msvcrt.dll!strcpy",
         "api_address": "0x7ffb1a2c3e10"
       }
@@ -545,6 +547,8 @@ calls:
             "value": "0x0"
           }
         ],
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0,
         "api": "msvcrt.dll!strcpy",
         "api_address": "0x7ffb1a2c3e10"
       }
@@ -592,7 +596,9 @@ calls:
             "index": 4,
             "value": "0x0"
           }
-        ]
+        ],
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0
       }
   - tool: x64dbg__DebugRun
     match: any
@@ -627,38 +633,8 @@ calls:
         "cip": "0x7ffb1a2c3e10",
         "csp": "0x14ff678",
         "cip_module": "msvcrt.dll",
-        "threads": {
-          "count": 2,
-          "currentThread": 1,
-          "threads": [
-            {
-              "threadNumber": 0,
-              "threadId": 4688,
-              "threadName": "Main Thread",
-              "startAddress": "0x140001000",
-              "localBase": "0x2f4000",
-              "cip": "0x7ffb1c52d0f4",
-              "suspendCount": 1,
-              "priority": 0,
-              "waitReason": 5,
-              "lastError": 0,
-              "cycles": 4120377
-            },
-            {
-              "threadNumber": 1,
-              "threadId": 6020,
-              "threadName": "",
-              "startAddress": "0x140001180",
-              "localBase": "0x2f6000",
-              "cip": "0x7ffb1a2c3e10",
-              "suspendCount": 1,
-              "priority": 0,
-              "waitReason": 5,
-              "lastError": 0,
-              "cycles": 381662
-            }
-          ]
-        }
+        "breakpoints_kept": [],
+        "breakpoints_kept_more": 0
       }
   - tool: x64dbg__x64dbg_wait_for_exit
     match: any
