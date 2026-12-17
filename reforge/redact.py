@@ -1463,7 +1463,10 @@ def _known_secrets() -> Iterable[str]:
     import os
     values = [getattr(config, name, "")
               for name in ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "LOCAL_API_KEY",
-                           "AUTH_TOKEN")]
+                           "AUTH_TOKEN", "NEO4J_PASSWORD")]
+    # Provider keys replaced or deleted through the API this process (batch 27): not in force any
+    # more, still secrets wherever text written before the change carries them.
+    values += sorted(getattr(config, "REPLACED_SECRETS", ()) or ())
     # Access tokens this process rotated away (`auth.REPLACED_TOKENS`): no longer credentials,
     # but text written before the rotation can still carry one, and it stays a secret.
     try:

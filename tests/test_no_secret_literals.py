@@ -75,3 +75,25 @@ def test_no_tracked_file_contains_a_secret_shaped_literal():
 def test_the_shapes_catch_the_values_github_flagged(name, sample):
     """The guard must match the joined value; the split literal in this file must not."""
     assert re.search(SECRET_SHAPES[name], sample)
+
+
+def test_the_runtime_guards_know_every_shape_this_test_knows():
+    """Batch 27: the settings writer (`secret_store.KEY_PATTERNS`) and the commit guard
+    (`.githooks/pre-commit`, which mirrors it; checked in test_batch27_config_and_secrets) refuse
+    at least the shapes this test keeps out of the tree. Word boundaries are dropped there (POSIX
+    `grep -E` has none), so they match a little more, never less."""
+    from reforge.secret_store import KEY_PATTERNS
+
+    for name, pattern in SECRET_SHAPES.items():
+        loose = pattern.replace(r"\b", "").replace(r"\-", "-")
+        assert KEY_PATTERNS.get(name) == loose, name
+
+
+def test_config_py_holds_no_credential_assignment():
+    """Batch 27: `reforge/config.py` is code only. No `*_API_KEY = "..."`, `*_TOKEN = "..."` or
+    `*_PASSWORD = "..."` literal (the old USER CONFIG block held them), and no secret shape."""
+    text = (ROOT / "reforge" / "config.py").read_text(encoding="utf-8")
+    assignment = re.compile(r"^\s*[A-Z0-9_]*(?:API_KEY|TOKEN|PASSWORD|SECRET)\s*(?::[^=\n]+)?="
+                            r"\s*[rbuf]*['\"]", re.M)
+    assert not assignment.search(text), assignment.search(text).group(0)
+    assert not _SHAPES.search(text)

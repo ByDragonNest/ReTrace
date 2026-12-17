@@ -72,7 +72,7 @@ def ledger(monkeypatch, tmp_path):
 
 @pytest.fixture()
 def settings_restored():
-    """Routes and apply_runtime rebind config.SETTINGS and re-export the facade: put both back."""
+    """Routes and change_settings rebind config.SETTINGS and re-export the facade: put both back."""
     saved, key = config.SETTINGS, config.ANTHROPIC_API_KEY
     yield
     config.SETTINGS, config.ANTHROPIC_API_KEY = saved, key
@@ -802,10 +802,11 @@ def test_local_only_refuses_an_endpoint_every_call_would_refuse(settings_api):
     config._export()
     before = config.SETTINGS.local_base_url
     resp = settings_api.post("/api/settings", json={"local_base_url": "https://gpu.example/v1"})
-    assert resp.status_code == 400 and "local_model_hosts" in resp.json()["error"]["message"]
+    assert resp.status_code == 422 and "local_model_hosts" in resp.json()["error"]["message"]
     assert config.SETTINGS.local_base_url == before
     ok = settings_api.post("/api/settings", json={"local_base_url": "https://gpu.example/v1",
-                                                  "local_model_hosts": ["https://gpu.example"]})
+                                                  "local_model_hosts": ["https://gpu.example"],
+                                                  "confirm_relaxation": True})
     assert ok.status_code == 200
     body = ok.json()
     assert body["local_model_hosts"] == ["gpu.example"] and body["local_endpoint_problem"] == ""
@@ -990,7 +991,7 @@ def test_a_runtime_change_refuses_a_broad_network_on_team(settings_restored):
     config.SETTINGS = Settings(deployment_profile="team", local_model_hosts=["gpu.lan"])
     config._export()
     with pytest.raises(ValueError) as exc:
-        config.apply_runtime(local_model_hosts=["8.8.0.0/16"])
+        config.change_settings(dict(local_model_hosts=["8.8.0.0/16"]))
     assert "broad or public" in str(exc.value)
     assert config.SETTINGS.local_model_hosts == ["gpu.lan"]
 
@@ -998,7 +999,8 @@ def test_a_runtime_change_refuses_a_broad_network_on_team(settings_restored):
 def test_the_settings_route_warns_a_workstation(settings_api):
     config.SETTINGS = Settings()
     config._export()
-    body = settings_api.post("/api/settings", json={"local_model_hosts": ["10.0.0.0/8"]}).json()
+    body = settings_api.post("/api/settings", json={"local_model_hosts": ["10.0.0.0/8"],
+                                                    "confirm_relaxation": True}).json()
     assert body["local_model_hosts"] == ["10.0.0.0/8"]
     assert "broad or public network" in body["local_model_hosts_warning"]
 

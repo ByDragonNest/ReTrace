@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 from reforge import policy
-from reforge.settings import NEVER_MIGRATED, Settings, env_overrides, load, read_legacy_block
+from reforge.settings import SAFETY_SETTINGS, Settings, env_overrides, load
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -165,68 +165,6 @@ def test_the_workstation_profile_still_allows_an_explicit_opt_out():
     assert s.safety_mode == "autonomous" and s.allow_outside_workspace is True
 
 
-# --------------------------------------------------------------------------- legacy migration
-_LEGACY_SOURCE = '''
-# ==================== USER SETTINGS (LEGACY) ====================
-LLM_PROVIDER = "local"
-LOCAL_MODEL = "qwen3:30b"
-SAFETY_MODE = "autonomous"
-ALLOW_OUTSIDE_WORKSPACE = True
-AUTH_TRUST_LOCALHOST = True
-MAX_AGENT_STEPS = 60
-# ========================== END USER SETTINGS =========================
-'''
-
-
-def test_legacy_block_is_parsed_without_importing_or_executing_it(tmp_path):
-    legacy = tmp_path / "config.py"
-    legacy.write_text(_LEGACY_SOURCE, encoding="utf-8")
-    parsed = read_legacy_block(legacy)
-    assert parsed["llm_provider"] == "local"
-    assert parsed["local_model"] == "qwen3:30b"
-    assert parsed["max_agent_steps"] == 60
-
-
-def test_safety_settings_are_never_carried_forward_by_the_migration(tmp_path):
-    """The whole point of the slice: an upgrade must not preserve a fail-open posture.
-
-    An install running `autonomous` with no workspace confinement goes back to the fail-closed
-    default and the operator re-grants deliberately. Everything else migrates.
-    """
-    legacy = tmp_path / "config.py"
-    legacy.write_text(_LEGACY_SOURCE, encoding="utf-8")
-    parsed = read_legacy_block(legacy)
-    for field in NEVER_MIGRATED:
-        assert field not in parsed, f"{field} must never migrate"
-
-    s, notes = load(tmp_path / "state", legacy_config=legacy)
-    assert s.llm_provider == "local" and s.local_model == "qwen3:30b", "usable settings migrate"
-    assert s.safety_mode == "assisted"
-    assert s.allow_outside_workspace is False
-    # Not carried over means "back to the default", which for this field is profile-dependent -
-    # the point is that the legacy file's value had no influence, whatever it was.
-    assert s.auth_trust_localhost is Settings().auth_trust_localhost
-    assert any("Safety settings were NOT carried over" in n for n in notes)
-
-
-def test_the_legacy_block_is_ignored_once_a_settings_file_exists(tmp_path):
-    legacy = tmp_path / "config.py"
-    legacy.write_text(_LEGACY_SOURCE, encoding="utf-8")
-    state = tmp_path / "state"
-    state.mkdir()
-    (state / "settings.json").write_text(json.dumps({"local_model": "chosen-later"}),
-                                         encoding="utf-8")
-    s, _ = load(state, legacy_config=legacy)
-    assert s.local_model == "chosen-later"
-
-
-def test_the_shipped_config_py_legacy_block_carries_no_fail_open_safety_value():
-    """Defence in depth: even if the migration changed, the shipped literals must not be fail-open."""
-    parsed = read_legacy_block(ROOT / "reforge" / "config.py")
-    for field in NEVER_MIGRATED:
-        assert field not in parsed
-
-
 # --------------------------------------------------------------------------- persistence
 def test_persisting_settings_writes_to_the_state_dir_and_never_to_source(tmp_path):
     """P0-3: the replacement for persist_to_file() must not touch reforge/config.py."""
@@ -269,29 +207,37 @@ def test_a_persisted_setting_is_read_back_on_the_next_start(tmp_path):
 
 
 def test_no_secret_is_ever_written_into_the_settings_file(tmp_path):
-    """Settings files get copied, diffed and attached to support bundles. Keys must not be in them."""
+    """Settings files get copied, diffed and attached to support bundles. Keys must not be in them.
+    Batch 27: a key handed to the settings writer is refused outright (keys go through the
+    secrets store, `PUT /api/secrets/{name}`), and nothing is written."""
     state = tmp_path / "state"
     env = dict(os.environ)
     env["REFORGE_STATE_DIR"] = str(state)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     sentinel = "sk-a" "nt-sentinel-not-a-real-key"
-    subprocess.run(
-        [sys.executable, "-c",
-         "from reforge import config; config.persist_settings("
-         f"{{'anthropic_api_key': '{sentinel}', 'local_model': 'm'}})"],
-        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120, check=True)
-    body = (state / "settings.json").read_text(encoding="utf-8")
+    code = ("import os\nfrom reforge import config\n"
+            "try:\n"
+            "    config.persist_settings({'anthropic_api_key': os.environ['SENTINEL'], "
+            "'local_model': 'm'})\n"
+            "except ValueError as exc:\n"
+            "    print('REFUSED', exc)\n")
+    done = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT),
+                          env={**env, "SENTINEL": sentinel}, capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "REFUSED" in done.stdout and "secrets store" in done.stdout
+    assert sentinel not in done.stderr + done.stdout
+    body = (state / "settings.json").read_text(encoding="utf-8") \
+        if (state / "settings.json").exists() else ""
     assert sentinel not in body
     assert "anthropic_api_key" not in body
 
 
 def test_settings_model_declares_no_secret_fields():
     """Structural guard: a future field named like a credential would leak into settings.json."""
-    # `local_api_key` is exempt: it is the placeholder string local servers ignore ("ollama"),
-    # not a credential. `max_tokens` is a generation limit, hence the suffix match on `_token`.
+    # `max_tokens` is a generation limit, hence the suffix match on `_token`. (Batch 27:
+    # `local_api_key` is a secret now, in the secrets store, so it no longer needs an exemption.)
     def looks_like_a_credential(field: str) -> bool:
-        if field == "local_api_key":
-            return False
         return ("password" in field or "secret" in field
                 or field.endswith(("_token", "_api_key", "_key", "token")) and field != "max_tokens")
 
@@ -309,11 +255,11 @@ def test_the_facade_exposes_every_setting_and_stays_in_sync():
 
     original = config.SETTINGS.safety_mode
     try:
-        config.apply_runtime(safety_mode="safe")
+        config.change_settings(dict(safety_mode="safe"))
         assert config.SAFETY_MODE == "safe" and config.SETTINGS.safety_mode == "safe"
         assert config.REQUIRE_APPROVAL is True
     finally:
-        config.apply_runtime(safety_mode=original)
+        config.change_settings(dict(safety_mode=original))
     assert config.SAFETY_MODE == original
 
 
@@ -322,21 +268,21 @@ def test_the_legacy_require_approval_toggle_can_only_tighten():
     from reforge import config
     original = config.SETTINGS.safety_mode
     try:
-        config.apply_runtime(safety_mode="assisted")
-        config.apply_runtime(require_approval=False)
+        config.change_settings(dict(safety_mode="assisted"))
+        config.change_settings(dict(require_approval=False))
         assert config.REQUIRE_APPROVAL is True, "the gate was switched off by the legacy toggle"
-        config.apply_runtime(safety_mode="autonomous")
-        config.apply_runtime(require_approval=True)
+        config.change_settings(dict(safety_mode="autonomous"))
+        config.change_settings(dict(require_approval=True))
         assert config.REQUIRE_APPROVAL is True, "the legacy toggle must still be able to tighten"
     finally:
-        config.apply_runtime(safety_mode=original)
+        config.change_settings(dict(safety_mode=original))
 
 
 def test_an_invalid_runtime_change_leaves_the_running_settings_untouched():
     from reforge import config
     before = config.SETTINGS.safety_mode
     with pytest.raises(Exception):
-        config.apply_runtime(safety_mode="definitely-not-a-mode")
+        config.change_settings(dict(safety_mode="definitely-not-a-mode"))
     assert config.SETTINGS.safety_mode == before
     assert config.SAFETY_MODE == before
 
@@ -580,18 +526,7 @@ def test_the_retired_enterprise_profile_reads_as_team(tmp_path, raw):
 
 def test_the_new_security_fields_are_never_migrated_and_never_relaxed_partially(tmp_path):
     assert {"operating_profile", "unmanifested_risk_floor", "cors_allow_origins",
-            "external_roots"} <= NEVER_MIGRATED
-    legacy = tmp_path / "config.py"
-    legacy.write_text(_LEGACY_SOURCE.replace(
-        "MAX_AGENT_STEPS = 60",
-        'MAX_AGENT_STEPS = 60\nCORS_ALLOW_ORIGINS = ["https://evil.example"]\n'
-        'EXTERNAL_ROOTS = ["/"]\nUNMANIFESTED_RISK_FLOOR = "safe_read"\n'
-        'OPERATING_PROFILE = "hybrid"'), encoding="utf-8")
-    parsed = read_legacy_block(legacy)
-    assert parsed["max_agent_steps"] == 60
-    for field in ("cors_allow_origins", "external_roots", "unmanifested_risk_floor",
-                  "operating_profile"):
-        assert field not in parsed
+            "external_roots"} <= SAFETY_SETTINGS
     # A partly unreadable file applies none of their relaxations...
     _file(tmp_path, {"port": 999999, "cors_allow_origins": ["https://evil.example"],
                      "external_roots": ["/"], "unmanifested_risk_floor": "safe_read",
@@ -648,25 +583,15 @@ def test_a_broken_settings_file_stops_the_process_with_a_clear_message(tmp_path)
 @pytest.mark.parametrize("kind", ["directory", "dangling-symlink"])
 def test_a_settings_path_that_is_not_a_regular_file_refuses_to_start(tmp_path, kind):
     """Review M2: a directory left by a container bind mount, or a dangling symlink, used to
-    start silently on the defaults (and migrate the legacy block)."""
+    start silently on the defaults."""
     target = tmp_path / "settings.json"
     if kind == "directory":
         target.mkdir()
     else:
         os.symlink(tmp_path / "missing" / "settings.json", target)
-    legacy = tmp_path / "config.py"
-    legacy.write_text(_LEGACY_SOURCE, encoding="utf-8")
     with pytest.raises(settings_mod.SettingsFileUnreadable) as info:
-        settings_mod.load_report(tmp_path, legacy_config=legacy, environ={})
+        settings_mod.load_report(tmp_path, environ={})
     assert str(target) in str(info.value)
-
-
-def test_no_settings_file_still_means_defaults_and_migration(tmp_path):
-    legacy = tmp_path / "config.py"
-    legacy.write_text(_LEGACY_SOURCE, encoding="utf-8")
-    s, _notes, dropped = settings_mod.load_report(tmp_path / "state", legacy_config=legacy,
-                                                  environ={})
-    assert s.local_model == "qwen3:30b" and dropped == []
 
 
 def test_a_deeply_nested_settings_file_is_a_clean_refusal(tmp_path):

@@ -396,7 +396,7 @@ def test_the_timeout_setting_default_bounds_and_fail_closed(tmp_path):
 
     assert settings_mod.Settings().approval_timeout_minutes == 30
     assert settings_mod.FAIL_CLOSED_VALUES["approval_timeout_minutes"] == 5
-    assert "approval_timeout_minutes" in settings_mod.NEVER_MIGRATED
+    assert "approval_timeout_minutes" in settings_mod.SAFETY_SETTINGS
     for bad in ("30m", 0, 99999, -1):
         (tmp_path / "settings.json").write_text(json.dumps({"approval_timeout_minutes": bad}))
         s, _notes, dropped = settings_mod.load_report(tmp_path, environ={})

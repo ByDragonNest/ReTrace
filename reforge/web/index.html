@@ -57,6 +57,9 @@
 <symbol id="i-x" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></symbol>
 <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4.5 6h15l-5.8 6.8v5.4l-3.4 1.8v-7.2z"/></symbol>
 <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.6"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></symbol>
+<symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="3.6"/><path d="M10.6 12.4 19.5 3.5"/><path d="m16.5 6.5 2.5 2.5"/><path d="m14 9 2 2"/></symbol>
+<symbol id="i-undo" viewBox="0 0 24 24"><path d="M4.5 8.5h10a5 5 0 0 1 0 10h-6"/><path d="M8 5 4.5 8.5 8 12"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="1.8"/><path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 7 0v2.7"/></symbol>
 <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="1.8"/><path d="M15.5 5.6a1.8 1.8 0 0 0-1.6-1.1H6.3a1.8 1.8 0 0 0-1.8 1.8v7.6c0 .7.4 1.3 1.1 1.6"/></symbol>
 <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.2"/><path d="M12 7.9h.01"/></symbol>
 <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.6v5"/><path d="M12 16.1h.01"/></symbol>
@@ -134,6 +137,7 @@
       <div role="group" aria-labelledby="navgrp-system">
         <button class="nav-item" data-view="servers"><svg class="ic" aria-hidden="true"><use href="#i-servers"/></svg><span>Servers &amp; tools</span></button>
         <button class="nav-item" data-view="projects"><svg class="ic" aria-hidden="true"><use href="#i-projects"/></svg><span>Projects</span></button>
+        <button class="nav-item" data-view="settings"><svg class="ic" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span><span class="nav-badge nav-badge-attn" id="setNavBadge" hidden>0</span></button>
         <button class="nav-item" data-view="howto"><svg class="ic" aria-hidden="true"><use href="#i-help"/></svg><span>How it works</span></button>
       </div>
     </div>
@@ -181,7 +185,7 @@
     </div>
   </div>
 
-  <div id="llmBanner" class="banner" hidden role="status">No LLM configured - set it from the settings panel. Offline static analysis still works.</div>
+  <div id="llmBanner" class="banner" hidden role="status">No LLM configured: choose a provider in Settings, Models &amp; keys. Offline static analysis still works.</div>
   <!-- An API call that was refused (403), failed (5xx) or got no answer. Filled by api() in app.js;
        401 and 403 session_required have their own sign-in banners. -->
   <div id="apiProblem" class="banner api-problem" role="alert" hidden><svg class="ic ic-sm" aria-hidden="true"><use href="#i-alert"/></svg><span id="apiProblemText" class="api-problem-text"></span><button id="apiProblemClose" class="api-problem-x" type="button" aria-label="Dismiss the API error"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>
@@ -567,6 +571,111 @@
       </div>
       <div id="projects" class="projects-list"></div>
     </section>
+
+    <!-- SETTINGS (batch 27): every setting from GET /api/settings/schema, grouped, with its
+         source, its default and what changing it means; keys through /api/secrets, never shown.
+         The sections are fixed here; app.js fills the fields (loadSettings, setRender). Changes
+         are collected in the bar at the bottom and saved together after a preview. -->
+    <section id="view-settings" class="view" aria-labelledby="setTitle">
+      <div class="set-view">
+        <div class="set-head">
+          <div class="set-titles">
+            <h2 id="setTitle">Settings</h2>
+            <p id="setWhere" class="set-where"></p>
+          </div>
+          <p id="setMsg" class="set-msg" role="status" aria-live="polite"></p>
+          <div class="set-tools">
+            <div class="set-search">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#i-search"/></svg>
+              <input id="setSearch" class="field-in" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by name, help or key" aria-label="Filter settings by name, help or key" aria-keyshortcuts="/">
+              <kbd aria-hidden="true">/</kbd>
+            </div>
+            <label class="check"><input type="checkbox" id="setAdvanced"> Show advanced</label>
+          </div>
+        </div>
+        <div id="setProblems" class="set-problems" role="alert" hidden></div>
+        <div class="set-layout">
+          <nav class="set-nav" aria-label="Settings sections">
+            <ul>
+              <li><button class="set-nav-i" type="button" data-set-go="models" aria-controls="setSec-models"><span>Models &amp; keys</span><span class="set-nav-n" id="setN-models"></span></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="profile" aria-controls="setSec-profile"><span>Operating profile</span><span class="set-nav-n" id="setN-profile"></span></button></li>
+              <li><button id="openTeamModels" class="set-nav-i set-nav-link" type="button" aria-haspopup="dialog" aria-controls="teamModelsModal"><span>Team &amp; models</span><svg class="ic ic-sm" aria-hidden="true"><use href="#i-arrow-right"/></svg></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="safety" aria-controls="setSec-safety"><span>Safety &amp; approvals</span><span class="set-nav-n" id="setN-safety"></span></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="analysis" aria-controls="setSec-analysis"><span>Analysis</span><span class="set-nav-n" id="setN-analysis"></span></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="tools" aria-controls="setSec-tools"><span>Tools (MCP servers)</span><span class="set-nav-n" id="setN-tools"></span></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="reports" aria-controls="setSec-reports"><span>Reports</span><span class="set-nav-n" id="setN-reports"></span></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="access" aria-controls="setSec-access"><span>Access</span><span class="set-nav-n" id="setN-access"></span></button></li>
+              <li><button id="openLibrary" class="set-nav-i set-nav-link" type="button"><span>Library</span><svg class="ic ic-sm" aria-hidden="true"><use href="#i-arrow-right"/></svg></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="security" aria-controls="setSec-security"><span>Security</span><span class="set-nav-alert" id="setNavLeft" hidden></span><span class="set-nav-n" id="setN-security"></span></button></li>
+              <li><button class="set-nav-i" type="button" data-set-go="advanced" aria-controls="setSec-advanced"><span>Advanced</span><span class="set-nav-n" id="setN-advanced"></span></button></li>
+            </ul>
+            <p class="set-nav-keys"><kbd>/</kbd> filter · <kbd>⌘S</kbd> save</p>
+          </nav>
+          <div id="setBody" class="set-body">
+            <section id="setSec-models" class="set-sec" aria-labelledby="setH-models">
+              <div class="set-sec-head"><h3 id="setH-models" tabindex="-1">Models &amp; keys</h3><p>Which model ReTrace calls and with which key. A key is stored outside the source folder and is never shown again, not even in part.</p></div>
+              <div id="setProvBlock" class="set-block">
+                <div class="set-block-h"><span id="setProvL" class="set-block-t">Provider</span><span id="setProvMeta" class="set-card-meta"></span></div>
+                <div id="setProviders" class="set-cards set-prov-cards" role="radiogroup" aria-labelledby="setProvL"></div>
+              </div>
+              <div id="setG-models"></div>
+            </section>
+            <section id="setSec-profile" class="set-sec" aria-labelledby="setH-profile">
+              <div class="set-sec-head"><h3 id="setH-profile" tabindex="-1">Operating profile</h3><p>What may leave this machine when a model is called. Widening it asks you first.</p></div>
+              <div id="setProfBlock" class="set-block">
+                <div class="set-block-h"><span id="setProfL" class="set-block-t">Profile</span><span id="setProfMeta" class="set-card-meta"></span></div>
+                <div id="setProfiles" class="set-cards set-prof-cards" role="radiogroup" aria-labelledby="setProfL"></div>
+              </div>
+              <div id="setG-profile"></div>
+            </section>
+            <section id="setSec-team" class="set-sec set-sec-link" aria-labelledby="setH-team">
+              <div class="set-sec-head"><h3 id="setH-team" tabindex="-1">Team &amp; models</h3><p>A model per role, with a fallback in the same family, for the install and per project. The provider above is the install's model, which "inherit" ends at.</p></div>
+              <button class="btn-sm" type="button" data-set-link="team" aria-haspopup="dialog" aria-controls="teamModelsModal"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Open Team &amp; models</button>
+            </section>
+            <section id="setSec-safety" class="set-sec" aria-labelledby="setH-safety">
+              <div class="set-sec-head"><h3 id="setH-safety" tabindex="-1">Safety &amp; approvals</h3><p>Which actions the agent may take without asking you. Safe approves every non-read action; Assisted approves run, patch, write and network actions; Autonomous approves nothing.</p></div>
+              <div id="setG-safety"></div>
+            </section>
+            <section id="setSec-analysis" class="set-sec" aria-labelledby="setH-analysis">
+              <div class="set-sec-head"><h3 id="setH-analysis" tabindex="-1">Analysis</h3><p>Step and time limits, the agent mode and what the deterministic engine does. 0 means no limit.</p></div>
+              <div id="setG-analysis"></div>
+            </section>
+            <section id="setSec-tools" class="set-sec" aria-labelledby="setH-tools">
+              <div class="set-sec-head"><h3 id="setH-tools" tabindex="-1">Tools (MCP servers)</h3><p>How ReTrace calls the MCP servers: timeouts, output limits and the breaker. Servers themselves are enabled in Servers &amp; tools.</p></div>
+              <div id="setG-tools"></div>
+            </section>
+            <section id="setSec-reports" class="set-sec" aria-labelledby="setH-reports">
+              <div class="set-sec-head"><h3 id="setH-reports" tabindex="-1">Reports</h3><p>What goes into the report, and the name printed next to the decisions you record on a finding.</p></div>
+              <div id="setG-reports"></div>
+            </section>
+            <section id="setSec-access" class="set-sec" aria-labelledby="setH-access">
+              <div class="set-sec-head"><h3 id="setH-access" tabindex="-1">Access</h3><p>Who may reach the API: sign-in, the identity provider, allowed hosts and origins.</p></div>
+              <div id="setG-access"></div>
+            </section>
+            <section id="setSec-library" class="set-sec set-sec-link" aria-labelledby="setH-library">
+              <div class="set-sec-head"><h3 id="setH-library" tabindex="-1">Library</h3><p>Skills and roles you write, for the install and per project, with their versions, use counts and which role sees which skill.</p></div>
+              <button class="btn-sm" type="button" data-set-link="library"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-library"/></svg>Open the library</button>
+            </section>
+            <section id="setSec-security" class="set-sec" aria-labelledby="setH-security">
+              <div class="set-sec-head"><h3 id="setH-security" tabindex="-1">Security</h3><p>Where settings and keys are stored, and whether git refuses a commit that carries them.</p></div>
+              <div id="setSecurity" class="set-security"></div>
+            </section>
+            <section id="setSec-advanced" class="set-sec" aria-labelledby="setH-advanced">
+              <div class="set-sec-head"><h3 id="setH-advanced" tabindex="-1">Advanced</h3><p>Low-level limits and server options. Most installs never change them.</p></div>
+              <div id="setG-advanced"></div>
+            </section>
+            <p id="setNone" class="set-none" hidden></p>
+          </div>
+        </div>
+        <div id="setBar" class="set-bar" role="region" aria-label="Unsaved settings" hidden>
+          <span id="setBarN" class="set-bar-n"></span>
+          <label class="check"><input type="checkbox" id="setPersist"> Until restart only</label>
+          <button id="setReview" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="setReviewModal">Review</button>
+          <button id="setDiscard" class="btn-sm" type="button">Discard</button>
+          <button id="saveSettings" class="solid-btn" type="button" aria-keyshortcuts="Control+S Meta+S"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-check"/></svg>Save</button>
+        </div>
+      </div>
+    </section>
   </div>
 </main>
 
@@ -617,84 +726,22 @@
   </div>
 </div>
 
-<div id="settingsModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
-  <div class="modal-card narrow">
-    <div class="modal-top"><span id="settingsModalTitle">Settings</span><button id="closeSettings" class="x" type="button" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div>
-    <div class="modal-body">
-      <div class="set-section">
-        <h3 id="provHeading">LLM provider</h3>
-        <div class="seg" role="radiogroup" aria-labelledby="provHeading">
-          <label><input type="radio" name="prov" value="auto"><span>Auto</span></label>
-          <label><input type="radio" name="prov" value="local"><span>Local</span></label>
-          <label><input type="radio" name="prov" value="anthropic"><span>Anthropic</span></label>
-          <label><input type="radio" name="prov" value="openrouter"><span>OpenRouter</span></label>
-          <label><input type="radio" name="prov" value="none"><span>None</span></label>
-        </div>
-      </div>
-      <div class="set-section">
-        <h3>Local model <span class="faint-note">Ollama or any OpenAI-compatible endpoint</span></h3>
-        <div class="field"><label for="setLocalModel">Model</label><input id="setLocalModel" placeholder="qwen3:8b"></div>
-        <div class="field"><label for="setLocalUrl">Base URL</label><input id="setLocalUrl" placeholder="http://127.0.0.1:11434/v1"></div>
-      </div>
-      <div class="set-section">
-        <h3>Anthropic</h3>
-        <div class="field"><label for="setAnthModel">Model</label><input id="setAnthModel" placeholder="claude-sonnet-4-5"></div>
-        <div class="field"><label for="setAnthKey">API key</label><input id="setAnthKey" type="password" placeholder="sk-ant-…" autocomplete="off"></div>
-      </div>
-      <div class="set-section">
-        <h3>OpenRouter <span class="faint-note">a cloud provider: requests leave this machine</span></h3>
-        <div class="field"><label for="setOrModel">Model</label><input id="setOrModel" placeholder="anthropic/claude-sonnet-4.5"></div>
-        <div class="field"><label for="setOrKey">API key</label><input id="setOrKey" type="password" placeholder="sk-or-…" autocomplete="off"></div>
-        <div class="field"><label for="setOrPolicy">Data policy</label><select id="setOrPolicy">
-          <option value="zdr">Zero data retention, no data collection (strictest)</option>
-          <option value="deny_data_collection">No data collection</option>
-          <option value="account_default">Account default</option>
-        </select></div>
-      </div>
-      <div class="set-section">
-        <h3>Team &amp; models</h3>
-        <p>A model per role, with a fallback in the same family, for the install and per project. The providers above are the install's model, which "inherit" ends at.</p>
-        <button id="openTeamModels" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="teamModelsModal"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Open Team &amp; models</button>
-      </div>
-      <div class="set-section">
-        <h3>Library</h3>
-        <p>Skills and roles you write, for the install and per project, with their versions, use counts and which role sees which skill.</p>
-        <button id="openLibrary" class="btn-sm" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-library"/></svg>Open the library</button>
-      </div>
-      <div class="set-section">
-        <h3>Model behaviour</h3>
-        <div class="field"><label for="setPromptProfile">Prompt profile</label><select id="setPromptProfile">
-          <option value="auto">Auto (compact for Local, full for cloud)</option>
-          <option value="full">Full (frontier models)</option>
-          <option value="compact">Compact (20-30B models)</option>
-        </select></div>
-        <div class="field"><label for="setMaxSteps">Step limit</label><input id="setMaxSteps" type="number" min="0" step="1" placeholder="40"></div>
-        <div class="field"><label for="setRoleSteps">Team role step limit</label><input id="setRoleSteps" type="number" min="0" step="1" placeholder="each role's own"></div>
-        <div class="field"><label for="setRunMinutes">Time limit per run (minutes)</label><input id="setRunMinutes" type="number" min="0" step="1" placeholder="240"></div>
-        <span class="faint-note">0 = no limit. Leave the team role limit empty to keep each role's own. No time limit needs a spend ceiling.</span>
-        <p id="setStepsWarn" class="set-msg" role="status" hidden></p>
-      </div>
-      <div class="set-section">
-        <h3 id="safetyHeading">Safety mode</h3>
-        <div class="seg" role="radiogroup" aria-labelledby="safetyHeading">
-          <label><input type="radio" name="safety" value="safe"><span>Safe</span></label>
-          <label><input type="radio" name="safety" value="assisted"><span>Assisted</span></label>
-          <label><input type="radio" name="safety" value="autonomous"><span>Autonomous</span></label>
-        </div>
-        <p>Safe approves every non-read action. Assisted approves run, patch, write and network actions. Autonomous approves nothing — the agent acts without asking.</p>
-      </div>
-    </div>
+<!-- Settings review (batch 27): the diff from POST /api/settings/preview, relaxations first and
+     marked, with an explicit confirm. Filled by app.js (setRenderReview). -->
+<div id="setReviewModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="setReviewTitle">
+  <div class="modal-card set-review-card">
+    <div class="modal-top"><span id="setReviewTitle">Review changes</span><button id="closeSetReview" class="x" type="button" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <div id="setReviewBody" class="modal-body set-review-body" tabindex="-1"></div>
     <div class="set-foot">
-      <label class="check"><input type="checkbox" id="setPersist"> Save in config.py</label>
-      <span id="setMsg" class="set-msg"></span>
-      <button id="closeSettings2" class="set-cancel" type="button">Cancel</button>
-      <button id="saveSettings" class="set-save" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-check"/></svg>Apply</button>
+      <label id="setConfirmWrap" class="check set-confirm" hidden><input type="checkbox" id="setConfirm"> I accept the relaxed posture</label>
+      <button id="setReviewBack" class="set-cancel" type="button">Back</button>
+      <button id="setReviewSave" class="set-save" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-check"/></svg>Save</button>
     </div>
   </div>
 </div>
 
-<!-- Team & models (batch 24, ADR 0009): a model per role for the install and per project. After
-     Settings in the markup, so opened from Settings it sits above it. Filled by app.js. -->
+<!-- Team & models (batch 24, ADR 0009): a model per role for the install and per project. Opened
+     from the Settings view, the model chip and the palette. Filled by app.js. -->
 <div id="teamModelsModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="teamModelsTitle">
   <div class="modal-card mb-card">
     <div class="modal-top"><span id="teamModelsTitle">Team &amp; models</span><button id="closeTeamModels" class="x" type="button" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div>

@@ -547,9 +547,10 @@ def test_the_chip_and_the_screen_are_wired():
     modal = modal[:modal.index("<div id=\"palette\"")]
     assert 'role="dialog" aria-modal="true" aria-labelledby="teamModelsTitle"' in modal
     assert 'id="closeTeamModels" class="x" type="button" aria-label="Close"' in modal
-    assert HTML.index('id="settingsModal"') < HTML.index('id="teamModelsModal"'), "above Settings"
-    settings = HTML[HTML.index('<div id="settingsModal"'):HTML.index('<div id="teamModelsModal"')]
+    # Settings is a view since batch 27: its sub-navigation and its Team & models section open it.
+    settings = HTML[HTML.index('<section id="view-settings"'):HTML.index('<div id="setBar"')]
     assert 'id="openTeamModels"' in settings and "Team &amp; models" in settings
+    assert 'data-set-link="team"' in settings and 'aria-controls="teamModelsModal"' in settings
     assert 'label: "Open Team & models"' in PALETTE and 'openTeamModels(sessionId ? "project" : "install")' in PALETTE
     wiring = APP[APP.index("/* Team & models wiring:"):]
     wiring = wiring[:wiring.index("\n}\n")]

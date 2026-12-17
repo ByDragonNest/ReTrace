@@ -173,6 +173,9 @@ def test_evidence_record_changes_nothing_for_any_role():
 # --------------------------------------------------------------------------- the token file
 @pytest.fixture()
 def state(tmp_path, monkeypatch):
+    # The token lives in the config directory (batch 27); STATE_ROOT is patched too so nothing
+    # can reach the suite's shared state folder.
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
     monkeypatch.delenv(harness.TOKEN_ENV, raising=False)
     harness._cache.update(key=None, token="")
@@ -928,17 +931,38 @@ def test_retrace_mcp_finds_the_token_in_the_state_directory(monkeypatch, tmp_pat
     assert sent[0][2]["X-Reforge-Token"] == "w" * 43
 
 
-def test_retrace_mcp_without_a_state_dir_uses_reforges_default_without_its_config(
+def test_retrace_mcp_finds_the_token_in_the_config_directory_first(monkeypatch, tmp_path):
+    """Batch 27 (security S6): REFORGE_CONFIG_DIR wins over REFORGE_STATE_DIR, the rule
+    `config.CONFIG_DIR` uses."""
+    bridge, sent = _bridge(monkeypatch)
+    monkeypatch.delenv(bridge.TOKEN_FILE_ENV, raising=False)
+    cfg, state = tmp_path / "cfg", tmp_path / "state"
+    cfg.mkdir()
+    state.mkdir()
+    monkeypatch.setenv("REFORGE_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("REFORGE_STATE_DIR", str(state))
+    (cfg / harness.TOKEN_FILENAME).write_text("c" * 43)
+    (state / harness.TOKEN_FILENAME).write_text("s" * 43)
+    assert bridge._token_file() == os.path.join(os.path.realpath(cfg), harness.TOKEN_FILENAME)
+    bridge.retrace_projects()
+    assert sent[0][2]["X-Reforge-Token"] == "c" * 43
+
+
+def test_retrace_mcp_without_a_config_or_state_dir_uses_the_per_user_folder_without_config(
         monkeypatch, tmp_path):
-    """Review CR6: REFORGE_STATE_DIR unset means STATE_ROOT is the folder that contains
-    `reforge`; found without importing `reforge.config` (which reads the secrets store), so a
-    monkeypatched `config.STATE_ROOT` has no say."""
+    """Review CR6, batch 27: with neither REFORGE_CONFIG_DIR nor REFORGE_STATE_DIR set, the token
+    is in the per-user config directory (`state_root.default_config_dir`), for a source checkout
+    too; found without importing `reforge.config` (which reads the secrets store), so a
+    monkeypatched `config.CONFIG_DIR` has no say. Only the path is computed: nothing is read."""
+    from reforge import state_root
+
     bridge, _sent = _bridge(monkeypatch)
     monkeypatch.delenv(bridge.TOKEN_FILE_ENV, raising=False)
     monkeypatch.delenv("REFORGE_STATE_DIR", raising=False)
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
-    assert bridge._token_file() == os.path.join(os.path.realpath(config.ROOT),
-                                                harness.TOKEN_FILENAME)
+    monkeypatch.delenv("REFORGE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    assert bridge._token_file() == os.path.join(
+        os.path.realpath(str(state_root.user_data_dir())), harness.TOKEN_FILENAME)
     import inspect
     assert "reforge import config" not in inspect.getsource(bridge._token_file)
 

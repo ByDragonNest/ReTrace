@@ -1,0 +1,26 @@
+#!/bin/sh
+# ReTrace commit guard (batch 27): refuses a commit that stages ReTrace state or configuration
+# (the secrets store, the harness token, settings.json, an MCP catalogue, databases, project,
+# session, job, workspace, upload, audit and library folders, .env files, *.pem and *.key), or
+# added content shaped like a known credential. Reads what is staged (`git diff --cached`, no
+# textconv, literal pathspecs), never the working tree; never prints a matched value. The rules
+# are in guard-lib.sh. Enable once per clone: sh scripts/install_git_hooks.sh
+# (core.hooksPath .githooks). Only git's own --no-verify skips it.
+
+. "$(dirname "$0")/guard-lib.sh"
+
+list_paths() {
+	git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT --no-renames
+}
+path_readable() { git cat-file -e ":$1" 2>/dev/null; }
+path_is_binary() {
+	git diff --cached --no-textconv --numstat -- "$1" | grep -q "^-${TAB}-${TAB}"
+}
+path_diff() {
+	git diff --cached --no-color --no-ext-diff --no-textconv --unified=0 -- "$1"
+}
+path_blob() { git cat-file blob ":$1" 2>/dev/null; }
+
+check_paths ""
+report "this commit"
+exit 0

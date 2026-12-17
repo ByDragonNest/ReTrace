@@ -397,29 +397,42 @@ def test_hybrid_lets_a_realistic_turn_reach_openrouter_and_refuses_decompilation
 
 def test_the_key_never_leaves_through_the_api_and_lands_in_the_secrets_store(
         monkeypatch, ledger, restored, tmp_path):
+    """Batch 27: the key goes through `PUT /api/secrets/openrouter_api_key`, never through the
+    settings route (which refuses it), and no answer carries a fragment of it any more (the
+    masked tail `openrouter_key_masked` is gone)."""
     from fastapi.testclient import TestClient
 
     from reforge import redact, server
 
-    monkeypatch.setattr(config, "SECRETS_FILE", tmp_path / "secrets.json")
-    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
-    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json", raising=False)
+    monkeypatch.setattr(config, "SECRETS_FILE", tmp_path / ".reforge_secrets.json")
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "_secrets", dict(config._secrets))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     with TestClient(server.app) as c:
         c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
-        r = c.post("/api/settings", json={"provider": "openrouter", "openrouter_api_key": KEY,
+        refused = c.post("/api/settings", json={"openrouter_api_key": KEY})
+        assert refused.status_code == 422 and "PUT /api/secrets" in refused.text
+        put = c.put("/api/secrets/openrouter_api_key", json={"value": KEY})
+        assert put.status_code == 200, put.text
+        assert put.json() == {"openrouter_api_key": {"set": True, "source": "store"}}
+        r = c.post("/api/settings", json={"provider": "openrouter",
                                           "openrouter_model": "qwen/qwen3-30b-a3b",
-                                          "persist": True})
+                                          "persist": True, "confirm_relaxation": True})
         assert r.status_code == 200, r.text
         got = c.get("/api/settings")
+        listed = c.get("/api/secrets")
+    for resp in (refused, put, r, got, listed):
+        assert KEY not in resp.text and KEY[-4:] not in resp.text
     for resp in (r, got):
-        assert KEY not in resp.text and KEY[-12:] not in resp.text
         body = resp.json()
-        assert body["has_openrouter_key"] is True and body["openrouter_key_masked"]
+        assert body["has_openrouter_key"] is True and "openrouter_key_masked" not in body
         assert body["provider_resolved"] == "openrouter"
         assert body["openrouter_model"] == "qwen/qwen3-30b-a3b"
     settings_file = (tmp_path / "settings.json").read_text(encoding="utf-8")
     assert KEY not in settings_file and "openrouter_api_key" not in settings_file
-    assert json.loads((tmp_path / "secrets.json").read_text())["openrouter_api_key"] == KEY
+    stored = json.loads((tmp_path / ".reforge_secrets.json").read_text())
+    assert stored["openrouter_api_key"] == KEY
     assert KEY not in redact.redact(f"the key is {KEY}")
     assert KEY not in json.dumps([e for e in mg.ledger(500)] + [
         e for e in __import__("reforge.audit", fromlist=["read"]).read(limit=500)])
@@ -589,9 +602,9 @@ def test_step_limit_settings_validate():
 
 
 def test_runtime_minus_one_puts_the_role_limit_back_to_unset(restored):
-    config.apply_runtime(team_role_max_steps=7, max_agent_steps=0)
+    config.change_settings(dict(team_role_max_steps=7, max_agent_steps=0))
     assert config.TEAM_ROLE_MAX_STEPS == 7 and config.MAX_AGENT_STEPS == 0
-    config.apply_runtime(team_role_max_steps=-1)
+    config.change_settings(dict(team_role_max_steps=-1))
     assert config.TEAM_ROLE_MAX_STEPS is None
 
 
@@ -705,7 +718,8 @@ def test_the_step_limit_round_trips_through_the_api(monkeypatch, ledger, restore
         assert config.MAX_AGENT_STEPS == 0
         got = c.post("/api/settings", json={"team_role_max_steps": -1}).json()
         assert got["team_role_max_steps"] is None
-        assert c.post("/api/settings", json={"max_agent_steps": -5}).status_code == 400
+        # Batch 27: an invalid settings request answers 422 `{"detail": [messages]}`.
+        assert c.post("/api/settings", json={"max_agent_steps": -5}).status_code == 422
 
 
 def test_a_team_install_without_a_step_limit_is_warned(caplog):
@@ -1034,7 +1048,7 @@ def test_no_time_limit_needs_a_ceiling_or_the_opt_in(caplog):
     with pytest.raises(ValidationError):
         Settings(max_run_minutes=-1)
     from reforge import settings as settings_mod
-    assert "allow_unbounded_runs" in settings_mod.NEVER_MIGRATED
+    assert "allow_unbounded_runs" in settings_mod.SAFETY_SETTINGS
     assert settings_mod._relaxes("allow_unbounded_runs", True, False)
 
 
@@ -1119,7 +1133,7 @@ def test_the_time_limit_round_trips_through_the_api(monkeypatch, ledger, restore
 # --------------------------------------------------------------------------- notes
 def test_the_data_policy_is_a_safety_setting():
     from reforge import settings as settings_mod
-    assert "openrouter_data_policy" in settings_mod.NEVER_MIGRATED
+    assert "openrouter_data_policy" in settings_mod.SAFETY_SETTINGS
     assert settings_mod._relaxes("openrouter_data_policy", "account_default", "zdr")
     assert settings_mod._relaxes("openrouter_data_policy", "deny_data_collection", "zdr")
     assert not settings_mod._relaxes("openrouter_data_policy", "zdr", "zdr")

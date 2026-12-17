@@ -121,7 +121,8 @@ extra: install them with `pip install -r requirements-servers.txt`. `angr` (for 
 Settings are typed and validated, and resolve in this order — each layer overrides the one above:
 
 1. **safe defaults** — the shipped posture, fail-closed
-2. **`$REFORGE_STATE_DIR/settings.json`** — written by the Settings UI or by hand
+2. **`settings.json` in the config directory** — written by the Settings UI, `retrace config
+   set`, or by hand
 3. **`REFORGE_*` environment variables** — one per setting, e.g. `REFORGE_SAFETY_MODE=safe`,
    `REFORGE_PORT=9000`, `REFORGE_LOCAL_MODEL=qwen2.5:14b`
 4. **deployment profile** — `team` forces the hardened values and ignores any
@@ -130,18 +131,24 @@ Settings are typed and validated, and resolve in this order — each layer overr
 An invalid value is rejected with a message naming the setting; it never silently becomes a
 partial relaxation. `reforge/settings.py` is the full, documented list.
 
-> **`reforge/config.py` is no longer where you configure ReTrace.** Its `USER SETTINGS` block is
-> legacy: it is read **once**, on an install with no settings file yet, and migrated into
-> `settings.json`. After that, edits to it do nothing and a mismatch is reported at startup.
-> Safety settings are deliberately **not** migrated — see "Shipped posture" below.
+The **config directory** holds `settings.json` and the secrets store (both 0600): it is
+`REFORGE_CONFIG_DIR`, else `REFORGE_STATE_DIR`, else the per-user folder
+(`~/Library/Application Support/ReTrace` on macOS), even for a source checkout, so nothing you
+configure lives where `git add` can reach it. `reforge/config.py` is code only: it holds no value
+to edit. `retrace check` prints the config directory; docs/installation.md ("Configuration")
+covers the one-time move of an older install's files and the commit guard
+(`sh scripts/install_git_hooks.sh`).
 
-**Secrets are never configuration.** Provider keys and the access token live in the secrets store
-under `REFORGE_STATE_DIR`, or come from the environment (`ANTHROPIC_API_KEY`,
-`OPENROUTER_API_KEY`, `REFORGE_TOKEN`, `REFORGE_NEO4J_PASSWORD`). They are never written to `settings.json`, to the
-source tree, to a report or to a log.
+**Secrets are never configuration.** Provider keys (`anthropic_api_key`, `openrouter_api_key`,
+`local_api_key`) and the access token live in the secrets store in the config directory, or come
+from the environment (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `REFORGE_LOCAL_API_KEY`,
+`REFORGE_TOKEN`, `REFORGE_NEO4J_PASSWORD`). They are never written to `settings.json` (the writer
+refuses anything shaped like a credential), to the source tree, to a report or to a log, and the
+API never shows one back, not even its last characters.
 
-- **LLM**: leave `llm_provider = "auto"`. Set `ANTHROPIC_API_KEY` for the cloud model, or point
-  `local_base_url` / `local_model` at a local Ollama / LM Studio endpoint. No key and no local URL
+- **LLM**: the default is `llm_provider = "local"`: point `local_base_url` / `local_model` at a
+  local Ollama / LM Studio endpoint. For a cloud model, set its key and name the provider (or set
+  `auto`). No key and no local URL
   = offline static analysis only — ReTrace still works, it just won't have an agent to chat with.
   `auto` picks Anthropic when its key is set, then OpenRouter when its key is in ReTrace's
   secrets store (set in Settings), then the local endpoint. An `OPENROUTER_API_KEY` in the
@@ -336,7 +343,7 @@ log never prints the token itself (log lines reach files, collectors and the sup
 says where to read it:
 
 ```
-Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
+Auth enabled. The access token (…x7Qd) is in <config dir>/.reforge_secrets.json (key 'auth_token');
 REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed on the
 terminal, or run `retrace login` for a new one.
 ```
@@ -352,7 +359,7 @@ explaining the one-time link and sets no cookie. If a token leaked (an old bookm
 loopback only after the server proves it holds that token) rotates a running server, signs every browser out and closes open event streams; see [docs/installation.md](docs/installation.md).
 
 **An external harness** (Claude Code through `servers/retrace_mcp.py`) authenticates with its own
-harness token (`<state dir>/.reforge_harness_token`, `retrace harness-token`), as the principal
+harness token (`<config dir>/.reforge_harness_token`, `retrace harness-token`), as the principal
 `harness` with `project:read`, `finding:write`, `evidence:record` and `egress:declare` only; every
 answer it gets is redacted, classified and recorded in the egress ledger by ReTrace itself. See
 `docs/installation.md` → *External agent harness*.
@@ -425,8 +432,9 @@ retrace                    # http://127.0.0.1:8000
 python -m reforge          # equivalent, from a checkout
 ```
 
-All mutable state — the project database, projects, sessions, jobs, uploaded samples, the secrets
-store and derived caches — lives under `REFORGE_STATE_DIR` (default: the repository root). Set it
+All mutable state — the project database, projects, sessions, jobs, uploaded samples and derived
+caches — lives under `REFORGE_STATE_DIR` (default: the repository root, for a checkout; settings
+and keys live in the config directory instead, never in the checkout). Set it
 to keep state away from the code, which is what you want for any install you intend to upgrade:
 
 ```bash
@@ -732,7 +740,7 @@ A random access token protects `/api` (`reforge/auth.py`, enforced by middleware
   which need a signed-in tab (the one-time sign-in link, `retrace login`) or the token. Set it to
   `False` to require a credential even locally.
 - The external harness (`servers/retrace_mcp.py`) uses a separate harness token
-  (`.reforge_harness_token` in the state directory) with four permissions of its own.
+  (`.reforge_harness_token` in the config directory) with four permissions of its own.
 - Remote/tunnel callers must present the token in the `X-Reforge-Token` header, or sign the
   browser in once with a one-time link (`retrace login` on the server, or
   `POST /api/auth/sign-in-code` with the header): the `reforge_token` cookie then holds a

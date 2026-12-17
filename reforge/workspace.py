@@ -597,6 +597,7 @@ def _reject_if_state(resolved: Path, ws: Path) -> None:
     secrets store are not samples, and `external_roots` naming a parent of STATE_ROOT (or
     `allow_outside_workspace`) must not make them readable through analyze, diff or target.
     """
+    _reject_if_config(resolved, ws)
     state = Path(getattr(config, "STATE_ROOT", "") or "")
     if not str(state):
         return
@@ -621,6 +622,52 @@ def _reject_if_state(resolved: Path, ws: Path) -> None:
             return
     raise UnsafePathError("ReTrace's state directory (projects database, mirrors, audit trail, "
                           "settings) is not analysable; only the workspace inside it is")
+
+
+#: ReTrace's credential files: refused by name wherever they are (batch 27, security S4).
+_CREDENTIAL_PREFIXES = (".reforge_secrets.json", ".reforge_harness_token")
+
+
+def _reject_if_config(resolved: Path, ws: Path) -> None:
+    """Refuse ReTrace's configuration as a sample (batch 27).
+
+    * The secrets store, its lock and temporary copies, and the harness token, by NAME, wherever
+      they are: in the workspace too, under `external_roots` or `allow_outside_workspace`.
+    * `settings.json` by PATH: the config directory's, the state directory's and the source
+      checkout's (a client application's own `settings.json` elsewhere stays analysable).
+    * Anything else in the config directory, unless it is also in the workspace (the config
+      directory may hold the default workspace when it doubles as the state directory).
+    `external_roots` naming a parent of any of them (the home folder) does not open them."""
+    name = resolved.name.lower()
+    if name.startswith(_CREDENTIAL_PREFIXES):
+        raise UnsafePathError("ReTrace's secrets store and harness token are not analysable")
+    folders = []
+    for attr in ("CONFIG_DIR", "STATE_ROOT", "ROOT"):
+        value = getattr(config, attr, "")
+        if value:
+            try:
+                folders.append(Path(value).resolve())
+            except (OSError, RuntimeError):
+                continue
+    if name == "settings.json" and any(_same_dir(resolved.parent, f) for f in folders):
+        raise UnsafePathError("ReTrace's settings file is not analysable")
+    config_dir = folders[0] if folders and getattr(config, "CONFIG_DIR", "") else None
+    if config_dir is None or (len(folders) > 1 and _same_dir(config_dir, folders[1])):
+        return            # the config directory is the state directory: `_reject_if_state` rules
+    if _same_or_inside(resolved, config_dir) and not _same_or_inside(resolved, ws):
+        raise UnsafePathError("ReTrace's config directory (settings and the secrets store) is "
+                              "not analysable")
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    import os
+
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _is_within(child: Path, parent: Path) -> bool:

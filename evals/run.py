@@ -94,9 +94,12 @@ def clean_stale_state(root: Path | None = None, *, now: float | None = None) -> 
 
 
 def _real_settings() -> dict[str, Any]:
-    """The operator's settings file, read only (never written), from the state root ReTrace would
-    use outside the harness. {} when there is none or it cannot be read."""
-    root = os.environ.get("REFORGE_STATE_DIR") or str(REPO_ROOT)
+    """The operator's settings file, read only (never written), from the config directory
+    ReTrace would use outside the harness. {} when there is none or it cannot be read."""
+    from reforge import state_root  # the standard library only: imports no settings
+
+    root = state_root.default_config_dir(os.environ.get(state_root.CONFIG_ENV),
+                                         os.environ.get(state_root.STATE_ENV))
     try:
         data = json.loads((Path(root) / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -186,6 +189,9 @@ def _prepare_environment(a: argparse.Namespace, *, engagement: bool = False) -> 
     state = tempfile.mkdtemp(prefix=STATE_PREFIX)
     atexit.register(shutil.rmtree, state, True)
     os.environ["REFORGE_STATE_DIR"] = state
+    # The run's settings and secrets store are the temporary folder's too: never the operator's
+    # config directory. A live run takes its provider key from the environment.
+    os.environ["REFORGE_CONFIG_DIR"] = state
     desc: dict[str, Any] = {"kind": kind, "spec": a.model, "state_dir": state}
     hosts = list(a.local_model_host or [])
     if not hosts and real.get("local_model_hosts"):

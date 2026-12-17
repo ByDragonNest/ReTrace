@@ -7,7 +7,8 @@
    category with no matches is simply not shown.
 
    Depends on globals from app.js: $, esc, api, switchTab, sessionId, openFinding, findingsData,
-   tmShowNode, runPlaybook, generateReport, exportRaw, exportGraphArtifact, openLibrary.
+   tmShowNode, runPlaybook, generateReport, exportRaw, exportGraphArtifact, openLibrary,
+   openSettings.
    ================================================================ */
 
 const PALETTE_MAX_PER_GROUP = 6;
@@ -55,8 +56,14 @@ function paletteCommands() {
     { label: "Export raw investigation", hint: "Everything, as one Markdown document",
       run: () => exportRaw() },
     { label: "Change theme", hint: "Dark, light, or system (follows your computer)", run: () => toggleTheme() },
-    { label: "Open settings", hint: "LLM provider, safety mode",
-      run: () => { const b = $("#settingsBtn"); if (b) b.click(); } },
+    { label: "Open settings", hint: "Every setting, searchable, with its source and default",
+      run: () => openSettings() },
+    { label: "Open settings: models and keys", hint: "Provider, model, API keys, test connection",
+      run: () => openSettings("models") },
+    { label: "Open settings: operating profile", hint: "What may leave this machine",
+      run: () => openSettings("profile") },
+    { label: "Open settings: security", hint: "Where settings and keys are stored, commit guard",
+      run: () => openSettings("security") },
     { label: "Open Team & models", hint: "Model per role, fallbacks, project override",
       run: () => openTeamModels(sessionId ? "project" : "install") },
   ];
