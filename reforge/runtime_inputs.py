@@ -60,8 +60,6 @@ X64DBG_RUNS = ("BreakAndInspect", "BreakAtApiAndInspect")
 FRIDA_RUNS = ("trace_sinks", "trace_custom_apis")
 OUTCOMES = ("hit", "ended", "not_reached", "other")
 MISSES = ("ended", "not_reached")
-#: `reaches`: where a staged file is read from, by what ReTrace last read of x64dbg and Frida.
-REACHES = ("yes_x64dbg", "yes_frida", "no", "operator", "unknown")
 SOURCES = ("text", "hex", "artifact")
 
 NAME_PATTERN = r"^[A-Za-z0-9_()-][A-Za-z0-9._() -]{0,63}$"
@@ -72,11 +70,18 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _INPUT_ID = re.compile(r"I-[0-9a-f]{8}")
 _ROLE = re.compile(r"[a-z0-9_-]{0,64}")
 _ADDR = re.compile(r"\s*(?:0[xX])?([0-9a-fA-F]{1,16})\s*")
-#: Extensions Windows loads or hands to an interpreter whatever the file holds.
+#: Extensions Windows loads, runs, opens in the shell or hands to an interpreter whatever the
+#: file holds (security review S1: shell files such as .scf and .library-ms make Explorer, or a
+#: File > Open dialog that lists the folder, reach a network share).
 EXECUTABLE_EXTENSIONS = frozenset({
     ".exe", ".dll", ".sys", ".ocx", ".cpl", ".drv", ".scr", ".com", ".pif", ".bat", ".cmd",
     ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msc", ".msi",
-    ".lnk", ".url"})
+    ".lnk", ".url", ".scf", ".library-ms", ".searchconnector-ms", ".settingcontent-ms",
+    "._pth", ".py", ".pyc", ".jar", ".wsc", ".sct", ".reg", ".inf", ".chm", ".appref-ms",
+    ".theme", ".themepack", ".diagcab"})
+#: Files a framework, an interpreter or the shell reads by name from the program's folder.
+LOADER_NAMES = frozenset({"qt.conf", "desktop.ini", "autorun.inf", "sitecustomize.py",
+                          "usercustomize.py"})
 #: Leading bytes of a native executable (`servers/fuzz_mcp._EXEC_MAGIC`): PE, ELF, Mach-O.
 EXEC_MAGIC = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",
               b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
@@ -119,9 +124,14 @@ REFUSALS = {
                  "the name the target opens"),
     "reserved_name": ("{name} is a Windows device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9), "
                       "which opens a device, not a file. The target cannot read it as a file"),
-    "protected_name": ("{name} is the target's own file, a DLL it imports, a loader file of the "
-                       "run copy (.manifest, .local, .config) or a file ReTrace did not stage. "
-                       "Stage only the data files the target opens"),
+    "protected_name": ("{name} is the target's own file, a DLL it imports, a loader file named "
+                       "after the run copy (.manifest, .local, .config, .runtimeconfig.json, "
+                       ".deps.json) or a file ReTrace did not stage. Stage only the data files "
+                       "the target opens"),
+    "loader_name": ("{name} is a file a framework, an interpreter or the Windows shell reads on "
+                    "its own from the program's folder (qt.conf, desktop.ini, autorun.inf, "
+                    "sitecustomize.py, usercustomize.py). ReTrace puts no such file beside the "
+                    "target"),
     "executable_name": ("{name} has an extension Windows runs or loads. ReTrace puts no code "
                         "beside the target; stage data files only"),
     "executable_content": ("the content starts like a native executable. ReTrace puts no code "
@@ -136,17 +146,30 @@ REFUSALS = {
     "no_run_folder": ("the target was set by its path and runs from the operator's own folder, "
                       "where ReTrace never writes. Ask the operator in numbered steps to put the "
                       "file beside the target (wait_for_reload, kind=\"operator_action\")"),
-    "not_written": "the file could not be written in the run folder. Nothing changed",
+    "not_written": ("the file could not be written in the run folder; on Windows the target "
+                    "may have the file open (stop it in x64dbg first). Nothing changed"),
 }
 
 
 def refusal(code: str, **values: Any) -> str:
+    """A fixed refusal; a `name` (the model's text) is quoted and labelled as such."""
+    if "name" in values:
+        values["name"] = quoted([values["name"]])
     return f"Not staged ({code}): {REFUSALS[code].format(**values)}."
 
 
+def quoted(names: list[Any]) -> str:
+    """File names the model wrote, in ReTrace's own (unframed) lines: JSON-quoted and labelled,
+    so a name cannot read as ReTrace's words (security review S4)."""
+    label = "file name" if len(names) == 1 else "file names"
+    return f"{json.dumps([str(n) for n in names], ensure_ascii=True)} ({label} written by the model)"
+
+
 # --------------------------------------------------------------------------- the record
-def empty() -> dict[str, Any]:
-    return {"command_line": None, "staged": [], "tried": []}
+def empty(target_sha256: str = "") -> dict[str, Any]:
+    """A record with nothing set; `target_sha256` is the project target it is about (a record
+    about another target is cleared whole, `agent.ensure_inputs_target`)."""
+    return {"command_line": None, "staged": [], "tried": [], "target_sha256": target_sha256}
 
 
 def _num(value: Any) -> float | None:
@@ -171,6 +194,8 @@ def load(raw: Any) -> dict[str, Any]:
     out = empty()
     if not isinstance(raw, dict):
         return out
+    if _SHA256.fullmatch(str(raw.get("target_sha256") or "")):
+        out["target_sha256"] = raw["target_sha256"]
     cl = raw.get("command_line")
     if isinstance(cl, dict):
         args = _strs(cl.get("args"), 32)
@@ -190,8 +215,7 @@ def load(raw: Any) -> dict[str, Any]:
         out["staged"].append({
             "name": r["name"], "size": r["size"], "sha256": r["sha256"], "source": r["source"],
             "purpose": str(r.get("purpose") or "")[:200],
-            "staged_at": _num(r.get("staged_at")) or 0.0, "role": str(r.get("role") or "")[:64],
-            "target_sha256": str(r.get("target_sha256") or "")})
+            "staged_at": _num(r.get("staged_at")) or 0.0, "role": str(r.get("role") or "")[:64]})
     out["staged"] = out["staged"][:STAGE_FILES_MAX]
     for r in raw.get("tried") or []:
         if not isinstance(r, dict) or not _INPUT_ID.fullmatch(str(r.get("input_id") or "")) \
@@ -236,12 +260,13 @@ def input_id(args: list[str] | None, staged: list[dict[str, Any]]) -> str:
 
 
 def summary(args: list[str] | None, staged: list[dict[str, Any]]) -> str:
-    """An input set in ReTrace's words: "9 arguments; files: data.cfg", "none set by ReTrace"."""
+    """An input set in ReTrace's words: '9 arguments; files: ["data.cfg"] (file name written by
+    the model)', "none set by ReTrace". The arguments are counted, never shown."""
     parts = []
     if args is not None:
         parts.append(f"{len(args)} argument{'' if len(args) == 1 else 's'}")
     if staged:
-        parts.append("files: " + ", ".join(r["name"] for r in staged))
+        parts.append("files: " + quoted([r["name"] for r in staged]))
     return "; ".join(parts) or "none set by ReTrace"
 
 
@@ -259,9 +284,10 @@ def current(session: Any, args: list[str] | None) -> tuple[str, str]:
 
 
 def quote_arg(arg: str) -> str:
-    """One argument as CommandLineToArgvW reads it back: wrapped in quotes when it holds a space
-    or a tab, with the backslashes before the closing quote doubled (no argument holds `"`)."""
-    if not any(c in arg for c in " \t"):
+    """One argument as CommandLineToArgvW reads it back: wrapped in quotes when it holds a space,
+    with the backslashes before the closing quote doubled (the server refuses `"` and control
+    characters, tabs included)."""
+    if " " not in arg:
         return arg
     tail = len(arg) - len(arg.rstrip("\\"))
     return '"' + arg + "\\" * tail + '"'
@@ -353,7 +379,8 @@ def _extension(name: str) -> str:
 
 
 def name_refusal(name: Any) -> str:
-    """The refusal code of a name on its own (pattern, device names, extensions), else ""."""
+    """The refusal code of a name on its own (pattern, device names, extensions, loader names),
+    else ""."""
     from . import artifacts
     if not isinstance(name, str) or not _NAME.fullmatch(name) or ".." in name \
             or name.endswith((".", " ")):
@@ -362,20 +389,25 @@ def name_refusal(name: Any) -> str:
         return "reserved_name"
     if _extension(name) in EXECUTABLE_EXTENSIONS:
         return "executable_name"
+    if name_key(name) in LOADER_NAMES:
+        return "loader_name"
     return ""
 
 
 def protected(session: Any, name: str, folder: Path) -> bool:
     """Whether `name` is the target's own file or one that changes how it loads: the run copy's
-    name, the target's original or stored name, a DLL it imports, the run copy's name followed by
-    a dot (.manifest, .local, .config), or a file in the run folder ReTrace did not stage."""
+    name, the target's original or stored name, a DLL it imports, the run copy's name or stem
+    followed by a dot (.exe.manifest, .exe.local, .exe.config; .runtimeconfig.json, .deps.json),
+    or a file in the run folder ReTrace did not stage."""
     from . import artifacts
     from .engine import grounding
     key = name_key(name)
-    run_name = name_key(Path(str(getattr(session, "run_target", "") or "")).name)
+    run = Path(str(getattr(session, "run_target", "") or ""))
+    run_name = name_key(run.name)
     own = {run_name, name_key(artifacts.run_name(getattr(session, "target_name", "") or "")),
            name_key(Path(str(getattr(session, "target_path", "") or "")).name)} - {""}
-    if key in own or (run_name and key.startswith(run_name + ".")):
+    prefixes = tuple(p + "." for p in {run_name, name_key(run.stem)} if p)
+    if key in own or (prefixes and key.startswith(prefixes)):
         return True
     img = grounding.image_map(str(getattr(session, "target_path", "") or ""),
                               str(getattr(session, "id", "") or ""))
@@ -421,7 +453,9 @@ def content(session: Any, args: dict[str, Any]) -> tuple[bytes, str, str] | str:
     if size > STAGE_COPY_MAX:
         return "too_large"
     with open(path, "rb") as fh:
-        return fh.read(STAGE_COPY_MAX + 1), "artifact", aid
+        data = fh.read(STAGE_COPY_MAX + 1)
+    # The file can grow between the size check and the read.
+    return ("too_large" if len(data) > STAGE_COPY_MAX else (data, "artifact", aid))
 
 
 def limit_of(source: str) -> int:
@@ -480,16 +514,6 @@ def drop_staged(session: Any, name: str) -> dict[str, Any] | None:
     if row is not None:
         state(session)["staged"].remove(row)
     return row
-
-
-def stale(session: Any, target_sha256: str) -> list[dict[str, Any]]:
-    """Take the staged files made for another target off the record (the target changed);
-    returns them. Their files go with the run folder's next clean-up (`artifacts.run_copy`)."""
-    staged = state(session)["staged"]
-    gone = [r for r in staged if r["target_sha256"] != target_sha256]
-    for r in gone:
-        staged.remove(r)
-    return gone
 
 
 def kept_names(session: Any) -> set[str]:
@@ -567,12 +591,15 @@ def view(session: Any, reading: dict[str, Any] | None, frida: bool) -> dict[str,
 
 
 def paths_and_reach(session: Any, reading: dict[str, Any] | None,
-                    frida: bool) -> dict[str, str]:
-    """`reaches`, `run_folder` and `run_copy_path`, for the view and the staged-file card."""
+                    frida: bool) -> dict[str, Any]:
+    """`reaches` (the x64dbg verdict when there is one), `reaches_all` (every verdict: x64dbg
+    "no" with Frida connected is not a plain no), `run_folder` and `run_copy_path`, for the view
+    and the staged-file card."""
     from . import artifacts
     folder, copy = artifacts.run_paths(session)
-    return {"reaches": reaches(reading, Path(folder) if folder else None, frida)[0],
-            "run_folder": folder, "run_copy_path": copy}
+    every = reaches(reading, Path(folder) if folder else None, frida)
+    return {"reaches": every[0], "reaches_all": every, "run_folder": folder,
+            "run_copy_path": copy}
 
 
 # --------------------------------------------------------------------------- breakpoints

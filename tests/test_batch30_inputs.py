@@ -197,6 +197,21 @@ def _session(tmp_path, mode="dynamic", name="Tool.exe"):
     return s
 
 
+def _as_role(s, role):
+    """The role runs in this task, as `team.run_role` sets it (the log tags its calls)."""
+    from reforge.session import ROLE_CONTEXT
+    s.active_role = role
+    ROLE_CONTEXT.set(role["name"] if role else None)
+
+
+@pytest.fixture(autouse=True)
+def _no_role_left():
+    from reforge.session import ROLE_CONTEXT
+    token = ROLE_CONTEXT.set(None)
+    yield
+    ROLE_CONTEXT.reset(token)
+
+
 def _dispatch(s, host, name, args, n=1):
     return asyncio.run(agent._dispatch(s, host, ToolRegistry(host), ToolCall(f"c{n}", name, args)))
 
@@ -366,7 +381,8 @@ def test_a_command_line_is_kept_with_its_process_and_audited_without_its_text(en
     card = next(c for c in s.cards if c["tool"] == SETCL)
     assert card["runtime_input"] == {"kind": "command_line",
                                      "args": ["-c", "data file.cfg", MARKER],
-                                     "length": len(' -c "data file.cfg" ' + MARKER)}
+                                     "length": len(' -c "data file.cfg" ' + MARKER),
+                                     "redacted": False}
     cl = s.runtime_inputs["command_line"]
     assert cl["args"] == ["-c", "data file.cfg", MARKER] and cl["pid"] == 4242
     assert cl["verified"] is True
@@ -451,7 +467,8 @@ def test_a_new_argument_or_staged_file_lets_the_break_run_again(env, tmp_path):
     assert _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=6)["is_error"]
     assert not _stage(s, host, name="data.cfg", text="mode=1")["is_error"]
     out = _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=7)
-    assert "same_inputs" not in out["content"] and "files: data.cfg" in out["content"]
+    assert "same_inputs" not in out["content"]
+    assert 'files: ["data.cfg"] (file name written by the model)' in out["content"]
     view = next(e for e in ledger.entries(s) if e["id"] == entry)
     assert len({r["input_id"] for r in view["inputs_tried"]}) == 3
     assert len({r["input_id"] for r in s.runtime_inputs["tried"]}) == 3
@@ -510,6 +527,24 @@ def test_a_new_input_set_resets_the_streak_and_lifts_the_block_six_times_at_most
     assert s.pause_streak is None and s.input_resets == {"": 1}
 
 
+def test_a_models_ledger_outcome_is_no_progress_but_the_analysts_is(env, tmp_path):
+    """Security review S3: the model could flip an item to reset the streak and the new-input
+    cap at will. Only runtime evidence or the analyst's outcome resets them."""
+    s, entry = _ledger_project(env, tmp_path)
+    host = Host()
+    for n in (1, 2):
+        _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=n)
+    _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=3)       # refused: same inputs
+    _streak(s)
+    s.input_resets = {"": 3}
+    ledger.record(s, entry, "blocked", reason="It needs a data file.", evidence_refs=[],
+                  origin="llm")
+    assert s.pause_streak is not None and s.input_resets == {"": 3}
+    ledger.record(s, entry, "needs_runtime", reason="The operator can supply it.",
+                  evidence_refs=[], origin="human")
+    assert s.pause_streak is None and s.input_resets == {}
+
+
 def test_a_stage_alone_is_no_progress_on_the_streak(env, tmp_path):
     s = _session(tmp_path)
     _streak(s, 2)
@@ -536,9 +571,11 @@ def test_a_staged_file_is_written_0600_through_a_temp_file_and_reported(env, tmp
     assert any(dst == "data.cfg" and src.startswith(".run-") for src, dst in replaced)
     sha = _sha(b"a\r\nb")
     iid = runtime_inputs.current(s, None)[0]
-    assert out["content"].startswith(f"Staged data.cfg (4 bytes, SHA-256 {sha[:16]}…) in the run "
+    named = '["data.cfg"] (file name written by the model)'
+    assert out["content"].startswith(f"Staged {named}, 4 bytes, SHA-256 {sha[:16]}…, in the run "
                                      f"folder, beside the run copy. Input set now: {iid} "
-                                     "(files: data.cfg), not tried yet.")
+                                     f"(files: {named}), not tried yet.")
+    assert "it is not tool output about the target" in out["content"]
     assert "Reaches the target:\n  unknown: no debugger reading yet" in out["content"]
     row = s.runtime_inputs["staged"][0]
     assert {k: row[k] for k in ("name", "size", "sha256", "source")} == {
@@ -590,6 +627,18 @@ def test_the_audit_and_the_log_never_hold_the_content(env, tmp_path):
     ({"name": "tool.EXE.local", "text": "x"}, "protected_name"),
     ({"name": "TOOL.exe.manifest", "text": "x"}, "protected_name"),
     ({"name": "helper.dll.cfg", "text": "x"}, None),
+    # Security review S1: shell and interpreter files, files a framework reads by name, and
+    # loader files named after the run copy's stem.
+    *[({"name": f"x{ext}", "text": "x"}, "executable_name") for ext in (
+        ".scf", ".library-ms", ".searchconnector-ms", ".settingcontent-ms", "._pth", ".py",
+        ".pyc", ".jar", ".wsc", ".sct", ".reg", ".inf", ".chm", ".appref-ms", ".theme",
+        ".themepack", ".diagcab", ".SCF")],
+    *[({"name": n, "text": "x"}, "loader_name") for n in ("qt.conf", "Desktop.ini", "QT.CONF")],
+    ({"name": "autorun.inf", "text": "x"}, "executable_name"),
+    ({"name": "sitecustomize.py", "text": "x"}, "executable_name"),
+    ({"name": "Tool.runtimeconfig.json", "text": "{}"}, "protected_name"),
+    ({"name": "tool.deps.json", "text": "{}"}, "protected_name"),
+    ({"name": "toolbox.cfg", "text": "x"}, None),
 ])
 def test_every_refusal_is_fixed_text_and_writes_nothing(env, tmp_path, args, code):
     s = _session(tmp_path)
@@ -598,6 +647,9 @@ def test_every_refusal_is_fixed_text_and_writes_nothing(env, tmp_path, args, cod
         assert not out["is_error"], out["content"]
         return
     assert out["is_error"] and out["content"].startswith(f"Not staged ({code}): ")
+    if "{name}" in runtime_inputs.REFUSALS[code]:
+        # The model's name, quoted and labelled (security review S4).
+        assert runtime_inputs.quoted([args["name"]]) in out["content"]
     assert s.runtime_inputs["staged"] == []
     folder = _run_folder(s)
     left = sorted(p.name for p in folder.iterdir()) if folder.exists() else []
@@ -681,6 +733,80 @@ def test_a_stage_asks_one_card_in_assisted_and_safe_and_a_remove_none(env, tmp_p
     assert len(s.cards) == n
 
 
+def test_the_card_masks_a_secret_in_the_preview_and_says_so(env, tmp_path):
+    """Security review N10: the preview is redacted like every card; the file is not."""
+    env.setattr(config, "SAFETY_MODE", "assisted")
+    s = _session(tmp_path)
+    secret = "AKIA" + "ABCDEFGHIJKLMNOP"
+    body = f"aws_access_key_id = {secret}\n"
+    assert not _stage(s, Host(), name="cred.ini", text=body)["is_error"]
+    ri = s.cards[-1]["runtime_input"]
+    assert secret not in ri["preview_text"] and ri["redacted"] is True
+    data = (_run_folder(s) / "cred.ini").read_bytes()
+    assert secret.encode() in data and ri["sha256"] == _sha(data)
+    assert not _stage(s, Host(), name="cred.bin", hex=body.encode().hex())["is_error"]
+    ri = s.cards[-1]["runtime_input"]
+    assert secret.encode().hex() not in ri["preview_hex"] and ri["redacted"] is True
+    assert ri["preview_hex"].startswith(b"aws_access_key_id = ".hex())
+    assert not _stage(s, Host(), name="plain.cfg", text="mode=1")["is_error"]
+    assert s.cards[-1]["runtime_input"]["redacted"] is False
+
+
+def test_the_command_line_card_masks_a_secret_argument(env, tmp_path):
+    env.setattr(config, "SAFETY_MODE", "assisted")
+    s = _session(tmp_path)
+    secret = "AKIA" + "ABCDEFGHIJKLMNOP"
+    _dispatch(s, Host(), SETCL, {"args": ["--key", secret]})
+    ri = next(c for c in s.cards if c["tool"] == SETCL)["runtime_input"]
+    assert secret not in json.dumps(ri) and ri["redacted"] is True
+    assert ri["length"] == len(" --key " + secret)          # the real line's length
+
+
+def test_a_manifest_override_decides_the_stage_card(env, tmp_path):
+    """Security review S5: the decision is the policy's, so an override applies."""
+    s = _session(tmp_path)
+    asked = []
+    real = policy.requires_approval
+
+    def always(tool, mode, *a, **k):
+        asked.append(tool)
+        if tool == "stage_input_file":
+            return True, "write_or_patch", "the manifest marks this tool as always requiring " \
+                                           "approval"
+        return real(tool, mode, *a, **k)
+
+    env.setattr(config, "SAFETY_MODE", "autonomous")
+    env.setattr(policy, "requires_approval", always)
+    assert not _stage(s, Host(), name="data.cfg", text="x")["is_error"]
+    assert "stage_input_file" in asked
+    assert [c["tool"] for c in s.cards] == ["stage_input_file"]
+    assert s.cards[-1]["args"] == {"name": "data.cfg", "source": "text", "size": 1,
+                                   "purpose": ""}
+
+
+def test_run_cards_show_the_inputs_the_run_will_use(env, tmp_path):
+    """Security review S7: an x64dbg break and a Frida spawn say on their card which input set
+    they run with."""
+    env.setattr(config, "SAFETY_MODE", "assisted")
+    s = _session(tmp_path)
+    host = Host(frida=True)
+    _dispatch(s, host, SETCL, {"args": ["-c", "x.cfg"]})
+    _stage(s, host, name="x.cfg", text="k=v")
+    _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=2)
+    ri = next(c for c in s.cards if c["tool"] == "x64dbg__BreakAndInspect")["runtime_input"]
+    assert ri == {"kind": "run_inputs", "input_id": runtime_inputs.current(s, ["-c", "x.cfg"])[0],
+                  "args": ["-c", "x.cfg"], "redacted": False,
+                  "staged": [{"name": "x.cfg", "size": 3, "sha256": _sha(b"k=v")}]}
+    _dispatch(s, host, "frida__trace_sinks", {"target": "<run copy>", "args": "a b"}, n=3)
+    card = next(c for c in s.cards if c["tool"] == "frida__trace_sinks")
+    assert card["runtime_input"]["kind"] == "run_inputs"
+    assert card["runtime_input"]["args"] == ["a", "b"]
+    assert agent._runtime_input_card(s, "frida__trace_sinks",
+                                     {"target": "<run copy>", "args": "a b"})["kind"] \
+        == "run_inputs"
+    assert agent._runtime_input_card(s, "x64dbg__ReadCallArguments", {}) is None
+
+
 def test_a_denied_stage_writes_nothing(env, tmp_path):
     env.setattr(config, "SAFETY_MODE", "assisted")
     s = _session(tmp_path)
@@ -699,6 +825,7 @@ def test_who_may_stage(env, tmp_path):
     reg = ToolRegistry(host)
     single = _session(tmp_path)
     assert agent.may_stage(single, reg)
+    _dispatch(single, host, STATE, {})               # offered from the first x64dbg call
     assert "stage_input_file" in {t["name"] for t in agent.build_tools(single, reg)}
     static_project = _session(tmp_path, mode="static")
     assert not agent.may_stage(static_project, reg)
@@ -707,12 +834,13 @@ def test_who_may_stage(env, tmp_path):
     roles = team.load_roles()
     for name, allowed in (("dynamic", True), ("static", False), ("validator", False)):
         s = _session(tmp_path)
-        s.active_role = roles[name]
+        _as_role(s, roles[name])
+        s.log_tool(STATE, {}, "paused", False, None)
         assert agent.may_stage(s, reg) is allowed, name
         names = {t["name"] for t in agent.build_tools(s, reg)}
         assert ("stage_input_file" in names) is allowed
     s = _session(tmp_path)
-    s.active_role = roles["static"]
+    _as_role(s, roles["static"])
     out = _stage(s, host, name="data.cfg", text="x")
     assert out["content"] == runtime_inputs.NOT_AVAILABLE.format(role="static")
     lead = _session(tmp_path)
@@ -738,8 +866,100 @@ def test_a_compact_dynamic_model_is_sent_stage_input_file_once_a_run_ended_early
     assert "stage_input_file" in sent()
     s.active_role = team.load_roles()["static"]
     assert "stage_input_file" not in sent()
-    assert "stage_input_file" in {t["name"] for t in agent.build_tools(
-        _session(tmp_path), ToolRegistry(host))}                  # a cloud model: from the start
+
+
+def test_a_cloud_model_is_offered_stage_input_file_from_its_first_x64dbg_or_frida_call(
+        env, tmp_path):
+    """Lead decision (token cost): not from step 1. The call is this agent's own: another
+    role's x64dbg call does not count."""
+    roles = team.load_roles()
+    host = Host(frida=True)
+    reg = ToolRegistry(host)
+
+    def sent(s):
+        return {t["name"] for t in agent.build_tools(s, reg)}
+
+    s = _session(tmp_path)
+    assert "stage_input_file" not in sent(s)
+    _dispatch(s, host, "frida__trace_sinks", {"target": "<run copy>"})
+    assert "stage_input_file" in sent(s)
+    s = _session(tmp_path)
+    _as_role(s, roles["validator"])
+    s.log_tool(STATE, {}, "paused", False, None)          # the validator's call
+    _as_role(s, roles["dynamic"])
+    assert "stage_input_file" not in sent(s)
+    _dispatch(s, host, STATE, {})
+    assert "stage_input_file" in sent(s)
+
+
+def test_the_exact_loader_names_are_refused_whatever_their_extension_list():
+    for name in runtime_inputs.LOADER_NAMES:
+        assert runtime_inputs.name_refusal(name) in ("loader_name", "executable_name"), name
+    assert runtime_inputs.name_refusal("qt.conf") == "loader_name"
+
+
+def test_an_artifact_that_grew_after_its_size_was_read_is_refused(env, tmp_path):
+    from reforge import artifacts
+    s = _session(tmp_path)
+    rec = artifacts.store_upload(s.id, "big.dat", b"x" * 64)
+    artifacts.register(s, rec)
+    path = artifacts.resolve_path(s, rec["id"])
+    Path(path).write_bytes(b"x" * (runtime_inputs.STAGE_COPY_MAX + 1))
+    env.setattr(os.path, "getsize", lambda p: 64)          # read before it grew
+    out = _stage(s, Host(), name="big.dat", artifact_id=rec["id"])
+    assert out["content"].startswith("Not staged (too_large)")
+
+
+def test_a_write_that_fails_names_the_likely_windows_cause(env, tmp_path):
+    s = _session(tmp_path)
+
+    def locked(folder, name, data):
+        raise PermissionError("sharing violation")
+
+    env.setattr(runtime_inputs, "write", locked)
+    out = _stage(s, Host(), name="data.cfg", text="x")
+    assert out["content"].startswith("Not staged (not_written)")
+    assert "the target may have the file open" in out["content"]
+    assert s.runtime_inputs["staged"] == []
+
+
+def test_the_run_folder_clean_up_keeps_staged_names_in_any_case(env, tmp_path):
+    from reforge import artifacts, workspace
+    s = _session(tmp_path)
+    _stage(s, Host(), name="data.cfg", text="x")
+    folder = workspace.project_dir(s.id) / artifacts.RUN_DIR
+    artifacts._clear_run_dir(s.id, {"DATA.CFG", "TOOL.EXE"})
+    assert sorted(p.name for p in folder.iterdir()) == ["Tool.exe", "data.cfg"]
+
+
+# =========================================================================== M1: not tool output
+def test_a_staged_file_is_the_input_a_run_used_never_tool_evidence(env, tmp_path):
+    """Both reviews (M1): the content is the model's. Citing it grounds no claim, settles no
+    ledger item, keeps no CVSS metric and does not count as dynamic work."""
+    from reforge import workflow
+    from reforge.engine import grounding, schema
+    s, entry = _ledger_project(env, tmp_path)
+    out = _stage(s, Host(), name="data.cfg", text="0x401234 CreateProcessA")
+    assert not out["is_error"]
+    rec = next(e for e in s.evidence if e.get("tool_name") == "stage_input_file")
+    eid = rec["id"]
+    assert rec["source"] == evidence.RUNTIME_INPUT_SOURCE and not evidence.is_tool_record(rec)
+    known = {e["id"]: e for e in s.evidence}
+    finding = {"evidence_refs": [eid], "status": "CONFIRMED_DYNAMIC"}
+    check = grounding.check_evidence_is_tool_output(finding, known,
+                                                    grounding.context_for_session(s))
+    assert check["ok"] is False
+    e = next(x for x in ledger.entries(s) if x["id"] == entry)
+    assert not ledger._shows(rec, e)                     # it names the address, still no
+    metrics = {"AV": "L", "AC": "L", "PR": "N", "UI": "N", "S": "U", "C": "H", "I": "H",
+               "A": "H"}
+    cvss = schema.justified_cvss({"status": "CONFIRMED_DYNAMIC", "evidence_refs": [eid],
+                                  "cvss_metrics": metrics,
+                                  "cvss_justification": {m: eid for m in metrics}}, known)
+    assert cvss["metrics"] == {} and cvss["score"] is None
+    assert workflow.snapshot(s)["dynamic_evidence"] is False
+    # Still citable: a finding may name it as the input its run used.
+    assert eid in out["content"] and "the input a run used" in out["content"]
 
 
 # =========================================================================== run folder life
@@ -753,15 +973,53 @@ def test_remaking_the_copy_keeps_staged_files_and_a_new_target_drops_them(env, t
     asyncio.run(agent.ensure_run_target(s, host))
     assert sorted(p.name for p in folder.iterdir()) == ["Tool.exe", "data.cfg"]
     # The target changes: the staged file goes, the record is cleared, the audit says why.
+    _dispatch(s, host, SETCL, {"args": ["-a"]})
+    _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=2)
+    s.input_resets = {"": 2}
     Path(s.target_path).write_bytes(TARGET + b"\x00patched")
     s._run_target_checked = False
     asyncio.run(agent.ensure_run_target(s, host))
     assert sorted(p.name for p in folder.iterdir()) == ["Tool.exe"]
-    assert s.runtime_inputs == runtime_inputs.empty()
+    new_sha = _sha(TARGET + b"\x00patched")
+    assert s.runtime_inputs == runtime_inputs.empty(new_sha) and s.input_resets == {}
     assert ("runtime_input.removed", {"project_id": s.id, "name": "data.cfg",
                                       "sha256": _sha(b"x"), "by": "target_changed"}) \
         in env.audits
+    assert ("runtime_input.target_changed", {
+        "project_id": s.id, "previous_sha256": SHA, "sha256": new_sha, "staged": 1, "tried": 1,
+        "command_line": True}) in env.audits
     assert _events(s, "runtime_inputs")[-1]["staged"] == []
+
+
+def test_a_target_change_clears_runs_and_the_command_line_with_nothing_staged(env, tmp_path):
+    s = _session(tmp_path)
+    host = Host()
+    _dispatch(s, host, SETCL, {"args": ["-a"]})
+    _dispatch(s, host, "x64dbg__BreakAndInspect", BREAK, n=2)
+    assert s.runtime_inputs["target_sha256"] == SHA
+    Path(s.target_path).write_bytes(TARGET + b"\x00v2")
+    s._run_target_checked = False
+    n = len(_events(s, "runtime_inputs"))
+    asyncio.run(agent.ensure_run_target(s, host))
+    assert s.runtime_inputs["tried"] == [] and s.runtime_inputs["command_line"] is None
+    assert len(_events(s, "runtime_inputs")) == n + 1
+    assert [a for a, _ in env.audits if a == "runtime_input.target_changed"]
+
+
+def test_a_target_set_by_its_path_drops_the_staged_rows(env, tmp_path):
+    s = _session(tmp_path)
+    host = Host()
+    _stage(s, host, name="data.cfg", text="x")
+    own = tmp_path / "operator" / "Tool.exe"
+    own.parent.mkdir()
+    own.write_bytes(TARGET)                               # the same file, by its own path
+    s.target_path = str(own)
+    s._run_target_checked = False
+    asyncio.run(agent.ensure_run_target(s, host))
+    assert s.runtime_inputs["staged"] == []
+    assert ("runtime_input.removed", {"project_id": s.id, "name": "data.cfg",
+                                      "sha256": _sha(b"x"), "by": "target_by_path"}) \
+        in env.audits
 
 
 # =========================================================================== reaches
@@ -788,16 +1046,22 @@ def test_reaches_follows_the_last_x64dbg_reading_and_frida(env, tmp_path):
             s._target_reading = {}
         out = _stage(s, host, name="data.cfg", text=want)
         line = runtime_inputs.REACH_LINES[want]
-        assert ("  " + (line.format(names="data.cfg") if want == "operator" else line)) \
+        named = runtime_inputs.quoted(["data.cfg"])
+        assert ("  " + (line.format(names=named) if want == "operator" else line)) \
             in out["content"], want
         assert agent.runtime_inputs_view(s, host)["reaches"] == want
         if want == "no":
             assert "File > Open" in out["content"] and "project_target" in out["content"]
         if want == "operator":
-            assert "1. Download data.cfg" in out["content"]
+            assert '1. Download ["data.cfg"] (file name written by the model)' in out["content"]
     both = runtime_inputs.reaches({"image": {"path": str(copy), "verified": "local"}},
                                   _run_folder(s), True)
     assert both == ["yes_x64dbg", "yes_frida"]
+    # x64dbg says no, Frida yes: the view and the card carry both.
+    host = Host(state=_alive(pid=4343, image=cases[1][0]), frida=True)
+    _dispatch(s, host, STATE, {"include_threads": True}, n=9)   # not the identical call again
+    view = agent.runtime_inputs_view(s, host)
+    assert view["reaches"] == "no" and view["reaches_all"] == ["no", "yes_frida"]
 
 
 def test_the_view_carries_the_record_the_current_set_and_the_run_paths(env, tmp_path):
@@ -805,8 +1069,9 @@ def test_the_view_carries_the_record_the_current_set_and_the_run_paths(env, tmp_
     host = Host()
     _stage(s, host, name="data.cfg", text="x")
     view = agent.runtime_inputs_view(s, host)
-    assert set(view) == {"command_line", "staged", "tried", "input_id", "reaches",
-                         "run_folder", "run_copy_path", "debuggee_pid"}
+    assert set(view) == {"command_line", "staged", "tried", "target_sha256", "input_id",
+                         "reaches", "reaches_all", "run_folder", "run_copy_path",
+                         "debuggee_pid"}
     assert view["run_folder"] == str(_run_folder(s))
     assert view["run_copy_path"] == str(_run_folder(s) / "Tool.exe")
     assert view["input_id"] == runtime_inputs.current(s, None)[0]
@@ -815,6 +1080,9 @@ def test_the_view_carries_the_record_the_current_set_and_the_run_paths(env, tmp_
     _dispatch(s, Host(state=_alive(pid=777)), SETCL, {"args": ["-a"]}, n=3)
     view = agent.runtime_inputs_view(s, host)
     assert view["debuggee_pid"] == 777 and view["command_line"]["pid"] == 777
+    # The panel was told when x64dbg's process changed, not only after a set.
+    pids = [e["debuggee_pid"] for e in _events(s, "runtime_inputs")]
+    assert 777 in pids
     assert view["input_id"] == runtime_inputs.current(s, ["-a"])[0]
     # The event carries the same object, with its kind.
     event = _events(s, "runtime_inputs")[-1]
@@ -921,13 +1189,14 @@ def test_download_list_and_remove_a_staged_file(api, tmp_path):
     assert [r["name"] for r in state["staged"]] == ["data file.cfg"]
     assert state["run_folder"].endswith(os.path.join(pid, "run"))
     assert state["run_copy_path"] == os.path.join(state["run_folder"], "Tool.exe")
-    assert state["debuggee_pid"] is None and state["reaches"] in runtime_inputs.REACHES
+    assert state["debuggee_pid"] is None and state["reaches"] == "unknown"
+    assert state["reaches_all"] == ["unknown"]
     pending = api.get(f"/api/projects/{pid}").json()["pending"]["runtime_inputs"]
     assert pending == state
     r = api.get(f"/api/projects/{pid}/staged_inputs/data file.cfg")
     assert r.status_code == 200 and r.content == b"k=v"
     assert r.headers["content-type"] == "application/octet-stream"
-    assert r.headers["content-disposition"] == 'attachment; filename="data file.cfg"'
+    assert r.headers["content-disposition"] == 'attachment; filename="data_file.cfg"'
     assert r.headers["x-content-type-options"] == "nosniff"
     for bad in ("..%2Fx", "Tool.exe", "nothing.cfg"):
         r = api.get(f"/api/projects/{pid}/staged_inputs/{bad}")
@@ -941,6 +1210,33 @@ def test_download_list_and_remove_a_staged_file(api, tmp_path):
     assert ("runtime_input.removed", "operator") in [(a, kw.get("by")) for a, kw in api.audits]
     assert api.delete(f"/api/projects/{pid}/staged_inputs/data file.cfg").json()["error"][
         "code"] == "not_staged"
+
+
+def test_a_download_serves_only_the_bytes_ReTrace_staged(api, tmp_path):
+    """Security review S2: a file rewritten in the run folder after the stage (by the target,
+    or anything else) is not handed to the operator to copy; a link is never followed."""
+    from reforge.server import store
+    pid = api.post("/api/projects", json={"name": "inputs"}).json()["id"]
+    s = store.get(pid)
+    up = tmp_path / "A-0123456789.bin"
+    up.write_bytes(TARGET)
+    s.mode, s.target_path, s.target_name = "dynamic", str(up), "Tool.exe"
+    for name in ("a.cfg", "b.cfg"):
+        out = asyncio.run(agent._dispatch(s, Host(), ToolRegistry(Host()), ToolCall(
+            "c1", "stage_input_file", {"name": name, "text": "k=v"})))
+        assert not out["is_error"], out["content"]
+    folder = Path(api.get(f"/api/projects/{pid}/runtime_inputs").json()["run_folder"])
+    (folder / "a.cfg").write_bytes(b"k=w")                     # same size, other bytes
+    r = api.get(f"/api/projects/{pid}/staged_inputs/a.cfg")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "changed_on_disk"
+    (folder / "a.cfg").write_bytes(b"k=v and more")
+    assert api.get(f"/api/projects/{pid}/staged_inputs/a.cfg").status_code == 409
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"k=v")                                  # same size and hash
+    (folder / "b.cfg").unlink()
+    (folder / "b.cfg").symlink_to(secret)
+    r = api.get(f"/api/projects/{pid}/staged_inputs/b.cfg")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_staged"
 
 
 # =========================================================================== B8: prompts
@@ -963,6 +1259,17 @@ def test_the_missed_break_note_names_the_input_tools_and_the_set_it_ran_with():
     for word in ("SetDebuggeeCommandLine", "stage_input_file", "Frida spawn", "operator",
                  "one input per run"):
         assert word in note
+
+
+def test_the_compact_prompt_names_the_input_tools_in_no_more_room():
+    """Code review S8: line 5 says it, no longer than it was."""
+    text = (ROOT / "reforge/prompts/local_dynamic.md").read_text(encoding="utf-8")
+    line = next(ln for ln in text.splitlines() if "smallest" in ln)
+    assert "SetDebuggeeCommandLine" in line and "stage_input_file" in line
+    assert "never repeat a tried input" in line
+    assert len(line) <= len("Exits or never breaks: find the input it needs (command line, "
+                            "file, registry, environment); run with the smallest one (Frida "
+                            "spawn args or the operator), one input per run.")
 
 
 def test_the_playbook_says_to_supply_inputs_after_a_run_that_ended_early():

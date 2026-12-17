@@ -1349,7 +1349,8 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> list
         meta.append(settle_spec(session))
     if registry is not None and plans_offered(session, registry):
         meta.append(PROPOSE_RUNTIME_PLAN)
-    if registry is not None and may_stage(session, registry):
+    if registry is not None and may_stage(session, registry) \
+            and (_runtime_called(session) or _inputs.ran_short(session)):
         meta.append(_inputs.STAGE_INPUT_FILE)
     return meta
 
@@ -1400,6 +1401,18 @@ def may_stage(session: Session, registry: ToolRegistry | None) -> bool:
         return False
     return any(q.partition("__")[0] in _STAGE_SERVERS and _team.tool_allowed(session, q)
                for q in names)
+
+
+def _runtime_called(session: Session) -> bool:
+    """Whether this agent (the running role, or the single agent) has called x64dbg or Frida in
+    this project: stage_input_file costs every step its schema, so it comes with the first such
+    call (lead decision, batch 30). A compact-profile model waits for a run that ended early
+    (`runtime_inputs.ran_short`)."""
+    from .session import running_role
+    role = running_role(session) or ""            # as the log tags each call (`log_tool`)
+    return any(str(e.get("tool") or "").partition("__")[0] in _STAGE_SERVERS
+               and str(e.get("role") or "") == role
+               for e in reversed(session.investigation_log))
 
 
 def plans_offered(session: Session, registry: ToolRegistry) -> bool:
@@ -4821,6 +4834,9 @@ def _note_state_reading(session: Session, state_tool: str, raw: Any,
     verdict, key = _gate.decide(reading, project_sha256(session), project_is_library(session),
                                 names=project_file_names(session))
     epoch = int(_gate_store(session, "_dbg_epoch").get(server, 0))
+    before = (_gate_store(session, "_target_reading").get(server) or {}).get("reading") or {}
+    if server == _X64DBG and before.get("pid") != (reading or {}).get("pid"):
+        session._inputs_pid_moved = True      # told to the UI after the call (`_dispatch`)
     _gate_store(session, "_target_reading")[server] = {
         "reading": reading, "verdict": verdict, "key": key, "epoch": epoch, "warned": False}
     blocks = _gate_store(session, "_dyn_block")
@@ -5693,7 +5709,12 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     call's events carry its id (`tool_call_id`, `session.TOOL_CALL_CONTEXT`)."""
     token = TOOL_CALL_CONTEXT.set(str(tc.id) if getattr(tc, "id", None) else None)
     try:
-        return await _dispatch_call(session, host, registry, tc, offered)
+        out = await _dispatch_call(session, host, registry, tc, offered)
+        if session.__dict__.pop("_inputs_pid_moved", False):
+            # x64dbg debugs another process now (`_note_state_reading`): the Runtime inputs
+            # panel's current set and stored command line read differently.
+            await emit_runtime_inputs(session, host)
+        return out
     finally:
         TOOL_CALL_CONTEXT.reset(token)
 
@@ -6178,7 +6199,7 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
         out = await _gated_mcp_call(session, host, registry, qualified, args)
     _note_debugger_call(session, host, registry, qualified, out)
     _note_breakpoints(session, qualified, args, out)
-    await _note_tried(session, qualified, args, out, ran_with)
+    await _note_tried(session, host, qualified, args, out, ran_with)
     _note_change(session, host, registry, qualified, out)
     _note_outcome(session, registry, sig, qualified, out)
     if out.get("duplicate"):
@@ -6281,7 +6302,19 @@ def _runtime_input_card(session: Session, qualified: str,
     if qualified == f"{_X64DBG}__SetDebuggeeCommandLine":
         given = args.get("args")
         argv = [str(a) for a in given] if isinstance(given, list) else []
-        return {"kind": "command_line", "args": argv, "length": _inputs.args_length(argv)}
+        shown, redacted = _shown_args(argv, session)
+        return {"kind": "command_line", "args": shown, "length": _inputs.args_length(argv),
+                "redacted": redacted}
+    via = _run_via(qualified, args)
+    if via:
+        # A run: the input set it will run with (security review S7), as the repeat guard reads
+        # it; the arguments redacted for display like the command line's own card.
+        argv = _call_args(session, via, args)
+        shown, redacted = _shown_args(argv, session) if argv is not None else (None, False)
+        return {"kind": "run_inputs", "input_id": _inputs.current(session, argv)[0],
+                "args": shown, "redacted": redacted,
+                "staged": [{"name": r["name"], "size": r["size"], "sha256": r["sha256"]}
+                           for r in _inputs.state(session)["staged"]]}
     if qualified == f"{_X64DBG}__DisableBreakpoints":
         kept = {_inputs.addr_key(r.get("addr")): r
                 for r in getattr(session, "_breakpoints_kept", None) or []}
@@ -6318,7 +6351,7 @@ def _entries_named(session: Session, args: dict[str, Any]) -> list[str]:
     return led.entries_named(session, args) if led is not None else []
 
 
-async def _note_tried(session: Session, qualified: str, args: dict[str, Any],
+async def _note_tried(session: Session, host, qualified: str, args: dict[str, Any],
                       out: dict[str, Any], ran_with: tuple[str, str]) -> None:
     """After an executed run-class call: its row in `tried`, with the input set it ran with
     (`ran_with`, read before the call). A set not tried at that breakpoint is progress on the
@@ -6341,6 +6374,7 @@ async def _note_tried(session: Session, qualified: str, args: dict[str, Any],
     if new and session.pause_streak is not None and used < _inputs.NEW_INPUTS_CAP:
         session.pause_streak = None
         session.input_resets[role] = used + 1
+    await emit_runtime_inputs(session, host)
 
 
 def _note_breakpoints(session: Session, qualified: str, args: dict[str, Any],
@@ -6445,36 +6479,80 @@ def _tried_words(session: Session, iid: str) -> str:
 
 
 async def ensure_inputs_target(session: Session, host) -> None:
-    """Before the run copy is (re)made: staged files made for another target are taken off the
-    record (their files go with the run folder's clean-up), the record is cleared, the removals
-    audited (`target_changed`) and the UI told."""
+    """Before the run copy is (re)made. A record about another target is cleared whole: staged
+    files (theirs go with the run folder's clean-up), runs tried, the command line, and the new
+    input sets counted on the pause streak; audited (`runtime_input.target_changed`, and each
+    staged file `removed` by `target_changed`) and told to the UI, staged files or not. A target
+    set by its own path runs from the operator's folder: the run folder's files are gone
+    (`artifacts.run_copy`), so their rows go too (`by: "target_by_path"`)."""
     from . import audit
     sha = await asyncio.to_thread(project_sha256, session)
-    gone = _inputs.stale(session, sha)
-    if not gone:
+    rec = _inputs.state(session)
+    if not sha:
         return
-    session.runtime_inputs = _inputs.empty()
-    for r in gone:
+    if rec["target_sha256"] in ("", sha):
+        rec["target_sha256"] = sha
+        if rec["staged"] and not _artifacts_run_folder(session):
+            gone, rec["staged"] = rec["staged"], []
+            for r in gone:
+                audit.record("runtime_input.removed", project_id=str(session.id),
+                             name=r["name"], sha256=r["sha256"], by="target_by_path")
+            await emit_runtime_inputs(session, host)
+        return
+    session.runtime_inputs = _inputs.empty(sha)
+    session.input_resets = {}
+    for r in rec["staged"]:
         audit.record("runtime_input.removed", project_id=str(session.id), name=r["name"],
                      sha256=r["sha256"], by="target_changed")
+    audit.record("runtime_input.target_changed", project_id=str(session.id),
+                 previous_sha256=rec["target_sha256"], sha256=sha, staged=len(rec["staged"]),
+                 tried=len(rec["tried"]), command_line=rec["command_line"] is not None)
     await emit_runtime_inputs(session, host)
+
+
+def _artifacts_run_folder(session: Session) -> str:
+    """The run folder's full path, "" for a target that runs from the operator's folder."""
+    from . import artifacts as _artifacts
+    return _artifacts.run_paths(session)[0]
 
 
 def _stage_text(session: Session, host, row: dict[str, Any], eid: str,
                 folder) -> str:
     """What the model is told after a stage: the file, the input set it makes, where it lands."""
     iid, summary = _inputs.current(session, _inputs.x64dbg_args(session, _reading_pid(session)))
-    lines = [f"Staged {row['name']} ({row['size']} bytes, SHA-256 {row['sha256'][:16]}…) in the "
-             f"run folder, beside the run copy. Input set now: {iid} ({summary})"
-             f"{_tried_words(session, iid)}. Evidence {eid} holds its content: cite it for the "
-             "run that used it.", "Reaches the target:"]
+    lines = [f"Staged {_inputs.quoted([row['name']])}, {row['size']} bytes, SHA-256 "
+             f"{row['sha256'][:16]}…, in the run folder, beside the run copy. Input set now: "
+             f"{iid} ({summary}){_tried_words(session, iid)}. Evidence {eid} holds its content: "
+             "cite it as the input a run used; it is not tool output about the target.",
+             "Reaches the target:"]
     where = _inputs.reaches(_x64dbg_reading(session), folder, frida_ready(session, host))
     for key in where:
-        lines.append("  " + _inputs.REACH_LINES[key].format(names=row["name"]))
+        lines.append("  " + _inputs.REACH_LINES[key].format(names=_inputs.quoted([row["name"]])))
     text = "\n".join(lines)
     if "no" in where:
         text += _target_block(session)
     return text
+
+
+def _shown_preview(prev: dict[str, Any], session: Session) -> dict[str, Any]:
+    """A staged file's preview as the card shows it: redacted like the other cards (a secret
+    the model wrote into the file is masked on screen; the file and its SHA-256 are what was
+    written), `redacted: true` when anything changed. Hex is redacted on its bytes read one to
+    one as characters, so the bytes around a mask stay as they are."""
+    if "preview_text" in prev:
+        text = _evidence_redact(prev["preview_text"], session)
+        return {**prev, "preview_text": text, "redacted": text != prev["preview_text"]}
+    raw = bytes.fromhex(prev["preview_hex"]).decode("latin-1")
+    text = _evidence_redact(raw, session)
+    if text == raw:
+        return {**prev, "redacted": False}
+    return {**prev, "preview_hex": text.encode("latin-1", "replace").hex(), "redacted": True}
+
+
+def _shown_args(argv: list[str], session: Session) -> tuple[list[str], bool]:
+    """Arguments as a card shows them, redacted; whether anything changed."""
+    shown = [_evidence_redact(a, session) for a in argv]
+    return shown, shown != argv
 
 
 def _stage_runtime_input(session: Session, host, args: dict[str, Any], data: bytes, source: str,
@@ -6486,7 +6564,7 @@ def _stage_runtime_input(session: Session, host, args: dict[str, Any], data: byt
         "sha256": hashlib.sha256(data).hexdigest(), "source": source,
         "purpose": _evidence_redact(_as_text(args.get("purpose")), session)[:200],
         **_inputs.paths_and_reach(session, _x64dbg_reading(session), frida_ready(session, host)),
-        **_inputs.preview(data, source)}
+        **_shown_preview(_inputs.preview(data, source), session)}
     if aid:
         card["artifact_id"] = aid
         card["artifact_name"] = str((_artifacts.get(session, aid) or {}).get("name") or "")
@@ -6495,40 +6573,41 @@ def _stage_runtime_input(session: Session, host, args: dict[str, Any], data: byt
     return card
 
 
-async def _stage_approval(session: Session, card: dict[str, Any]) -> str:
-    """The staged file's card in `safe` and `assisted` (none in `autonomous`): "" when approved,
-    else what the model is told."""
-    mode = getattr(config, "SAFETY_MODE", "assisted")
-    if mode == "autonomous":
-        return ""
+async def _stage_approval(session: Session, card: dict[str, Any]) -> tuple[str, bool]:
+    """The staged file's card, when the policy asks one (`policy.requires_approval`: the
+    builtin manifest declares stage_input_file `write_or_patch`, so `safe` and `assisted` ask
+    and a manifest override applies). ("" when it may be written, else what the model is told;
+    whether a card was asked)."""
+    requires, rclass, reason = policy.requires_approval(
+        "stage_input_file", getattr(config, "SAFETY_MODE", "assisted"))
+    if not requires:
+        return "", False
     if getattr(session, "_approval_unanswered", False):
-        return APPROVAL_UNANSWERED_REFUSAL
+        return APPROVAL_UNANSWERED_REFUSAL, False
     if int(getattr(session, "_approval_denials", 0) or 0) >= APPROVAL_DENIAL_LIMIT:
-        return APPROVAL_DENIAL_REFUSAL
+        return APPROVAL_DENIAL_REFUSAL, False
     await session.emit("status", code="awaiting_approval", tool="stage_input_file",
-                       risk="write_or_patch",
-                       text="Awaiting approval: stage_input_file (write_or_patch)", busy=True)
+                       risk=rclass, text=f"Awaiting approval: stage_input_file ({rclass})",
+                       busy=True)
     minutes = approval_timeout_minutes()
     decision: dict[str, Any] = {}
     shown = {"name": card["name"], "source": card["source"], "size": card["size"],
              "purpose": card["purpose"]}
     approved = await session.request_approval(
-        "stage_input_file", shown, f"write_or_patch requires approval in {mode} mode",
-        risk_class="write_or_patch", card_args=shown,
-        consequence=policy.consequence("write_or_patch"),
-        risk_level=policy.risk_level("write_or_patch"), payload_keys=[],
-        provenance=approval_provenance(session), timeout=minutes * 60, decision=decision,
-        runtime_input=card)
+        "stage_input_file", shown, reason, risk_class=rclass, card_args=shown,
+        consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
+        payload_keys=[], provenance=approval_provenance(session), timeout=minutes * 60,
+        decision=decision, runtime_input=card)
     if approved is None:
         session._approval_unanswered = True
-        return APPROVAL_TIMEOUT_TEXT.format(minutes=_minutes_text(minutes))
+        return APPROVAL_TIMEOUT_TEXT.format(minutes=_minutes_text(minutes)), True
     if execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE:
-        return _inputs.refusal("static_project")      # switched to static while the card was open
+        return _inputs.refusal("static_project"), True   # switched to static while it was open
     if not approved:
         session._approval_denials = int(getattr(session, "_approval_denials", 0) or 0) + 1
-        return "DENIED by operator. Action was not executed." + operator_note_line(
-            str(decision.get("note") or ""))
-    return ""
+        return ("DENIED by operator. Action was not executed." + operator_note_line(
+            str(decision.get("note") or ""))), True
+    return "", True
 
 
 async def _handle_stage(session: Session, host, args: dict[str, Any]) -> tuple[str, bool]:
@@ -6561,8 +6640,8 @@ async def _handle_stage(session: Session, host, args: dict[str, Any]) -> tuple[s
         await emit_runtime_inputs(session, host)
         iid, summary = _inputs.current(session, _inputs.x64dbg_args(session,
                                                                     _reading_pid(session)))
-        return (f"Removed {row['name']} from the run folder. Input set now: {iid} ({summary})"
-                f"{_tried_words(session, iid)}."), False
+        return (f"Removed {_inputs.quoted([row['name']])} from the run folder. Input set now: "
+                f"{iid} ({summary}){_tried_words(session, iid)}."), False
     if await asyncio.to_thread(_inputs.protected, session, name, folder):
         return _inputs.refusal("protected_name", name=name), True
     got = await asyncio.to_thread(_inputs.content, session, args)
@@ -6579,7 +6658,7 @@ async def _handle_stage(session: Session, host, args: dict[str, Any]) -> tuple[s
     card = _stage_runtime_input(session, host, args, data, source, aid, old)
     logged = {"name": name, "size": len(data), "sha256": card["sha256"], "source": source,
               "purpose": card["purpose"], "remove": False}
-    refused = await _stage_approval(session, card)
+    refused, asked = await _stage_approval(session, card)
     if refused:
         session.log_tool("stage_input_file", logged, _cut(refused, 200), True,
                          False if refused.startswith("DENIED") else None)
@@ -6588,15 +6667,15 @@ async def _handle_stage(session: Session, host, args: dict[str, Any]) -> tuple[s
         await asyncio.to_thread(_inputs.write, folder, name, data)
     except OSError:
         return _inputs.refusal("not_written"), True
-    sha = await asyncio.to_thread(project_sha256, session)
     row = {"name": name, "size": len(data), "sha256": card["sha256"], "source": source,
-           "purpose": card["purpose"], "staged_at": time.time(), "role": role,
-           "target_sha256": sha}
+           "purpose": card["purpose"], "staged_at": time.time(), "role": role}
     _inputs.put_staged(session, row)
     raw = (data.decode("utf-8", "replace") if source == "text" else
            f"artifact {aid} sha256 {card['sha256']}" if source == "artifact" else
            _inputs.hex_dump(data))
-    ev = evidence.make(source="dynamic_analysis", tool_name="stage_input_file",
+    # The input a run used, never tool output about the target (`evidence.NON_TOOL_SOURCES`):
+    # citing it grounds no claim, settles no ledger item and keeps no CVSS metric.
+    ev = evidence.make(source=evidence.RUNTIME_INPUT_SOURCE, tool_name="stage_input_file",
                        summary=f"stage_input_file: {name} ({len(data)} bytes, sha256 "
                                f"{card['sha256'][:16]})",
                        raw=_evidence_redact(raw, session),
@@ -6606,11 +6685,10 @@ async def _handle_stage(session: Session, host, args: dict[str, Any]) -> tuple[s
     await session.emit("evidence", evidence={**ev, "id": eid})
     audit.record("runtime_input.staged", project_id=str(session.id), name=name, size=len(data),
                  sha256=card["sha256"], source_kind=source, role=role,
-                 decision=("autonomous" if getattr(config, "SAFETY_MODE", "assisted")
-                           == "autonomous" else "approved"))
+                 decision="approved" if asked else "no_card")
     session.log_tool("stage_input_file", logged,
                      f"staged {name} ({len(data)} bytes, sha256 {card['sha256'][:16]})", False,
-                     None if getattr(config, "SAFETY_MODE", "assisted") == "autonomous" else True)
+                     True if asked else None)
     await emit_runtime_inputs(session, host)
     return _stage_text(session, host, row, eid, folder), False
 

@@ -806,31 +806,46 @@ ReTrace lets the dynamic role supply them and keeps track of what was tried.
 
 - **Command line.** `SetDebuggeeCommandLine` sets the debuggee's command line while x64dbg is
   paused before the entry (after File > Open or Ctrl+F2). It writes the debuggee's memory, so it
-  is a `write_or_patch` call: it asks on its own card in `assisted` and `safe`, the card shows the
-  arguments exactly as they will be written, and it is never inside a runtime plan. The audit
-  keeps the argument count, the length and a SHA-256, not the text. A command line counts only
-  for the process it was set in: after a restart, set it again.
+  is a `write_or_patch` call: it asks on its own card in `assisted` and `safe` (not in
+  `autonomous`), the card lists the arguments (masked where they look like a secret, and marked
+  so), and it is never inside a runtime plan. How the target splits the line into arguments is up
+  to x64dbg and the target's own parser. The audit keeps the argument count, the length and a
+  SHA-256, not the text. A command line counts only for the process it was set in: after a
+  restart, set it again. Every run's approval card shows the input set it will run with.
 - **Staged files.** `stage_input_file` writes one file into the project's run folder
   (`<workspace>/<project>/run/`), beside the run copy x64dbg and Frida start. The content is text
   (16384 characters, CRLF unless `line_endings=lf`), hex (16384 bytes) or a copy of an uploaded
-  artifact (4 MiB); at most 16 files and 16 MiB per project. It refuses executables (by name and by
-  content), Windows device names, the target's own names, any DLL the target imports, the run
-  copy's name followed by a dot (`.local`, `.manifest`, `.config` change how it loads) and files in
-  the folder that ReTrace did not stage. Each file is written to a private temporary file and
+  artifact (4 MiB); at most 16 files and 16 MiB per project. It refuses executables and files
+  the shell or an interpreter acts on (by extension, such as `.scf`, `.library-ms`, `.reg`,
+  `.inf`, `.py`, and by content), files a framework reads on its own (`qt.conf`, `desktop.ini`,
+  `autorun.inf`, `sitecustomize.py`, `usercustomize.py`), Windows device names, the target's own
+  names, any DLL the target imports, names starting with the run copy's name or stem and a dot
+  (`.exe.local`, `.exe.manifest`, `.exe.config`, `.runtimeconfig.json`, `.deps.json` change how it
+  loads; a data file named after the program, such as `<program>.ini`, is refused too) and files
+  in the folder that ReTrace did not stage. Each file is written to a private temporary file and
   renamed, mode 0600. In `assisted` and `safe` each stage asks on a card that previews the
-  content; removing one asks no card. The content is kept as an evidence record the findings can
-  cite; it never appears in the audit log or the investigation log, which keep the name, size and
-  SHA-256. Staged files survive the run copy being remade, and go when the project target changes.
+  content (masked where it looks like a secret); `autonomous` asks no card, and removing a file
+  never does. The content is kept as an evidence record a finding can cite as the input a run
+  used; it is never tool evidence about the target (it grounds no claim and settles no ledger
+  item). It never appears in the audit log or the investigation log, which keep the name, size and
+  SHA-256. Staged files survive the run copy being remade; when the project target changes,
+  everything recorded about inputs is cleared. A cloud model is offered `stage_input_file` from
+  its first x64dbg or Frida call, a local model once a run ended before its breakpoint.
 - **Same PC or another machine.** When x64dbg runs on this machine and debugs the run copy, a
-  staged file is where the target looks for it. When it debugs the target from another folder,
+  staged file is where the target looks for it; note that the target then runs from inside
+  ReTrace's state folder (`<workspace>/<project>/run/`). When it debugs the target from another
+  folder,
   ReTrace says so and gives the run copy's full path to open in x64dbg (File > Open); the Runtime
   inputs panel shows it too. When x64dbg runs on another machine (or a VM), ReTrace cannot put the
   file there: the model asks the operator to download it from the Runtime inputs panel, copy it
-  beside the target and restart the target (Ctrl+F2).
+  beside the target and restart the target (Ctrl+F2). The download is served only while the file
+  still has the size and SHA-256 ReTrace staged; otherwise it answers 409 `changed_on_disk`.
 - **Inputs tried.** Every run records its input set (`I-` and eight hex digits: the command line
   and the staged files' names and hashes) and what happened, per ledger item. The same set missing
   the same breakpoint twice is refused a third time, before any card. A new set counts as
-  progress on a pause streak, up to 6 new sets per role until runtime evidence arrives.
+  progress on a pause streak, up to 6 new sets per role until runtime evidence arrives. Only
+  runtime evidence or an outcome you set resets the streak and that count; a model's own ledger
+  outcome does not.
 - **Foreign breakpoints.** x64dbg keeps breakpoints across sessions. After the model's
   `x64dbg_state`, ReTrace names by address the enabled breakpoints that this project did not set;
   `DisableBreakpoints` disables them on a card that lists each address with its module. Disabled,

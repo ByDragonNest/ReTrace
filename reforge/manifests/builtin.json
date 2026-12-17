@@ -63,6 +63,12 @@
       "cost": "fast"
     },
     {
+      "name": "stage_input_file",
+      "risk_class": "write_or_patch",
+      "capability": "Writes one data file the target reads into the project's run folder, beside the run copy (batch 30). Refuses executables, loader files and the target's own names; asks on a card in safe and assisted mode.",
+      "cost": "fast"
+    },
+    {
       "name": "read_artifact",
       "risk_class": "sensitive_read",
       "capability": "Reads a bounded head of an uploaded artifact.",
