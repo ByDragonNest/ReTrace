@@ -79,6 +79,12 @@ EXECUTABLE_EXTENSIONS = frozenset({
     ".lnk", ".url", ".scf", ".library-ms", ".searchconnector-ms", ".settingcontent-ms",
     "._pth", ".py", ".pyc", ".jar", ".wsc", ".sct", ".reg", ".inf", ".chm", ".appref-ms",
     ".theme", ".themepack", ".diagcab"})
+#: Suffixes after the run copy's stem that change how the program loads (side-by-side
+#: manifests and redirection, .NET configuration and dependency files, the Visual Studio host
+#: process's forms). Any other `<stem>.<ext>`, such as `<stem>.ini`, is a data file.
+STEM_LOADER_SUFFIXES = (".manifest", ".local", ".config", ".runtimeconfig.json",
+                        ".deps.json", ".exe.config", ".dll.config", ".vshost.exe.config",
+                        ".vshost.exe.manifest")
 #: Files a framework, an interpreter or the shell reads by name from the program's folder.
 LOADER_NAMES = frozenset({"qt.conf", "desktop.ini", "autorun.inf", "sitecustomize.py",
                           "usercustomize.py"})
@@ -126,8 +132,8 @@ REFUSALS = {
                       "which opens a device, not a file. The target cannot read it as a file"),
     "protected_name": ("{name} is the target's own file, a DLL it imports, a loader file named "
                        "after the run copy (.manifest, .local, .config, .runtimeconfig.json, "
-                       ".deps.json) or a file ReTrace did not stage. Stage only the data files "
-                       "the target opens"),
+                       ".deps.json, .vshost) or a file ReTrace did not stage. Stage only the "
+                       "data files the target opens"),
     "loader_name": ("{name} is a file a framework, an interpreter or the Windows shell reads on "
                     "its own from the program's folder (qt.conf, desktop.ini, autorun.inf, "
                     "sitecustomize.py, usercustomize.py). ReTrace puts no such file beside the "
@@ -396,9 +402,11 @@ def name_refusal(name: Any) -> str:
 
 def protected(session: Any, name: str, folder: Path) -> bool:
     """Whether `name` is the target's own file or one that changes how it loads: the run copy's
-    name, the target's original or stored name, a DLL it imports, the run copy's name or stem
-    followed by a dot (.exe.manifest, .exe.local, .exe.config; .runtimeconfig.json, .deps.json),
-    or a file in the run folder ReTrace did not stage."""
+    name, the target's original or stored name, a DLL it imports, the run copy's name followed
+    by a dot (.exe.manifest, .exe.local, .exe.config), its stem followed by a loader suffix
+    (`STEM_LOADER_SUFFIXES`: .runtimeconfig.json, .deps.json, ...), or a file in the run folder
+    ReTrace did not stage. `<stem>.ini` and `<stem>.dat` stay allowed: a program reading its own
+    data file is the normal case."""
     from . import artifacts
     from .engine import grounding
     key = name_key(name)
@@ -406,8 +414,9 @@ def protected(session: Any, name: str, folder: Path) -> bool:
     run_name = name_key(run.name)
     own = {run_name, name_key(artifacts.run_name(getattr(session, "target_name", "") or "")),
            name_key(Path(str(getattr(session, "target_path", "") or "")).name)} - {""}
-    prefixes = tuple(p + "." for p in {run_name, name_key(run.stem)} if p)
-    if key in own or (prefixes and key.startswith(prefixes)):
+    stem = name_key(run.stem)
+    loader = {stem + sfx for sfx in STEM_LOADER_SUFFIXES} if stem else set()
+    if key in own or key in loader or (run_name and key.startswith(run_name + ".")):
         return True
     img = grounding.image_map(str(getattr(session, "target_path", "") or ""),
                               str(getattr(session, "id", "") or ""))
