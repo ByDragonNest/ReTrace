@@ -53,7 +53,9 @@ def test_detect_components_says_what_to_do_when_nothing_matches(sbom, tmp_path):
     with pytest.raises(sbom.ToolError) as exc:
         sbom.detect_components(str(tmp_path / "absent.bin"))
     missing = str(exc.value)
-    assert missing.startswith("file not found") and "absolute path" in missing
+    # Batch 31 (B1): the model is told to pass the placeholder ReTrace shows, never to guess.
+    assert missing.startswith("file not found") and \
+        "Pass the project target's path (the placeholder ReTrace shows as Target)." in missing
 
 
 def test_detect_components_says_when_the_list_is_truncated(sbom, tmp_path):

@@ -50,8 +50,14 @@ CONTRACTS = {
         "find_input_to_sink_flow", "clear_cache")),
     "attack_surface": ("attack_surface_mcp.py", (
         "attack_surface_summary", "input_vectors", "list_exports", "find_sink_imports")),
-    "driver": ("driver_mcp.py", ("list_ioctls", "driver_attack_surface")),
-    "winsec": ("winsec_mcp.py", ("full_deployment_audit",)),
+    "driver": ("driver_mcp.py", ("list_ioctls", "driver_attack_surface", "driver_imports_audit",
+                                 "find_device_names")),
+    "winsec": ("winsec_mcp.py", ("full_deployment_audit", "dll_hijack_candidates",
+                                 "signature_check")),
+    # Batch 31: every tool that reads the target file opts in to `path_is_target`, which only a
+    # contracted tool may (test_the_opted_in_tools_get_the_target_and_are_reads_with_a_required_path).
+    "hardening": ("hardening_mcp.py", ("hardening_audit",)),
+    "crypto": ("crypto_mcp.py", ("crypto_secrets_scan",)),
     "sbom": ("sbom_mcp.py", ("detect_components", "cve_lookup")),
     "frida": ("frida_mcp.py", ("trace_sinks",)),
     "x64dbg": ("x64dbg.py", ("BreakAndInspect", "ReadCallArguments", "x64dbg_state",
@@ -491,7 +497,7 @@ def test_the_opted_in_tools_get_the_target_and_are_reads_with_a_required_path():
             assert entry["risk_class"] in ("safe_read", "sensitive_read"), (server, tool)
             assert not entry.get("parser") and not entry.get("run_file_arg"), (server, tool)
             assert "path" in _advertised(server)[tool].inputSchema["required"], (server, tool)
-    assert opted == 14
+    assert opted == 20
 
 
 def test_the_model_is_told_when_the_path_was_filled_in(monkeypatch, tmp_path, caplog):

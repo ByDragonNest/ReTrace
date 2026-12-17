@@ -108,8 +108,9 @@ def _cap(s: str, hint: str = "ask for one category with find_sink_imports") -> s
 
 def _not_found(path: str) -> str:
     """The refusal for a path with no file on this machine."""
-    return (f"file not found: {path}. Pass the project target's path, as ReTrace gives it; a "
-            "path x64dbg or a VM reports is on the debugger's machine, not here.")
+    return (f"file not found: {path}. Pass the project target's path (the placeholder ReTrace "
+            "shows as Target); a path x64dbg or a VM reports is on the debugger's machine, not "
+            "here.")
 
 
 # The tool contracts (W4-4): every argument described and bounded, the analysed file `path`.

@@ -97,7 +97,8 @@ def detect_components(path: TargetPath) -> str:
     if _scan_file is None:
         raise ToolError(missing_reforge_message("detect_components", _TRIED, _IMPORT_ERROR))
     if not os.path.isfile(path):
-        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
+        raise ToolError(f"file not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     try:
         res = _scan_file(path)
     except OSError as e:
@@ -131,7 +132,8 @@ def generate_sbom(path: str, output_path: str = "", timeout: Timeout = 300) -> s
     metadata, .NET assemblies, Go module info, embedded archives. Requires syft on PATH
     (https://github.com/anchore/syft)."""
     if not os.path.exists(path):
-        raise ToolError(f"path not found: {path}. Pass the absolute path of the target.")
+        raise ToolError(f"path not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     syft = _tool("syft")
     if not syft:
         raise ToolError(_tool_missing("syft",
@@ -187,7 +189,8 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: Timeo
     RANGES rather than keywords, so the false-positive rate is far lower than an NVD keyword search.
     min_severity: negligible|low|medium|high|critical. Requires grype on PATH."""
     if not os.path.exists(path):
-        raise ToolError(f"path not found: {path}. Pass the absolute path of the target.")
+        raise ToolError(f"path not found: {path}. Pass the project target's path (the "
+                        "placeholder ReTrace shows as Target).")
     grype = _tool("grype")
     if not grype:
         raise ToolError(_tool_missing("grype",

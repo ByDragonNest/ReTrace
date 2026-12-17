@@ -10,7 +10,25 @@
     {
       "name": "hardening_audit",
       "risk_class": "safe_read",
-      "capability": "Audit a PE or ELF binary for exploit mitigations (DEP/NX, ASLR/PIE, stack canary/GS,"
+      "capability": "Reads a PE or ELF file and lists its exploit mitigations (DEP/NX, ASLR/PIE, GS, CFG, SafeSEH, RELRO, FORTIFY, Authenticode). Nothing runs.",
+      "max_output_chars": 12000,
+      "path_is_target": true,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "The PE or ELF file to check: the project target's path (the placeholder ReTrace shows as Target), or another binary of the project.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "hardening_auditArguments",
+        "type": "object"
+      }
     }
   ]
 }
